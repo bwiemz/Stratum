@@ -452,6 +452,14 @@ bool try_json_f3(const scene::JsonValue* v, Float3& out) noexcept {
            try_json_f32(&v->array_val[2], out.z);
 }
 
+bool try_json_quat(const scene::JsonValue* v, Quat& out) noexcept {
+    if (!v || !v->is_array() || v->array_val.size() != 4u) return false;
+    return try_json_f32(&v->array_val[0], out.x) &&
+           try_json_f32(&v->array_val[1], out.y) &&
+           try_json_f32(&v->array_val[2], out.z) &&
+           try_json_f32(&v->array_val[3], out.w);
+}
+
 scene::JsonValue to_json_f2(Float2 v) {
     scene::JsonValue a = scene::JsonValue::make_array();
     a.push_back(static_cast<double>(v.x));
@@ -464,6 +472,15 @@ scene::JsonValue to_json_f3(Float3 v) {
     a.push_back(static_cast<double>(v.x));
     a.push_back(static_cast<double>(v.y));
     a.push_back(static_cast<double>(v.z));
+    return a;
+}
+
+scene::JsonValue to_json_quat(Quat q) {
+    scene::JsonValue a = scene::JsonValue::make_array();
+    a.push_back(static_cast<double>(q.x));
+    a.push_back(static_cast<double>(q.y));
+    a.push_back(static_cast<double>(q.z));
+    a.push_back(static_cast<double>(q.w));
     return a;
 }
 
@@ -661,6 +678,109 @@ Result<AnalyzedAnimGraph> analyze_and_validate_anim(const AnimGraph& graph) {
                         ErrorCode::ValidationError,
                         std::format("EventEmit '{}' normalized time must be in [0, 1]", n.name)));
                 }
+            }
+        }
+        if (n.kind == AnimGraphNodeKind::MotionMatch) {
+            if (n.motion_clips.empty() || n.motion_clips.size() > kMaxAnimGraphSamples) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("MotionMatch '{}' must specify 1..{} motion clips", n.name, kMaxAnimGraphSamples)));
+            }
+            if (!is_finite_f(n.sample_rate_hz) || n.sample_rate_hz < 1.0f || n.sample_rate_hz > 240.0f ||
+                !is_finite_f(n.search_interval_sec) || n.search_interval_sec < 0.0f ||
+                !is_finite_f(n.continue_cost_bias) ||
+                !is_finite_f(n.foot_unlock_blend_sec) || n.foot_unlock_blend_sec <= 0.0f ||
+                !is_finite_f(n.motion_weights.trajectory_pos_w) || n.motion_weights.trajectory_pos_w < 0.0f ||
+                !is_finite_f(n.motion_weights.trajectory_dir_w) || n.motion_weights.trajectory_dir_w < 0.0f ||
+                !is_finite_f(n.motion_weights.pose_pos_w) || n.motion_weights.pose_pos_w < 0.0f ||
+                !is_finite_f(n.motion_weights.pose_vel_w) || n.motion_weights.pose_vel_w < 0.0f ||
+                !is_finite_f(n.motion_weights.hip_vel_w) || n.motion_weights.hip_vel_w < 0.0f) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("MotionMatch '{}' has invalid numeric parameters", n.name)));
+            }
+            for (const AnimGraphMotionClipDef& mc : n.motion_clips) {
+                if (mc.clip_name.empty() && mc.clip_index == UINT32_MAX) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        std::format("MotionMatch '{}' clip entry must specify clip_name or clip_index", n.name)));
+                }
+                if (!is_finite_f3(mc.synthetic_root_velocity) || !is_finite_f(mc.synthetic_yaw_rate_rad)) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        std::format("MotionMatch '{}' clip entry has non-finite velocity", n.name)));
+                }
+            }
+        }
+        if (n.kind == AnimGraphNodeKind::Inertialize) {
+            if (!is_finite_f(n.half_life_sec) || n.half_life_sec <= 0.0f || n.half_life_sec > 5.0f) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("Inertialize '{}' half_life_sec must be in (0, 5]", n.name)));
+            }
+        }
+        if (n.kind == AnimGraphNodeKind::FootPlacementIK) {
+            const bool has_left = !n.left_hip_bone.empty() && !n.left_knee_bone.empty() && !n.left_foot_bone.empty();
+            const bool has_right = !n.right_hip_bone.empty() && !n.right_knee_bone.empty() && !n.right_foot_bone.empty();
+            if (n.pelvis_bone.empty() && !has_left && !has_right) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("FootPlacementIK '{}' requires pelvis_bone or a complete hip/knee/foot leg chain", n.name)));
+            }
+            if (!is_finite_f(n.foot_height_offset) ||
+                !is_finite_f(n.max_step_up) || n.max_step_up < 0.0f ||
+                !is_finite_f(n.max_step_down) || n.max_step_down < 0.0f ||
+                !is_finite_f(n.half_life_sec) || n.half_life_sec <= 0.0f ||
+                !is_finite_f(n.max_ankle_pitch_deg) || n.max_ankle_pitch_deg < 0.0f || n.max_ankle_pitch_deg > 80.0f ||
+                !is_finite_f(n.max_ankle_roll_deg) || n.max_ankle_roll_deg < 0.0f || n.max_ankle_roll_deg > 80.0f) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("FootPlacementIK '{}' has invalid numeric parameters", n.name)));
+            }
+        }
+        if (n.kind == AnimGraphNodeKind::AimIK) {
+            if (n.chain_bones.empty()) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("AimIK '{}' requires >= 1 chain_bones", n.name)));
+            }
+            for (const std::string& b : n.chain_bones) {
+                if (b.empty()) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        std::format("AimIK '{}' contains empty bone name", n.name)));
+                }
+            }
+            for (float bw : n.bone_weights) {
+                if (!is_finite_f(bw) || bw < 0.0f) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        std::format("AimIK '{}' contains invalid bone weight", n.name)));
+                }
+            }
+            if (!is_finite_f3(n.aim_axis) || !is_finite_f3(n.up_axis) ||
+                !is_finite_f(n.max_yaw_deg) || n.max_yaw_deg < 0.0f || n.max_yaw_deg > 180.0f ||
+                !is_finite_f(n.max_pitch_deg) || n.max_pitch_deg < 0.0f || n.max_pitch_deg > 89.0f ||
+                !is_finite_f(n.deadzone_deg) || n.deadzone_deg < 0.0f || n.deadzone_deg > 45.0f ||
+                !is_finite_f(n.half_life_sec) || n.half_life_sec <= 0.0f) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("AimIK '{}' has invalid numeric parameters", n.name)));
+            }
+        }
+        if (n.kind == AnimGraphNodeKind::HandIK) {
+            if (n.root_bone.empty() || n.mid_bone.empty() || n.end_bone.empty()) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("HandIK '{}' requires root_bone (shoulder), mid_bone (elbow), and end_bone (wrist)", n.name)));
+            }
+            if (!is_finite_f(n.target_rot.x) || !is_finite_f(n.target_rot.y) ||
+                !is_finite_f(n.target_rot.z) || !is_finite_f(n.target_rot.w) ||
+                !is_finite_f(n.engage_blend_sec) || n.engage_blend_sec <= 0.0f ||
+                !is_finite_f(n.release_blend_sec) || n.release_blend_sec <= 0.0f) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("HandIK '{}' has invalid numeric parameters", n.name)));
             }
         }
     }
@@ -875,33 +995,43 @@ bool parse_anim_param_type(std::string_view sv, AnimGraphParamType& out) noexcep
 
 std::string_view anim_node_kind_name(AnimGraphNodeKind kind) noexcept {
     switch (kind) {
-        case AnimGraphNodeKind::State:         return "State";
-        case AnimGraphNodeKind::ClipSample:    return "ClipSample";
-        case AnimGraphNodeKind::BlendSpace1D:  return "BlendSpace1D";
-        case AnimGraphNodeKind::BlendSpace2D:  return "BlendSpace2D";
-        case AnimGraphNodeKind::TwoBoneIK:     return "TwoBoneIK";
-        case AnimGraphNodeKind::FabrikIK:      return "FabrikIK";
-        case AnimGraphNodeKind::LayeredMask:   return "LayeredMask";
-        case AnimGraphNodeKind::AdditiveBlend: return "AdditiveBlend";
-        case AnimGraphNodeKind::EventEmit:     return "EventEmit";
-        case AnimGraphNodeKind::RootMotion:    return "RootMotion";
-        case AnimGraphNodeKind::OutputPose:    return "OutputPose";
+        case AnimGraphNodeKind::State:           return "State";
+        case AnimGraphNodeKind::ClipSample:      return "ClipSample";
+        case AnimGraphNodeKind::BlendSpace1D:    return "BlendSpace1D";
+        case AnimGraphNodeKind::BlendSpace2D:    return "BlendSpace2D";
+        case AnimGraphNodeKind::TwoBoneIK:       return "TwoBoneIK";
+        case AnimGraphNodeKind::FabrikIK:        return "FabrikIK";
+        case AnimGraphNodeKind::LayeredMask:     return "LayeredMask";
+        case AnimGraphNodeKind::AdditiveBlend:   return "AdditiveBlend";
+        case AnimGraphNodeKind::EventEmit:       return "EventEmit";
+        case AnimGraphNodeKind::RootMotion:      return "RootMotion";
+        case AnimGraphNodeKind::OutputPose:      return "OutputPose";
+        case AnimGraphNodeKind::MotionMatch:     return "MotionMatch";
+        case AnimGraphNodeKind::Inertialize:     return "Inertialize";
+        case AnimGraphNodeKind::FootPlacementIK: return "FootPlacementIK";
+        case AnimGraphNodeKind::AimIK:           return "AimIK";
+        case AnimGraphNodeKind::HandIK:          return "HandIK";
     }
     return "ClipSample";
 }
 
 bool parse_anim_node_kind(std::string_view sv, AnimGraphNodeKind& out) noexcept {
-    if (sv == "State")         { out = AnimGraphNodeKind::State;         return true; }
-    if (sv == "ClipSample")    { out = AnimGraphNodeKind::ClipSample;    return true; }
-    if (sv == "BlendSpace1D")  { out = AnimGraphNodeKind::BlendSpace1D;  return true; }
-    if (sv == "BlendSpace2D")  { out = AnimGraphNodeKind::BlendSpace2D;  return true; }
-    if (sv == "TwoBoneIK")     { out = AnimGraphNodeKind::TwoBoneIK;     return true; }
-    if (sv == "FabrikIK")      { out = AnimGraphNodeKind::FabrikIK;      return true; }
-    if (sv == "LayeredMask")   { out = AnimGraphNodeKind::LayeredMask;   return true; }
-    if (sv == "AdditiveBlend") { out = AnimGraphNodeKind::AdditiveBlend; return true; }
-    if (sv == "EventEmit")     { out = AnimGraphNodeKind::EventEmit;     return true; }
-    if (sv == "RootMotion")    { out = AnimGraphNodeKind::RootMotion;    return true; }
-    if (sv == "OutputPose")    { out = AnimGraphNodeKind::OutputPose;    return true; }
+    if (sv == "State")           { out = AnimGraphNodeKind::State;           return true; }
+    if (sv == "ClipSample")      { out = AnimGraphNodeKind::ClipSample;      return true; }
+    if (sv == "BlendSpace1D")    { out = AnimGraphNodeKind::BlendSpace1D;    return true; }
+    if (sv == "BlendSpace2D")    { out = AnimGraphNodeKind::BlendSpace2D;    return true; }
+    if (sv == "TwoBoneIK")       { out = AnimGraphNodeKind::TwoBoneIK;       return true; }
+    if (sv == "FabrikIK")        { out = AnimGraphNodeKind::FabrikIK;        return true; }
+    if (sv == "LayeredMask")     { out = AnimGraphNodeKind::LayeredMask;     return true; }
+    if (sv == "AdditiveBlend")   { out = AnimGraphNodeKind::AdditiveBlend;   return true; }
+    if (sv == "EventEmit")       { out = AnimGraphNodeKind::EventEmit;       return true; }
+    if (sv == "RootMotion")      { out = AnimGraphNodeKind::RootMotion;      return true; }
+    if (sv == "OutputPose")      { out = AnimGraphNodeKind::OutputPose;      return true; }
+    if (sv == "MotionMatch")     { out = AnimGraphNodeKind::MotionMatch;     return true; }
+    if (sv == "Inertialize")     { out = AnimGraphNodeKind::Inertialize;     return true; }
+    if (sv == "FootPlacementIK") { out = AnimGraphNodeKind::FootPlacementIK; return true; }
+    if (sv == "AimIK")           { out = AnimGraphNodeKind::AimIK;           return true; }
+    if (sv == "HandIK")          { out = AnimGraphNodeKind::HandIK;          return true; }
     return false;
 }
 
@@ -934,12 +1064,17 @@ std::vector<AnimGraphPinDesc> describe_anim_node_pins(AnimGraphNodeKind kind) {
         case AnimGraphNodeKind::ClipSample:
         case AnimGraphNodeKind::BlendSpace1D:
         case AnimGraphNodeKind::BlendSpace2D:
+        case AnimGraphNodeKind::MotionMatch:
             return {{"pose", true}};
         case AnimGraphNodeKind::State:
         case AnimGraphNodeKind::TwoBoneIK:
         case AnimGraphNodeKind::FabrikIK:
         case AnimGraphNodeKind::EventEmit:
         case AnimGraphNodeKind::RootMotion:
+        case AnimGraphNodeKind::Inertialize:
+        case AnimGraphNodeKind::FootPlacementIK:
+        case AnimGraphNodeKind::AimIK:
+        case AnimGraphNodeKind::HandIK:
             return {{"pose", false}, {"pose", true}};
         case AnimGraphNodeKind::LayeredMask:
             return {{"base", false}, {"overlay", false}, {"pose", true}};
@@ -1262,6 +1397,136 @@ Result<AnimGraph> parse_stanim(std::string_view src) {
                 } else if (*field == "zero_extracted") {
                     auto r = lex.read_bool(); if (!r) return std::unexpected(r.error());
                     node.zero_extracted_in_pose = *r;
+                } else if (*field == "motion_clip") {
+                    if (!lex.consume('[')) return std::unexpected(make_error(ErrorCode::ParseError, std::format("Line {}: expected '['", lex.line)));
+                    AnimGraphMotionClipDef mc{};
+                    if (lex.peek() == '"') {
+                        auto cn = lex.read_string(); if (!cn) return std::unexpected(cn.error());
+                        mc.clip_name = std::move(*cn);
+                    } else {
+                        auto ci = lex.read_u32(); if (!ci) return std::unexpected(ci.error());
+                        mc.clip_index = *ci;
+                    }
+                    if (lex.consume(',')) {
+                        auto tm = lex.read_u32(); if (!tm) return std::unexpected(tm.error());
+                        mc.tag_mask = *tm;
+                    }
+                    if (lex.consume(',')) {
+                        auto lp = lex.read_bool(); if (!lp) return std::unexpected(lp.error());
+                        mc.looping = *lp;
+                    }
+                    if (lex.consume(',')) {
+                        auto sv = lex.read_float3(); if (!sv) return std::unexpected(sv.error());
+                        mc.synthetic_root_velocity = *sv;
+                    }
+                    if (lex.consume(',')) {
+                        auto yr = lex.read_float(); if (!yr) return std::unexpected(yr.error());
+                        mc.synthetic_yaw_rate_rad = *yr;
+                    }
+                    if (!lex.consume(']')) return std::unexpected(make_error(ErrorCode::ParseError, std::format("Line {}: expected ']'", lex.line)));
+                    node.motion_clips.push_back(std::move(mc));
+                } else if (*field == "sample_rate_hz") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.sample_rate_hz = *r;
+                } else if (*field == "search_interval") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.search_interval_sec = *r;
+                } else if (*field == "continue_bias") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.continue_cost_bias = *r;
+                } else if (*field == "motion_weights") {
+                    auto arr = lex.read_float_array(); if (!arr) return std::unexpected(arr.error());
+                    if (arr->size() != 5u) return std::unexpected(make_error(ErrorCode::ParseError, std::format("Line {}: motion_weights requires 5 floats", lex.line)));
+                    node.motion_weights.trajectory_pos_w = (*arr)[0];
+                    node.motion_weights.trajectory_dir_w = (*arr)[1];
+                    node.motion_weights.pose_pos_w = (*arr)[2];
+                    node.motion_weights.pose_vel_w = (*arr)[3];
+                    node.motion_weights.hip_vel_w = (*arr)[4];
+                } else if (*field == "foot_lock") {
+                    auto r = lex.read_bool(); if (!r) return std::unexpected(r.error());
+                    node.foot_lock_enabled = *r;
+                } else if (*field == "foot_unlock_blend") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.foot_unlock_blend_sec = *r;
+                } else if (*field == "hips_bone") {
+                    auto r = lex.read_string(); if (!r) return std::unexpected(r.error());
+                    node.hips_bone = std::move(*r);
+                } else if (*field == "left_foot_bone") {
+                    auto r = lex.read_string(); if (!r) return std::unexpected(r.error());
+                    node.left_foot_bone = std::move(*r);
+                } else if (*field == "right_foot_bone") {
+                    auto r = lex.read_string(); if (!r) return std::unexpected(r.error());
+                    node.right_foot_bone = std::move(*r);
+                } else if (*field == "half_life") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.half_life_sec = *r;
+                } else if (*field == "quintic") {
+                    auto r = lex.read_bool(); if (!r) return std::unexpected(r.error());
+                    node.inertialize_quintic = *r;
+                } else if (*field == "pelvis_bone") {
+                    auto r = lex.read_string(); if (!r) return std::unexpected(r.error());
+                    node.pelvis_bone = std::move(*r);
+                } else if (*field == "left_hip_bone") {
+                    auto r = lex.read_string(); if (!r) return std::unexpected(r.error());
+                    node.left_hip_bone = std::move(*r);
+                } else if (*field == "left_knee_bone") {
+                    auto r = lex.read_string(); if (!r) return std::unexpected(r.error());
+                    node.left_knee_bone = std::move(*r);
+                } else if (*field == "right_hip_bone") {
+                    auto r = lex.read_string(); if (!r) return std::unexpected(r.error());
+                    node.right_hip_bone = std::move(*r);
+                } else if (*field == "right_knee_bone") {
+                    auto r = lex.read_string(); if (!r) return std::unexpected(r.error());
+                    node.right_knee_bone = std::move(*r);
+                } else if (*field == "foot_height_offset") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.foot_height_offset = *r;
+                } else if (*field == "max_step_up") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.max_step_up = *r;
+                } else if (*field == "max_step_down") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.max_step_down = *r;
+                } else if (*field == "max_ankle_pitch") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.max_ankle_pitch_deg = *r;
+                } else if (*field == "max_ankle_roll") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.max_ankle_roll_deg = *r;
+                } else if (*field == "bone_weights") {
+                    auto r = lex.read_float_array(); if (!r) return std::unexpected(r.error());
+                    node.bone_weights = std::move(*r);
+                } else if (*field == "aim_axis") {
+                    auto r = lex.read_float3(); if (!r) return std::unexpected(r.error());
+                    node.aim_axis = *r;
+                } else if (*field == "up_axis") {
+                    auto r = lex.read_float3(); if (!r) return std::unexpected(r.error());
+                    node.up_axis = *r;
+                } else if (*field == "max_yaw") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.max_yaw_deg = *r;
+                } else if (*field == "max_pitch") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.max_pitch_deg = *r;
+                } else if (*field == "deadzone") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.deadzone_deg = *r;
+                } else if (*field == "clavicle_bone") {
+                    auto r = lex.read_string(); if (!r) return std::unexpected(r.error());
+                    node.clavicle_bone = std::move(*r);
+                } else if (*field == "target_rot") {
+                    auto arr = lex.read_float_array(); if (!arr) return std::unexpected(arr.error());
+                    if (arr->size() != 4u) return std::unexpected(make_error(ErrorCode::ParseError, std::format("Line {}: target_rot requires 4 floats", lex.line)));
+                    node.target_rot = Quat((*arr)[0], (*arr)[1], (*arr)[2], (*arr)[3]);
+                } else if (*field == "align_wrist") {
+                    auto r = lex.read_bool(); if (!r) return std::unexpected(r.error());
+                    node.align_wrist_rotation = *r;
+                } else if (*field == "engage_blend") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.engage_blend_sec = *r;
+                } else if (*field == "release_blend") {
+                    auto r = lex.read_float(); if (!r) return std::unexpected(r.error());
+                    node.release_blend_sec = *r;
                 } else {
                     return std::unexpected(make_error(
                         ErrorCode::ParseError,
@@ -1643,6 +1908,99 @@ std::string format_stanim(const AnimGraph& graph) {
                 break;
             case AnimGraphNodeKind::OutputPose:
                 break;
+            case AnimGraphNodeKind::MotionMatch:
+                out += "    sample_rate_hz: " + fmt_f(n.sample_rate_hz) + "\n";
+                out += "    search_interval: " + fmt_f(n.search_interval_sec) + "\n";
+                out += "    continue_bias: " + fmt_f(n.continue_cost_bias) + "\n";
+                out += std::format("    motion_weights: [{}, {}, {}, {}, {}]\n",
+                                   fmt_f(n.motion_weights.trajectory_pos_w),
+                                   fmt_f(n.motion_weights.trajectory_dir_w),
+                                   fmt_f(n.motion_weights.pose_pos_w),
+                                   fmt_f(n.motion_weights.pose_vel_w),
+                                   fmt_f(n.motion_weights.hip_vel_w));
+                out += std::format("    foot_lock: {}\n", n.foot_lock_enabled ? "true" : "false");
+                out += "    foot_unlock_blend: " + fmt_f(n.foot_unlock_blend_sec) + "\n";
+                if (!n.root_bone.empty()) out += "    root_bone: " + escape_quoted(n.root_bone) + "\n";
+                if (!n.hips_bone.empty()) out += "    hips_bone: " + escape_quoted(n.hips_bone) + "\n";
+                if (!n.left_foot_bone.empty()) out += "    left_foot_bone: " + escape_quoted(n.left_foot_bone) + "\n";
+                if (!n.right_foot_bone.empty()) out += "    right_foot_bone: " + escape_quoted(n.right_foot_bone) + "\n";
+                for (const AnimGraphMotionClipDef& mc : n.motion_clips) {
+                    const std::string ctok = !mc.clip_name.empty() ? escape_quoted(mc.clip_name) : std::to_string(mc.clip_index);
+                    out += std::format("    motion_clip: [{}, {}, {}, [{}, {}, {}], {}]\n",
+                                       ctok, mc.tag_mask, mc.looping ? "true" : "false",
+                                       fmt_f(mc.synthetic_root_velocity.x),
+                                       fmt_f(mc.synthetic_root_velocity.y),
+                                       fmt_f(mc.synthetic_root_velocity.z),
+                                       fmt_f(mc.synthetic_yaw_rate_rad));
+                }
+                break;
+            case AnimGraphNodeKind::Inertialize:
+                out += "    half_life: " + fmt_f(n.half_life_sec) + "\n";
+                out += std::format("    quintic: {}\n", n.inertialize_quintic ? "true" : "false");
+                break;
+            case AnimGraphNodeKind::FootPlacementIK:
+                if (!n.pelvis_bone.empty()) out += "    pelvis_bone: " + escape_quoted(n.pelvis_bone) + "\n";
+                if (!n.left_hip_bone.empty()) out += "    left_hip_bone: " + escape_quoted(n.left_hip_bone) + "\n";
+                if (!n.left_knee_bone.empty()) out += "    left_knee_bone: " + escape_quoted(n.left_knee_bone) + "\n";
+                if (!n.left_foot_bone.empty()) out += "    left_foot_bone: " + escape_quoted(n.left_foot_bone) + "\n";
+                if (!n.right_hip_bone.empty()) out += "    right_hip_bone: " + escape_quoted(n.right_hip_bone) + "\n";
+                if (!n.right_knee_bone.empty()) out += "    right_knee_bone: " + escape_quoted(n.right_knee_bone) + "\n";
+                if (!n.right_foot_bone.empty()) out += "    right_foot_bone: " + escape_quoted(n.right_foot_bone) + "\n";
+                out += "    foot_height_offset: " + fmt_f(n.foot_height_offset) + "\n";
+                out += "    max_step_up: " + fmt_f(n.max_step_up) + "\n";
+                out += "    max_step_down: " + fmt_f(n.max_step_down) + "\n";
+                out += "    half_life: " + fmt_f(n.half_life_sec) + "\n";
+                out += "    max_ankle_pitch: " + fmt_f(n.max_ankle_pitch_deg) + "\n";
+                out += "    max_ankle_roll: " + fmt_f(n.max_ankle_roll_deg) + "\n";
+                out += "    weight: " + fmt_f(n.weight) + "\n";
+                if (!n.weight_param.empty()) out += "    weight_param: " + escape_quoted(n.weight_param) + "\n";
+                break;
+            case AnimGraphNodeKind::AimIK:
+                out += "    chain: [";
+                for (size_t i = 0; i < n.chain_bones.size(); ++i) {
+                    if (i > 0u) out += ", ";
+                    out += escape_quoted(n.chain_bones[i]);
+                }
+                out += "]\n";
+                if (!n.bone_weights.empty()) {
+                    out += "    bone_weights: [";
+                    for (size_t i = 0; i < n.bone_weights.size(); ++i) {
+                        if (i > 0u) out += ", ";
+                        out += fmt_f(n.bone_weights[i]);
+                    }
+                    out += "]\n";
+                }
+                out += std::format("    target: [{}, {}, {}]\n",
+                                   fmt_f(n.target_pos.x), fmt_f(n.target_pos.y), fmt_f(n.target_pos.z));
+                out += std::format("    aim_axis: [{}, {}, {}]\n",
+                                   fmt_f(n.aim_axis.x), fmt_f(n.aim_axis.y), fmt_f(n.aim_axis.z));
+                out += std::format("    up_axis: [{}, {}, {}]\n",
+                                   fmt_f(n.up_axis.x), fmt_f(n.up_axis.y), fmt_f(n.up_axis.z));
+                out += "    max_yaw: " + fmt_f(n.max_yaw_deg) + "\n";
+                out += "    max_pitch: " + fmt_f(n.max_pitch_deg) + "\n";
+                out += "    deadzone: " + fmt_f(n.deadzone_deg) + "\n";
+                out += "    half_life: " + fmt_f(n.half_life_sec) + "\n";
+                out += "    weight: " + fmt_f(n.weight) + "\n";
+                if (!n.weight_param.empty()) out += "    weight_param: " + escape_quoted(n.weight_param) + "\n";
+                break;
+            case AnimGraphNodeKind::HandIK:
+                out += "    root_bone: " + escape_quoted(n.root_bone) + "\n";
+                out += "    mid_bone: " + escape_quoted(n.mid_bone) + "\n";
+                out += "    end_bone: " + escape_quoted(n.end_bone) + "\n";
+                if (!n.clavicle_bone.empty()) out += "    clavicle_bone: " + escape_quoted(n.clavicle_bone) + "\n";
+                out += std::format("    target: [{}, {}, {}]\n",
+                                   fmt_f(n.target_pos.x), fmt_f(n.target_pos.y), fmt_f(n.target_pos.z));
+                out += std::format("    target_rot: [{}, {}, {}, {}]\n",
+                                   fmt_f(n.target_rot.x), fmt_f(n.target_rot.y),
+                                   fmt_f(n.target_rot.z), fmt_f(n.target_rot.w));
+                out += std::format("    pole: [{}, {}, {}]\n",
+                                   fmt_f(n.pole_target.x), fmt_f(n.pole_target.y), fmt_f(n.pole_target.z));
+                out += std::format("    align_wrist: {}\n", n.align_wrist_rotation ? "true" : "false");
+                out += "    engage_blend: " + fmt_f(n.engage_blend_sec) + "\n";
+                out += "    release_blend: " + fmt_f(n.release_blend_sec) + "\n";
+                out += "    weight: " + fmt_f(n.weight) + "\n";
+                if (!n.weight_param.empty()) out += "    weight_param: " + escape_quoted(n.weight_param) + "\n";
+                break;
         }
         out += "  }\n";
     }
@@ -1822,6 +2180,69 @@ scene::JsonValue anim_graph_to_json(const AnimGraph& graph) {
         nj.set("extract_y", n.extract_y);
         nj.set("extract_yaw", n.extract_yaw);
         nj.set("zero_extracted_in_pose", n.zero_extracted_in_pose);
+
+        if (n.kind == AnimGraphNodeKind::MotionMatch) {
+            scene::JsonValue mcs = scene::JsonValue::make_array();
+            for (const AnimGraphMotionClipDef& mc : n.motion_clips) {
+                scene::JsonValue mj = scene::JsonValue::make_object();
+                mj.set("clip_name", mc.clip_name);
+                mj.set("clip_index", static_cast<double>(mc.clip_index));
+                mj.set("tag_mask", static_cast<double>(mc.tag_mask));
+                mj.set("looping", mc.looping);
+                mj.set("synthetic_root_velocity", to_json_f3(mc.synthetic_root_velocity));
+                mj.set("synthetic_yaw_rate_rad", static_cast<double>(mc.synthetic_yaw_rate_rad));
+                mcs.push_back(std::move(mj));
+            }
+            nj.set("motion_clips", std::move(mcs));
+            nj.set("sample_rate_hz", static_cast<double>(n.sample_rate_hz));
+            nj.set("search_interval_sec", static_cast<double>(n.search_interval_sec));
+            nj.set("continue_cost_bias", static_cast<double>(n.continue_cost_bias));
+            scene::JsonValue mw = scene::JsonValue::make_array();
+            mw.push_back(static_cast<double>(n.motion_weights.trajectory_pos_w));
+            mw.push_back(static_cast<double>(n.motion_weights.trajectory_dir_w));
+            mw.push_back(static_cast<double>(n.motion_weights.pose_pos_w));
+            mw.push_back(static_cast<double>(n.motion_weights.pose_vel_w));
+            mw.push_back(static_cast<double>(n.motion_weights.hip_vel_w));
+            nj.set("motion_weights", std::move(mw));
+            nj.set("foot_lock_enabled", n.foot_lock_enabled);
+            nj.set("foot_unlock_blend_sec", static_cast<double>(n.foot_unlock_blend_sec));
+            nj.set("hips_bone", n.hips_bone);
+            nj.set("left_foot_bone", n.left_foot_bone);
+            nj.set("right_foot_bone", n.right_foot_bone);
+        } else if (n.kind == AnimGraphNodeKind::Inertialize) {
+            nj.set("half_life_sec", static_cast<double>(n.half_life_sec));
+            nj.set("inertialize_quintic", n.inertialize_quintic);
+        } else if (n.kind == AnimGraphNodeKind::FootPlacementIK) {
+            nj.set("pelvis_bone", n.pelvis_bone);
+            nj.set("left_hip_bone", n.left_hip_bone);
+            nj.set("left_knee_bone", n.left_knee_bone);
+            nj.set("left_foot_bone", n.left_foot_bone);
+            nj.set("right_hip_bone", n.right_hip_bone);
+            nj.set("right_knee_bone", n.right_knee_bone);
+            nj.set("right_foot_bone", n.right_foot_bone);
+            nj.set("foot_height_offset", static_cast<double>(n.foot_height_offset));
+            nj.set("max_step_up", static_cast<double>(n.max_step_up));
+            nj.set("max_step_down", static_cast<double>(n.max_step_down));
+            nj.set("half_life_sec", static_cast<double>(n.half_life_sec));
+            nj.set("max_ankle_pitch_deg", static_cast<double>(n.max_ankle_pitch_deg));
+            nj.set("max_ankle_roll_deg", static_cast<double>(n.max_ankle_roll_deg));
+        } else if (n.kind == AnimGraphNodeKind::AimIK) {
+            scene::JsonValue bwa = scene::JsonValue::make_array();
+            for (float bw : n.bone_weights) bwa.push_back(static_cast<double>(bw));
+            nj.set("bone_weights", std::move(bwa));
+            nj.set("aim_axis", to_json_f3(n.aim_axis));
+            nj.set("up_axis", to_json_f3(n.up_axis));
+            nj.set("max_yaw_deg", static_cast<double>(n.max_yaw_deg));
+            nj.set("max_pitch_deg", static_cast<double>(n.max_pitch_deg));
+            nj.set("deadzone_deg", static_cast<double>(n.deadzone_deg));
+            nj.set("half_life_sec", static_cast<double>(n.half_life_sec));
+        } else if (n.kind == AnimGraphNodeKind::HandIK) {
+            nj.set("clavicle_bone", n.clavicle_bone);
+            nj.set("target_rot", to_json_quat(n.target_rot));
+            nj.set("align_wrist_rotation", n.align_wrist_rotation);
+            nj.set("engage_blend_sec", static_cast<double>(n.engage_blend_sec));
+            nj.set("release_blend_sec", static_cast<double>(n.release_blend_sec));
+        }
         nodes_arr.push_back(std::move(nj));
     }
     root.set("nodes", std::move(nodes_arr));
@@ -1999,6 +2420,74 @@ Result<AnimGraph> anim_graph_from_json(const scene::JsonValue& json) {
         if (const auto* b = nj.find("extract_y"); b && b->is_bool()) n.extract_y = b->bool_val;
         if (const auto* b = nj.find("extract_yaw"); b && b->is_bool()) n.extract_yaw = b->bool_val;
         if (const auto* b = nj.find("zero_extracted_in_pose"); b && b->is_bool()) n.zero_extracted_in_pose = b->bool_val;
+
+        if (const auto* mcs = nj.find("motion_clips")) {
+            if (!mcs->is_array() || mcs->array_val.size() > kMaxAnimGraphSamples) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "Invalid motion_clips"));
+            }
+            for (const scene::JsonValue& mj : mcs->array_val) {
+                if (!mj.is_object()) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid motion_clip entry"));
+                AnimGraphMotionClipDef mc{};
+                if (const auto* cn = mj.find("clip_name"); cn && cn->is_string()) mc.clip_name = cn->string_val;
+                if (const auto* ci = mj.find("clip_index"); ci && !try_json_u32(ci, mc.clip_index)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid motion_clip clip_index"));
+                if (const auto* tm = mj.find("tag_mask"); tm && !try_json_u32(tm, mc.tag_mask)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid motion_clip tag_mask"));
+                if (const auto* lp = mj.find("looping"); lp && lp->is_bool()) mc.looping = lp->bool_val;
+                if (const auto* sv = mj.find("synthetic_root_velocity"); sv && !try_json_f3(sv, mc.synthetic_root_velocity)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid synthetic_root_velocity"));
+                if (const auto* yr = mj.find("synthetic_yaw_rate_rad"); yr && !try_json_f32(yr, mc.synthetic_yaw_rate_rad)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid synthetic_yaw_rate_rad"));
+                n.motion_clips.push_back(std::move(mc));
+            }
+        }
+        if (const auto* f = nj.find("sample_rate_hz"); f && !try_json_f32(f, n.sample_rate_hz)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid sample_rate_hz"));
+        if (const auto* f = nj.find("search_interval_sec"); f && !try_json_f32(f, n.search_interval_sec)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid search_interval_sec"));
+        if (const auto* f = nj.find("continue_cost_bias"); f && !try_json_f32(f, n.continue_cost_bias)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid continue_cost_bias"));
+        if (const auto* mw = nj.find("motion_weights")) {
+            if (!mw->is_array() || mw->array_val.size() != 5u) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid motion_weights"));
+            if (!try_json_f32(&mw->array_val[0], n.motion_weights.trajectory_pos_w) ||
+                !try_json_f32(&mw->array_val[1], n.motion_weights.trajectory_dir_w) ||
+                !try_json_f32(&mw->array_val[2], n.motion_weights.pose_pos_w) ||
+                !try_json_f32(&mw->array_val[3], n.motion_weights.pose_vel_w) ||
+                !try_json_f32(&mw->array_val[4], n.motion_weights.hip_vel_w)) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "Invalid motion_weights value"));
+            }
+        }
+        if (const auto* b = nj.find("foot_lock_enabled"); b && b->is_bool()) n.foot_lock_enabled = b->bool_val;
+        if (const auto* f = nj.find("foot_unlock_blend_sec"); f && !try_json_f32(f, n.foot_unlock_blend_sec)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid foot_unlock_blend_sec"));
+        if (const auto* s = nj.find("hips_bone"); s && s->is_string()) n.hips_bone = s->string_val;
+        if (const auto* s = nj.find("left_foot_bone"); s && s->is_string()) n.left_foot_bone = s->string_val;
+        if (const auto* s = nj.find("right_foot_bone"); s && s->is_string()) n.right_foot_bone = s->string_val;
+        if (const auto* f = nj.find("half_life_sec"); f && !try_json_f32(f, n.half_life_sec)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid half_life_sec"));
+        if (const auto* b = nj.find("inertialize_quintic"); b && b->is_bool()) n.inertialize_quintic = b->bool_val;
+        if (const auto* s = nj.find("pelvis_bone"); s && s->is_string()) n.pelvis_bone = s->string_val;
+        if (const auto* s = nj.find("left_hip_bone"); s && s->is_string()) n.left_hip_bone = s->string_val;
+        if (const auto* s = nj.find("left_knee_bone"); s && s->is_string()) n.left_knee_bone = s->string_val;
+        if (const auto* s = nj.find("right_hip_bone"); s && s->is_string()) n.right_hip_bone = s->string_val;
+        if (const auto* s = nj.find("right_knee_bone"); s && s->is_string()) n.right_knee_bone = s->string_val;
+        if (const auto* f = nj.find("foot_height_offset"); f && !try_json_f32(f, n.foot_height_offset)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid foot_height_offset"));
+        if (const auto* f = nj.find("max_step_up"); f && !try_json_f32(f, n.max_step_up)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid max_step_up"));
+        if (const auto* f = nj.find("max_step_down"); f && !try_json_f32(f, n.max_step_down)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid max_step_down"));
+        if (const auto* f = nj.find("max_ankle_pitch_deg"); f && !try_json_f32(f, n.max_ankle_pitch_deg)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid max_ankle_pitch_deg"));
+        if (const auto* f = nj.find("max_ankle_roll_deg"); f && !try_json_f32(f, n.max_ankle_roll_deg)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid max_ankle_roll_deg"));
+        if (const auto* bwa = nj.find("bone_weights")) {
+            if (!bwa->is_array() || bwa->array_val.size() > kMaxSkeletonJoints) {
+                return std::unexpected(make_error(ErrorCode::ParseError, "Invalid bone_weights"));
+            }
+            n.bone_weights.reserve(bwa->array_val.size());
+            for (const scene::JsonValue& item : bwa->array_val) {
+                float bw = 0.0f;
+                if (!try_json_f32(&item, bw)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid bone_weight"));
+                n.bone_weights.push_back(bw);
+            }
+        }
+        if (const auto* v = nj.find("aim_axis"); v && !try_json_f3(v, n.aim_axis)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid aim_axis"));
+        if (const auto* v = nj.find("up_axis"); v && !try_json_f3(v, n.up_axis)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid up_axis"));
+        if (const auto* f = nj.find("max_yaw_deg"); f && !try_json_f32(f, n.max_yaw_deg)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid max_yaw_deg"));
+        if (const auto* f = nj.find("max_pitch_deg"); f && !try_json_f32(f, n.max_pitch_deg)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid max_pitch_deg"));
+        if (const auto* f = nj.find("deadzone_deg"); f && !try_json_f32(f, n.deadzone_deg)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid deadzone_deg"));
+        if (const auto* s = nj.find("clavicle_bone"); s && s->is_string()) n.clavicle_bone = s->string_val;
+        if (const auto* q = nj.find("target_rot"); q && !try_json_quat(q, n.target_rot)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid target_rot"));
+        if (const auto* b = nj.find("align_wrist_rotation"); b && b->is_bool()) n.align_wrist_rotation = b->bool_val;
+        if (const auto* f = nj.find("engage_blend_sec"); f && !try_json_f32(f, n.engage_blend_sec)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid engage_blend_sec"));
+        if (const auto* f = nj.find("release_blend_sec"); f && !try_json_f32(f, n.release_blend_sec)) return std::unexpected(make_error(ErrorCode::ParseError, "Invalid release_blend_sec"));
         g.nodes.push_back(std::move(n));
     }
 
@@ -2193,6 +2682,69 @@ uint64_t compute_anim_graph_hash(const AnimGraph& graph) noexcept {
         h = hash_u64(h, n.extract_y ? 1u : 0u);
         h = hash_u64(h, n.extract_yaw ? 1u : 0u);
         h = hash_u64(h, n.zero_extracted_in_pose ? 1u : 0u);
+        if (n.kind == AnimGraphNodeKind::MotionMatch) {
+            h = hash_f32(h, n.sample_rate_hz);
+            h = hash_f32(h, n.search_interval_sec);
+            h = hash_f32(h, n.continue_cost_bias);
+            h = hash_f32(h, n.motion_weights.trajectory_pos_w);
+            h = hash_f32(h, n.motion_weights.trajectory_dir_w);
+            h = hash_f32(h, n.motion_weights.pose_pos_w);
+            h = hash_f32(h, n.motion_weights.pose_vel_w);
+            h = hash_f32(h, n.motion_weights.hip_vel_w);
+            h = hash_u64(h, n.foot_lock_enabled ? 1u : 0u);
+            h = hash_f32(h, n.foot_unlock_blend_sec);
+            h = hash_str(h, n.hips_bone);
+            h = hash_str(h, n.left_foot_bone);
+            h = hash_str(h, n.right_foot_bone);
+            for (const AnimGraphMotionClipDef& mc : n.motion_clips) {
+                h = hash_str(h, mc.clip_name);
+                h = hash_u64(h, mc.clip_index);
+                h = hash_u64(h, mc.tag_mask);
+                h = hash_u64(h, mc.looping ? 1u : 0u);
+                h = hash_f32(h, mc.synthetic_root_velocity.x);
+                h = hash_f32(h, mc.synthetic_root_velocity.y);
+                h = hash_f32(h, mc.synthetic_root_velocity.z);
+                h = hash_f32(h, mc.synthetic_yaw_rate_rad);
+            }
+        } else if (n.kind == AnimGraphNodeKind::Inertialize) {
+            h = hash_f32(h, n.half_life_sec);
+            h = hash_u64(h, n.inertialize_quintic ? 1u : 0u);
+        } else if (n.kind == AnimGraphNodeKind::FootPlacementIK) {
+            h = hash_str(h, n.pelvis_bone);
+            h = hash_str(h, n.left_hip_bone);
+            h = hash_str(h, n.left_knee_bone);
+            h = hash_str(h, n.left_foot_bone);
+            h = hash_str(h, n.right_hip_bone);
+            h = hash_str(h, n.right_knee_bone);
+            h = hash_str(h, n.right_foot_bone);
+            h = hash_f32(h, n.foot_height_offset);
+            h = hash_f32(h, n.max_step_up);
+            h = hash_f32(h, n.max_step_down);
+            h = hash_f32(h, n.half_life_sec);
+            h = hash_f32(h, n.max_ankle_pitch_deg);
+            h = hash_f32(h, n.max_ankle_roll_deg);
+        } else if (n.kind == AnimGraphNodeKind::AimIK) {
+            for (float bw : n.bone_weights) h = hash_f32(h, bw);
+            h = hash_f32(h, n.aim_axis.x);
+            h = hash_f32(h, n.aim_axis.y);
+            h = hash_f32(h, n.aim_axis.z);
+            h = hash_f32(h, n.up_axis.x);
+            h = hash_f32(h, n.up_axis.y);
+            h = hash_f32(h, n.up_axis.z);
+            h = hash_f32(h, n.max_yaw_deg);
+            h = hash_f32(h, n.max_pitch_deg);
+            h = hash_f32(h, n.deadzone_deg);
+            h = hash_f32(h, n.half_life_sec);
+        } else if (n.kind == AnimGraphNodeKind::HandIK) {
+            h = hash_str(h, n.clavicle_bone);
+            h = hash_f32(h, n.target_rot.x);
+            h = hash_f32(h, n.target_rot.y);
+            h = hash_f32(h, n.target_rot.z);
+            h = hash_f32(h, n.target_rot.w);
+            h = hash_u64(h, n.align_wrist_rotation ? 1u : 0u);
+            h = hash_f32(h, n.engage_blend_sec);
+            h = hash_f32(h, n.release_blend_sec);
+        }
     }
 
     std::vector<size_t> lidx(graph.links.size());
@@ -2374,10 +2926,60 @@ Result<CompiledAnimGraph> compile_anim_graph(const AnimGraph& graph,
             out_bs2.rebuild_triangulation();
             return {};
         }
+        if (src_node.kind == AnimGraphNodeKind::MotionMatch) {
+            out_kind = CompiledStateSourceKind::MotionMatch;
+            if (!src_node.motion_clips.empty()) {
+                auto ci = resolve_clip(src_node.motion_clips[0].clip_name, src_node.motion_clips[0].clip_index, src_node.name);
+                if (!ci) return std::unexpected(ci.error());
+                out_clip = *ci;
+            }
+            return {};
+        }
         return std::unexpected(make_error(
             ErrorCode::ValidationError,
             std::format("Node '{}' cannot serve as a pose source (kind {})",
                         src_node.name, anim_node_kind_name(src_node.kind))));
+    };
+
+    auto compile_motion_match_state = [&](const AnimGraphNode& mm_node, CompiledAnimState& cs) -> Status {
+        MotionFeatureSchema schema{};
+        schema.sample_rate_hz = mm_node.sample_rate_hz;
+        if (!mm_node.root_bone.empty()) schema.root_joint_name = mm_node.root_bone;
+        if (!mm_node.hips_bone.empty()) schema.hips_joint_name = mm_node.hips_bone;
+        if (!mm_node.left_foot_bone.empty()) schema.left_foot_joint_name = mm_node.left_foot_bone;
+        if (!mm_node.right_foot_bone.empty()) schema.right_foot_joint_name = mm_node.right_foot_bone;
+        schema.default_weights = mm_node.motion_weights;
+
+        std::vector<MotionClipEntry> entries;
+        entries.reserve(mm_node.motion_clips.size());
+        for (const AnimGraphMotionClipDef& mc : mm_node.motion_clips) {
+            auto ci = resolve_clip(mc.clip_name, mc.clip_index, mm_node.name);
+            if (!ci) return std::unexpected(ci.error());
+            MotionClipEntry e{};
+            e.clip_index = *ci;
+            e.tag_mask = mc.tag_mask;
+            e.looping = mc.looping;
+            e.synthetic_root_velocity = mc.synthetic_root_velocity;
+            e.synthetic_yaw_rate_rad = mc.synthetic_yaw_rate_rad;
+            entries.push_back(e);
+        }
+        auto db = std::make_shared<MotionDatabase>();
+        if (auto bst = db->bake(skeleton, clips, entries, schema); !bst) {
+            return std::unexpected(bst.error());
+        }
+        cs.motion_db = std::move(db);
+        cs.search_interval_sec = mm_node.search_interval_sec;
+        cs.continue_cost_bias = mm_node.continue_cost_bias;
+        cs.motion_weights = mm_node.motion_weights;
+        cs.foot_lock_cfg.enabled = mm_node.foot_lock_enabled;
+        cs.foot_lock_cfg.unlock_blend_sec = mm_node.foot_unlock_blend_sec;
+        if (const int32_t j = skeleton.find_joint("HipL"); j >= 0) cs.foot_lock_cfg.left_hip_joint = static_cast<uint32_t>(j);
+        if (const int32_t j = skeleton.find_joint("KneeL"); j >= 0) cs.foot_lock_cfg.left_knee_joint = static_cast<uint32_t>(j);
+        if (cs.motion_db->left_foot_joint() >= 0) cs.foot_lock_cfg.left_ankle_joint = static_cast<uint32_t>(cs.motion_db->left_foot_joint());
+        if (const int32_t j = skeleton.find_joint("HipR"); j >= 0) cs.foot_lock_cfg.right_hip_joint = static_cast<uint32_t>(j);
+        if (const int32_t j = skeleton.find_joint("KneeR"); j >= 0) cs.foot_lock_cfg.right_knee_joint = static_cast<uint32_t>(j);
+        if (cs.motion_db->right_foot_joint() >= 0) cs.foot_lock_cfg.right_ankle_joint = static_cast<uint32_t>(cs.motion_db->right_foot_joint());
+        return {};
     };
 
     // Walk main pose spine from OutputPose backwards along pose/base pins
@@ -2391,7 +2993,11 @@ Result<CompiledAnimGraph> compile_anim_graph(const AnimGraph& graph,
         } else if (cur->kind == AnimGraphNodeKind::TwoBoneIK ||
                    cur->kind == AnimGraphNodeKind::FabrikIK ||
                    cur->kind == AnimGraphNodeKind::EventEmit ||
-                   cur->kind == AnimGraphNodeKind::RootMotion) {
+                   cur->kind == AnimGraphNodeKind::RootMotion ||
+                   cur->kind == AnimGraphNodeKind::Inertialize ||
+                   cur->kind == AnimGraphNodeKind::FootPlacementIK ||
+                   cur->kind == AnimGraphNodeKind::AimIK ||
+                   cur->kind == AnimGraphNodeKind::HandIK) {
             cur = lookup_in(cur->id, "pose");
         } else {
             break;
@@ -2414,7 +3020,8 @@ Result<CompiledAnimGraph> compile_anim_graph(const AnimGraph& graph,
     if (spine_root->kind != AnimGraphNodeKind::State &&
         spine_root->kind != AnimGraphNodeKind::ClipSample &&
         spine_root->kind != AnimGraphNodeKind::BlendSpace1D &&
-        spine_root->kind != AnimGraphNodeKind::BlendSpace2D) {
+        spine_root->kind != AnimGraphNodeKind::BlendSpace2D &&
+        spine_root->kind != AnimGraphNodeKind::MotionMatch) {
         return std::unexpected(make_error(
             ErrorCode::ValidationError,
             std::format("Node '{}' missing required 'pose' input", spine_root->name)));
@@ -2446,6 +3053,11 @@ Result<CompiledAnimGraph> compile_anim_graph(const AnimGraph& graph,
                     cs.param_x_index, cs.param_y_index, cs.event_weight_threshold,
                     cs.blend_space_1d, cs.blend_space_2d); !st) {
                 return std::unexpected(st.error());
+            }
+            if (cs.source_kind == CompiledStateSourceKind::MotionMatch) {
+                if (auto mst = compile_motion_match_state(effective_src, cs); !mst) {
+                    return std::unexpected(mst.error());
+                }
             }
             if (pose_src != nullptr) {
                 cs.speed *= sn->speed;
@@ -2504,7 +3116,7 @@ Result<CompiledAnimGraph> compile_anim_graph(const AnimGraph& graph,
             out.transitions.push_back(std::move(ctr));
         }
     } else {
-        // Single-source pose graph (ClipSample / BlendSpace1D / BlendSpace2D)
+        // Single-source pose graph (ClipSample / BlendSpace1D / BlendSpace2D / MotionMatch)
         CompiledAnimState cs{};
         cs.node_id = spine_root->id;
         cs.name = spine_root->name;
@@ -2513,6 +3125,11 @@ Result<CompiledAnimGraph> compile_anim_graph(const AnimGraph& graph,
                 cs.param_x_index, cs.param_y_index, cs.event_weight_threshold,
                 cs.blend_space_1d, cs.blend_space_2d); !st) {
             return std::unexpected(st.error());
+        }
+        if (cs.source_kind == CompiledStateSourceKind::MotionMatch) {
+            if (auto mst = compile_motion_match_state(*spine_root, cs); !mst) {
+                return std::unexpected(mst.error());
+            }
         }
         out.state_machine_template.add_state(AnimState{cs.name, cs.clip_index, cs.speed, cs.looping});
         out.states.push_back(std::move(cs));
@@ -2662,6 +3279,120 @@ Result<CompiledAnimGraph> compile_anim_graph(const AnimGraph& graph,
                 out.fabrik_iks.push_back(std::move(op));
                 break;
             }
+            case AnimGraphNodeKind::Inertialize: {
+                out.inertialize_enabled = true;
+                out.inertialize_mode = n->inertialize_quintic
+                    ? InertializeMode::QuinticPolynomial
+                    : InertializeMode::CriticallyDampedSpring;
+                out.inertialize_half_life_sec = n->half_life_sec;
+                break;
+            }
+            case AnimGraphNodeKind::FootPlacementIK: {
+                CompiledFootPlacementIkOp op{};
+                op.node_id = n->id;
+                op.name = n->name;
+                op.weight_param_index = lookup_param_idx(n->weight_param);
+                op.config.enabled = true;
+                if (!n->pelvis_bone.empty()) {
+                    auto j = resolve_bone(n->pelvis_bone, n->name);
+                    if (!j) return std::unexpected(j.error());
+                    op.config.pelvis_joint = *j;
+                }
+                if (!n->left_hip_bone.empty()) {
+                    auto j = resolve_bone(n->left_hip_bone, n->name);
+                    if (!j) return std::unexpected(j.error());
+                    op.config.left_hip_joint = *j;
+                }
+                if (!n->left_knee_bone.empty()) {
+                    auto j = resolve_bone(n->left_knee_bone, n->name);
+                    if (!j) return std::unexpected(j.error());
+                    op.config.left_knee_joint = *j;
+                }
+                if (!n->left_foot_bone.empty()) {
+                    auto j = resolve_bone(n->left_foot_bone, n->name);
+                    if (!j) return std::unexpected(j.error());
+                    op.config.left_ankle_joint = *j;
+                }
+                if (!n->right_hip_bone.empty()) {
+                    auto j = resolve_bone(n->right_hip_bone, n->name);
+                    if (!j) return std::unexpected(j.error());
+                    op.config.right_hip_joint = *j;
+                }
+                if (!n->right_knee_bone.empty()) {
+                    auto j = resolve_bone(n->right_knee_bone, n->name);
+                    if (!j) return std::unexpected(j.error());
+                    op.config.right_knee_joint = *j;
+                }
+                if (!n->right_foot_bone.empty()) {
+                    auto j = resolve_bone(n->right_foot_bone, n->name);
+                    if (!j) return std::unexpected(j.error());
+                    op.config.right_ankle_joint = *j;
+                }
+                op.config.foot_height_offset = n->foot_height_offset;
+                op.config.max_step_up = n->max_step_up;
+                op.config.max_step_down = n->max_step_down;
+                op.config.pelvis_half_life_sec = n->half_life_sec;
+                op.config.max_ankle_pitch_deg = n->max_ankle_pitch_deg;
+                op.config.max_ankle_roll_deg = n->max_ankle_roll_deg;
+                op.config.weight = std::clamp(n->weight, 0.0f, 1.0f);
+                out.foot_placement_ik = std::move(op);
+                break;
+            }
+            case AnimGraphNodeKind::AimIK: {
+                CompiledAimIkOp op{};
+                op.node_id = n->id;
+                op.name = n->name;
+                op.weight_param_index = lookup_param_idx(n->weight_param);
+                op.config.enabled = true;
+                op.config.chain_joints.reserve(n->chain_bones.size());
+                for (const std::string& bn : n->chain_bones) {
+                    auto j = resolve_bone(bn, n->name);
+                    if (!j) return std::unexpected(j.error());
+                    op.config.chain_joints.push_back(*j);
+                }
+                op.config.bone_weights = n->bone_weights;
+                op.config.local_aim_axis = n->aim_axis;
+                op.config.local_up_axis = n->up_axis;
+                op.config.target_world_pos = n->target_pos;
+                op.config.max_yaw_deg = n->max_yaw_deg;
+                op.config.max_pitch_deg = n->max_pitch_deg;
+                op.config.deadzone_deg = n->deadzone_deg;
+                op.config.half_life_sec = n->half_life_sec;
+                op.config.weight = std::clamp(n->weight, 0.0f, 1.0f);
+                out.aim_iks.push_back(std::move(op));
+                break;
+            }
+            case AnimGraphNodeKind::HandIK: {
+                auto sj = resolve_bone(n->root_bone, n->name);
+                if (!sj) return std::unexpected(sj.error());
+                auto ej = resolve_bone(n->mid_bone, n->name);
+                if (!ej) return std::unexpected(ej.error());
+                auto wj = resolve_bone(n->end_bone, n->name);
+                if (!wj) return std::unexpected(wj.error());
+                CompiledHandIkOp op{};
+                op.node_id = n->id;
+                op.name = n->name;
+                op.weight_param_index = lookup_param_idx(n->weight_param);
+                op.config.enabled = true;
+                op.config.shoulder_joint = *sj;
+                op.config.elbow_joint = *ej;
+                op.config.wrist_joint = *wj;
+                if (!n->clavicle_bone.empty()) {
+                    auto cj = resolve_bone(n->clavicle_bone, n->name);
+                    if (!cj) return std::unexpected(cj.error());
+                    op.config.clavicle_joint = *cj;
+                }
+                op.config.target_world_pos = n->target_pos;
+                op.config.target_world_rot = n->target_rot.normalized();
+                op.config.elbow_pole_local = n->pole_target;
+                op.config.align_wrist_rotation = n->align_wrist_rotation;
+                op.config.engage_blend_sec = n->engage_blend_sec;
+                op.config.release_blend_sec = n->release_blend_sec;
+                op.config.engage = (n->weight > 0.0f);
+                op.config.weight = std::clamp(n->weight, 0.0f, 1.0f);
+                out.hand_iks.push_back(std::move(op));
+                break;
+            }
             default:
                 break;
         }
@@ -2721,6 +3452,50 @@ void AnimGraphInstance::reset(CompiledAnimGraph compiled) {
         fabrik_iks_.push_back(op.params);
     }
     fabrik_results_.assign(fabrik_iks_.size(), FabrikIkResult{});
+
+    // Rank 8 Motion Matching / Inertializer / Procedural IK init
+    motion_matcher_.reset();
+    for (const CompiledAnimState& st : compiled_.states) {
+        if (st.source_kind == CompiledStateSourceKind::MotionMatch && st.motion_db && st.motion_db->is_valid()) {
+            MotionMatcherInstance mm(st.motion_db);
+            mm.set_search_interval(st.search_interval_sec);
+            mm.set_continue_cost_bias(st.continue_cost_bias);
+            mm.set_weights(st.motion_weights);
+            mm.foot_lock().config = st.foot_lock_cfg;
+            mm.set_inertialization(compiled_.inertialize_enabled, compiled_.inertialize_half_life_sec);
+            motion_matcher_.emplace(std::move(mm));
+            break;
+        }
+    }
+
+    inertializer_.reset(0u);
+    inertializer_.enabled = compiled_.inertialize_enabled;
+    inertializer_.mode = compiled_.inertialize_mode;
+    inertializer_.half_life_sec = compiled_.inertialize_half_life_sec;
+    inertializer_.duration_sec = std::max(compiled_.inertialize_half_life_sec * 2.5f, 0.05f);
+
+    foot_placement_cfg_.reset();
+    foot_placement_state_.reset();
+    foot_placement_result_ = FootPlacementResult{};
+    if (compiled_.foot_placement_ik.has_value()) {
+        foot_placement_cfg_ = compiled_.foot_placement_ik->config;
+    }
+
+    aim_iks_.clear();
+    aim_iks_.reserve(compiled_.aim_iks.size());
+    for (const CompiledAimIkOp& op : compiled_.aim_iks) {
+        aim_iks_.push_back(op.config);
+    }
+    aim_ik_states_.assign(aim_iks_.size(), AimIkState{});
+    aim_ik_results_.assign(aim_iks_.size(), AimIkResult{});
+
+    hand_iks_.clear();
+    hand_iks_.reserve(compiled_.hand_iks.size());
+    for (const CompiledHandIkOp& op : compiled_.hand_iks) {
+        hand_iks_.push_back(op.config);
+    }
+    hand_ik_states_.assign(hand_iks_.size(), HandIkState{});
+    hand_ik_results_.assign(hand_iks_.size(), HandIkResult{});
 }
 
 bool AnimGraphInstance::has_param(std::string_view name) const noexcept {
@@ -2920,6 +3695,42 @@ TwoBoneIkResult AnimGraphInstance::last_two_bone_ik_result(size_t idx) const noe
 
 FabrikIkResult AnimGraphInstance::last_fabrik_ik_result(size_t idx) const noexcept {
     return (idx < fabrik_results_.size()) ? fabrik_results_[idx] : FabrikIkResult{};
+}
+
+bool AnimGraphInstance::set_aim_ik_target(size_t idx, Vec3 world_target, std::optional<float> weight) noexcept {
+    if (idx >= aim_iks_.size()) return false;
+    if (!std::isfinite(world_target.x) || !std::isfinite(world_target.y) || !std::isfinite(world_target.z)) {
+        return false;
+    }
+    if (weight && !std::isfinite(*weight)) return false;
+    aim_iks_[idx].target_world_pos = world_target.to_float3();
+    if (weight) aim_iks_[idx].weight = std::clamp(*weight, 0.0f, 1.0f);
+    return true;
+}
+
+AimIkResult AnimGraphInstance::last_aim_ik_result(size_t idx) const noexcept {
+    return (idx < aim_ik_results_.size()) ? aim_ik_results_[idx] : AimIkResult{};
+}
+
+bool AnimGraphInstance::set_hand_ik_target(size_t idx,
+                                           Vec3 world_target,
+                                           std::optional<Quat> world_rot,
+                                           std::optional<bool> engage,
+                                           std::optional<float> weight) noexcept {
+    if (idx >= hand_iks_.size()) return false;
+    if (!std::isfinite(world_target.x) || !std::isfinite(world_target.y) || !std::isfinite(world_target.z)) {
+        return false;
+    }
+    if (weight && !std::isfinite(*weight)) return false;
+    hand_iks_[idx].target_world_pos = world_target.to_float3();
+    if (world_rot) hand_iks_[idx].target_world_rot = world_rot->normalized();
+    if (engage) hand_iks_[idx].engage = *engage;
+    if (weight) hand_iks_[idx].weight = std::clamp(*weight, 0.0f, 1.0f);
+    return true;
+}
+
+HandIkResult AnimGraphInstance::last_hand_ik_result(size_t idx) const noexcept {
+    return (idx < hand_ik_results_.size()) ? hand_ik_results_[idx] : HandIkResult{};
 }
 
 bool AnimGraphInstance::evaluate_condition(const CompiledAnimCondition& c) const noexcept {
@@ -3289,7 +4100,11 @@ void AnimGraphInstance::apply_overlay_layers(float dt,
 
 void AnimGraphInstance::solve_ik_only(const Skeleton& skel,
                                       std::span<const PoseTrs> base_pose,
-                                      std::span<PoseTrs> out_pose) {
+                                      std::span<PoseTrs> out_pose,
+                                      const Mat4& entity_world_matrix,
+                                      const IkRaycastFn* raycast,
+                                      float proc_ik_dt,
+                                      const ecs::World* world) {
     if (base_pose.data() != out_pose.data()) {
         const size_t n = std::min(base_pose.size(), out_pose.size());
         std::copy_n(base_pose.begin(), n, out_pose.begin());
@@ -3311,6 +4126,38 @@ void AnimGraphInstance::solve_ik_only(const Skeleton& skel,
         }
         fabrik_results_[i] = solve_fabrik_ik(skel, out_pose, p);
     }
+    if (foot_placement_cfg_.has_value() && foot_placement_cfg_->enabled) {
+        FootPlacementConfig cfg = *foot_placement_cfg_;
+        if (compiled_.foot_placement_ik.has_value()) {
+            const int32_t wp = compiled_.foot_placement_ik->weight_param_index;
+            if (wp >= 0 && static_cast<size_t>(wp) < params_.size()) {
+                cfg.weight = std::clamp(params_[static_cast<size_t>(wp)].float_val, 0.0f, 1.0f);
+            }
+        }
+        const FootLockSolver* fl = motion_matcher_.has_value() ? &motion_matcher_->foot_lock() : nullptr;
+        static const IkRaycastFn kEmptyRaycast{};
+        foot_placement_result_ = FootPlacementSolver::solve(
+            skel, out_pose, entity_world_matrix, cfg, foot_placement_state_,
+            raycast ? *raycast : kEmptyRaycast, proc_ik_dt, fl);
+    }
+    for (size_t i = 0; i < aim_iks_.size(); ++i) {
+        AimIkConfig cfg = aim_iks_[i];
+        const int32_t wp = compiled_.aim_iks[i].weight_param_index;
+        if (wp >= 0 && static_cast<size_t>(wp) < params_.size()) {
+            cfg.weight = std::clamp(params_[static_cast<size_t>(wp)].float_val, 0.0f, 1.0f);
+        }
+        aim_ik_results_[i] = AimLookAtSolver::solve(
+            skel, out_pose, entity_world_matrix, cfg, aim_ik_states_[i], proc_ik_dt);
+    }
+    for (size_t i = 0; i < hand_iks_.size(); ++i) {
+        HandIkConfig cfg = hand_iks_[i];
+        const int32_t wp = compiled_.hand_iks[i].weight_param_index;
+        if (wp >= 0 && static_cast<size_t>(wp) < params_.size()) {
+            cfg.weight = std::clamp(params_[static_cast<size_t>(wp)].float_val, 0.0f, 1.0f);
+        }
+        hand_ik_results_[i] = HandContactSolver::solve(
+            skel, out_pose, entity_world_matrix, cfg, hand_ik_states_[i], proc_ik_dt, world);
+    }
 }
 
 void AnimGraphInstance::step(float dt,
@@ -3322,7 +4169,11 @@ void AnimGraphInstance::step(float dt,
                              RootMotionDelta& out_root_motion,
                              std::vector<FiredAnimEvent>* out_events,
                              ecs::Entity entity,
-                             std::span<PoseTrs> out_base_pose) {
+                             std::span<PoseTrs> out_base_pose,
+                             const Mat4& entity_world_matrix,
+                             const IkRaycastFn* raycast,
+                             const ecs::World* world,
+                             bool solve_procedural_ik) {
     const uint32_t jcount = static_cast<uint32_t>(std::min<size_t>(skel.joint_count(), out_pose.size()));
     skel.fill_rest_pose(out_pose);
 
@@ -3344,16 +4195,18 @@ void AnimGraphInstance::step(float dt,
     }
 
     const float safe_dt = std::isfinite(dt) ? std::max(dt, 0.0f) : 0.0f;
+    bool triggered_inertial_state_cut = false;
 
     // 1. Trigger eligible state transition when not already transitioning
     if (!in_transition_) {
         for (const CompiledAnimTransition& tr : compiled_.transitions) {
             if (can_transition(tr, clips)) {
                 consume_transition_triggers(tr);
-                if (tr.crossfade_sec <= 1e-6f) {
+                if (compiled_.inertialize_enabled || tr.crossfade_sec <= 1e-6f) {
                     current_state_ = tr.to_state;
                     current_time_ = 0.0;
                     current_phase_ = 0.0;
+                    triggered_inertial_state_cut = compiled_.inertialize_enabled;
                 } else {
                     in_transition_ = true;
                     next_state_ = tr.to_state;
@@ -3367,11 +4220,34 @@ void AnimGraphInstance::step(float dt,
         }
     }
 
-    // 2. Evaluate active state (and crossfade target state if transitioning)
-    if (!in_transition_) {
+    // 2. Evaluate active state (MotionMatch OR standard Clip/BlendSpace state + optional crossfade)
+    const bool active_is_mm =
+        !in_transition_ &&
+        current_state_ < compiled_.states.size() &&
+        compiled_.states[current_state_].source_kind == CompiledStateSourceKind::MotionMatch &&
+        motion_matcher_.has_value() && motion_matcher_->is_valid();
+
+    if (active_is_mm) {
+        motion_matcher_->step(
+            safe_dt, skel, clips, entity_world_matrix, out_pose,
+            compiled_.inertialize_enabled ? &inertializer_ : nullptr,
+            !foot_placement_cfg_.has_value(),
+            triggered_inertial_state_cut);
+        current_time_ = static_cast<double>(motion_matcher_->current_time_sec());
+    } else if (!in_transition_) {
         evaluate_state(current_state_, safe_dt, current_time_, current_phase_,
                        skel, clips, out_pose, out_morph_weights,
                        &out_root_motion, out_events, entity, 0u);
+        if (compiled_.inertialize_enabled) {
+            if (triggered_inertial_state_cut && inertializer_.has_prev_pose) {
+                scratch_a_.resize(jcount);
+                sample_state_at(current_state_, std::max(0.0, current_time_ - static_cast<double>(safe_dt)),
+                                current_phase_, skel, clips, scratch_a_, {});
+                estimate_pose_velocities(scratch_a_, out_pose, (safe_dt > 1e-6f) ? safe_dt : (1.0f / 60.0f), scratch_vel_new_);
+                inertializer_.inertialize_cut_from_history(out_pose, scratch_vel_new_, compiled_.inertialize_half_life_sec);
+            }
+            inertializer_.update_and_apply(safe_dt, out_pose);
+        }
     } else {
         scratch_a_.resize(jcount);
         scratch_b_.resize(jcount);
@@ -3404,6 +4280,9 @@ void AnimGraphInstance::step(float dt,
             transition_elapsed_ = 0.0;
             transition_duration_ = 0.0;
         }
+        if (compiled_.inertialize_enabled) {
+            inertializer_.update_and_apply(safe_dt, out_pose);
+        }
     }
 
     // 3. Apply downstream LayeredMask & AdditiveBlend layers in topological order
@@ -3419,8 +4298,27 @@ void AnimGraphInstance::step(float dt,
         std::copy_n(out_pose.begin(), std::min(out_pose.size(), out_base_pose.size()), out_base_pose.begin());
     }
 
-    // 5. Solve compiled TwoBoneIK & FabrikIK chains
-    solve_ik_only(skel, out_pose, out_pose);
+    // 5. Solve compiled TwoBoneIK & FabrikIK (and Procedural IK unless deferred to PostPhysics)
+    if (solve_procedural_ik) {
+        solve_ik_only(skel, out_pose, out_pose, entity_world_matrix, raycast, safe_dt, world);
+    } else {
+        for (size_t i = 0; i < two_bone_iks_.size(); ++i) {
+            TwoBoneIkParams p = two_bone_iks_[i];
+            const int32_t wp = compiled_.two_bone_iks[i].weight_param_index;
+            if (wp >= 0 && static_cast<size_t>(wp) < params_.size()) {
+                p.weight = std::clamp(params_[static_cast<size_t>(wp)].float_val, 0.0f, 1.0f);
+            }
+            two_bone_results_[i] = solve_two_bone_ik(skel, out_pose, p);
+        }
+        for (size_t i = 0; i < fabrik_iks_.size(); ++i) {
+            FabrikIkParams p = fabrik_iks_[i];
+            const int32_t wp = compiled_.fabrik_iks[i].weight_param_index;
+            if (wp >= 0 && static_cast<size_t>(wp) < params_.size()) {
+                p.weight = std::clamp(params_[static_cast<size_t>(wp)].float_val, 0.0f, 1.0f);
+            }
+            fabrik_results_[i] = solve_fabrik_ik(skel, out_pose, p);
+        }
+    }
 }
 
 void AnimGraphInstance::evaluate_current_pose(const Skeleton& skel,
@@ -3428,7 +4326,10 @@ void AnimGraphInstance::evaluate_current_pose(const Skeleton& skel,
                                               const MorphTargetData* morph_targets,
                                               std::span<PoseTrs> out_pose,
                                               std::vector<float>& out_morph_weights,
-                                              std::span<PoseTrs> out_base_pose) {
+                                              std::span<PoseTrs> out_base_pose,
+                                              const Mat4& entity_world_matrix,
+                                              const IkRaycastFn* raycast,
+                                              const ecs::World* world) {
     const uint32_t jcount = static_cast<uint32_t>(std::min<size_t>(skel.joint_count(), out_pose.size()));
     skel.fill_rest_pose(out_pose);
 
@@ -3447,7 +4348,15 @@ void AnimGraphInstance::evaluate_current_pose(const Skeleton& skel,
         return;
     }
 
-    if (!in_transition_) {
+    const bool active_is_mm =
+        !in_transition_ &&
+        current_state_ < compiled_.states.size() &&
+        compiled_.states[current_state_].source_kind == CompiledStateSourceKind::MotionMatch &&
+        motion_matcher_.has_value() && motion_matcher_->is_valid();
+
+    if (active_is_mm) {
+        motion_matcher_->evaluate_current_pose(skel, clips, out_pose, entity_world_matrix, false);
+    } else if (!in_transition_) {
         sample_state_at(current_state_, current_time_, current_phase_, skel, clips, out_pose, out_morph_weights);
     } else {
         scratch_a_.resize(jcount);
@@ -3465,6 +4374,18 @@ void AnimGraphInstance::evaluate_current_pose(const Skeleton& skel,
         }
     }
 
+    if (compiled_.inertialize_enabled && inertializer_.active) {
+        inertializer_.apply_offsets(out_pose);
+    }
+
+    // Apply MotionMatcher FootLock IK after inertializer (exact same order as step()) when FootPlacementIK is absent
+    if (active_is_mm && !foot_placement_cfg_.has_value() && motion_matcher_->foot_lock().config.enabled) {
+        FootLockSolver fl_copy = motion_matcher_->foot_lock();
+        fl_copy.update_and_solve(
+            0.0f, motion_matcher_->left_foot_planted(), motion_matcher_->right_foot_planted(),
+            entity_world_matrix, skel, out_pose, true);
+    }
+
     apply_overlay_layers(0.0f, false, skel, clips, out_pose, out_morph_weights, nullptr, ecs::Entity::null());
 
     if (compiled_.root_motion_cfg.enabled && compiled_.root_motion_cfg.zero_extracted_in_pose) {
@@ -3473,7 +4394,7 @@ void AnimGraphInstance::evaluate_current_pose(const Skeleton& skel,
     if (!out_base_pose.empty()) {
         std::copy_n(out_pose.begin(), std::min(out_pose.size(), out_base_pose.size()), out_base_pose.begin());
     }
-    solve_ik_only(skel, out_pose, out_pose);
+    solve_ik_only(skel, out_pose, out_pose, entity_world_matrix, raycast, 0.0f, world);
 }
 
 void AnimGraphInstance::scrub_to(float time_sec,
@@ -3591,6 +4512,33 @@ AnimGraphRuntimeSnapshot AnimGraphInstance::capture_snapshot() const {
             ik.weight
         });
     }
+    if (motion_matcher_.has_value()) {
+        snap.motion_matcher = motion_matcher_->capture_snapshot();
+    }
+    if (compiled_.inertialize_enabled) {
+        snap.inertializer = inertializer_;
+    }
+    if (foot_placement_cfg_.has_value()) {
+        snap.foot_placement_state = foot_placement_state_;
+    }
+    snap.aim_ik_targets.reserve(aim_iks_.size());
+    for (const AimIkConfig& cfg : aim_iks_) {
+        snap.aim_ik_targets.push_back(AnimGraphRuntimeSnapshot::AimIkTargetSnap{
+            cfg.target_world_pos,
+            cfg.weight
+        });
+    }
+    snap.aim_ik_states = aim_ik_states_;
+    snap.hand_ik_targets.reserve(hand_iks_.size());
+    for (const HandIkConfig& cfg : hand_iks_) {
+        snap.hand_ik_targets.push_back(AnimGraphRuntimeSnapshot::HandIkTargetSnap{
+            cfg.target_world_pos,
+            cfg.target_world_rot,
+            cfg.engage,
+            cfg.weight
+        });
+    }
+    snap.hand_ik_states = hand_ik_states_;
     return snap;
 }
 
@@ -3632,6 +4580,88 @@ void AnimGraphInstance::restore_snapshot(const AnimGraphRuntimeSnapshot& snap) n
         const auto& src = snap.fabrik_iks[i];
         fabrik_iks_[i].target_pos = Vec3(src.target_pos);
         fabrik_iks_[i].weight = std::isfinite(src.weight) ? std::clamp(src.weight, 0.0f, 1.0f) : 1.0f;
+    }
+    if (motion_matcher_.has_value()) {
+        if (snap.motion_matcher.has_value()) {
+            motion_matcher_->restore_snapshot(*snap.motion_matcher);
+        } else {
+            // Reset to clean compiled default so stale MotionMatch state never survives older saves
+            motion_matcher_.reset();
+            for (const CompiledAnimState& st : compiled_.states) {
+                if (st.source_kind == CompiledStateSourceKind::MotionMatch && st.motion_db && st.motion_db->is_valid()) {
+                    MotionMatcherInstance mm(st.motion_db);
+                    mm.set_search_interval(st.search_interval_sec);
+                    mm.set_continue_cost_bias(st.continue_cost_bias);
+                    mm.set_weights(st.motion_weights);
+                    mm.foot_lock().config = st.foot_lock_cfg;
+                    mm.set_inertialization(compiled_.inertialize_enabled, compiled_.inertialize_half_life_sec);
+                    motion_matcher_.emplace(std::move(mm));
+                    break;
+                }
+            }
+        }
+    }
+    if (compiled_.inertialize_enabled) {
+        if (snap.inertializer.has_value()) {
+            inertializer_ = *snap.inertializer;
+        } else {
+            inertializer_.reset(0u);
+            inertializer_.enabled = compiled_.inertialize_enabled;
+            inertializer_.mode = compiled_.inertialize_mode;
+            inertializer_.half_life_sec = compiled_.inertialize_half_life_sec;
+            inertializer_.duration_sec = std::max(compiled_.inertialize_half_life_sec * 2.5f, 0.05f);
+        }
+    }
+    if (foot_placement_cfg_.has_value()) {
+        if (snap.foot_placement_state.has_value()) {
+            foot_placement_state_ = *snap.foot_placement_state;
+        } else {
+            foot_placement_state_.reset();
+        }
+        foot_placement_result_ = FootPlacementResult{};
+    }
+    for (size_t i = 0; i < aim_iks_.size(); ++i) {
+        if (i < snap.aim_ik_targets.size()) {
+            const auto& src = snap.aim_ik_targets[i];
+            if (std::isfinite(src.target_world_pos.x) && std::isfinite(src.target_world_pos.y) && std::isfinite(src.target_world_pos.z)) {
+                aim_iks_[i].target_world_pos = src.target_world_pos;
+            }
+            aim_iks_[i].weight = std::isfinite(src.weight) ? std::clamp(src.weight, 0.0f, 1.0f) : compiled_.aim_iks[i].config.weight;
+        } else if (i < compiled_.aim_iks.size()) {
+            aim_iks_[i] = compiled_.aim_iks[i].config;
+        }
+        if (i < snap.aim_ik_states.size()) {
+            aim_ik_states_[i] = snap.aim_ik_states[i];
+        } else {
+            aim_ik_states_[i].reset();
+        }
+        if (i < aim_ik_results_.size()) {
+            aim_ik_results_[i] = AimIkResult{};
+        }
+    }
+    for (size_t i = 0; i < hand_iks_.size(); ++i) {
+        if (i < snap.hand_ik_targets.size()) {
+            const auto& src = snap.hand_ik_targets[i];
+            if (std::isfinite(src.target_world_pos.x) && std::isfinite(src.target_world_pos.y) && std::isfinite(src.target_world_pos.z)) {
+                hand_iks_[i].target_world_pos = src.target_world_pos;
+            }
+            if (std::isfinite(src.target_world_rot.x) && std::isfinite(src.target_world_rot.y) &&
+                std::isfinite(src.target_world_rot.z) && std::isfinite(src.target_world_rot.w)) {
+                hand_iks_[i].target_world_rot = src.target_world_rot.normalized();
+            }
+            hand_iks_[i].engage = src.engage;
+            hand_iks_[i].weight = std::isfinite(src.weight) ? std::clamp(src.weight, 0.0f, 1.0f) : compiled_.hand_iks[i].config.weight;
+        } else if (i < compiled_.hand_iks.size()) {
+            hand_iks_[i] = compiled_.hand_iks[i].config;
+        }
+        if (i < snap.hand_ik_states.size()) {
+            hand_ik_states_[i] = snap.hand_ik_states[i];
+        } else {
+            hand_ik_states_[i].reset();
+        }
+        if (i < hand_ik_results_.size()) {
+            hand_ik_results_[i] = HandIkResult{};
+        }
     }
 }
 
@@ -3709,6 +4739,46 @@ uint64_t AnimGraphInstance::compute_state_hash() const noexcept {
         mix_f32(h, ik.target_pos.y);
         mix_f32(h, ik.target_pos.z);
         mix_f32(h, ik.weight);
+    }
+
+    if (motion_matcher_.has_value()) {
+        mix_u8(h, 1u);
+        mix_u64(h, motion_matcher_->compute_state_hash());
+    }
+    if (compiled_.inertialize_enabled) {
+        mix_u8(h, 2u);
+        mix_u64(h, inertializer_.compute_state_hash());
+    }
+    if (foot_placement_cfg_.has_value()) {
+        mix_u8(h, 3u);
+        mix_u64(h, foot_placement_state_.compute_state_hash());
+    }
+    if (!aim_ik_states_.empty()) {
+        mix_u8(h, 4u);
+        mix_u64(h, static_cast<uint64_t>(aim_ik_states_.size()));
+        for (size_t i = 0; i < aim_ik_states_.size(); ++i) {
+            mix_f32(h, aim_iks_[i].target_world_pos.x);
+            mix_f32(h, aim_iks_[i].target_world_pos.y);
+            mix_f32(h, aim_iks_[i].target_world_pos.z);
+            mix_f32(h, aim_iks_[i].weight);
+            mix_u64(h, aim_ik_states_[i].compute_state_hash());
+        }
+    }
+    if (!hand_ik_states_.empty()) {
+        mix_u8(h, 5u);
+        mix_u64(h, static_cast<uint64_t>(hand_ik_states_.size()));
+        for (size_t i = 0; i < hand_ik_states_.size(); ++i) {
+            mix_f32(h, hand_iks_[i].target_world_pos.x);
+            mix_f32(h, hand_iks_[i].target_world_pos.y);
+            mix_f32(h, hand_iks_[i].target_world_pos.z);
+            mix_f32(h, hand_iks_[i].target_world_rot.x);
+            mix_f32(h, hand_iks_[i].target_world_rot.y);
+            mix_f32(h, hand_iks_[i].target_world_rot.z);
+            mix_f32(h, hand_iks_[i].target_world_rot.w);
+            mix_u8(h, hand_iks_[i].engage ? 1u : 0u);
+            mix_f32(h, hand_iks_[i].weight);
+            mix_u64(h, hand_ik_states_[i].compute_state_hash());
+        }
     }
 
     return h;

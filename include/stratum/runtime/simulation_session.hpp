@@ -400,6 +400,7 @@ public:
 
     [[nodiscard]] animation::AnimationSystemCpu* animation() noexcept { return anim_.get(); }
     [[nodiscard]] const animation::AnimationSystemCpu* animation() const noexcept { return anim_.get(); }
+    [[nodiscard]] animation::AnimationSystemCpu* ensure_animation_system();
     [[nodiscard]] std::unique_ptr<animation::AnimationSystemCpu>& anim_storage() noexcept { return anim_; }
 
     [[nodiscard]] ai::AiSystem* ai() noexcept { return ai_.get(); }

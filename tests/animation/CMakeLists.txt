@@ -27,6 +27,21 @@ target_link_libraries(test_anim_graph
 
 add_test(NAME test_anim_graph COMMAND test_anim_graph)
 
+add_executable(test_motion_matching_and_ik
+    test_motion_matching_and_ik.cpp
+)
+
+target_compile_features(test_motion_matching_and_ik PRIVATE cxx_std_23)
+
+target_link_libraries(test_motion_matching_and_ik
+    PRIVATE
+        stratum_animation_core
+        stratum_physics
+        stratum_runtime_cpu
+)
+
+add_test(NAME test_motion_matching_and_ik COMMAND test_motion_matching_and_ik)
+
 if(NOT STRATUM_NO_VULKAN)
     add_executable(test_animation
         test_animation.cpp

@@ -291,6 +291,241 @@ struct SaveMorphOverride {
     constexpr bool operator==(const SaveMorphOverride&) const = default;
 };
 
+// Rank 8 Advanced Animation Save Schemas (DET2 bit 5 + JSON, strict bounds)
+struct SavePoseTrs {
+    Float3 position{0.0f, 0.0f, 0.0f};
+    Quat rotation{Quat::identity()};
+    Float3 scale{1.0f, 1.0f, 1.0f};
+
+    constexpr bool operator==(const SavePoseTrs&) const = default;
+};
+
+struct SaveJointVelocity {
+    Float3 linear_vel{0.0f, 0.0f, 0.0f};
+    Float3 angular_vel{0.0f, 0.0f, 0.0f};
+    Float3 scale_vel{0.0f, 0.0f, 0.0f};
+
+    constexpr bool operator==(const SaveJointVelocity&) const = default;
+};
+
+struct SaveInertializerJointOffset {
+    Float3 pos{0.0f, 0.0f, 0.0f};
+    Float3 pos_vel{0.0f, 0.0f, 0.0f};
+    Float3 rot_vec{0.0f, 0.0f, 0.0f};
+    Float3 rot_vel{0.0f, 0.0f, 0.0f};
+    Float3 scale{0.0f, 0.0f, 0.0f};
+    Float3 scale_vel{0.0f, 0.0f, 0.0f};
+    Float3 pos_x0{0.0f, 0.0f, 0.0f};
+    Float3 pos_v0{0.0f, 0.0f, 0.0f};
+    Float3 rot_x0{0.0f, 0.0f, 0.0f};
+    Float3 rot_v0{0.0f, 0.0f, 0.0f};
+    Float3 scale_x0{0.0f, 0.0f, 0.0f};
+    Float3 scale_v0{0.0f, 0.0f, 0.0f};
+
+    constexpr bool operator==(const SaveInertializerJointOffset&) const = default;
+};
+
+struct SaveInertializerState {
+    bool enabled = false;
+    uint8_t mode = 0u;
+    float half_life_sec = 0.12f;
+    float duration_sec = 0.25f;
+    float elapsed_sec = 0.0f;
+    bool active = false;
+    bool has_prev_pose = false;
+    float prev_dt = 1.0f / 60.0f;
+    uint32_t cut_count = 0u;
+    std::vector<SaveInertializerJointOffset> offsets;
+    std::vector<SavePoseTrs> prev_output_pose;
+    std::vector<SaveJointVelocity> prev_output_vel;
+
+    bool operator==(const SaveInertializerState&) const = default;
+};
+
+struct SaveFootLockChannel {
+    bool locked = false;
+    bool prev_planted = false;
+    Float3 locked_world_pos{0.0f, 0.0f, 0.0f};
+    float lock_weight = 0.0f;
+    float last_skate_m = 0.0f;
+
+    constexpr bool operator==(const SaveFootLockChannel&) const = default;
+};
+
+struct SaveMotionMatcherState {
+    bool enabled = true;
+    float blend_weight = 1.0f;
+    uint32_t current_clip_index = 0u;
+    uint32_t current_db_frame_index = UINT32_MAX;
+    float current_time_sec = 0.0f;
+    bool current_looping = true;
+    bool current_left_planted = false;
+    bool current_right_planted = false;
+    float time_since_last_search = 0.0f;
+    float search_interval_sec = 0.10f;
+    float continue_cost_bias = -0.15f;
+    uint32_t required_tag_mask = 0u;
+    uint32_t allowed_tag_mask = 0xFFFFFFFFu;
+    Float3 desired_velocity_world{0.0f, 0.0f, 0.0f};
+    Float3 desired_facing_world{0.0f, 0.0f, 1.0f};
+    float weight_traj_pos = 1.5f;
+    float weight_traj_dir = 1.0f;
+    float weight_pose_pos = 0.75f;
+    float weight_pose_vel = 0.75f;
+    float weight_hip_vel = 1.0f;
+    bool use_inertialization = true;
+    float inertialize_half_life_sec = 0.12f;
+    uint32_t total_searches = 0u;
+    uint32_t total_cuts = 0u;
+    float last_search_cost = 0.0f;
+    float last_pruned_ratio = 0.0f;
+
+    // Predictor state
+    Float2 pred_vel_xz{0.0f, 0.0f};
+    Float2 pred_acc_xz{0.0f, 0.0f};
+    float pred_facing_yaw = 0.0f;
+    float pred_yaw_vel = 0.0f;
+    float pred_vel_half_life = 0.14f;
+    float pred_facing_half_life = 0.10f;
+
+    // FootLock config & state
+    bool foot_lock_enabled = true;
+    uint32_t fl_left_hip = UINT16_MAX;
+    uint32_t fl_left_knee = UINT16_MAX;
+    uint32_t fl_left_ankle = UINT16_MAX;
+    uint32_t fl_right_hip = UINT16_MAX;
+    uint32_t fl_right_knee = UINT16_MAX;
+    uint32_t fl_right_ankle = UINT16_MAX;
+    Float3 fl_left_pole{0.0f, 0.0f, 1.0f};
+    Float3 fl_right_pole{0.0f, 0.0f, 1.0f};
+    float fl_unlock_blend_sec = 0.10f;
+    float fl_max_stretch_m = 0.45f;
+    SaveFootLockChannel fl_left{};
+    SaveFootLockChannel fl_right{};
+    float fl_max_skate_m = 0.0f;
+    uint32_t fl_engagements = 0u;
+
+    constexpr bool operator==(const SaveMotionMatcherState&) const = default;
+};
+
+struct SaveFootPlacementState {
+    // Config
+    bool enabled = false;
+    uint32_t pelvis_joint = UINT16_MAX;
+    uint32_t left_hip_joint = UINT16_MAX;
+    uint32_t left_knee_joint = UINT16_MAX;
+    uint32_t left_ankle_joint = UINT16_MAX;
+    uint32_t right_hip_joint = UINT16_MAX;
+    uint32_t right_knee_joint = UINT16_MAX;
+    uint32_t right_ankle_joint = UINT16_MAX;
+    Float3 left_knee_pole_local{0.0f, 0.0f, 1.0f};
+    Float3 right_knee_pole_local{0.0f, 0.0f, 1.0f};
+    float foot_height_offset = 0.05f;
+    float ray_start_height = 0.65f;
+    float ray_length = 1.45f;
+    float max_step_up = 0.45f;
+    float max_step_down = 0.45f;
+    float pelvis_half_life_sec = 0.07f;
+    float foot_offset_half_life_sec = 0.04f;
+    float ankle_align_half_life_sec = 0.05f;
+    float max_ankle_pitch_deg = 35.0f;
+    float max_ankle_roll_deg = 25.0f;
+    float weight = 1.0f;
+
+    // Live spring state
+    float pelvis_offset_y = 0.0f;
+    float pelvis_offset_vel_y = 0.0f;
+    float left_foot_offset_y = 0.0f;
+    float left_foot_vel_y = 0.0f;
+    float right_foot_offset_y = 0.0f;
+    float right_foot_vel_y = 0.0f;
+    Float3 left_ground_normal{0.0f, 1.0f, 0.0f};
+    Float3 right_ground_normal{0.0f, 1.0f, 0.0f};
+    float left_ankle_pitch_rad = 0.0f;
+    float left_ankle_pitch_vel = 0.0f;
+    float left_ankle_roll_rad = 0.0f;
+    float left_ankle_roll_vel = 0.0f;
+    float right_ankle_pitch_rad = 0.0f;
+    float right_ankle_pitch_vel = 0.0f;
+    float right_ankle_roll_rad = 0.0f;
+    float right_ankle_roll_vel = 0.0f;
+    bool left_grounded = false;
+    bool right_grounded = false;
+
+    constexpr bool operator==(const SaveFootPlacementState&) const = default;
+};
+
+struct SaveAimIkEntry {
+    bool enabled = false;
+    std::vector<uint32_t> chain_joints;
+    std::vector<float> bone_weights;
+    Float3 local_aim_axis{0.0f, 0.0f, 1.0f};
+    Float3 local_up_axis{0.0f, 1.0f, 0.0f};
+    Float3 target_world_pos{0.0f, 0.0f, 0.0f};
+    float max_yaw_deg = 75.0f;
+    float max_pitch_deg = 45.0f;
+    float deadzone_deg = 2.0f;
+    float behind_fade_start_deg = 135.0f;
+    float behind_fade_end_deg = 175.0f;
+    float half_life_sec = 0.08f;
+    float weight = 1.0f;
+
+    // Live spring state
+    float current_yaw_rad = 0.0f;
+    float yaw_vel_rad = 0.0f;
+    float current_pitch_rad = 0.0f;
+    float pitch_vel_rad = 0.0f;
+    float effective_weight = 0.0f;
+
+    bool operator==(const SaveAimIkEntry&) const = default;
+};
+
+struct SaveHandIkEntry {
+    bool enabled = false;
+    uint32_t shoulder_joint = UINT16_MAX;
+    uint32_t elbow_joint = UINT16_MAX;
+    uint32_t wrist_joint = UINT16_MAX;
+    uint32_t clavicle_joint = UINT16_MAX;
+    Float3 target_world_pos{0.0f, 0.0f, 0.0f};
+    Quat target_world_rot{Quat::identity()};
+    bool align_wrist_rotation = true;
+    Float3 elbow_pole_local{0.0f, -0.35f, -1.0f};
+    EntityId target_entity_id{};
+    Float3 target_socket_local_pos{0.0f, 0.0f, 0.0f};
+    Quat target_socket_local_rot{Quat::identity()};
+    float max_reach_ratio = 0.985f;
+    float engage_blend_sec = 0.14f;
+    float release_blend_sec = 0.14f;
+    bool engage = false;
+    float weight = 1.0f;
+
+    // Live state
+    float blend_alpha = 0.0f;
+    Float3 last_resolved_world_pos{0.0f, 0.0f, 0.0f};
+    Quat last_resolved_world_rot{Quat::identity()};
+    float last_final_error = 0.0f;
+    bool clamped = false;
+
+    constexpr bool operator==(const SaveHandIkEntry&) const = default;
+};
+
+struct SaveAdvancedAnimState {
+    std::optional<SaveMotionMatcherState> motion_matcher{};
+    std::optional<SaveInertializerState> inertializer{};
+    std::optional<SaveFootPlacementState> foot_placement{};
+    std::vector<SaveAimIkEntry> aim_iks{};
+    std::vector<SaveHandIkEntry> hand_iks{};
+
+    // Optional AnimGraph-owned Rank 8 states
+    std::optional<SaveMotionMatcherState> graph_motion_matcher{};
+    std::optional<SaveInertializerState> graph_inertializer{};
+    std::optional<SaveFootPlacementState> graph_foot_placement{};
+    std::vector<SaveAimIkEntry> graph_aim_iks{};
+    std::vector<SaveHandIkEntry> graph_hand_iks{};
+
+    bool operator==(const SaveAdvancedAnimState&) const = default;
+};
+
 struct SaveAnimLayerState {
     uint32_t layer_index = 0;
     uint32_t clip_index = 0;
@@ -329,6 +564,7 @@ struct SaveSkinnedState {
     Quat pending_root_motion_rot{Quat::identity()};
     std::vector<SaveEntityTwoBoneIkState> two_bone_iks{};
     std::vector<SaveEntityFabrikIkState> fabrik_iks{};
+    std::optional<SaveAdvancedAnimState> advanced_anim{};
 
     bool operator==(const SaveSkinnedState&) const = default;
 };

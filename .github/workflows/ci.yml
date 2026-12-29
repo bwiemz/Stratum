@@ -78,6 +78,7 @@ jobs:
           STRATUM_VISUAL_DIFF_DIR: build-cpu/visual-diffs-cpu
         run: |
           ctest --test-dir build-cpu -N | grep -q "aether_citadel_completion"
+          ctest --test-dir build-cpu -N | grep -q "test_motion_matching_and_ik"
           ctest --test-dir build-cpu -N | grep -q "test_plugin"
           ctest --test-dir build-cpu -N | grep -q "test_soak_stability"
           ctest --test-dir build-cpu -N | grep -q "test_streaming_stress_cpu"
@@ -160,6 +161,7 @@ jobs:
           STRATUM_SOAK_FRAMES: ${{ github.event.inputs.soak_frames }}
         run: |
           ctest --preset "${{ matrix.preset }}" -N | grep -q "aether_citadel_completion"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_motion_matching_and_ik"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_stability"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_streaming_stress_cpu"
@@ -286,6 +288,7 @@ jobs:
           STRATUM_VISUAL_DIFF_DIR: build-${{ matrix.preset }}/visual-diffs-ctest
         run: |
           ctest --preset "${{ matrix.preset }}" -N | grep -q "aether_citadel_completion"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_motion_matching_and_ik"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_streaming_stress_cpu"
@@ -494,6 +497,7 @@ jobs:
           STRATUM_SOAK_GPU_FRAMES: ${{ github.event.inputs.soak_gpu_frames }}
         run: |
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_render"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_motion_matching_and_ik"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_runtime"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_editor"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_mcp_server"
@@ -546,6 +550,7 @@ jobs:
           STRATUM_VISUAL_DIFF_DIR: build-${{ matrix.preset }}/visual-diffs-windows
         run: |
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"aether_citadel_completion" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_motion_matching_and_ik" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_plugin" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_crash_reporter" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_soak_stability" || exit /b 1
@@ -614,6 +619,7 @@ jobs:
           STRATUM_VISUAL_DIFF_DIR: build-macos-release/visual-diffs-macos
         run: |
           ctest --preset macos-release -N | grep -q "test_core"
+          ctest --preset macos-release -N | grep -q "test_motion_matching_and_ik"
           ctest --preset macos-release -N | grep -q "test_crash_reporter"
           ctest --preset macos-release -N | grep -q "test_rhi_backends_cpu"
           ctest --preset macos-release -N | grep -q "test_plugin"

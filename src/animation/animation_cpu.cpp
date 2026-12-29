@@ -10,6 +10,15 @@ namespace stratum::animation {
 
 namespace {
 
+Mat4 entity_world_matrix_for(ecs::Entity e, const ecs::World& world) noexcept {
+    if (const auto* tf = world.get<ecs::TransformComponent>(e)) {
+        return tf->dirty
+            ? Mat4::trs(Vec3(tf->position), tf->rotation, Vec3(tf->scale))
+            : tf->world_matrix;
+    }
+    return Mat4::identity();
+}
+
 std::filesystem::path resolve_uri_path(std::string_view uri,
                                        const std::filesystem::path& base_dir) {
     std::string_view raw = uri;
@@ -57,7 +66,10 @@ void AnimationSystemCpu::update_entity_tracked_bytes(EntityAnimState& inst) {
         static_cast<uint64_t>(inst.base_pose.size()) * sizeof(PoseTrs) +
         static_cast<uint64_t>(inst.local_pose.size()) * sizeof(PoseTrs) +
         static_cast<uint64_t>(inst.skin_matrices.size()) * sizeof(Mat4) +
-        static_cast<uint64_t>(inst.morph_weights.size()) * sizeof(float);
+        static_cast<uint64_t>(inst.morph_weights.size()) * sizeof(float) +
+        static_cast<uint64_t>(inst.inertializer.offsets.size()) * sizeof(InertializerJointOffset) +
+        static_cast<uint64_t>(inst.inertializer.prev_output_pose.size()) * sizeof(PoseTrs) +
+        static_cast<uint64_t>(inst.inertializer.prev_output_vel.size()) * sizeof(JointVelocity);
     if (new_bytes > inst.tracked_bytes) {
         const uint64_t diff = new_bytes - inst.tracked_bytes;
         MemoryTracker::record_alloc(MemoryTag::Animation, diff);
@@ -70,7 +82,12 @@ void AnimationSystemCpu::update_entity_tracked_bytes(EntityAnimState& inst) {
     inst.tracked_bytes = new_bytes;
 }
 
-void AnimationSystemCpu::solve_entity_ik_and_skin(const Skeleton& skel, EntityAnimState& inst) {
+void AnimationSystemCpu::solve_entity_ik_and_skin(const Skeleton& skel,
+                                                  EntityAnimState& inst,
+                                                  const Mat4& entity_world_matrix,
+                                                  const ecs::World& world,
+                                                  float proc_ik_dt,
+                                                  bool apply_procedural_ik) {
     inst.local_pose = inst.base_pose;
     inst.two_bone_ik_results.resize(inst.two_bone_iks.size());
     for (size_t i = 0; i < inst.two_bone_iks.size(); ++i) {
@@ -79,6 +96,31 @@ void AnimationSystemCpu::solve_entity_ik_and_skin(const Skeleton& skel, EntityAn
     inst.fabrik_ik_results.resize(inst.fabrik_iks.size());
     for (size_t i = 0; i < inst.fabrik_iks.size(); ++i) {
         inst.fabrik_ik_results[i] = solve_fabrik_ik(skel, inst.local_pose, inst.fabrik_iks[i]);
+    }
+    if (apply_procedural_ik) {
+        if (inst.foot_placement_cfg.enabled) {
+            const FootLockSolver* fl = (inst.motion_matcher.has_value() && inst.motion_matcher->is_enabled())
+                ? &inst.motion_matcher->foot_lock()
+                : nullptr;
+            inst.last_foot_placement_result = FootPlacementSolver::solve(
+                skel, inst.local_pose, entity_world_matrix,
+                inst.foot_placement_cfg, inst.foot_placement_state,
+                ik_raycast_fn_, proc_ik_dt, fl);
+        }
+        inst.aim_ik_states.resize(inst.aim_iks.size());
+        inst.aim_ik_results.resize(inst.aim_iks.size());
+        for (size_t i = 0; i < inst.aim_iks.size(); ++i) {
+            inst.aim_ik_results[i] = AimLookAtSolver::solve(
+                skel, inst.local_pose, entity_world_matrix,
+                inst.aim_iks[i], inst.aim_ik_states[i], proc_ik_dt);
+        }
+        inst.hand_ik_states.resize(inst.hand_iks.size());
+        inst.hand_ik_results.resize(inst.hand_iks.size());
+        for (size_t i = 0; i < inst.hand_iks.size(); ++i) {
+            inst.hand_ik_results[i] = HandContactSolver::solve(
+                skel, inst.local_pose, entity_world_matrix,
+                inst.hand_iks[i], inst.hand_ik_states[i], proc_ik_dt, &world);
+        }
     }
     compute_skin_matrices(skel, inst.local_pose, inst.skin_matrices);
 }
@@ -98,6 +140,7 @@ void AnimationSystemCpu::shutdown_cpu() noexcept {
     entities_.clear();
     event_callbacks_.clear();
     last_events_.clear();
+    ik_raycast_fn_ = nullptr;
     last_world_ = nullptr;
 }
 
@@ -198,6 +241,17 @@ AnimationStateMachine& AnimationSystemCpu::bind_entity(ecs::Entity entity, uint6
     inst.root_motion_cfg = RootMotionConfig{};
     inst.last_root_motion = RootMotionDelta::identity();
     inst.pending_root_motion = RootMotionDelta::identity();
+    inst.motion_matcher.reset();
+    inst.inertializer = InertializerState{};
+    inst.foot_placement_cfg = FootPlacementConfig{};
+    inst.foot_placement_state.reset();
+    inst.last_foot_placement_result = FootPlacementResult{};
+    inst.aim_iks.clear();
+    inst.aim_ik_states.clear();
+    inst.aim_ik_results.clear();
+    inst.hand_iks.clear();
+    inst.hand_ik_states.clear();
+    inst.hand_ik_results.clear();
 
     if (const SkinnedMeshAsset* asset = get_skinned_asset(asset_id)) {
         const uint32_t jcount = asset->skeleton.joint_count();
@@ -259,6 +313,17 @@ std::vector<AnimationSystemCpu::EntityAnimSnapshot> AnimationSystemCpu::capture_
         s.skin_matrices = inst.skin_matrices;
         s.morph_weights = inst.morph_weights;
         s.morph_overrides = inst.morph_overrides;
+        s.motion_matcher = inst.motion_matcher;
+        s.inertializer = inst.inertializer;
+        s.foot_placement_cfg = inst.foot_placement_cfg;
+        s.foot_placement_state = inst.foot_placement_state;
+        s.last_foot_placement_result = inst.last_foot_placement_result;
+        s.aim_iks = inst.aim_iks;
+        s.aim_ik_states = inst.aim_ik_states;
+        s.aim_ik_results = inst.aim_ik_results;
+        s.hand_iks = inst.hand_iks;
+        s.hand_ik_states = inst.hand_ik_states;
+        s.hand_ik_results = inst.hand_ik_results;
         out.push_back(std::move(s));
     }
     return out;
@@ -296,6 +361,17 @@ void AnimationSystemCpu::restore_entity_snapshot(ecs::Entity target, const Entit
     inst.skin_matrices = snap.skin_matrices;
     inst.morph_weights = snap.morph_weights;
     inst.morph_overrides = snap.morph_overrides;
+    inst.motion_matcher = snap.motion_matcher;
+    inst.inertializer = snap.inertializer;
+    inst.foot_placement_cfg = snap.foot_placement_cfg;
+    inst.foot_placement_state = snap.foot_placement_state;
+    inst.last_foot_placement_result = snap.last_foot_placement_result;
+    inst.aim_iks = snap.aim_iks;
+    inst.aim_ik_states = snap.aim_ik_states;
+    inst.aim_ik_results = snap.aim_ik_results;
+    inst.hand_iks = snap.hand_iks;
+    inst.hand_ik_states = snap.hand_ik_states;
+    inst.hand_ik_results = snap.hand_ik_results;
     inst.tracked_bytes = 0u;
     if (const SkinnedMeshAsset* asset = get_skinned_asset(inst.asset_id)) {
         inst.state_machine.bind(&asset->skeleton, asset->clips);
@@ -494,13 +570,46 @@ bool AnimationSystemCpu::evaluate_anim_graph_pose(ecs::Entity entity, ecs::World
         inst.morph_weights.assign(mcount, 0.0f);
         update_entity_tracked_bytes(inst);
     }
+    const Mat4 entity_wm = entity_world_matrix_for(entity, world);
     inst.anim_graph->evaluate_current_pose(
         asset->skeleton,
         asset->clips,
         asset->morph_targets.empty() ? nullptr : &asset->morph_targets,
         inst.local_pose,
         inst.morph_weights,
-        inst.base_pose);
+        inst.base_pose,
+        entity_wm,
+        ik_raycast_fn_ ? &ik_raycast_fn_ : nullptr,
+        &world);
+    if (inst.motion_matcher.has_value() && inst.motion_matcher->is_valid() &&
+        inst.motion_matcher->is_enabled()) {
+        const float bw = inst.motion_matcher->blend_weight();
+        if (bw > 1e-5f) {
+            std::vector<PoseTrs> mm_pose(jcount);
+            inst.motion_matcher->evaluate_current_pose(
+                asset->skeleton, asset->clips, mm_pose, entity_wm, false);
+            if (inst.inertializer.enabled && inst.inertializer.active) {
+                inst.inertializer.apply_offsets(mm_pose);
+            }
+            if (!inst.foot_placement_cfg.enabled && inst.motion_matcher->foot_lock().config.enabled) {
+                FootLockSolver fl_copy = inst.motion_matcher->foot_lock();
+                fl_copy.update_and_solve(
+                    0.0f, inst.motion_matcher->left_foot_planted(), inst.motion_matcher->right_foot_planted(),
+                    entity_wm, asset->skeleton, mm_pose, true);
+            }
+            if (bw >= 0.9999f) {
+                inst.base_pose = mm_pose;
+            } else {
+                blend_poses(inst.base_pose, mm_pose, bw, inst.base_pose);
+            }
+            inst.anim_graph->solve_ik_only(asset->skeleton, inst.base_pose, inst.local_pose,
+                                           entity_wm, ik_raycast_fn_ ? &ik_raycast_fn_ : nullptr, 0.0f, &world);
+        }
+    } else if (inst.inertializer.enabled && inst.inertializer.active) {
+        inst.inertializer.apply_offsets(inst.base_pose);
+        inst.anim_graph->solve_ik_only(asset->skeleton, inst.base_pose, inst.local_pose,
+                                       entity_wm, ik_raycast_fn_ ? &ik_raycast_fn_ : nullptr, 0.0f, &world);
+    }
     for (const auto& [tidx, wval] : inst.morph_overrides) {
         if (tidx < inst.morph_weights.size()) {
             inst.morph_weights[tidx] = wval;
@@ -511,6 +620,29 @@ bool AnimationSystemCpu::evaluate_anim_graph_pose(ecs::Entity entity, ecs::World
     }
     for (size_t i = 0; i < inst.fabrik_iks.size(); ++i) {
         inst.fabrik_ik_results[i] = solve_fabrik_ik(asset->skeleton, inst.local_pose, inst.fabrik_iks[i]);
+    }
+    if (inst.foot_placement_cfg.enabled) {
+        const FootLockSolver* fl = (inst.motion_matcher.has_value() && inst.motion_matcher->is_enabled())
+            ? &inst.motion_matcher->foot_lock()
+            : nullptr;
+        inst.last_foot_placement_result = FootPlacementSolver::solve(
+            asset->skeleton, inst.local_pose, entity_wm,
+            inst.foot_placement_cfg, inst.foot_placement_state,
+            ik_raycast_fn_, 0.0f, fl);
+    }
+    inst.aim_ik_states.resize(inst.aim_iks.size());
+    inst.aim_ik_results.resize(inst.aim_iks.size());
+    for (size_t i = 0; i < inst.aim_iks.size(); ++i) {
+        inst.aim_ik_results[i] = AimLookAtSolver::solve(
+            asset->skeleton, inst.local_pose, entity_wm,
+            inst.aim_iks[i], inst.aim_ik_states[i], 0.0f);
+    }
+    inst.hand_ik_states.resize(inst.hand_iks.size());
+    inst.hand_ik_results.resize(inst.hand_iks.size());
+    for (size_t i = 0; i < inst.hand_iks.size(); ++i) {
+        inst.hand_ik_results[i] = HandContactSolver::solve(
+            asset->skeleton, inst.local_pose, entity_wm,
+            inst.hand_iks[i], inst.hand_ik_states[i], 0.0f, &world);
     }
     compute_skin_matrices(asset->skeleton, inst.local_pose, inst.skin_matrices);
     if (sm) {
@@ -601,7 +733,33 @@ bool AnimationSystemCpu::evaluate_entity_pose(ecs::Entity entity, ecs::World& wo
             inst.morph_weights[tidx] = wval;
         }
     }
-    solve_entity_ik_and_skin(asset->skeleton, inst);
+    const Mat4 entity_wm = entity_world_matrix_for(entity, world);
+    if (inst.motion_matcher.has_value() && inst.motion_matcher->is_valid() &&
+        inst.motion_matcher->is_enabled()) {
+        const float bw = inst.motion_matcher->blend_weight();
+        if (bw > 1e-5f) {
+            std::vector<PoseTrs> mm_pose(jcount);
+            inst.motion_matcher->evaluate_current_pose(
+                asset->skeleton, asset->clips, mm_pose, entity_wm, false);
+            if (inst.inertializer.enabled && inst.inertializer.active) {
+                inst.inertializer.apply_offsets(mm_pose);
+            }
+            if (!inst.foot_placement_cfg.enabled && inst.motion_matcher->foot_lock().config.enabled) {
+                FootLockSolver fl_copy = inst.motion_matcher->foot_lock();
+                fl_copy.update_and_solve(
+                    0.0f, inst.motion_matcher->left_foot_planted(), inst.motion_matcher->right_foot_planted(),
+                    entity_wm, asset->skeleton, mm_pose, true);
+            }
+            if (bw >= 0.9999f) {
+                inst.base_pose = mm_pose;
+            } else {
+                blend_poses(inst.base_pose, mm_pose, bw, inst.base_pose);
+            }
+        }
+    } else if (inst.inertializer.enabled && inst.inertializer.active) {
+        inst.inertializer.apply_offsets(inst.base_pose);
+    }
+    solve_entity_ik_and_skin(asset->skeleton, inst, entity_wm, world, 0.0f, true);
     return true;
 }
 
@@ -702,6 +860,229 @@ void AnimationSystemCpu::clear_ik(ecs::Entity entity) noexcept {
         it->second.two_bone_ik_results.clear();
         it->second.fabrik_iks.clear();
         it->second.fabrik_ik_results.clear();
+    }
+}
+
+void AnimationSystemCpu::set_motion_matcher(ecs::Entity entity, MotionMatcherInstance matcher) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    inst.motion_matcher.emplace(std::move(matcher));
+}
+
+MotionMatcherInstance* AnimationSystemCpu::get_motion_matcher(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || !it->second.motion_matcher.has_value()) {
+        return nullptr;
+    }
+    return &(*it->second.motion_matcher);
+}
+
+const MotionMatcherInstance* AnimationSystemCpu::get_motion_matcher(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || !it->second.motion_matcher.has_value()) {
+        return nullptr;
+    }
+    return &(*it->second.motion_matcher);
+}
+
+void AnimationSystemCpu::clear_motion_matcher(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it != entities_.end()) {
+        it->second.motion_matcher.reset();
+    }
+}
+
+void AnimationSystemCpu::enable_inertializer(ecs::Entity entity,
+                                             float half_life_sec,
+                                             InertializeMode mode) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    inst.inertializer.enabled = true;
+    inst.inertializer.mode = mode;
+    inst.inertializer.half_life_sec = std::max(half_life_sec, 1e-4f);
+    inst.inertializer.duration_sec = std::max(inst.inertializer.half_life_sec * 2.5f, 0.05f);
+    update_entity_tracked_bytes(inst);
+}
+
+void AnimationSystemCpu::disable_inertializer(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it != entities_.end()) {
+        it->second.inertializer.enabled = false;
+        it->second.inertializer.reset(0u);
+        update_entity_tracked_bytes(it->second);
+    }
+}
+
+InertializerState* AnimationSystemCpu::get_inertializer(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    return (it != entities_.end()) ? &it->second.inertializer : nullptr;
+}
+
+const InertializerState* AnimationSystemCpu::get_inertializer(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    return (it != entities_.end()) ? &it->second.inertializer : nullptr;
+}
+
+void AnimationSystemCpu::set_inertializer_state(ecs::Entity entity, InertializerState state) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    inst.inertializer = std::move(state);
+    update_entity_tracked_bytes(inst);
+}
+
+void AnimationSystemCpu::set_foot_placement(ecs::Entity entity, FootPlacementConfig config) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    inst.foot_placement_cfg = config;
+}
+
+FootPlacementConfig AnimationSystemCpu::foot_placement_config(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    return (it != entities_.end()) ? it->second.foot_placement_cfg : FootPlacementConfig{};
+}
+
+FootPlacementState AnimationSystemCpu::foot_placement_state(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    return (it != entities_.end()) ? it->second.foot_placement_state : FootPlacementState{};
+}
+
+FootPlacementResult AnimationSystemCpu::last_foot_placement_result(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) return {};
+    if (it->second.foot_placement_cfg.enabled) return it->second.last_foot_placement_result;
+    if (it->second.anim_graph && it->second.anim_graph->is_valid() && it->second.anim_graph->has_foot_placement_ik()) {
+        return it->second.anim_graph->last_foot_placement_result();
+    }
+    return {};
+}
+
+void AnimationSystemCpu::restore_foot_placement(ecs::Entity entity,
+                                                FootPlacementConfig config,
+                                                FootPlacementState state) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    inst.foot_placement_cfg = config;
+    inst.foot_placement_state = state;
+}
+
+void AnimationSystemCpu::clear_foot_placement(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it != entities_.end()) {
+        it->second.foot_placement_cfg = FootPlacementConfig{};
+        it->second.foot_placement_state.reset();
+        it->second.last_foot_placement_result = FootPlacementResult{};
+    }
+}
+
+size_t AnimationSystemCpu::add_aim_ik(ecs::Entity entity, AimIkConfig config) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    const size_t idx = inst.aim_iks.size();
+    inst.aim_iks.push_back(std::move(config));
+    inst.aim_ik_states.emplace_back();
+    inst.aim_ik_results.emplace_back();
+    return idx;
+}
+
+bool AnimationSystemCpu::set_aim_ik(ecs::Entity entity, size_t idx, const AimIkConfig& config) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || idx >= it->second.aim_iks.size()) return false;
+    it->second.aim_iks[idx] = config;
+    return true;
+}
+
+AimIkResult AnimationSystemCpu::last_aim_ik_result(ecs::Entity entity, size_t idx) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) return {};
+    if (idx < it->second.aim_ik_results.size()) return it->second.aim_ik_results[idx];
+    if (it->second.anim_graph && it->second.anim_graph->is_valid()) {
+        return it->second.anim_graph->last_aim_ik_result(idx);
+    }
+    return {};
+}
+
+std::span<const AimIkConfig> AnimationSystemCpu::entity_aim_iks(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) return {};
+    return it->second.aim_iks;
+}
+
+std::span<const AimIkState> AnimationSystemCpu::entity_aim_ik_states(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) return {};
+    return it->second.aim_ik_states;
+}
+
+void AnimationSystemCpu::set_entity_aim_iks(ecs::Entity entity,
+                                            std::span<const AimIkConfig> cfgs,
+                                            std::span<const AimIkState> states) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    inst.aim_iks.assign(cfgs.begin(), cfgs.end());
+    inst.aim_ik_states.assign(cfgs.size(), AimIkState{});
+    const size_t n = std::min(inst.aim_ik_states.size(), states.size());
+    for (size_t i = 0; i < n; ++i) {
+        inst.aim_ik_states[i] = states[i];
+    }
+    inst.aim_ik_results.resize(cfgs.size());
+}
+
+size_t AnimationSystemCpu::add_hand_ik(ecs::Entity entity, HandIkConfig config) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    const size_t idx = inst.hand_iks.size();
+    inst.hand_iks.push_back(config);
+    inst.hand_ik_states.emplace_back();
+    inst.hand_ik_results.emplace_back();
+    return idx;
+}
+
+bool AnimationSystemCpu::set_hand_ik(ecs::Entity entity, size_t idx, const HandIkConfig& config) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || idx >= it->second.hand_iks.size()) return false;
+    it->second.hand_iks[idx] = config;
+    return true;
+}
+
+HandIkResult AnimationSystemCpu::last_hand_ik_result(ecs::Entity entity, size_t idx) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) return {};
+    if (idx < it->second.hand_ik_results.size()) return it->second.hand_ik_results[idx];
+    if (it->second.anim_graph && it->second.anim_graph->is_valid()) {
+        return it->second.anim_graph->last_hand_ik_result(idx);
+    }
+    return {};
+}
+
+std::span<const HandIkConfig> AnimationSystemCpu::entity_hand_iks(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) return {};
+    return it->second.hand_iks;
+}
+
+std::span<const HandIkState> AnimationSystemCpu::entity_hand_ik_states(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) return {};
+    return it->second.hand_ik_states;
+}
+
+void AnimationSystemCpu::set_entity_hand_iks(ecs::Entity entity,
+                                             std::span<const HandIkConfig> cfgs,
+                                             std::span<const HandIkState> states) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    inst.hand_iks.assign(cfgs.begin(), cfgs.end());
+    inst.hand_ik_states.assign(cfgs.size(), HandIkState{});
+    const size_t n = std::min(inst.hand_ik_states.size(), states.size());
+    for (size_t i = 0; i < n; ++i) {
+        inst.hand_ik_states[i] = states[i];
+    }
+    inst.hand_ik_results.resize(cfgs.size());
+}
+
+void AnimationSystemCpu::clear_procedural_ik(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it != entities_.end()) {
+        it->second.foot_placement_cfg = FootPlacementConfig{};
+        it->second.foot_placement_state.reset();
+        it->second.last_foot_placement_result = FootPlacementResult{};
+        it->second.aim_iks.clear();
+        it->second.aim_ik_states.clear();
+        it->second.aim_ik_results.clear();
+        it->second.hand_iks.clear();
+        it->second.hand_ik_states.clear();
+        it->second.hand_ik_results.clear();
     }
 }
 
@@ -887,6 +1268,8 @@ void AnimationSystemCpu::update(ecs::World& world, float dt) {
         }
 
         const float eff_dt = sm.playing ? (dt * sm.speed) : 0.0f;
+        const Mat4 entity_wm = entity_world_matrix_for(e, world);
+        const bool solve_proc_now = !defer_procedural_ik_to_post_physics_;
         RootMotionDelta step_rm = RootMotionDelta::identity();
 
         if (inst.anim_graph && inst.anim_graph->is_valid()) {
@@ -900,8 +1283,39 @@ void AnimationSystemCpu::update(ecs::World& world, float dt) {
                 step_rm,
                 &last_events_,
                 e,
-                inst.base_pose);
+                inst.base_pose,
+                entity_wm,
+                ik_raycast_fn_ ? &ik_raycast_fn_ : nullptr,
+                &world,
+                solve_proc_now);
             sm.time_sec = inst.anim_graph->state_time_sec();
+
+            if (inst.motion_matcher.has_value() && inst.motion_matcher->is_valid() &&
+                inst.motion_matcher->is_enabled()) {
+                std::vector<PoseTrs> mm_pose(jcount);
+                inst.motion_matcher->step(
+                    eff_dt, asset->skeleton, asset->clips, entity_wm, mm_pose,
+                    inst.inertializer.enabled ? &inst.inertializer : nullptr,
+                    !inst.foot_placement_cfg.enabled);
+                update_entity_tracked_bytes(inst);
+                const float bw = inst.motion_matcher->blend_weight();
+                if (bw >= 0.9999f) {
+                    inst.base_pose = mm_pose;
+                } else if (bw > 1e-5f) {
+                    blend_poses(inst.base_pose, mm_pose, bw, inst.base_pose);
+                }
+                inst.anim_graph->solve_ik_only(
+                    asset->skeleton, inst.base_pose, inst.local_pose,
+                    entity_wm, ik_raycast_fn_ ? &ik_raycast_fn_ : nullptr,
+                    solve_proc_now ? eff_dt : 0.0f, &world);
+            } else if (inst.inertializer.enabled) {
+                inst.inertializer.update_and_apply(eff_dt, inst.base_pose);
+                update_entity_tracked_bytes(inst);
+                inst.anim_graph->solve_ik_only(
+                    asset->skeleton, inst.base_pose, inst.local_pose,
+                    entity_wm, ik_raycast_fn_ ? &ik_raycast_fn_ : nullptr,
+                    solve_proc_now ? eff_dt : 0.0f, &world);
+            }
 
             for (const auto& [tidx, wval] : inst.morph_overrides) {
                 if (tidx < inst.morph_weights.size()) {
@@ -917,6 +1331,31 @@ void AnimationSystemCpu::update(ecs::World& world, float dt) {
             }
             for (size_t i = 0; i < inst.fabrik_iks.size(); ++i) {
                 inst.fabrik_ik_results[i] = solve_fabrik_ik(asset->skeleton, inst.local_pose, inst.fabrik_iks[i]);
+            }
+            if (solve_proc_now) {
+                if (inst.foot_placement_cfg.enabled) {
+                    const FootLockSolver* fl = (inst.motion_matcher.has_value() && inst.motion_matcher->is_enabled())
+                        ? &inst.motion_matcher->foot_lock()
+                        : nullptr;
+                    inst.last_foot_placement_result = FootPlacementSolver::solve(
+                        asset->skeleton, inst.local_pose, entity_wm,
+                        inst.foot_placement_cfg, inst.foot_placement_state,
+                        ik_raycast_fn_, eff_dt, fl);
+                }
+                inst.aim_ik_states.resize(inst.aim_iks.size());
+                inst.aim_ik_results.resize(inst.aim_iks.size());
+                for (size_t i = 0; i < inst.aim_iks.size(); ++i) {
+                    inst.aim_ik_results[i] = AimLookAtSolver::solve(
+                        asset->skeleton, inst.local_pose, entity_wm,
+                        inst.aim_iks[i], inst.aim_ik_states[i], eff_dt);
+                }
+                inst.hand_ik_states.resize(inst.hand_iks.size());
+                inst.hand_ik_results.resize(inst.hand_iks.size());
+                for (size_t i = 0; i < inst.hand_iks.size(); ++i) {
+                    inst.hand_ik_results[i] = HandContactSolver::solve(
+                        asset->skeleton, inst.local_pose, entity_wm,
+                        inst.hand_iks[i], inst.hand_ik_states[i], eff_dt, &world);
+                }
             }
             compute_skin_matrices(asset->skeleton, inst.local_pose, inst.skin_matrices);
             continue;
@@ -994,7 +1433,27 @@ void AnimationSystemCpu::update(ecs::World& world, float dt) {
             inst.pending_root_motion = compose_root_motion(inst.pending_root_motion, step_rm);
         }
 
-        solve_entity_ik_and_skin(asset->skeleton, inst);
+        if (inst.motion_matcher.has_value() && inst.motion_matcher->is_valid() &&
+            inst.motion_matcher->is_enabled()) {
+            std::vector<PoseTrs> mm_pose(jcount);
+            inst.motion_matcher->step(
+                eff_dt, asset->skeleton, asset->clips, entity_wm, mm_pose,
+                inst.inertializer.enabled ? &inst.inertializer : nullptr,
+                !inst.foot_placement_cfg.enabled);
+            update_entity_tracked_bytes(inst);
+            const float bw = inst.motion_matcher->blend_weight();
+            if (bw >= 0.9999f) {
+                inst.base_pose = mm_pose;
+            } else if (bw > 1e-5f) {
+                blend_poses(inst.base_pose, mm_pose, bw, inst.base_pose);
+            }
+        } else if (inst.inertializer.enabled) {
+            inst.inertializer.update_and_apply(eff_dt, inst.base_pose);
+            update_entity_tracked_bytes(inst);
+        }
+
+        solve_entity_ik_and_skin(asset->skeleton, inst, entity_wm, world,
+                                 solve_proc_now ? eff_dt : 0.0f, solve_proc_now);
     }
 
     for (const FiredAnimEvent& ev : last_events_) {
@@ -1004,7 +1463,7 @@ void AnimationSystemCpu::update(ecs::World& world, float dt) {
     }
 }
 
-void AnimationSystemCpu::refresh_ik_and_skin_matrices(ecs::World& world) {
+void AnimationSystemCpu::refresh_ik_and_skin_matrices(ecs::World& world, float proc_ik_dt) {
     last_world_ = &world;
     std::vector<ecs::Entity> ordered_entities;
     ordered_entities.reserve(entities_.size() + 8u);
@@ -1044,23 +1503,50 @@ void AnimationSystemCpu::refresh_ik_and_skin_matrices(ecs::World& world) {
             continue;
         }
         EntityAnimState& inst = it->second;
+        const Mat4 entity_wm = entity_world_matrix_for(e, world);
+        const float eff_ik_dt = sm.playing ? (proc_ik_dt * sm.speed) : 0.0f;
         for (const auto& [tidx, wval] : inst.morph_overrides) {
             if (tidx < inst.morph_weights.size()) {
                 inst.morph_weights[tidx] = wval;
             }
         }
         if (inst.anim_graph && inst.anim_graph->is_valid()) {
-            inst.anim_graph->solve_ik_only(asset->skeleton, inst.base_pose, inst.local_pose);
+            inst.anim_graph->solve_ik_only(
+                asset->skeleton, inst.base_pose, inst.local_pose,
+                entity_wm, ik_raycast_fn_ ? &ik_raycast_fn_ : nullptr, eff_ik_dt, &world);
             for (size_t i = 0; i < inst.two_bone_iks.size(); ++i) {
                 inst.two_bone_ik_results[i] = solve_two_bone_ik(asset->skeleton, inst.local_pose, inst.two_bone_iks[i]);
             }
             for (size_t i = 0; i < inst.fabrik_iks.size(); ++i) {
                 inst.fabrik_ik_results[i] = solve_fabrik_ik(asset->skeleton, inst.local_pose, inst.fabrik_iks[i]);
             }
+            if (inst.foot_placement_cfg.enabled) {
+                const FootLockSolver* fl = (inst.motion_matcher.has_value() && inst.motion_matcher->is_enabled())
+                    ? &inst.motion_matcher->foot_lock()
+                    : nullptr;
+                inst.last_foot_placement_result = FootPlacementSolver::solve(
+                    asset->skeleton, inst.local_pose, entity_wm,
+                    inst.foot_placement_cfg, inst.foot_placement_state,
+                    ik_raycast_fn_, eff_ik_dt, fl);
+            }
+            inst.aim_ik_states.resize(inst.aim_iks.size());
+            inst.aim_ik_results.resize(inst.aim_iks.size());
+            for (size_t i = 0; i < inst.aim_iks.size(); ++i) {
+                inst.aim_ik_results[i] = AimLookAtSolver::solve(
+                    asset->skeleton, inst.local_pose, entity_wm,
+                    inst.aim_iks[i], inst.aim_ik_states[i], eff_ik_dt);
+            }
+            inst.hand_ik_states.resize(inst.hand_iks.size());
+            inst.hand_ik_results.resize(inst.hand_iks.size());
+            for (size_t i = 0; i < inst.hand_iks.size(); ++i) {
+                inst.hand_ik_results[i] = HandContactSolver::solve(
+                    asset->skeleton, inst.local_pose, entity_wm,
+                    inst.hand_iks[i], inst.hand_ik_states[i], eff_ik_dt, &world);
+            }
             compute_skin_matrices(asset->skeleton, inst.local_pose, inst.skin_matrices);
             continue;
         }
-        solve_entity_ik_and_skin(asset->skeleton, inst);
+        solve_entity_ik_and_skin(asset->skeleton, inst, entity_wm, world, eff_ik_dt, true);
     }
 }
 
@@ -1290,6 +1776,130 @@ uint64_t AnimationSystemCpu::compute_state_hash(const ecs::World* world) const n
 
             mix_pose(h, inst->base_pose);
             mix_pose(h, inst->local_pose);
+
+            const bool has_adv = inst->has_advanced_anim_state();
+            mix_u8(h, has_adv ? 1u : 0u);
+            if (has_adv) {
+                mix_u8(h, inst->motion_matcher.has_value() ? 1u : 0u);
+                if (inst->motion_matcher.has_value()) {
+                    mix_u64(h, inst->motion_matcher->compute_state_hash());
+                }
+                mix_u64(h, inst->inertializer.compute_state_hash());
+                mix_u8(h, inst->foot_placement_cfg.enabled ? 1u : 0u);
+                if (inst->foot_placement_cfg.enabled) {
+                    const FootPlacementConfig& fpc = inst->foot_placement_cfg;
+                    mix_u32(h, fpc.pelvis_joint);
+                    mix_u32(h, fpc.left_hip_joint);
+                    mix_u32(h, fpc.left_knee_joint);
+                    mix_u32(h, fpc.left_ankle_joint);
+                    mix_u32(h, fpc.right_hip_joint);
+                    mix_u32(h, fpc.right_knee_joint);
+                    mix_u32(h, fpc.right_ankle_joint);
+                    mix_f32(h, fpc.left_knee_pole_local.x);
+                    mix_f32(h, fpc.left_knee_pole_local.y);
+                    mix_f32(h, fpc.left_knee_pole_local.z);
+                    mix_f32(h, fpc.right_knee_pole_local.x);
+                    mix_f32(h, fpc.right_knee_pole_local.y);
+                    mix_f32(h, fpc.right_knee_pole_local.z);
+                    mix_f32(h, fpc.foot_height_offset);
+                    mix_f32(h, fpc.ray_start_height);
+                    mix_f32(h, fpc.ray_length);
+                    mix_f32(h, fpc.max_step_up);
+                    mix_f32(h, fpc.max_step_down);
+                    mix_f32(h, fpc.pelvis_half_life_sec);
+                    mix_f32(h, fpc.foot_offset_half_life_sec);
+                    mix_f32(h, fpc.ankle_align_half_life_sec);
+                    mix_f32(h, fpc.max_ankle_pitch_deg);
+                    mix_f32(h, fpc.max_ankle_roll_deg);
+                    mix_f32(h, fpc.weight);
+                    mix_u64(h, inst->foot_placement_state.compute_state_hash());
+                }
+                mix_u64(h, static_cast<uint64_t>(inst->aim_iks.size()));
+                for (size_t ai = 0; ai < inst->aim_iks.size(); ++ai) {
+                    const AimIkConfig& ac = inst->aim_iks[ai];
+                    mix_u8(h, ac.enabled ? 1u : 0u);
+                    mix_u64(h, static_cast<uint64_t>(ac.chain_joints.size()));
+                    for (uint32_t cj : ac.chain_joints) mix_u32(h, cj);
+                    mix_u64(h, static_cast<uint64_t>(ac.bone_weights.size()));
+                    for (float bw : ac.bone_weights) mix_f32(h, bw);
+                    mix_f32(h, ac.local_aim_axis.x);
+                    mix_f32(h, ac.local_aim_axis.y);
+                    mix_f32(h, ac.local_aim_axis.z);
+                    mix_f32(h, ac.local_up_axis.x);
+                    mix_f32(h, ac.local_up_axis.y);
+                    mix_f32(h, ac.local_up_axis.z);
+                    mix_f32(h, ac.target_world_pos.x);
+                    mix_f32(h, ac.target_world_pos.y);
+                    mix_f32(h, ac.target_world_pos.z);
+                    mix_f32(h, ac.max_yaw_deg);
+                    mix_f32(h, ac.max_pitch_deg);
+                    mix_f32(h, ac.deadzone_deg);
+                    mix_f32(h, ac.behind_fade_start_deg);
+                    mix_f32(h, ac.behind_fade_end_deg);
+                    mix_f32(h, ac.half_life_sec);
+                    mix_f32(h, ac.weight);
+                    if (ai < inst->aim_ik_states.size()) {
+                        mix_u64(h, inst->aim_ik_states[ai].compute_state_hash());
+                    }
+                }
+                mix_u64(h, static_cast<uint64_t>(inst->hand_iks.size()));
+                for (size_t hi = 0; hi < inst->hand_iks.size(); ++hi) {
+                    const HandIkConfig& hc = inst->hand_iks[hi];
+                    mix_u8(h, hc.enabled ? 1u : 0u);
+                    mix_u8(h, hc.engage ? 1u : 0u);
+                    mix_u32(h, hc.clavicle_joint);
+                    mix_u32(h, hc.shoulder_joint);
+                    mix_u32(h, hc.elbow_joint);
+                    mix_u32(h, hc.wrist_joint);
+                    mix_f32(h, hc.target_world_pos.x);
+                    mix_f32(h, hc.target_world_pos.y);
+                    mix_f32(h, hc.target_world_pos.z);
+                    mix_f32(h, hc.target_world_rot.x);
+                    mix_f32(h, hc.target_world_rot.y);
+                    mix_f32(h, hc.target_world_rot.z);
+                    mix_f32(h, hc.target_world_rot.w);
+                    mix_f32(h, hc.elbow_pole_local.x);
+                    mix_f32(h, hc.elbow_pole_local.y);
+                    mix_f32(h, hc.elbow_pole_local.z);
+                    if (hc.target_entity.is_valid()) {
+                        if (world != nullptr && world->is_alive(hc.target_entity)) {
+                            if (const auto* pid = world->get<ecs::PersistentIdComponent>(hc.target_entity);
+                                pid && (pid->hi != 0ULL || pid->lo != 0ULL)) {
+                                mix_u8(h, 1u);
+                                mix_u64(h, pid->hi);
+                                mix_u64(h, pid->lo);
+                            } else if (const auto* nc = world->get<ecs::NameComponent>(hc.target_entity);
+                                       nc && !nc->view().empty()) {
+                                mix_u8(h, 2u);
+                                mix_str(h, nc->view());
+                            } else {
+                                mix_u8(h, 3u);
+                                mix_u64(h, hc.target_entity.packed());
+                            }
+                        } else {
+                            mix_u8(h, 4u);
+                            mix_u64(h, hc.target_entity.packed());
+                        }
+                    } else {
+                        mix_u8(h, 0u);
+                    }
+                    mix_f32(h, hc.target_socket_local_pos.x);
+                    mix_f32(h, hc.target_socket_local_pos.y);
+                    mix_f32(h, hc.target_socket_local_pos.z);
+                    mix_f32(h, hc.target_socket_local_rot.x);
+                    mix_f32(h, hc.target_socket_local_rot.y);
+                    mix_f32(h, hc.target_socket_local_rot.z);
+                    mix_f32(h, hc.target_socket_local_rot.w);
+                    mix_u8(h, hc.align_wrist_rotation ? 1u : 0u);
+                    mix_f32(h, hc.max_reach_ratio);
+                    mix_f32(h, hc.engage_blend_sec);
+                    mix_f32(h, hc.release_blend_sec);
+                    mix_f32(h, hc.weight);
+                    if (hi < inst->hand_ik_states.size()) {
+                        mix_u64(h, inst->hand_ik_states[hi].compute_state_hash());
+                    }
+                }
+            }
         }
     } catch (...) {
     }

@@ -5,7 +5,10 @@
 #include "stratum/animation/clip.hpp"
 #include "stratum/animation/gltf_skin.hpp"
 #include "stratum/animation/ik.hpp"
+#include "stratum/animation/inertializer.hpp"
 #include "stratum/animation/layers.hpp"
+#include "stratum/animation/motion_matching.hpp"
+#include "stratum/animation/procedural_ik.hpp"
 #include "stratum/animation/root_motion.hpp"
 #include "stratum/animation/skeleton.hpp"
 #include "stratum/animation/state_machine.hpp"
@@ -52,6 +55,11 @@ enum class AnimGraphNodeKind : uint8_t {
     EventEmit = 8,
     RootMotion = 9,
     OutputPose = 10,
+    MotionMatch = 11,
+    Inertialize = 12,
+    FootPlacementIK = 13,
+    AimIK = 14,
+    HandIK = 15,
 };
 
 enum class AnimGraphCompareOp : uint8_t {
@@ -108,6 +116,17 @@ struct AnimGraphEventDef {
     bool operator==(const AnimGraphEventDef&) const = default;
 };
 
+struct AnimGraphMotionClipDef {
+    std::string clip_name;
+    uint32_t clip_index = UINT32_MAX;
+    uint32_t tag_mask = MotionTag_Idle;
+    bool looping = true;
+    Float3 synthetic_root_velocity{0.0f, 0.0f, 0.0f};
+    float synthetic_yaw_rate_rad = 0.0f;
+
+    bool operator==(const AnimGraphMotionClipDef&) const = default;
+};
+
 struct AnimGraphNode {
     uint32_t id = 0u;
     AnimGraphNodeKind kind = AnimGraphNodeKind::ClipSample;
@@ -160,6 +179,49 @@ struct AnimGraphNode {
     bool extract_yaw = true;
     bool zero_extracted_in_pose = true;
 
+    // MotionMatch fields
+    std::vector<AnimGraphMotionClipDef> motion_clips;
+    float sample_rate_hz = 30.0f;
+    float search_interval_sec = 0.10f;
+    float continue_cost_bias = -0.15f;
+    MotionFeatureWeights motion_weights{};
+    bool foot_lock_enabled = true;
+    float foot_unlock_blend_sec = 0.10f;
+    std::string hips_bone;
+    std::string left_foot_bone;
+    std::string right_foot_bone;
+
+    // Inertialize & AimIK smoothing fields
+    float half_life_sec = 0.12f;
+    bool inertialize_quintic = false;
+
+    // FootPlacementIK fields (reuses `left_foot_bone`/`right_foot_bone`/`weight`/`weight_param`)
+    std::string pelvis_bone;
+    std::string left_hip_bone;
+    std::string left_knee_bone;
+    std::string right_hip_bone;
+    std::string right_knee_bone;
+    float foot_height_offset = 0.05f;
+    float max_step_up = 0.45f;
+    float max_step_down = 0.45f;
+    float max_ankle_pitch_deg = 35.0f;
+    float max_ankle_roll_deg = 25.0f;
+
+    // AimIK fields (reuses `chain_bones`, `target_pos`, `weight`, `weight_param`, `half_life_sec`)
+    std::vector<float> bone_weights;
+    Float3 aim_axis{0.0f, 0.0f, 1.0f};
+    Float3 up_axis{0.0f, 1.0f, 0.0f};
+    float max_yaw_deg = 75.0f;
+    float max_pitch_deg = 45.0f;
+    float deadzone_deg = 2.0f;
+
+    // HandIK fields (reuses `root_bone`, `mid_bone`, `end_bone`, `target_pos`, `pole_target`, `weight`, `weight_param`)
+    std::string clavicle_bone;
+    Quat target_rot{Quat::identity()};
+    bool align_wrist_rotation = true;
+    float engage_blend_sec = 0.14f;
+    float release_blend_sec = 0.14f;
+
     bool operator==(const AnimGraphNode&) const = default;
 };
 
@@ -210,6 +272,7 @@ enum class CompiledStateSourceKind : uint8_t {
     Clip = 0,
     BlendSpace1D = 1,
     BlendSpace2D = 2,
+    MotionMatch = 3,
 };
 
 struct CompiledAnimState {
@@ -224,6 +287,11 @@ struct CompiledAnimState {
     float event_weight_threshold = 0.35f;
     BlendSpace1D blend_space_1d;
     BlendSpace2D blend_space_2d;
+    std::shared_ptr<const MotionDatabase> motion_db;
+    float search_interval_sec = 0.10f;
+    float continue_cost_bias = -0.15f;
+    MotionFeatureWeights motion_weights{};
+    FootLockConfig foot_lock_cfg{};
 };
 
 struct CompiledAnimCondition {
@@ -277,6 +345,27 @@ struct CompiledFabrikIkOp {
     int32_t weight_param_index = -1;
 };
 
+struct CompiledFootPlacementIkOp {
+    uint32_t node_id = 0u;
+    std::string name;
+    FootPlacementConfig config{};
+    int32_t weight_param_index = -1;
+};
+
+struct CompiledAimIkOp {
+    uint32_t node_id = 0u;
+    std::string name;
+    AimIkConfig config{};
+    int32_t weight_param_index = -1;
+};
+
+struct CompiledHandIkOp {
+    uint32_t node_id = 0u;
+    std::string name;
+    HandIkConfig config{};
+    int32_t weight_param_index = -1;
+};
+
 struct CompiledClipEventEntry {
     uint32_t clip_index = 0u;
     AnimEvent event{};
@@ -302,6 +391,14 @@ struct CompiledAnimGraph {
     // Compiled Rank 12 IK chains
     std::vector<CompiledTwoBoneIkOp> two_bone_iks;
     std::vector<CompiledFabrikIkOp> fabrik_iks;
+
+    // Compiled Rank 8 Inertialization & Procedural IK ops
+    bool inertialize_enabled = false;
+    InertializeMode inertialize_mode = InertializeMode::CriticallyDampedSpring;
+    float inertialize_half_life_sec = 0.12f;
+    std::optional<CompiledFootPlacementIkOp> foot_placement_ik;
+    std::vector<CompiledAimIkOp> aim_iks;
+    std::vector<CompiledHandIkOp> hand_iks;
 
     // Compiled Rank 12 RootMotion & EventEmit tables
     RootMotionConfig root_motion_cfg{};
@@ -345,10 +442,27 @@ struct AnimGraphRuntimeSnapshot {
         Float3 target_pos{0.0f, 0.0f, 0.0f};
         float weight = 1.0f;
     };
+    struct AimIkTargetSnap {
+        Float3 target_world_pos{0.0f, 0.0f, 0.0f};
+        float weight = 1.0f;
+    };
+    struct HandIkTargetSnap {
+        Float3 target_world_pos{0.0f, 0.0f, 0.0f};
+        Quat target_world_rot = Quat::identity();
+        bool engage = false;
+        float weight = 1.0f;
+    };
     std::vector<LayerSnap> layers;
     std::vector<ParamSnap> params;
     std::vector<TwoBoneIkSnap> two_bone_iks;
     std::vector<FabrikIkSnap> fabrik_iks;
+    std::optional<MotionMatcherSnapshot> motion_matcher;
+    std::optional<InertializerState> inertializer;
+    std::optional<FootPlacementState> foot_placement_state;
+    std::vector<AimIkTargetSnap> aim_ik_targets;
+    std::vector<AimIkState> aim_ik_states;
+    std::vector<HandIkTargetSnap> hand_ik_targets;
+    std::vector<HandIkState> hand_ik_states;
 };
 
 class AnimGraphInstance {
@@ -402,7 +516,33 @@ public:
     [[nodiscard]] FabrikIkResult last_fabrik_ik_result(size_t idx) const noexcept;
     [[nodiscard]] const RootMotionConfig& root_motion_config() const noexcept { return compiled_.root_motion_cfg; }
 
-    // Steps the full compiled animation graph (state machine -> blendspaces -> layers -> root motion -> events -> IK).
+    // Rank 8 Motion Matching / Inertialization / Procedural IK runtime controls on compiled AnimGraph
+    [[nodiscard]] MotionMatcherInstance* motion_matcher() noexcept {
+        return motion_matcher_.has_value() ? &(*motion_matcher_) : nullptr;
+    }
+    [[nodiscard]] const MotionMatcherInstance* motion_matcher() const noexcept {
+        return motion_matcher_.has_value() ? &(*motion_matcher_) : nullptr;
+    }
+    [[nodiscard]] InertializerState* inertializer() noexcept {
+        return compiled_.inertialize_enabled ? &inertializer_ : nullptr;
+    }
+    [[nodiscard]] const InertializerState* inertializer() const noexcept {
+        return compiled_.inertialize_enabled ? &inertializer_ : nullptr;
+    }
+    [[nodiscard]] bool has_foot_placement_ik() const noexcept { return foot_placement_cfg_.has_value(); }
+    [[nodiscard]] FootPlacementResult last_foot_placement_result() const noexcept { return foot_placement_result_; }
+    [[nodiscard]] size_t aim_ik_count() const noexcept { return aim_iks_.size(); }
+    bool set_aim_ik_target(size_t idx, Vec3 world_target, std::optional<float> weight = std::nullopt) noexcept;
+    [[nodiscard]] AimIkResult last_aim_ik_result(size_t idx) const noexcept;
+    [[nodiscard]] size_t hand_ik_count() const noexcept { return hand_iks_.size(); }
+    bool set_hand_ik_target(size_t idx,
+                            Vec3 world_target,
+                            std::optional<Quat> world_rot = std::nullopt,
+                            std::optional<bool> engage = std::nullopt,
+                            std::optional<float> weight = std::nullopt) noexcept;
+    [[nodiscard]] HandIkResult last_hand_ik_result(size_t idx) const noexcept;
+
+    // Steps the full compiled animation graph (state machine -> blendspaces/motion match -> inertializer -> layers -> root motion -> events -> IK).
     // Writes pre-IK pose into `out_base_pose` (if non-empty) and final post-IK pose into `out_pose`.
     void step(float dt,
               const Skeleton& skel,
@@ -413,7 +553,11 @@ public:
               RootMotionDelta& out_root_motion,
               std::vector<FiredAnimEvent>* out_events = nullptr,
               ecs::Entity entity = ecs::Entity::null(),
-              std::span<PoseTrs> out_base_pose = {});
+              std::span<PoseTrs> out_base_pose = {},
+              const Mat4& entity_world_matrix = Mat4::identity(),
+              const IkRaycastFn* raycast = nullptr,
+              const ecs::World* world = nullptr,
+              bool solve_procedural_ik = true);
 
     // Deterministic timeline scrub (for Editor scrubbing without firing events or consuming root motion)
     void scrub_to(float time_sec,
@@ -432,12 +576,19 @@ public:
                                const MorphTargetData* morph_targets,
                                std::span<PoseTrs> out_pose,
                                std::vector<float>& out_morph_weights,
-                               std::span<PoseTrs> out_base_pose = {});
+                               std::span<PoseTrs> out_base_pose = {},
+                               const Mat4& entity_world_matrix = Mat4::identity(),
+                               const IkRaycastFn* raycast = nullptr,
+                               const ecs::World* world = nullptr);
 
-    // Re-evaluates IK chains over a pre-IK base pose without advancing time
+    // Re-evaluates IK chains over a pre-IK base pose without advancing time (or advances procedural IK springs by `proc_ik_dt`)
     void solve_ik_only(const Skeleton& skel,
                        std::span<const PoseTrs> base_pose,
-                       std::span<PoseTrs> out_pose);
+                       std::span<PoseTrs> out_pose,
+                       const Mat4& entity_world_matrix = Mat4::identity(),
+                       const IkRaycastFn* raycast = nullptr,
+                       float proc_ik_dt = 0.0f,
+                       const ecs::World* world = nullptr);
 
     [[nodiscard]] AnimGraphRuntimeSnapshot capture_snapshot() const;
     void restore_snapshot(const AnimGraphRuntimeSnapshot& snap) noexcept;
@@ -527,6 +678,20 @@ private:
     std::vector<TwoBoneIkResult> two_bone_results_;
     std::vector<FabrikIkParams> fabrik_iks_;
     std::vector<FabrikIkResult> fabrik_results_;
+
+    // Rank 8 runtime instances inside AnimGraph
+    std::optional<MotionMatcherInstance> motion_matcher_;
+    InertializerState inertializer_{};
+    std::optional<FootPlacementConfig> foot_placement_cfg_;
+    FootPlacementState foot_placement_state_{};
+    FootPlacementResult foot_placement_result_{};
+    std::vector<AimIkConfig> aim_iks_;
+    std::vector<AimIkState> aim_ik_states_;
+    std::vector<AimIkResult> aim_ik_results_;
+    std::vector<HandIkConfig> hand_iks_;
+    std::vector<HandIkState> hand_ik_states_;
+    std::vector<HandIkResult> hand_ik_results_;
+    std::vector<JointVelocity> scratch_vel_new_;
 
     // Reusable scratch buffers (zero per-frame heap churn)
     mutable std::vector<PoseTrs> scratch_a_;

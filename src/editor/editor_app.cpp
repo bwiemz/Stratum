@@ -5120,9 +5120,14 @@ void EditorApp::build_anim_graph_ui() {
             case animation::AnimGraphNodeKind::OutputPose:    return pack_rgba(150, 56, 68, 255);
             case animation::AnimGraphNodeKind::State:         return pack_rgba(62, 108, 168, 255);
             case animation::AnimGraphNodeKind::BlendSpace1D:
-            case animation::AnimGraphNodeKind::BlendSpace2D:  return pack_rgba(52, 128, 132, 255);
+            case animation::AnimGraphNodeKind::BlendSpace2D:
+            case animation::AnimGraphNodeKind::MotionMatch:   return pack_rgba(52, 128, 132, 255);
+            case animation::AnimGraphNodeKind::Inertialize:   return pack_rgba(92, 136, 174, 255);
             case animation::AnimGraphNodeKind::TwoBoneIK:
-            case animation::AnimGraphNodeKind::FabrikIK:      return pack_rgba(138, 84, 156, 255);
+            case animation::AnimGraphNodeKind::FabrikIK:
+            case animation::AnimGraphNodeKind::FootPlacementIK:
+            case animation::AnimGraphNodeKind::AimIK:
+            case animation::AnimGraphNodeKind::HandIK:        return pack_rgba(138, 84, 156, 255);
             case animation::AnimGraphNodeKind::LayeredMask:
             case animation::AnimGraphNodeKind::AdditiveBlend: return pack_rgba(156, 102, 46, 255);
             default:                                          return pack_rgba(68, 86, 118, 255);

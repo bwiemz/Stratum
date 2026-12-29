@@ -1,4 +1,7 @@
 #include "stratum/ai/ai_system.hpp"
+#include "stratum/animation/inertializer.hpp"
+#include "stratum/animation/motion_matching.hpp"
+#include "stratum/animation/procedural_ik.hpp"
 #if defined(STRATUM_NO_VULKAN)
 #include "stratum/animation/animation_cpu.hpp"
 #include "stratum/physics/cloth_sim.hpp"
@@ -257,6 +260,166 @@ std::filesystem::path resolve_game_plugin(const char* argv0) {
         }
     }
     return {};
+}
+
+// Augments guardian.glb's 10-joint upper-body rig in memory with 6 articulated biped leg joints
+// (HipL/KneeL/FootL, HipR/KneeR/FootR) + procedural stride curves without modifying guardian.glb on disk.
+animation::SkinnedMeshAsset build_aether_hero_biped_asset(const animation::SkinnedMeshAsset& src) {
+    animation::SkinnedMeshAsset dst = src;
+    if (dst.skeleton.find_joint("FootL") >= 0 && dst.skeleton.find_joint("FootR") >= 0) {
+        return dst;
+    }
+    const int32_t pelvis_idx = dst.skeleton.find_joint("Pelvis");
+    const int32_t leg_parent = (pelvis_idx >= 0) ? pelvis_idx : 0;
+
+    std::vector<animation::PoseTrs> rest_pose(dst.skeleton.joint_count());
+    dst.skeleton.fill_rest_pose(rest_pose);
+    std::vector<Mat4> rest_globals(dst.skeleton.joint_count(), Mat4::identity());
+    animation::compute_global_transforms(dst.skeleton, rest_pose, rest_globals);
+    const Vec3 pelvis_world = Vec3(rest_globals[static_cast<size_t>(leg_parent)].cols[3].x,
+                                   rest_globals[static_cast<size_t>(leg_parent)].cols[3].y,
+                                   rest_globals[static_cast<size_t>(leg_parent)].cols[3].z);
+
+    auto add_joint = [&](const char* name, int32_t parent, Vec3 local_pos, Vec3 parent_world) -> uint32_t {
+        animation::Joint j{};
+        j.name = name;
+        j.parent_index = parent;
+        j.rest_pos = local_pos.to_float3();
+        j.rest_rot = Quat::identity();
+        j.rest_scale = Float3{1.0f, 1.0f, 1.0f};
+        const Vec3 world_p = parent_world + local_pos;
+        j.inverse_bind_matrix = Mat4::trs(-world_p, Quat::identity(), Vec3::one());
+        const uint32_t idx = static_cast<uint32_t>(dst.skeleton.joints.size());
+        dst.skeleton.joints.push_back(std::move(j));
+        return idx;
+    };
+
+    const Vec3 hl_off(-0.16f, -0.05f, 0.00f);
+    const Vec3 kl_off( 0.00f, -0.38f, 0.02f);
+    const Vec3 fl_off( 0.00f, -0.37f, -0.02f);
+    const Vec3 hr_off( 0.16f, -0.05f, 0.00f);
+    const Vec3 kr_off( 0.00f, -0.38f, 0.02f);
+    const Vec3 fr_off( 0.00f, -0.37f, -0.02f);
+
+    const uint32_t hip_l  = add_joint("HipL",  leg_parent, hl_off, pelvis_world);
+    const uint32_t knee_l = add_joint("KneeL", static_cast<int32_t>(hip_l),  kl_off, pelvis_world + hl_off);
+    const uint32_t foot_l = add_joint("FootL", static_cast<int32_t>(knee_l), fl_off, pelvis_world + hl_off + kl_off);
+
+    const uint32_t hip_r  = add_joint("HipR",  leg_parent, hr_off, pelvis_world);
+    const uint32_t knee_r = add_joint("KneeR", static_cast<int32_t>(hip_r),  kr_off, pelvis_world + hr_off);
+    const uint32_t foot_r = add_joint("FootR", static_cast<int32_t>(knee_r), fr_off, pelvis_world + hr_off + kr_off);
+
+    for (animation::SkinnedVertex& sv : dst.skinned_vertices) {
+        const float px = sv.base.pos[0];
+        const float py = sv.base.pos[1];
+        if (py < -0.15f) {
+            const bool is_left = (px < 0.0f);
+            const uint16_t j_hip  = static_cast<uint16_t>(is_left ? hip_l  : hip_r);
+            const uint16_t j_knee = static_cast<uint16_t>(is_left ? knee_l : knee_r);
+            const uint16_t j_foot = static_cast<uint16_t>(is_left ? foot_l : foot_r);
+            if (py > -0.50f) {
+                sv.joints[0] = j_hip;  sv.weights[0] = 0.85f;
+                sv.joints[1] = j_knee; sv.weights[1] = 0.15f;
+            } else if (py > -0.78f) {
+                sv.joints[0] = j_knee; sv.weights[0] = 0.85f;
+                sv.joints[1] = j_foot; sv.weights[1] = 0.15f;
+            } else {
+                sv.joints[0] = j_foot; sv.weights[0] = 1.00f;
+                sv.joints[1] = j_knee; sv.weights[1] = 0.00f;
+            }
+            sv.joints[2] = 0u; sv.weights[2] = 0.0f;
+            sv.joints[3] = 0u; sv.weights[3] = 0.0f;
+        }
+    }
+
+    auto add_leg_stride_tracks = [&](animation::AnimationClip& clip, float hip_amp, float knee_amp, float lat_amp) {
+        const float dur = std::max(clip.duration_sec, 0.6f);
+        constexpr uint32_t kSamples = 17u;
+        animation::JointTrack tr_hl{}, tr_kl{}, tr_fl{}, tr_hr{}, tr_kr{}, tr_fr{};
+        tr_hl.joint_index = hip_l;  tr_kl.joint_index = knee_l; tr_fl.joint_index = foot_l;
+        tr_hr.joint_index = hip_r;  tr_kr.joint_index = knee_r; tr_fr.joint_index = foot_r;
+        for (uint32_t s = 0u; s < kSamples; ++s) {
+            const float u = static_cast<float>(s) / static_cast<float>(kSamples - 1u);
+            const float t = u * dur;
+            const float ph_l = u * kTwoPi;
+            const float ph_r = ph_l + kPi;
+
+            const float hl_pitch = hip_amp * std::sin(ph_l);
+            const float kl_bend = knee_amp * std::max(0.0f, std::sin(ph_l - 0.35f));
+            const float hl_roll = lat_amp * std::sin(ph_l);
+            const float hr_pitch = hip_amp * std::sin(ph_r);
+            const float kr_bend = knee_amp * std::max(0.0f, std::sin(ph_r - 0.35f));
+            const float hr_roll = -lat_amp * std::sin(ph_r);
+
+            tr_hl.rotations.push_back({t, Quat::from_euler_xyz(hl_pitch, 0.0f, hl_roll).normalized(), {}, {}});
+            tr_kl.rotations.push_back({t, Quat::from_euler_xyz(-kl_bend, 0.0f, 0.0f).normalized(), {}, {}});
+            tr_fl.rotations.push_back({t, Quat::from_euler_xyz(-hl_pitch * 0.35f + kl_bend * 0.35f, 0.0f, 0.0f).normalized(), {}, {}});
+            tr_hr.rotations.push_back({t, Quat::from_euler_xyz(hr_pitch, 0.0f, hr_roll).normalized(), {}, {}});
+            tr_kr.rotations.push_back({t, Quat::from_euler_xyz(-kr_bend, 0.0f, 0.0f).normalized(), {}, {}});
+            tr_fr.rotations.push_back({t, Quat::from_euler_xyz(-hr_pitch * 0.35f + kr_bend * 0.35f, 0.0f, 0.0f).normalized(), {}, {}});
+        }
+        clip.tracks.push_back(std::move(tr_hl));
+        clip.tracks.push_back(std::move(tr_kl));
+        clip.tracks.push_back(std::move(tr_fl));
+        clip.tracks.push_back(std::move(tr_hr));
+        clip.tracks.push_back(std::move(tr_kr));
+        clip.tracks.push_back(std::move(tr_fr));
+        clip.sort_and_finalize();
+    };
+
+    for (animation::AnimationClip& clip : dst.clips) {
+        if (clip.name == "Idle") {
+            add_leg_stride_tracks(clip, 0.01f, 0.02f, 0.0f);
+        } else if (clip.name == "WalkForward") {
+            add_leg_stride_tracks(clip, 0.34f, 0.55f, 0.0f);
+        } else if (clip.name == "RunForward") {
+            add_leg_stride_tracks(clip, 0.62f, 0.95f, 0.0f);
+        } else if (clip.name == "StrafeLeft") {
+            add_leg_stride_tracks(clip, 0.16f, 0.35f, 0.24f);
+        }
+    }
+    return dst;
+}
+
+std::shared_ptr<animation::MotionDatabase> build_aether_hero_motion_db(const animation::SkinnedMeshAsset& asset) {
+    animation::MotionFeatureSchema schema{};
+    schema.sample_rate_hz = 30.0f;
+    schema.root_joint_name = "Root";
+    schema.hips_joint_name = "Pelvis";
+    schema.left_foot_joint_name = "FootL";
+    schema.right_foot_joint_name = "FootR";
+    schema.foot_plant_speed_threshold = 0.85f;
+    schema.foot_plant_height_threshold = 0.14f;
+
+    std::vector<animation::MotionClipEntry> entries;
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(asset.clips.size()); ++i) {
+        const std::string& nm = asset.clips[i].name;
+        animation::MotionClipEntry e{};
+        e.clip_index = i;
+        e.looping = true;
+        if (nm == "Idle") {
+            e.tag_mask = animation::MotionTag_Idle;
+            e.synthetic_root_velocity = Float3{0.0f, 0.0f, 0.0f};
+            entries.push_back(e);
+        } else if (nm == "WalkForward") {
+            e.tag_mask = animation::MotionTag_Walk;
+            e.synthetic_root_velocity = Float3{0.0f, 0.0f, 2.4f};
+            entries.push_back(e);
+        } else if (nm == "RunForward") {
+            e.tag_mask = animation::MotionTag_Run;
+            e.synthetic_root_velocity = Float3{0.0f, 0.0f, 6.8f};
+            entries.push_back(e);
+        } else if (nm == "StrafeLeft") {
+            e.tag_mask = animation::MotionTag_Strafe;
+            e.synthetic_root_velocity = Float3{-2.6f, 0.0f, 0.0f};
+            entries.push_back(e);
+        }
+    }
+    auto db = std::make_shared<animation::MotionDatabase>();
+    if (!entries.empty() && db->bake(asset.skeleton, asset.clips, entries, schema).has_value()) {
+        return db;
+    }
+    return nullptr;
 }
 
 audio::AudioClip make_synth_tone(float freq_hz, float duration_sec, float decay) {
@@ -644,6 +807,17 @@ int main(int argc, char** argv) {
     uint32_t anim_events = 0u;
     uint32_t audio_voices = 0u;
     std::string anim_state = "none";
+    // Rank 8 Motion Matching, Inertialization & Procedural IK telemetry
+    uint32_t mm_searches = 0u;
+    uint32_t mm_cuts = 0u;
+    float mm_pruned_pct = 0.0f;
+    float mm_max_skate_mm = 0.0f;
+    uint32_t inertial_cuts = 0u;
+    uint32_t foot_ik_grounded_ticks = 0u;
+    float foot_ik_max_pelvis_drop = 0.0f;
+    float aim_ik_max_yaw_deg = 0.0f;
+    uint32_t hand_ik_engaged_ticks = 0u;
+    float hand_ik_min_err = 99.0f;
     uint32_t nav_polys = 0u;
     bool nav_detour = false;
     uint32_t crowd_agents = 0u;
@@ -872,6 +1046,9 @@ int main(int argc, char** argv) {
 
         size_t ik2_idx = SIZE_MAX;
         size_t fabrik_idx = SIZE_MAX;
+        size_t aim_ik_idx = SIZE_MAX;
+        size_t hand_ik_idx = SIZE_MAX;
+        std::shared_ptr<animation::MotionDatabase> hero_motion_db;
 
         // UI handles (HUD + Interactive Pause Menu)
         ui::UiNodeId hud_relics_label{};
@@ -1148,6 +1325,8 @@ int main(int argc, char** argv) {
             hinge_joint = physics::kInvalidJoint;
             ik2_idx = SIZE_MAX;
             fabrik_idx = SIZE_MAX;
+            aim_ik_idx = SIZE_MAX;
+            hand_ik_idx = SIZE_MAX;
 
             if (opts.multiplayer_test && !mp_initialized) {
                 network::DedicatedServerConfig mcfg{};
@@ -1634,8 +1813,114 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Bind AnimationSystem graph + event callback
+            // Bind AnimationSystem graph + Rank 8 Motion Matching / Inertialization / Procedural IK + event callback
             if (r.animation() && player_ent.is_valid()) {
+                // Upgrade player hero skeleton in memory with articulated biped legs (HipL/KneeL/FootL, HipR/KneeR/FootR)
+                // while keeping guardian.glb on disk untouched for visual regression golden parity.
+                if (auto* sm = r.world().get<ecs::SkinnedMeshComponent>(player_ent)) {
+                    if (const auto* orig_asset = r.animation()->get_skinned_asset(sm->skeleton_asset_id)) {
+                        animation::SkinnedMeshAsset biped = build_aether_hero_biped_asset(*orig_asset);
+                        const uint64_t biped_id = r.animation()->register_skinned_asset(
+                            "proc://aether_hero_biped", biped, &r.assets());
+                        sm->skeleton_asset_id = biped_id;
+                        sm->bone_count = biped.skeleton.joint_count();
+                        if (auto* mr = r.world().get<ecs::MeshRendererComponent>(player_ent)) {
+                            mr->mesh_asset_id = biped_id;
+                        }
+                        (void)r.animation()->bind_entity(player_ent, biped_id);
+                        // Re-bind hero_guardian.stanim against the 16-joint biped skeleton
+                        const std::filesystem::path stanim_path = resolve_game_file(
+                            {}, std::filesystem::path("animations") / "hero_guardian.stanim", argv[0]);
+                        if (auto loaded_ag = animation::load_stanim(stanim_path); loaded_ag.has_value()) {
+                            (void)r.animation()->bind_anim_graph(player_ent, *loaded_ag);
+                        }
+
+                        // Bake 30 Hz Motion Matching database + enable C1 Inertializer + FootLockSolver
+                        hero_motion_db = build_aether_hero_motion_db(biped);
+                        if (hero_motion_db && hero_motion_db->is_valid()) {
+                            animation::MotionMatcherInstance mm(hero_motion_db);
+                            mm.set_search_interval(0.08f);
+                            mm.set_continue_cost_bias(-0.12f);
+                            mm.set_inertialization(true, 0.12f);
+                            auto& fl = mm.foot_lock().config;
+                            fl.enabled = true;
+                            fl.left_hip_joint   = static_cast<uint32_t>(biped.skeleton.find_joint("HipL"));
+                            fl.left_knee_joint  = static_cast<uint32_t>(biped.skeleton.find_joint("KneeL"));
+                            fl.left_ankle_joint = static_cast<uint32_t>(biped.skeleton.find_joint("FootL"));
+                            fl.right_hip_joint   = static_cast<uint32_t>(biped.skeleton.find_joint("HipR"));
+                            fl.right_knee_joint  = static_cast<uint32_t>(biped.skeleton.find_joint("KneeR"));
+                            fl.right_ankle_joint = static_cast<uint32_t>(biped.skeleton.find_joint("FootR"));
+                            fl.unlock_blend_sec = 0.08f;
+                            r.animation()->set_motion_matcher(player_ent, std::move(mm));
+                            r.animation()->enable_inertializer(player_ent, 0.12f, animation::InertializeMode::CriticallyDampedSpring);
+                        }
+
+                        // Configure live Procedural Foot Placement IK (raycasted against courtyard/stairs/platform/terrain)
+                        {
+                            animation::FootPlacementConfig fpc{};
+                            fpc.enabled = true;
+                            fpc.pelvis_joint      = static_cast<uint32_t>(biped.skeleton.find_joint("Pelvis"));
+                            fpc.left_hip_joint    = static_cast<uint32_t>(biped.skeleton.find_joint("HipL"));
+                            fpc.left_knee_joint   = static_cast<uint32_t>(biped.skeleton.find_joint("KneeL"));
+                            fpc.left_ankle_joint  = static_cast<uint32_t>(biped.skeleton.find_joint("FootL"));
+                            fpc.right_hip_joint   = static_cast<uint32_t>(biped.skeleton.find_joint("HipR"));
+                            fpc.right_knee_joint  = static_cast<uint32_t>(biped.skeleton.find_joint("KneeR"));
+                            fpc.right_ankle_joint = static_cast<uint32_t>(biped.skeleton.find_joint("FootR"));
+                            fpc.foot_height_offset = 0.02f;
+                            fpc.ray_start_height = 0.65f;
+                            fpc.ray_length = 1.55f;
+                            fpc.max_step_up = 0.45f;
+                            fpc.max_step_down = 0.45f;
+                            fpc.pelvis_half_life_sec = 0.06f;
+                            fpc.max_ankle_pitch_deg = 32.0f;
+                            fpc.max_ankle_roll_deg = 22.0f;
+                            fpc.weight = 1.0f;
+                            r.animation()->set_foot_placement(player_ent, fpc);
+                        }
+
+                        // Configure Distributed Aim / Look-At IK across Spine -> Head
+                        {
+                            const int32_t sp_j = biped.skeleton.find_joint("Spine");
+                            const int32_t hd_j = biped.skeleton.find_joint("Head");
+                            if (sp_j >= 0 && hd_j >= 0) {
+                                animation::AimIkConfig ac{};
+                                ac.enabled = true;
+                                ac.chain_joints = {static_cast<uint32_t>(sp_j), static_cast<uint32_t>(hd_j)};
+                                ac.bone_weights = {0.35f, 0.65f};
+                                ac.local_aim_axis = Float3{0.0f, 0.0f, 1.0f};
+                                ac.local_up_axis = Float3{0.0f, 1.0f, 0.0f};
+                                ac.max_yaw_deg = 70.0f;
+                                ac.max_pitch_deg = 40.0f;
+                                ac.deadzone_deg = 2.0f;
+                                ac.half_life_sec = 0.08f;
+                                ac.weight = 0.85f;
+                                aim_ik_idx = r.animation()->add_aim_ik(player_ent, std::move(ac));
+                            }
+                        }
+
+                        // Configure Hand Contact IK (ShoulderR -> ElbowR -> HandR) for Relic & Pedestal reach
+                        {
+                            const int32_t sh_j = biped.skeleton.find_joint("ShoulderR");
+                            const int32_t el_j = biped.skeleton.find_joint("ElbowR");
+                            const int32_t wr_j = biped.skeleton.find_joint("HandR");
+                            if (sh_j >= 0 && el_j >= 0 && wr_j >= 0) {
+                                animation::HandIkConfig hc{};
+                                hc.enabled = true;
+                                hc.shoulder_joint = static_cast<uint32_t>(sh_j);
+                                hc.elbow_joint = static_cast<uint32_t>(el_j);
+                                hc.wrist_joint = static_cast<uint32_t>(wr_j);
+                                hc.elbow_pole_local = Float3{0.3f, -0.3f, -0.8f};
+                                hc.align_wrist_rotation = true;
+                                hc.engage_blend_sec = 0.12f;
+                                hc.release_blend_sec = 0.12f;
+                                hc.engage = false;
+                                hc.weight = 1.0f;
+                                hand_ik_idx = r.animation()->add_hand_ik(player_ent, hc);
+                            }
+                        }
+                    }
+                }
+
                 if (const auto* ag = r.animation()->get_anim_graph(player_ent)) {
                     if (ag->two_bone_ik_count() > 0u) ik2_idx = 0u;
                     if (ag->fabrik_ik_count() > 0u) fabrik_idx = 0u;
@@ -1835,6 +2120,67 @@ int main(int argc, char** argv) {
                 if (r.animation()) {
                     const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(tick) * 0.12f);
                     r.animation()->set_morph_weight_override(player_ent, 0u, pulse);
+
+                    // Drive live Rank 8 Motion Matching + Aim-IK + Hand-IK toward active Relic / Pedestal!
+                    Vec3 focus_pos = last_pos + Vec3(2.0f, 0.4f, -1.0f);
+                    ecs::Entity focus_ent = ecs::Entity::null();
+                    std::string focus_name;
+                    float best_d2 = 1e18f;
+                    auto consider_focus = [&](std::string_view cname, ecs::Entity cand, Vec3 offset) {
+                        if (!cand.is_valid() || !r.world().is_alive(cand)) return;
+                        if (const auto* mr = r.world().get<ecs::MeshRendererComponent>(cand); mr && !mr->visible) return;
+                        if (const auto* ctf = r.world().get<ecs::TransformComponent>(cand)) {
+                            const Vec3 cp = Vec3(ctf->position) + offset;
+                            const float d2 = length_sq(cp - last_pos);
+                            if (d2 < best_d2 || (d2 == best_d2 && cname < focus_name)) {
+                                best_d2 = d2;
+                                focus_pos = cp;
+                                focus_ent = cand;
+                                focus_name = std::string(cname);
+                            }
+                        }
+                    };
+                    for (const auto& [ename, eent] : r.entity_map().entities) {
+                        if (ends_with(ename, "RelicArtifact")) {
+                            consider_focus(ename, eent, Vec3(0.0f, 0.25f, 0.0f));
+                        }
+                    }
+                    if (!focus_ent.is_valid()) {
+                        consider_focus("SanctumPortalPedestal", portal_pedestal_ent, Vec3(0.0f, 0.85f, 0.0f));
+                    }
+                    if (!focus_ent.is_valid()) {
+                        consider_focus("VictoryShrineVfx", victory_vfx_ent, Vec3(0.0f, 0.45f, 0.0f));
+                    }
+
+                    if (auto* mm = r.animation()->get_motion_matcher(player_ent)) {
+                        const Vec3 des_vel(move_vel.x, 0.0f, move_vel.z);
+                        const Vec3 to_focus = focus_pos - last_pos;
+                        const Vec3 flat_focus(to_focus.x, 0.0f, to_focus.z);
+                        const Vec3 des_face = (length_sq(des_vel) > 0.04f)
+                            ? normalize(des_vel)
+                            : ((length_sq(flat_focus) > 1e-4f) ? normalize(flat_focus) : Vec3(0.0f, 0.0f, 1.0f));
+                        mm->set_desired_motion(des_vel, des_face, animation::MotionTag_None, animation::MotionTag_All);
+                        mm->set_blend_weight(victory ? 0.0f : 1.0f);
+                    }
+                    if (aim_ik_idx != SIZE_MAX) {
+                        const auto aims = r.animation()->entity_aim_iks(player_ent);
+                        if (aim_ik_idx < aims.size()) {
+                            animation::AimIkConfig ac = aims[aim_ik_idx];
+                            ac.target_world_pos = focus_pos.to_float3();
+                            (void)r.animation()->set_aim_ik(player_ent, aim_ik_idx, ac);
+                        }
+                    }
+                    if (hand_ik_idx != SIZE_MAX) {
+                        const auto hands = r.animation()->entity_hand_iks(player_ent);
+                        if (hand_ik_idx < hands.size()) {
+                            animation::HandIkConfig hc = hands[hand_ik_idx];
+                            hc.target_world_pos = focus_pos.to_float3();
+                            hc.target_entity = focus_ent;
+                            hc.target_socket_local_pos = Float3{0.0f, 0.35f, 0.0f};
+                            hc.engage = (focus_ent.is_valid() && best_d2 <= 3.6f * 3.6f);
+                            (void)r.animation()->set_hand_ik(player_ent, hand_ik_idx, hc);
+                        }
+                    }
                 }
                 if (hero_cape_ent.is_valid() && r.world().is_alive(hero_cape_ent)) {
                     if (auto* ctf = r.world().get<ecs::TransformComponent>(hero_cape_ent)) {
@@ -1952,7 +2298,36 @@ int main(int argc, char** argv) {
 
         std::function<bool()> pending_level2_transition;
 
-        hooks.on_after_fixed_tick = [&](ActiveRuntime&, uint64_t) -> Status {
+        hooks.on_after_fixed_tick = [&](ActiveRuntime& r, uint64_t) -> Status {
+            if (r.animation() && player_ent.is_valid() && r.world().is_alive(player_ent)) {
+                const auto fpres = r.animation()->last_foot_placement_result(player_ent);
+                if (fpres.valid && (fpres.left_hit || fpres.right_hit)) {
+                    ++foot_ik_grounded_ticks;
+                    foot_ik_max_pelvis_drop = std::max(foot_ik_max_pelvis_drop, std::abs(fpres.pelvis_offset_y));
+                }
+                if (aim_ik_idx != SIZE_MAX) {
+                    const auto ares = r.animation()->last_aim_ik_result(player_ent, aim_ik_idx);
+                    if (ares.valid) {
+                        aim_ik_max_yaw_deg = std::max(aim_ik_max_yaw_deg, std::abs(ares.applied_yaw_deg));
+                    }
+                }
+                if (hand_ik_idx != SIZE_MAX) {
+                    const auto hres = r.animation()->last_hand_ik_result(player_ent, hand_ik_idx);
+                    if (hres.valid && hres.effective_weight > 0.05f) {
+                        ++hand_ik_engaged_ticks;
+                        hand_ik_min_err = std::min(hand_ik_min_err, hres.final_error);
+                    }
+                }
+                if (const auto* mm = r.animation()->get_motion_matcher(player_ent)) {
+                    mm_searches = std::max(mm_searches, mm->total_searches());
+                    mm_cuts = std::max(mm_cuts, mm->total_cuts());
+                    mm_pruned_pct = std::max(mm_pruned_pct, mm->last_pruned_ratio() * 100.0f);
+                    mm_max_skate_mm = std::max(mm_max_skate_mm, mm->foot_lock().max_planted_skate_m * 1000.0f);
+                }
+                if (const auto* in = r.animation()->get_inertializer(player_ent)) {
+                    inertial_cuts = std::max(inertial_cuts, in->cut_count);
+                }
+            }
             if (portal_triggered && current_level == 1u && !opts.no_level2 && pending_level2_transition) {
                 portal_triggered = false;
                 if (!pending_level2_transition()) {
@@ -2832,6 +3207,25 @@ int main(int argc, char** argv) {
         "particles_alive=" + std::to_string(particles_alive) + " (expected > 0)"
     });
     checks.push_back(CompletionCheck{
+        "motion_matching", true, mm_searches > 0u && mm_cuts > 0u && inertial_cuts > 0u,
+        "mm_searches=" + std::to_string(mm_searches) +
+        ", mm_cuts=" + std::to_string(mm_cuts) +
+        ", inertial_cuts=" + std::to_string(inertial_cuts)
+    });
+    checks.push_back(CompletionCheck{
+        "foot_placement_ik", true, foot_ik_grounded_ticks > 0u,
+        "grounded_ticks=" + std::to_string(foot_ik_grounded_ticks) +
+        ", max_pelvis_drop=" + std::to_string(foot_ik_max_pelvis_drop)
+    });
+    checks.push_back(CompletionCheck{
+        "aim_ik", true, aim_ik_max_yaw_deg > 1.0f,
+        "max_yaw_deg=" + std::to_string(aim_ik_max_yaw_deg)
+    });
+    checks.push_back(CompletionCheck{
+        "hand_ik", true, hand_ik_engaged_ticks > 0u,
+        "engaged_ticks=" + std::to_string(hand_ik_engaged_ticks)
+    });
+    checks.push_back(CompletionCheck{
         "plugins", !opts.no_plugin, opts.no_plugin || (plugins_loaded > 0u && plugin_ticks > 0ULL),
         opts.no_plugin
             ? "skipped (--no-plugin)"
@@ -2905,7 +3299,10 @@ int main(int argc, char** argv) {
         "fixed_ticks=%llu | fps=%u | stairs_climbed=%s | platform_carried=%s | ccd_hit=%s | hinge_moved=%s | "
         "save_ok=%s | bak_fallback_ok=%s | pause_menu_ok=%s | bad_reload_preserved=%s | replay_ok=%s | "
         "local_lights=%u | player_disp=%.2f | root_motion_dist=%.2f | ik2_err=%.5f | fabrik_err=%.5f | "
-        "anim_events=%u | audio_voices=%u | anim_state=%s | nav_polys=%u | nav_detour=%s | "
+        "anim_events=%u | audio_voices=%u | anim_state=%s | "
+        "mm_searches=%u | mm_cuts=%u | mm_pruned=%.1f%% | mm_skate=%.3fmm | inertial_cuts=%u | "
+        "foot_ik_ticks=%u | foot_pelvis_drop=%.3f | aim_yaw=%.1fdeg | hand_ik_ticks=%u | "
+        "nav_polys=%u | nav_detour=%s | "
         "crowd_agents=%u | crowd_min_clear=%.3f | particles_alive=%u | sub_emits=%llu | ribbon_verts=%u | "
         "prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | terrain_chunks=%u | terrain_height=%.2f | "
         "foliage_layers=%u | foliage_instances=%u | stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | "
@@ -2942,6 +3339,15 @@ int main(int argc, char** argv) {
         anim_events,
         audio_voices,
         anim_state.c_str(),
+        mm_searches,
+        mm_cuts,
+        mm_pruned_pct,
+        mm_max_skate_mm,
+        inertial_cuts,
+        foot_ik_grounded_ticks,
+        foot_ik_max_pelvis_drop,
+        aim_ik_max_yaw_deg,
+        hand_ik_engaged_ticks,
         nav_polys,
         nav_detour ? "true" : "false",
         crowd_agents,
@@ -3090,6 +3496,16 @@ int main(int argc, char** argv) {
         metrics.set("residency_cpu_bytes", residency_cpu_bytes);
         metrics.set("residency_evictions", residency_evictions);
         metrics.set("residency_reloads", residency_reloads);
+        metrics.set("mm_searches", mm_searches);
+        metrics.set("mm_cuts", mm_cuts);
+        metrics.set("mm_pruned_pct", static_cast<double>(mm_pruned_pct));
+        metrics.set("mm_max_skate_mm", static_cast<double>(mm_max_skate_mm));
+        metrics.set("inertial_cuts", inertial_cuts);
+        metrics.set("foot_ik_grounded_ticks", foot_ik_grounded_ticks);
+        metrics.set("foot_ik_max_pelvis_drop", static_cast<double>(foot_ik_max_pelvis_drop));
+        metrics.set("aim_ik_max_yaw_deg", static_cast<double>(aim_ik_max_yaw_deg));
+        metrics.set("hand_ik_engaged_ticks", hand_ik_engaged_ticks);
+        metrics.set("hand_ik_min_err", static_cast<double>(hand_ik_min_err < 90.0f ? hand_ik_min_err : 0.0f));
         root.set("metrics", std::move(metrics));
 
         scene::JsonValue checks_arr = scene::JsonValue::make_array();

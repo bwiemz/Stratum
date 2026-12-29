@@ -86,12 +86,15 @@ constexpr uint8_t kCustomTagVec3   = 4u;
 constexpr uint32_t kSequenceSectionTag = 0x31514553u; // "SEQ1"
 constexpr uint32_t kDeterminismExtSectionTag = 0x32544544u; // "DET2"
 
-constexpr uint8_t kDet2EntBitCc     = 1u << 0;
-constexpr uint8_t kDet2EntBitSkin   = 1u << 1;
-constexpr uint8_t kDet2EntBitAudio  = 1u << 2;
-constexpr uint8_t kDet2EntBitScript = 1u << 3;
-constexpr uint8_t kDet2EntBitAi     = 1u << 4;
-constexpr uint8_t kDet2EntValidMask = 0x1Fu;
+constexpr uint8_t kDet2EntBitCc      = 1u << 0;
+constexpr uint8_t kDet2EntBitSkin    = 1u << 1;
+constexpr uint8_t kDet2EntBitAudio   = 1u << 2;
+constexpr uint8_t kDet2EntBitScript  = 1u << 3;
+constexpr uint8_t kDet2EntBitAi      = 1u << 4;
+constexpr uint8_t kDet2EntBitAdvAnim = 1u << 5;
+constexpr uint8_t kDet2EntValidMask  = 0x3Fu;
+
+constexpr uint32_t kMaxSaveAdvAnimJoints = 256u;
 
 constexpr double kMinValidFixedDt = 1e-4;
 constexpr double kMaxValidFixedDt = 1.0;
@@ -368,6 +371,15 @@ struct ByteReader {
     return false;
 }
 
+[[nodiscard]] bool has_adv_anim_det2_ext(const SaveSkinnedState& sk) noexcept {
+    if (!sk.advanced_anim.has_value()) return false;
+    const auto& adv = *sk.advanced_anim;
+    return adv.motion_matcher.has_value() || adv.inertializer.has_value() ||
+           adv.foot_placement.has_value() || !adv.aim_iks.empty() || !adv.hand_iks.empty() ||
+           adv.graph_motion_matcher.has_value() || adv.graph_inertializer.has_value() ||
+           adv.graph_foot_placement.has_value() || !adv.graph_aim_iks.empty() || !adv.graph_hand_iks.empty();
+}
+
 [[nodiscard]] uint8_t entity_det2_mask(const SaveEntitySnapshot& ent) noexcept {
     uint8_t mask = 0u;
     if (ent.character_controller && ent.character_controller->has_extended_cc_state) {
@@ -384,6 +396,9 @@ struct ByteReader {
     }
     if (ent.ai_agent && ent.ai_agent->has_facing) {
         mask |= kDet2EntBitAi;
+    }
+    if (ent.skinned_mesh && has_adv_anim_det2_ext(*ent.skinned_mesh)) {
+        mask |= kDet2EntBitAdvAnim;
     }
     return mask;
 }
@@ -467,6 +482,531 @@ bool read_particle_burst_le(ByteReader& r, SaveParticleBurst& b) {
     return r.read_u32_le(b.count) &&
            r.read_bool(b.has_override_pos) &&
            r.read_f3_le(b.override_pos);
+}
+
+// --- Rank 8 Advanced Animation Binary DET2 Codec (strict bounds on every count!) ---
+
+void write_motion_matcher_le(SceneVector<uint8_t>& out, const SaveMotionMatcherState& m) {
+    write_u8(out, m.enabled ? 1u : 0u);
+    write_f32_le(out, m.blend_weight);
+    write_u32_le(out, m.current_clip_index);
+    write_u32_le(out, m.current_db_frame_index);
+    write_f32_le(out, m.current_time_sec);
+    write_u8(out, m.current_looping ? 1u : 0u);
+    write_u8(out, m.current_left_planted ? 1u : 0u);
+    write_u8(out, m.current_right_planted ? 1u : 0u);
+    write_f32_le(out, m.time_since_last_search);
+    write_f32_le(out, m.search_interval_sec);
+    write_f32_le(out, m.continue_cost_bias);
+    write_u32_le(out, m.required_tag_mask);
+    write_u32_le(out, m.allowed_tag_mask);
+    write_f3_le(out, m.desired_velocity_world);
+    write_f3_le(out, m.desired_facing_world);
+    write_f32_le(out, m.weight_traj_pos);
+    write_f32_le(out, m.weight_traj_dir);
+    write_f32_le(out, m.weight_pose_pos);
+    write_f32_le(out, m.weight_pose_vel);
+    write_f32_le(out, m.weight_hip_vel);
+    write_u8(out, m.use_inertialization ? 1u : 0u);
+    write_f32_le(out, m.inertialize_half_life_sec);
+    write_u32_le(out, m.total_searches);
+    write_u32_le(out, m.total_cuts);
+    write_f32_le(out, m.last_search_cost);
+    write_f32_le(out, m.last_pruned_ratio);
+    write_f32_le(out, m.pred_vel_xz.x); write_f32_le(out, m.pred_vel_xz.y);
+    write_f32_le(out, m.pred_acc_xz.x); write_f32_le(out, m.pred_acc_xz.y);
+    write_f32_le(out, m.pred_facing_yaw);
+    write_f32_le(out, m.pred_yaw_vel);
+    write_f32_le(out, m.pred_vel_half_life);
+    write_f32_le(out, m.pred_facing_half_life);
+    write_u8(out, m.foot_lock_enabled ? 1u : 0u);
+    write_u32_le(out, m.fl_left_hip); write_u32_le(out, m.fl_left_knee); write_u32_le(out, m.fl_left_ankle);
+    write_u32_le(out, m.fl_right_hip); write_u32_le(out, m.fl_right_knee); write_u32_le(out, m.fl_right_ankle);
+    write_f3_le(out, m.fl_left_pole); write_f3_le(out, m.fl_right_pole);
+    write_f32_le(out, m.fl_unlock_blend_sec); write_f32_le(out, m.fl_max_stretch_m);
+    auto write_ch = [&](const SaveFootLockChannel& ch) {
+        write_u8(out, ch.locked ? 1u : 0u);
+        write_u8(out, ch.prev_planted ? 1u : 0u);
+        write_f3_le(out, ch.locked_world_pos);
+        write_f32_le(out, ch.lock_weight);
+        write_f32_le(out, ch.last_skate_m);
+    };
+    write_ch(m.fl_left);
+    write_ch(m.fl_right);
+    write_f32_le(out, m.fl_max_skate_m);
+    write_u32_le(out, m.fl_engagements);
+}
+
+bool read_motion_matcher_le(ByteReader& r, SaveMotionMatcherState& m) {
+    auto read_ch = [&](SaveFootLockChannel& ch) {
+        return r.read_bool(ch.locked) &&
+               r.read_bool(ch.prev_planted) &&
+               r.read_f3_le(ch.locked_world_pos) &&
+               r.read_f32_le(ch.lock_weight) &&
+               r.read_f32_le(ch.last_skate_m);
+    };
+    return r.read_bool(m.enabled) &&
+           r.read_f32_le(m.blend_weight) &&
+           r.read_u32_le(m.current_clip_index) &&
+           r.read_u32_le(m.current_db_frame_index) &&
+           r.read_f32_le(m.current_time_sec) &&
+           r.read_bool(m.current_looping) &&
+           r.read_bool(m.current_left_planted) &&
+           r.read_bool(m.current_right_planted) &&
+           r.read_f32_le(m.time_since_last_search) &&
+           r.read_f32_le(m.search_interval_sec) &&
+           r.read_f32_le(m.continue_cost_bias) &&
+           r.read_u32_le(m.required_tag_mask) &&
+           r.read_u32_le(m.allowed_tag_mask) &&
+           r.read_f3_le(m.desired_velocity_world) &&
+           r.read_f3_le(m.desired_facing_world) &&
+           r.read_f32_le(m.weight_traj_pos) &&
+           r.read_f32_le(m.weight_traj_dir) &&
+           r.read_f32_le(m.weight_pose_pos) &&
+           r.read_f32_le(m.weight_pose_vel) &&
+           r.read_f32_le(m.weight_hip_vel) &&
+           r.read_bool(m.use_inertialization) &&
+           r.read_f32_le(m.inertialize_half_life_sec) &&
+           r.read_u32_le(m.total_searches) &&
+           r.read_u32_le(m.total_cuts) &&
+           r.read_f32_le(m.last_search_cost) &&
+           r.read_f32_le(m.last_pruned_ratio) &&
+           r.read_f32_le(m.pred_vel_xz.x) && r.read_f32_le(m.pred_vel_xz.y) &&
+           r.read_f32_le(m.pred_acc_xz.x) && r.read_f32_le(m.pred_acc_xz.y) &&
+           r.read_f32_le(m.pred_facing_yaw) &&
+           r.read_f32_le(m.pred_yaw_vel) &&
+           r.read_f32_le(m.pred_vel_half_life) &&
+           r.read_f32_le(m.pred_facing_half_life) &&
+           r.read_bool(m.foot_lock_enabled) &&
+           r.read_u32_le(m.fl_left_hip) && r.read_u32_le(m.fl_left_knee) && r.read_u32_le(m.fl_left_ankle) &&
+           r.read_u32_le(m.fl_right_hip) && r.read_u32_le(m.fl_right_knee) && r.read_u32_le(m.fl_right_ankle) &&
+           r.read_f3_le(m.fl_left_pole) && r.read_f3_le(m.fl_right_pole) &&
+           r.read_f32_le(m.fl_unlock_blend_sec) && r.read_f32_le(m.fl_max_stretch_m) &&
+           read_ch(m.fl_left) &&
+           read_ch(m.fl_right) &&
+           r.read_f32_le(m.fl_max_skate_m) &&
+           r.read_u32_le(m.fl_engagements);
+}
+
+void write_inertializer_le(SceneVector<uint8_t>& out, const SaveInertializerState& in) {
+    write_u8(out, in.enabled ? 1u : 0u);
+    write_u8(out, in.mode);
+    write_f32_le(out, in.half_life_sec);
+    write_f32_le(out, in.duration_sec);
+    write_f32_le(out, in.elapsed_sec);
+    write_u8(out, in.active ? 1u : 0u);
+    write_u8(out, in.has_prev_pose ? 1u : 0u);
+    write_f32_le(out, in.prev_dt);
+    write_u32_le(out, in.cut_count);
+    write_u32_le(out, static_cast<uint32_t>(in.offsets.size()));
+    for (const auto& o : in.offsets) {
+        write_f3_le(out, o.pos); write_f3_le(out, o.pos_vel);
+        write_f3_le(out, o.rot_vec); write_f3_le(out, o.rot_vel);
+        write_f3_le(out, o.scale); write_f3_le(out, o.scale_vel);
+        write_f3_le(out, o.pos_x0); write_f3_le(out, o.pos_v0);
+        write_f3_le(out, o.rot_x0); write_f3_le(out, o.rot_v0);
+        write_f3_le(out, o.scale_x0); write_f3_le(out, o.scale_v0);
+    }
+    write_u32_le(out, static_cast<uint32_t>(in.prev_output_pose.size()));
+    for (const auto& p : in.prev_output_pose) {
+        write_f3_le(out, p.position);
+        write_quat_le(out, p.rotation);
+        write_f3_le(out, p.scale);
+    }
+    write_u32_le(out, static_cast<uint32_t>(in.prev_output_vel.size()));
+    for (const auto& v : in.prev_output_vel) {
+        write_f3_le(out, v.linear_vel);
+        write_f3_le(out, v.angular_vel);
+        write_f3_le(out, v.scale_vel);
+    }
+}
+
+bool read_inertializer_le(ByteReader& r, SaveInertializerState& in) {
+    uint32_t ocnt = 0u, pcnt = 0u, vcnt = 0u;
+    if (!r.read_bool(in.enabled) ||
+        !r.read_u8(in.mode) || in.mode > 1u ||
+        !r.read_f32_le(in.half_life_sec) ||
+        !r.read_f32_le(in.duration_sec) ||
+        !r.read_f32_le(in.elapsed_sec) ||
+        !r.read_bool(in.active) ||
+        !r.read_bool(in.has_prev_pose) ||
+        !r.read_f32_le(in.prev_dt) ||
+        !r.read_u32_le(in.cut_count) ||
+        !r.read_u32_le(ocnt) || ocnt > kMaxSaveAdvAnimJoints ||
+        !r.has_at_least(ocnt, 144u)) {
+        return false;
+    }
+    in.offsets.resize(ocnt);
+    for (uint32_t i = 0u; i < ocnt; ++i) {
+        auto& o = in.offsets[i];
+        if (!r.read_f3_le(o.pos) || !r.read_f3_le(o.pos_vel) ||
+            !r.read_f3_le(o.rot_vec) || !r.read_f3_le(o.rot_vel) ||
+            !r.read_f3_le(o.scale) || !r.read_f3_le(o.scale_vel) ||
+            !r.read_f3_le(o.pos_x0) || !r.read_f3_le(o.pos_v0) ||
+            !r.read_f3_le(o.rot_x0) || !r.read_f3_le(o.rot_v0) ||
+            !r.read_f3_le(o.scale_x0) || !r.read_f3_le(o.scale_v0)) {
+            return false;
+        }
+    }
+    if (!r.read_u32_le(pcnt) || pcnt > kMaxSaveAdvAnimJoints || !r.has_at_least(pcnt, 40u)) {
+        return false;
+    }
+    in.prev_output_pose.resize(pcnt);
+    for (uint32_t i = 0u; i < pcnt; ++i) {
+        if (!r.read_f3_le(in.prev_output_pose[i].position) ||
+            !r.read_quat_le(in.prev_output_pose[i].rotation) ||
+            !r.read_f3_le(in.prev_output_pose[i].scale)) {
+            return false;
+        }
+    }
+    if (!r.read_u32_le(vcnt) || vcnt > kMaxSaveAdvAnimJoints || !r.has_at_least(vcnt, 36u)) {
+        return false;
+    }
+    in.prev_output_vel.resize(vcnt);
+    for (uint32_t i = 0u; i < vcnt; ++i) {
+        if (!r.read_f3_le(in.prev_output_vel[i].linear_vel) ||
+            !r.read_f3_le(in.prev_output_vel[i].angular_vel) ||
+            !r.read_f3_le(in.prev_output_vel[i].scale_vel)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void write_foot_placement_le(SceneVector<uint8_t>& out, const SaveFootPlacementState& fp) {
+    write_u8(out, fp.enabled ? 1u : 0u);
+    write_u32_le(out, fp.pelvis_joint);
+    write_u32_le(out, fp.left_hip_joint); write_u32_le(out, fp.left_knee_joint); write_u32_le(out, fp.left_ankle_joint);
+    write_u32_le(out, fp.right_hip_joint); write_u32_le(out, fp.right_knee_joint); write_u32_le(out, fp.right_ankle_joint);
+    write_f3_le(out, fp.left_knee_pole_local); write_f3_le(out, fp.right_knee_pole_local);
+    write_f32_le(out, fp.foot_height_offset); write_f32_le(out, fp.ray_start_height); write_f32_le(out, fp.ray_length);
+    write_f32_le(out, fp.max_step_up); write_f32_le(out, fp.max_step_down);
+    write_f32_le(out, fp.pelvis_half_life_sec); write_f32_le(out, fp.foot_offset_half_life_sec);
+    write_f32_le(out, fp.ankle_align_half_life_sec);
+    write_f32_le(out, fp.max_ankle_pitch_deg); write_f32_le(out, fp.max_ankle_roll_deg); write_f32_le(out, fp.weight);
+    write_f32_le(out, fp.pelvis_offset_y); write_f32_le(out, fp.pelvis_offset_vel_y);
+    write_f32_le(out, fp.left_foot_offset_y); write_f32_le(out, fp.left_foot_vel_y);
+    write_f32_le(out, fp.right_foot_offset_y); write_f32_le(out, fp.right_foot_vel_y);
+    write_f3_le(out, fp.left_ground_normal); write_f3_le(out, fp.right_ground_normal);
+    write_f32_le(out, fp.left_ankle_pitch_rad); write_f32_le(out, fp.left_ankle_pitch_vel);
+    write_f32_le(out, fp.left_ankle_roll_rad); write_f32_le(out, fp.left_ankle_roll_vel);
+    write_f32_le(out, fp.right_ankle_pitch_rad); write_f32_le(out, fp.right_ankle_pitch_vel);
+    write_f32_le(out, fp.right_ankle_roll_rad); write_f32_le(out, fp.right_ankle_roll_vel);
+    write_u8(out, fp.left_grounded ? 1u : 0u);
+    write_u8(out, fp.right_grounded ? 1u : 0u);
+}
+
+bool read_foot_placement_le(ByteReader& r, SaveFootPlacementState& fp) {
+    return r.read_bool(fp.enabled) &&
+           r.read_u32_le(fp.pelvis_joint) &&
+           r.read_u32_le(fp.left_hip_joint) && r.read_u32_le(fp.left_knee_joint) && r.read_u32_le(fp.left_ankle_joint) &&
+           r.read_u32_le(fp.right_hip_joint) && r.read_u32_le(fp.right_knee_joint) && r.read_u32_le(fp.right_ankle_joint) &&
+           r.read_f3_le(fp.left_knee_pole_local) && r.read_f3_le(fp.right_knee_pole_local) &&
+           r.read_f32_le(fp.foot_height_offset) && r.read_f32_le(fp.ray_start_height) && r.read_f32_le(fp.ray_length) &&
+           r.read_f32_le(fp.max_step_up) && r.read_f32_le(fp.max_step_down) &&
+           r.read_f32_le(fp.pelvis_half_life_sec) && r.read_f32_le(fp.foot_offset_half_life_sec) &&
+           r.read_f32_le(fp.ankle_align_half_life_sec) &&
+           r.read_f32_le(fp.max_ankle_pitch_deg) && r.read_f32_le(fp.max_ankle_roll_deg) && r.read_f32_le(fp.weight) &&
+           r.read_f32_le(fp.pelvis_offset_y) && r.read_f32_le(fp.pelvis_offset_vel_y) &&
+           r.read_f32_le(fp.left_foot_offset_y) && r.read_f32_le(fp.left_foot_vel_y) &&
+           r.read_f32_le(fp.right_foot_offset_y) && r.read_f32_le(fp.right_foot_vel_y) &&
+           r.read_f3_le(fp.left_ground_normal) && r.read_f3_le(fp.right_ground_normal) &&
+           r.read_f32_le(fp.left_ankle_pitch_rad) && r.read_f32_le(fp.left_ankle_pitch_vel) &&
+           r.read_f32_le(fp.left_ankle_roll_rad) && r.read_f32_le(fp.left_ankle_roll_vel) &&
+           r.read_f32_le(fp.right_ankle_pitch_rad) && r.read_f32_le(fp.right_ankle_pitch_vel) &&
+           r.read_f32_le(fp.right_ankle_roll_rad) && r.read_f32_le(fp.right_ankle_roll_vel) &&
+           r.read_bool(fp.left_grounded) && r.read_bool(fp.right_grounded);
+}
+
+void write_aim_ik_le(SceneVector<uint8_t>& out, const SaveAimIkEntry& a) {
+    write_u8(out, a.enabled ? 1u : 0u);
+    write_u32_le(out, static_cast<uint32_t>(a.chain_joints.size()));
+    for (uint32_t j : a.chain_joints) write_u32_le(out, j);
+    write_u32_le(out, static_cast<uint32_t>(a.bone_weights.size()));
+    for (float w : a.bone_weights) write_f32_le(out, w);
+    write_f3_le(out, a.local_aim_axis); write_f3_le(out, a.local_up_axis); write_f3_le(out, a.target_world_pos);
+    write_f32_le(out, a.max_yaw_deg); write_f32_le(out, a.max_pitch_deg); write_f32_le(out, a.deadzone_deg);
+    write_f32_le(out, a.behind_fade_start_deg); write_f32_le(out, a.behind_fade_end_deg);
+    write_f32_le(out, a.half_life_sec); write_f32_le(out, a.weight);
+    write_f32_le(out, a.current_yaw_rad); write_f32_le(out, a.yaw_vel_rad);
+    write_f32_le(out, a.current_pitch_rad); write_f32_le(out, a.pitch_vel_rad);
+    write_f32_le(out, a.effective_weight);
+}
+
+bool read_aim_ik_le(ByteReader& r, SaveAimIkEntry& a) {
+    uint32_t jcnt = 0u, wcnt = 0u;
+    if (!r.read_bool(a.enabled) ||
+        !r.read_u32_le(jcnt) || jcnt > kMaxSaveAdvAnimJoints || !r.has_at_least(jcnt, 4u)) {
+        return false;
+    }
+    a.chain_joints.resize(jcnt);
+    for (uint32_t i = 0u; i < jcnt; ++i) {
+        if (!r.read_u32_le(a.chain_joints[i])) return false;
+    }
+    if (!r.read_u32_le(wcnt) || wcnt > kMaxSaveAdvAnimJoints || !r.has_at_least(wcnt, 4u)) {
+        return false;
+    }
+    a.bone_weights.resize(wcnt);
+    for (uint32_t i = 0u; i < wcnt; ++i) {
+        if (!r.read_f32_le(a.bone_weights[i])) return false;
+    }
+    return r.read_f3_le(a.local_aim_axis) && r.read_f3_le(a.local_up_axis) && r.read_f3_le(a.target_world_pos) &&
+           r.read_f32_le(a.max_yaw_deg) && r.read_f32_le(a.max_pitch_deg) && r.read_f32_le(a.deadzone_deg) &&
+           r.read_f32_le(a.behind_fade_start_deg) && r.read_f32_le(a.behind_fade_end_deg) &&
+           r.read_f32_le(a.half_life_sec) && r.read_f32_le(a.weight) &&
+           r.read_f32_le(a.current_yaw_rad) && r.read_f32_le(a.yaw_vel_rad) &&
+           r.read_f32_le(a.current_pitch_rad) && r.read_f32_le(a.pitch_vel_rad) &&
+           r.read_f32_le(a.effective_weight);
+}
+
+void write_hand_ik_le(SceneVector<uint8_t>& out, const SaveHandIkEntry& h) {
+    write_u8(out, h.enabled ? 1u : 0u);
+    write_u32_le(out, h.shoulder_joint); write_u32_le(out, h.elbow_joint);
+    write_u32_le(out, h.wrist_joint); write_u32_le(out, h.clavicle_joint);
+    write_f3_le(out, h.target_world_pos); write_quat_le(out, h.target_world_rot);
+    write_u8(out, h.align_wrist_rotation ? 1u : 0u);
+    write_f3_le(out, h.elbow_pole_local);
+    write_entity_id_le(out, h.target_entity_id);
+    write_f3_le(out, h.target_socket_local_pos); write_quat_le(out, h.target_socket_local_rot);
+    write_f32_le(out, h.max_reach_ratio); write_f32_le(out, h.engage_blend_sec); write_f32_le(out, h.release_blend_sec);
+    write_u8(out, h.engage ? 1u : 0u);
+    write_f32_le(out, h.weight);
+    write_f32_le(out, h.blend_alpha);
+    write_f3_le(out, h.last_resolved_world_pos); write_quat_le(out, h.last_resolved_world_rot);
+    write_f32_le(out, h.last_final_error);
+    write_u8(out, h.clamped ? 1u : 0u);
+}
+
+bool read_hand_ik_le(ByteReader& r, SaveHandIkEntry& h) {
+    return r.read_bool(h.enabled) &&
+           r.read_u32_le(h.shoulder_joint) && r.read_u32_le(h.elbow_joint) &&
+           r.read_u32_le(h.wrist_joint) && r.read_u32_le(h.clavicle_joint) &&
+           r.read_f3_le(h.target_world_pos) && r.read_quat_le(h.target_world_rot) &&
+           r.read_bool(h.align_wrist_rotation) &&
+           r.read_f3_le(h.elbow_pole_local) &&
+           r.read_entity_id_le(h.target_entity_id) &&
+           r.read_f3_le(h.target_socket_local_pos) && r.read_quat_le(h.target_socket_local_rot) &&
+           r.read_f32_le(h.max_reach_ratio) && r.read_f32_le(h.engage_blend_sec) && r.read_f32_le(h.release_blend_sec) &&
+           r.read_bool(h.engage) &&
+           r.read_f32_le(h.weight) &&
+           r.read_f32_le(h.blend_alpha) &&
+           r.read_f3_le(h.last_resolved_world_pos) && r.read_quat_le(h.last_resolved_world_rot) &&
+           r.read_f32_le(h.last_final_error) &&
+           r.read_bool(h.clamped);
+}
+
+void write_adv_anim_le(SceneVector<uint8_t>& out, const SaveAdvancedAnimState& adv) {
+    uint16_t flags = 0u;
+    if (adv.motion_matcher) flags |= (1u << 0);
+    if (adv.inertializer) flags |= (1u << 1);
+    if (adv.foot_placement) flags |= (1u << 2);
+    if (!adv.aim_iks.empty()) flags |= (1u << 3);
+    if (!adv.hand_iks.empty()) flags |= (1u << 4);
+    if (adv.graph_motion_matcher) flags |= (1u << 5);
+    if (adv.graph_inertializer) flags |= (1u << 6);
+    if (adv.graph_foot_placement) flags |= (1u << 7);
+    if (!adv.graph_aim_iks.empty()) flags |= (1u << 8);
+    if (!adv.graph_hand_iks.empty()) flags |= (1u << 9);
+    write_u16_le(out, flags);
+    if (adv.motion_matcher) write_motion_matcher_le(out, *adv.motion_matcher);
+    if (adv.inertializer) write_inertializer_le(out, *adv.inertializer);
+    if (adv.foot_placement) write_foot_placement_le(out, *adv.foot_placement);
+    if (!adv.aim_iks.empty()) {
+        write_u32_le(out, static_cast<uint32_t>(adv.aim_iks.size()));
+        for (const auto& a : adv.aim_iks) write_aim_ik_le(out, a);
+    }
+    if (!adv.hand_iks.empty()) {
+        write_u32_le(out, static_cast<uint32_t>(adv.hand_iks.size()));
+        for (const auto& h : adv.hand_iks) write_hand_ik_le(out, h);
+    }
+    if (adv.graph_motion_matcher) write_motion_matcher_le(out, *adv.graph_motion_matcher);
+    if (adv.graph_inertializer) write_inertializer_le(out, *adv.graph_inertializer);
+    if (adv.graph_foot_placement) write_foot_placement_le(out, *adv.graph_foot_placement);
+    if (!adv.graph_aim_iks.empty()) {
+        write_u32_le(out, static_cast<uint32_t>(adv.graph_aim_iks.size()));
+        for (const auto& a : adv.graph_aim_iks) write_aim_ik_le(out, a);
+    }
+    if (!adv.graph_hand_iks.empty()) {
+        write_u32_le(out, static_cast<uint32_t>(adv.graph_hand_iks.size()));
+        for (const auto& h : adv.graph_hand_iks) write_hand_ik_le(out, h);
+    }
+}
+
+bool read_adv_anim_le(ByteReader& r, SaveAdvancedAnimState& adv) {
+    uint16_t flags = 0u;
+    if (!r.read_u16_le(flags) || (flags & ~0x03FFu) != 0u) return false;
+    if ((flags & (1u << 0)) != 0u) {
+        SaveMotionMatcherState m{};
+        if (!read_motion_matcher_le(r, m)) return false;
+        adv.motion_matcher = m;
+    }
+    if ((flags & (1u << 1)) != 0u) {
+        SaveInertializerState in{};
+        if (!read_inertializer_le(r, in)) return false;
+        adv.inertializer = std::move(in);
+    }
+    if ((flags & (1u << 2)) != 0u) {
+        SaveFootPlacementState fp{};
+        if (!read_foot_placement_le(r, fp)) return false;
+        adv.foot_placement = fp;
+    }
+    if ((flags & (1u << 3)) != 0u) {
+        uint32_t cnt = 0u;
+        if (!r.read_u32_le(cnt) || cnt > kMaxSaveAnimIks || !r.has_at_least(cnt, 93u)) return false;
+        adv.aim_iks.resize(cnt);
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (!read_aim_ik_le(r, adv.aim_iks[i])) return false;
+        }
+    }
+    if ((flags & (1u << 4)) != 0u) {
+        uint32_t cnt = 0u;
+        if (!r.read_u32_le(cnt) || cnt > kMaxSaveAnimIks || !r.has_at_least(cnt, 150u)) return false;
+        adv.hand_iks.resize(cnt);
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (!read_hand_ik_le(r, adv.hand_iks[i])) return false;
+        }
+    }
+    if ((flags & (1u << 5)) != 0u) {
+        SaveMotionMatcherState m{};
+        if (!read_motion_matcher_le(r, m)) return false;
+        adv.graph_motion_matcher = m;
+    }
+    if ((flags & (1u << 6)) != 0u) {
+        SaveInertializerState in{};
+        if (!read_inertializer_le(r, in)) return false;
+        adv.graph_inertializer = std::move(in);
+    }
+    if ((flags & (1u << 7)) != 0u) {
+        SaveFootPlacementState fp{};
+        if (!read_foot_placement_le(r, fp)) return false;
+        adv.graph_foot_placement = fp;
+    }
+    if ((flags & (1u << 8)) != 0u) {
+        uint32_t cnt = 0u;
+        if (!r.read_u32_le(cnt) || cnt > kMaxSaveAnimIks || !r.has_at_least(cnt, 93u)) return false;
+        adv.graph_aim_iks.resize(cnt);
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (!read_aim_ik_le(r, adv.graph_aim_iks[i])) return false;
+        }
+    }
+    if ((flags & (1u << 9)) != 0u) {
+        uint32_t cnt = 0u;
+        if (!r.read_u32_le(cnt) || cnt > kMaxSaveAnimIks || !r.has_at_least(cnt, 150u)) return false;
+        adv.graph_hand_iks.resize(cnt);
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (!read_hand_ik_le(r, adv.graph_hand_iks[i])) return false;
+        }
+    }
+    return true;
+}
+
+void canonicalize_f3(Float3& v) noexcept {
+    v.x = canonical_f32(v.x); v.y = canonical_f32(v.y); v.z = canonical_f32(v.z);
+}
+void canonicalize_quat(Quat& q) noexcept {
+    q.x = canonical_f32(q.x); q.y = canonical_f32(q.y); q.z = canonical_f32(q.z); q.w = canonical_f32(q.w);
+}
+
+void canonicalize_motion_matcher(SaveMotionMatcherState& m) noexcept {
+    m.blend_weight = canonical_f32(m.blend_weight);
+    m.current_time_sec = canonical_f32(m.current_time_sec);
+    m.time_since_last_search = canonical_f32(m.time_since_last_search);
+    m.search_interval_sec = canonical_f32(m.search_interval_sec);
+    m.continue_cost_bias = canonical_f32(m.continue_cost_bias);
+    canonicalize_f3(m.desired_velocity_world); canonicalize_f3(m.desired_facing_world);
+    m.weight_traj_pos = canonical_f32(m.weight_traj_pos); m.weight_traj_dir = canonical_f32(m.weight_traj_dir);
+    m.weight_pose_pos = canonical_f32(m.weight_pose_pos); m.weight_pose_vel = canonical_f32(m.weight_pose_vel);
+    m.weight_hip_vel = canonical_f32(m.weight_hip_vel);
+    m.inertialize_half_life_sec = canonical_f32(m.inertialize_half_life_sec);
+    m.last_search_cost = canonical_f32(m.last_search_cost); m.last_pruned_ratio = canonical_f32(m.last_pruned_ratio);
+    m.pred_vel_xz.x = canonical_f32(m.pred_vel_xz.x); m.pred_vel_xz.y = canonical_f32(m.pred_vel_xz.y);
+    m.pred_acc_xz.x = canonical_f32(m.pred_acc_xz.x); m.pred_acc_xz.y = canonical_f32(m.pred_acc_xz.y);
+    m.pred_facing_yaw = canonical_f32(m.pred_facing_yaw); m.pred_yaw_vel = canonical_f32(m.pred_yaw_vel);
+    m.pred_vel_half_life = canonical_f32(m.pred_vel_half_life); m.pred_facing_half_life = canonical_f32(m.pred_facing_half_life);
+    canonicalize_f3(m.fl_left_pole); canonicalize_f3(m.fl_right_pole);
+    m.fl_unlock_blend_sec = canonical_f32(m.fl_unlock_blend_sec); m.fl_max_stretch_m = canonical_f32(m.fl_max_stretch_m);
+    canonicalize_f3(m.fl_left.locked_world_pos); m.fl_left.lock_weight = canonical_f32(m.fl_left.lock_weight); m.fl_left.last_skate_m = canonical_f32(m.fl_left.last_skate_m);
+    canonicalize_f3(m.fl_right.locked_world_pos); m.fl_right.lock_weight = canonical_f32(m.fl_right.lock_weight); m.fl_right.last_skate_m = canonical_f32(m.fl_right.last_skate_m);
+    m.fl_max_skate_m = canonical_f32(m.fl_max_skate_m);
+}
+
+void canonicalize_inertializer(SaveInertializerState& in) noexcept {
+    in.half_life_sec = canonical_f32(in.half_life_sec);
+    in.duration_sec = canonical_f32(in.duration_sec);
+    in.elapsed_sec = canonical_f32(in.elapsed_sec);
+    in.prev_dt = canonical_f32(in.prev_dt);
+    for (auto& o : in.offsets) {
+        canonicalize_f3(o.pos); canonicalize_f3(o.pos_vel);
+        canonicalize_f3(o.rot_vec); canonicalize_f3(o.rot_vel);
+        canonicalize_f3(o.scale); canonicalize_f3(o.scale_vel);
+        canonicalize_f3(o.pos_x0); canonicalize_f3(o.pos_v0);
+        canonicalize_f3(o.rot_x0); canonicalize_f3(o.rot_v0);
+        canonicalize_f3(o.scale_x0); canonicalize_f3(o.scale_v0);
+    }
+    for (auto& p : in.prev_output_pose) {
+        canonicalize_f3(p.position); canonicalize_quat(p.rotation); canonicalize_f3(p.scale);
+    }
+    for (auto& v : in.prev_output_vel) {
+        canonicalize_f3(v.linear_vel); canonicalize_f3(v.angular_vel); canonicalize_f3(v.scale_vel);
+    }
+}
+
+void canonicalize_foot_placement(SaveFootPlacementState& fp) noexcept {
+    canonicalize_f3(fp.left_knee_pole_local); canonicalize_f3(fp.right_knee_pole_local);
+    fp.foot_height_offset = canonical_f32(fp.foot_height_offset);
+    fp.ray_start_height = canonical_f32(fp.ray_start_height);
+    fp.ray_length = canonical_f32(fp.ray_length);
+    fp.max_step_up = canonical_f32(fp.max_step_up); fp.max_step_down = canonical_f32(fp.max_step_down);
+    fp.pelvis_half_life_sec = canonical_f32(fp.pelvis_half_life_sec);
+    fp.foot_offset_half_life_sec = canonical_f32(fp.foot_offset_half_life_sec);
+    fp.ankle_align_half_life_sec = canonical_f32(fp.ankle_align_half_life_sec);
+    fp.max_ankle_pitch_deg = canonical_f32(fp.max_ankle_pitch_deg);
+    fp.max_ankle_roll_deg = canonical_f32(fp.max_ankle_roll_deg);
+    fp.weight = canonical_f32(fp.weight);
+    fp.pelvis_offset_y = canonical_f32(fp.pelvis_offset_y); fp.pelvis_offset_vel_y = canonical_f32(fp.pelvis_offset_vel_y);
+    fp.left_foot_offset_y = canonical_f32(fp.left_foot_offset_y); fp.left_foot_vel_y = canonical_f32(fp.left_foot_vel_y);
+    fp.right_foot_offset_y = canonical_f32(fp.right_foot_offset_y); fp.right_foot_vel_y = canonical_f32(fp.right_foot_vel_y);
+    canonicalize_f3(fp.left_ground_normal); canonicalize_f3(fp.right_ground_normal);
+    fp.left_ankle_pitch_rad = canonical_f32(fp.left_ankle_pitch_rad); fp.left_ankle_pitch_vel = canonical_f32(fp.left_ankle_pitch_vel);
+    fp.left_ankle_roll_rad = canonical_f32(fp.left_ankle_roll_rad); fp.left_ankle_roll_vel = canonical_f32(fp.left_ankle_roll_vel);
+    fp.right_ankle_pitch_rad = canonical_f32(fp.right_ankle_pitch_rad); fp.right_ankle_pitch_vel = canonical_f32(fp.right_ankle_pitch_vel);
+    fp.right_ankle_roll_rad = canonical_f32(fp.right_ankle_roll_rad); fp.right_ankle_roll_vel = canonical_f32(fp.right_ankle_roll_vel);
+}
+
+void canonicalize_aim_ik(SaveAimIkEntry& a) noexcept {
+    for (float& w : a.bone_weights) w = canonical_f32(w);
+    canonicalize_f3(a.local_aim_axis); canonicalize_f3(a.local_up_axis); canonicalize_f3(a.target_world_pos);
+    a.max_yaw_deg = canonical_f32(a.max_yaw_deg); a.max_pitch_deg = canonical_f32(a.max_pitch_deg);
+    a.deadzone_deg = canonical_f32(a.deadzone_deg);
+    a.behind_fade_start_deg = canonical_f32(a.behind_fade_start_deg); a.behind_fade_end_deg = canonical_f32(a.behind_fade_end_deg);
+    a.half_life_sec = canonical_f32(a.half_life_sec); a.weight = canonical_f32(a.weight);
+    a.current_yaw_rad = canonical_f32(a.current_yaw_rad); a.yaw_vel_rad = canonical_f32(a.yaw_vel_rad);
+    a.current_pitch_rad = canonical_f32(a.current_pitch_rad); a.pitch_vel_rad = canonical_f32(a.pitch_vel_rad);
+    a.effective_weight = canonical_f32(a.effective_weight);
+}
+
+void canonicalize_hand_ik(SaveHandIkEntry& h) noexcept {
+    canonicalize_f3(h.target_world_pos); canonicalize_quat(h.target_world_rot);
+    canonicalize_f3(h.elbow_pole_local);
+    canonicalize_f3(h.target_socket_local_pos); canonicalize_quat(h.target_socket_local_rot);
+    h.max_reach_ratio = canonical_f32(h.max_reach_ratio);
+    h.engage_blend_sec = canonical_f32(h.engage_blend_sec); h.release_blend_sec = canonical_f32(h.release_blend_sec);
+    h.weight = canonical_f32(h.weight); h.blend_alpha = canonical_f32(h.blend_alpha);
+    canonicalize_f3(h.last_resolved_world_pos); canonicalize_quat(h.last_resolved_world_rot);
+    h.last_final_error = canonical_f32(h.last_final_error);
+}
+
+void canonicalize_adv_anim(SaveAdvancedAnimState& adv) noexcept {
+    if (adv.motion_matcher) canonicalize_motion_matcher(*adv.motion_matcher);
+    if (adv.inertializer) canonicalize_inertializer(*adv.inertializer);
+    if (adv.foot_placement) canonicalize_foot_placement(*adv.foot_placement);
+    for (auto& a : adv.aim_iks) canonicalize_aim_ik(a);
+    for (auto& h : adv.hand_iks) canonicalize_hand_ik(h);
+    if (adv.graph_motion_matcher) canonicalize_motion_matcher(*adv.graph_motion_matcher);
+    if (adv.graph_inertializer) canonicalize_inertializer(*adv.graph_inertializer);
+    if (adv.graph_foot_placement) canonicalize_foot_placement(*adv.graph_foot_placement);
+    for (auto& a : adv.graph_aim_iks) canonicalize_aim_ik(a);
+    for (auto& h : adv.graph_hand_iks) canonicalize_hand_ik(h);
 }
 
 void canonicalize_anim_sm(SaveAnimSmState& sm) {
@@ -601,6 +1141,9 @@ void canonicalize_save_copy(SaveGameData& data) {
             sk.last_root_motion_rot = Quat{canonical_f32(sk.last_root_motion_rot.x), canonical_f32(sk.last_root_motion_rot.y), canonical_f32(sk.last_root_motion_rot.z), canonical_f32(sk.last_root_motion_rot.w)};
             sk.pending_root_motion_pos = Float3{canonical_f32(sk.pending_root_motion_pos.x), canonical_f32(sk.pending_root_motion_pos.y), canonical_f32(sk.pending_root_motion_pos.z)};
             sk.pending_root_motion_rot = Quat{canonical_f32(sk.pending_root_motion_rot.x), canonical_f32(sk.pending_root_motion_rot.y), canonical_f32(sk.pending_root_motion_rot.z), canonical_f32(sk.pending_root_motion_rot.w)};
+            if (sk.advanced_anim) {
+                canonicalize_adv_anim(*sk.advanced_anim);
+            }
         }
         if (ent.audio_source) {
             ent.audio_source->playhead_frame = canonical_f64(ent.audio_source->playhead_frame);
@@ -1220,6 +1763,9 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
             }
             if ((mask & kDet2EntBitAi) != 0u) {
                 write_f3_le(out, ent.ai_agent->facing);
+            }
+            if ((mask & kDet2EntBitAdvAnim) != 0u) {
+                write_adv_anim_le(out, *ent.skinned_mesh->advanced_anim);
             }
         }
 
@@ -2255,6 +2801,12 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
                     ent.ai_agent->has_facing = true;
                     if (!r.read_f3_le(ent.ai_agent->facing)) return fail("Corrupt DET2 AI facing");
                 }
+                if ((mask & kDet2EntBitAdvAnim) != 0u) {
+                    if (!ent.skinned_mesh) return fail("DET2 AdvAnim extension without skinned_mesh");
+                    SaveAdvancedAnimState adv{};
+                    if (!read_adv_anim_le(r, adv)) return fail("Corrupt DET2 advanced animation state");
+                    ent.skinned_mesh->advanced_anim = std::move(adv);
+                }
             }
 
             // 7b. Physics active pairs
@@ -2920,6 +3472,631 @@ bool json_to_entity_id(const JsonValue* v, EntityId& out, bool allow_empty = fal
     return true;
 }
 
+// --- Rank 8 Advanced Animation JSON Codec ---
+
+JsonValue motion_matcher_to_json(const SaveMotionMatcherState& m) {
+    JsonValue o = JsonValue::make_object();
+    o.set("enabled", m.enabled);
+    o.set("blend_weight", static_cast<double>(canonical_f32(m.blend_weight)));
+    o.set("current_clip_index", m.current_clip_index);
+    o.set("current_db_frame_index", m.current_db_frame_index);
+    o.set("current_time_sec", static_cast<double>(canonical_f32(m.current_time_sec)));
+    o.set("current_looping", m.current_looping);
+    o.set("current_left_planted", m.current_left_planted);
+    o.set("current_right_planted", m.current_right_planted);
+    o.set("time_since_last_search", static_cast<double>(canonical_f32(m.time_since_last_search)));
+    o.set("search_interval_sec", static_cast<double>(canonical_f32(m.search_interval_sec)));
+    o.set("continue_cost_bias", static_cast<double>(canonical_f32(m.continue_cost_bias)));
+    o.set("required_tag_mask", m.required_tag_mask);
+    o.set("allowed_tag_mask", m.allowed_tag_mask);
+    o.set("desired_velocity_world", f3_to_json(m.desired_velocity_world));
+    o.set("desired_facing_world", f3_to_json(m.desired_facing_world));
+    o.set("weight_traj_pos", static_cast<double>(canonical_f32(m.weight_traj_pos)));
+    o.set("weight_traj_dir", static_cast<double>(canonical_f32(m.weight_traj_dir)));
+    o.set("weight_pose_pos", static_cast<double>(canonical_f32(m.weight_pose_pos)));
+    o.set("weight_pose_vel", static_cast<double>(canonical_f32(m.weight_pose_vel)));
+    o.set("weight_hip_vel", static_cast<double>(canonical_f32(m.weight_hip_vel)));
+    o.set("use_inertialization", m.use_inertialization);
+    o.set("inertialize_half_life_sec", static_cast<double>(canonical_f32(m.inertialize_half_life_sec)));
+    o.set("total_searches", m.total_searches);
+    o.set("total_cuts", m.total_cuts);
+    o.set("last_search_cost", static_cast<double>(canonical_f32(m.last_search_cost)));
+    o.set("last_pruned_ratio", static_cast<double>(canonical_f32(m.last_pruned_ratio)));
+    o.set("pred_vel_xz", f2_to_json(m.pred_vel_xz));
+    o.set("pred_acc_xz", f2_to_json(m.pred_acc_xz));
+    o.set("pred_facing_yaw", static_cast<double>(canonical_f32(m.pred_facing_yaw)));
+    o.set("pred_yaw_vel", static_cast<double>(canonical_f32(m.pred_yaw_vel)));
+    o.set("pred_vel_half_life", static_cast<double>(canonical_f32(m.pred_vel_half_life)));
+    o.set("pred_facing_half_life", static_cast<double>(canonical_f32(m.pred_facing_half_life)));
+    o.set("foot_lock_enabled", m.foot_lock_enabled);
+    o.set("fl_left_hip", m.fl_left_hip); o.set("fl_left_knee", m.fl_left_knee); o.set("fl_left_ankle", m.fl_left_ankle);
+    o.set("fl_right_hip", m.fl_right_hip); o.set("fl_right_knee", m.fl_right_knee); o.set("fl_right_ankle", m.fl_right_ankle);
+    o.set("fl_left_pole", f3_to_json(m.fl_left_pole));
+    o.set("fl_right_pole", f3_to_json(m.fl_right_pole));
+    o.set("fl_unlock_blend_sec", static_cast<double>(canonical_f32(m.fl_unlock_blend_sec)));
+    o.set("fl_max_stretch_m", static_cast<double>(canonical_f32(m.fl_max_stretch_m)));
+    auto ch_to_j = [](const SaveFootLockChannel& ch) {
+        JsonValue c = JsonValue::make_object();
+        c.set("locked", ch.locked);
+        c.set("prev_planted", ch.prev_planted);
+        c.set("locked_world_pos", f3_to_json(ch.locked_world_pos));
+        c.set("lock_weight", static_cast<double>(canonical_f32(ch.lock_weight)));
+        c.set("last_skate_m", static_cast<double>(canonical_f32(ch.last_skate_m)));
+        return c;
+    };
+    o.set("fl_left", ch_to_j(m.fl_left));
+    o.set("fl_right", ch_to_j(m.fl_right));
+    o.set("fl_max_skate_m", static_cast<double>(canonical_f32(m.fl_max_skate_m)));
+    o.set("fl_engagements", m.fl_engagements);
+    return o;
+}
+
+bool json_to_motion_matcher(const JsonValue* v, SaveMotionMatcherState& m) {
+    if (!v || !v->is_object()) return false;
+    auto j_to_ch = [](const JsonValue* c, SaveFootLockChannel& ch) {
+        return c && c->is_object() &&
+               json_to_bool(c->find("locked"), ch.locked) &&
+               json_to_bool(c->find("prev_planted"), ch.prev_planted) &&
+               json_to_f3(c->find("locked_world_pos"), ch.locked_world_pos) &&
+               json_to_f32(c->find("lock_weight"), ch.lock_weight) &&
+               json_to_f32(c->find("last_skate_m"), ch.last_skate_m);
+    };
+    return json_to_bool(v->find("enabled"), m.enabled) &&
+           json_to_f32(v->find("blend_weight"), m.blend_weight) &&
+           json_to_u32(v->find("current_clip_index"), m.current_clip_index) &&
+           json_to_u32(v->find("current_db_frame_index"), m.current_db_frame_index) &&
+           json_to_f32(v->find("current_time_sec"), m.current_time_sec) &&
+           json_to_bool(v->find("current_looping"), m.current_looping) &&
+           json_to_bool(v->find("current_left_planted"), m.current_left_planted) &&
+           json_to_bool(v->find("current_right_planted"), m.current_right_planted) &&
+           json_to_f32(v->find("time_since_last_search"), m.time_since_last_search) &&
+           json_to_f32(v->find("search_interval_sec"), m.search_interval_sec) &&
+           json_to_f32(v->find("continue_cost_bias"), m.continue_cost_bias) &&
+           json_to_u32(v->find("required_tag_mask"), m.required_tag_mask) &&
+           json_to_u32(v->find("allowed_tag_mask"), m.allowed_tag_mask) &&
+           json_to_f3(v->find("desired_velocity_world"), m.desired_velocity_world) &&
+           json_to_f3(v->find("desired_facing_world"), m.desired_facing_world) &&
+           json_to_f32(v->find("weight_traj_pos"), m.weight_traj_pos) &&
+           json_to_f32(v->find("weight_traj_dir"), m.weight_traj_dir) &&
+           json_to_f32(v->find("weight_pose_pos"), m.weight_pose_pos) &&
+           json_to_f32(v->find("weight_pose_vel"), m.weight_pose_vel) &&
+           json_to_f32(v->find("weight_hip_vel"), m.weight_hip_vel) &&
+           json_to_bool(v->find("use_inertialization"), m.use_inertialization) &&
+           json_to_f32(v->find("inertialize_half_life_sec"), m.inertialize_half_life_sec) &&
+           json_to_u32(v->find("total_searches"), m.total_searches) &&
+           json_to_u32(v->find("total_cuts"), m.total_cuts) &&
+           json_to_f32(v->find("last_search_cost"), m.last_search_cost) &&
+           json_to_f32(v->find("last_pruned_ratio"), m.last_pruned_ratio) &&
+           json_to_f2(v->find("pred_vel_xz"), m.pred_vel_xz) &&
+           json_to_f2(v->find("pred_acc_xz"), m.pred_acc_xz) &&
+           json_to_f32(v->find("pred_facing_yaw"), m.pred_facing_yaw) &&
+           json_to_f32(v->find("pred_yaw_vel"), m.pred_yaw_vel) &&
+           json_to_f32(v->find("pred_vel_half_life"), m.pred_vel_half_life) &&
+           json_to_f32(v->find("pred_facing_half_life"), m.pred_facing_half_life) &&
+           json_to_bool(v->find("foot_lock_enabled"), m.foot_lock_enabled) &&
+           json_to_u32(v->find("fl_left_hip"), m.fl_left_hip) &&
+           json_to_u32(v->find("fl_left_knee"), m.fl_left_knee) &&
+           json_to_u32(v->find("fl_left_ankle"), m.fl_left_ankle) &&
+           json_to_u32(v->find("fl_right_hip"), m.fl_right_hip) &&
+           json_to_u32(v->find("fl_right_knee"), m.fl_right_knee) &&
+           json_to_u32(v->find("fl_right_ankle"), m.fl_right_ankle) &&
+           json_to_f3(v->find("fl_left_pole"), m.fl_left_pole) &&
+           json_to_f3(v->find("fl_right_pole"), m.fl_right_pole) &&
+           json_to_f32(v->find("fl_unlock_blend_sec"), m.fl_unlock_blend_sec) &&
+           json_to_f32(v->find("fl_max_stretch_m"), m.fl_max_stretch_m) &&
+           j_to_ch(v->find("fl_left"), m.fl_left) &&
+           j_to_ch(v->find("fl_right"), m.fl_right) &&
+           json_to_f32(v->find("fl_max_skate_m"), m.fl_max_skate_m) &&
+           json_to_u32(v->find("fl_engagements"), m.fl_engagements);
+}
+
+JsonValue inertializer_to_json(const SaveInertializerState& in) {
+    JsonValue o = JsonValue::make_object();
+    o.set("enabled", in.enabled);
+    o.set("mode", static_cast<uint32_t>(in.mode));
+    o.set("half_life_sec", static_cast<double>(canonical_f32(in.half_life_sec)));
+    o.set("duration_sec", static_cast<double>(canonical_f32(in.duration_sec)));
+    o.set("elapsed_sec", static_cast<double>(canonical_f32(in.elapsed_sec)));
+    o.set("active", in.active);
+    o.set("has_prev_pose", in.has_prev_pose);
+    o.set("prev_dt", static_cast<double>(canonical_f32(in.prev_dt)));
+    o.set("cut_count", in.cut_count);
+    JsonValue jo = JsonValue::make_array();
+    for (const auto& j : in.offsets) {
+        JsonValue e = JsonValue::make_object();
+        e.set("pos", f3_to_json(j.pos)); e.set("pos_vel", f3_to_json(j.pos_vel));
+        e.set("rot_vec", f3_to_json(j.rot_vec)); e.set("rot_vel", f3_to_json(j.rot_vel));
+        e.set("scale", f3_to_json(j.scale)); e.set("scale_vel", f3_to_json(j.scale_vel));
+        e.set("pos_x0", f3_to_json(j.pos_x0)); e.set("pos_v0", f3_to_json(j.pos_v0));
+        e.set("rot_x0", f3_to_json(j.rot_x0)); e.set("rot_v0", f3_to_json(j.rot_v0));
+        e.set("scale_x0", f3_to_json(j.scale_x0)); e.set("scale_v0", f3_to_json(j.scale_v0));
+        jo.push_back(std::move(e));
+    }
+    o.set("offsets", std::move(jo));
+    JsonValue jp = JsonValue::make_array();
+    for (const auto& p : in.prev_output_pose) {
+        JsonValue e = JsonValue::make_object();
+        e.set("position", f3_to_json(p.position));
+        e.set("rotation", quat_to_json(p.rotation));
+        e.set("scale", f3_to_json(p.scale));
+        jp.push_back(std::move(e));
+    }
+    o.set("prev_output_pose", std::move(jp));
+    JsonValue jv = JsonValue::make_array();
+    for (const auto& vel : in.prev_output_vel) {
+        JsonValue e = JsonValue::make_object();
+        e.set("linear_vel", f3_to_json(vel.linear_vel));
+        e.set("angular_vel", f3_to_json(vel.angular_vel));
+        e.set("scale_vel", f3_to_json(vel.scale_vel));
+        jv.push_back(std::move(e));
+    }
+    o.set("prev_output_vel", std::move(jv));
+    return o;
+}
+
+bool json_to_inertializer(const JsonValue* v, SaveInertializerState& in) {
+    if (!v || !v->is_object()) return false;
+    uint32_t m = 0u;
+    if (!json_to_bool(v->find("enabled"), in.enabled) ||
+        !json_to_u32(v->find("mode"), m) || m > 1u ||
+        !json_to_f32(v->find("half_life_sec"), in.half_life_sec) ||
+        !json_to_f32(v->find("duration_sec"), in.duration_sec) ||
+        !json_to_f32(v->find("elapsed_sec"), in.elapsed_sec) ||
+        !json_to_bool(v->find("active"), in.active) ||
+        !json_to_bool(v->find("has_prev_pose"), in.has_prev_pose) ||
+        !json_to_f32(v->find("prev_dt"), in.prev_dt) ||
+        !json_to_u32(v->find("cut_count"), in.cut_count)) {
+        return false;
+    }
+    in.mode = static_cast<uint8_t>(m);
+    if (const JsonValue* jo = v->find("offsets")) {
+        if (!jo->is_array() || jo->array_val.size() > kMaxSaveAdvAnimJoints) return false;
+        in.offsets.resize(jo->array_val.size());
+        for (size_t i = 0u; i < jo->array_val.size(); ++i) {
+            const JsonValue& e = jo->array_val[i];
+            auto& d = in.offsets[i];
+            if (!e.is_object() ||
+                !json_to_f3(e.find("pos"), d.pos) || !json_to_f3(e.find("pos_vel"), d.pos_vel) ||
+                !json_to_f3(e.find("rot_vec"), d.rot_vec) || !json_to_f3(e.find("rot_vel"), d.rot_vel) ||
+                !json_to_f3(e.find("scale"), d.scale) || !json_to_f3(e.find("scale_vel"), d.scale_vel) ||
+                !json_to_f3(e.find("pos_x0"), d.pos_x0) || !json_to_f3(e.find("pos_v0"), d.pos_v0) ||
+                !json_to_f3(e.find("rot_x0"), d.rot_x0) || !json_to_f3(e.find("rot_v0"), d.rot_v0) ||
+                !json_to_f3(e.find("scale_x0"), d.scale_x0) || !json_to_f3(e.find("scale_v0"), d.scale_v0)) {
+                return false;
+            }
+        }
+    }
+    if (const JsonValue* jp = v->find("prev_output_pose")) {
+        if (!jp->is_array() || jp->array_val.size() > kMaxSaveAdvAnimJoints) return false;
+        in.prev_output_pose.resize(jp->array_val.size());
+        for (size_t i = 0u; i < jp->array_val.size(); ++i) {
+            const JsonValue& e = jp->array_val[i];
+            if (!e.is_object() ||
+                !json_to_f3(e.find("position"), in.prev_output_pose[i].position) ||
+                !json_to_quat(e.find("rotation"), in.prev_output_pose[i].rotation) ||
+                !json_to_f3(e.find("scale"), in.prev_output_pose[i].scale)) {
+                return false;
+            }
+        }
+    }
+    if (const JsonValue* jv = v->find("prev_output_vel")) {
+        if (!jv->is_array() || jv->array_val.size() > kMaxSaveAdvAnimJoints) return false;
+        in.prev_output_vel.resize(jv->array_val.size());
+        for (size_t i = 0u; i < jv->array_val.size(); ++i) {
+            const JsonValue& e = jv->array_val[i];
+            if (!e.is_object() ||
+                !json_to_f3(e.find("linear_vel"), in.prev_output_vel[i].linear_vel) ||
+                !json_to_f3(e.find("angular_vel"), in.prev_output_vel[i].angular_vel) ||
+                !json_to_f3(e.find("scale_vel"), in.prev_output_vel[i].scale_vel)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+JsonValue foot_placement_to_json(const SaveFootPlacementState& fp) {
+    JsonValue o = JsonValue::make_object();
+    o.set("enabled", fp.enabled);
+    o.set("pelvis_joint", fp.pelvis_joint);
+    o.set("left_hip_joint", fp.left_hip_joint); o.set("left_knee_joint", fp.left_knee_joint); o.set("left_ankle_joint", fp.left_ankle_joint);
+    o.set("right_hip_joint", fp.right_hip_joint); o.set("right_knee_joint", fp.right_knee_joint); o.set("right_ankle_joint", fp.right_ankle_joint);
+    o.set("left_knee_pole_local", f3_to_json(fp.left_knee_pole_local));
+    o.set("right_knee_pole_local", f3_to_json(fp.right_knee_pole_local));
+    o.set("foot_height_offset", static_cast<double>(canonical_f32(fp.foot_height_offset)));
+    o.set("ray_start_height", static_cast<double>(canonical_f32(fp.ray_start_height)));
+    o.set("ray_length", static_cast<double>(canonical_f32(fp.ray_length)));
+    o.set("max_step_up", static_cast<double>(canonical_f32(fp.max_step_up)));
+    o.set("max_step_down", static_cast<double>(canonical_f32(fp.max_step_down)));
+    o.set("pelvis_half_life_sec", static_cast<double>(canonical_f32(fp.pelvis_half_life_sec)));
+    o.set("foot_offset_half_life_sec", static_cast<double>(canonical_f32(fp.foot_offset_half_life_sec)));
+    o.set("ankle_align_half_life_sec", static_cast<double>(canonical_f32(fp.ankle_align_half_life_sec)));
+    o.set("max_ankle_pitch_deg", static_cast<double>(canonical_f32(fp.max_ankle_pitch_deg)));
+    o.set("max_ankle_roll_deg", static_cast<double>(canonical_f32(fp.max_ankle_roll_deg)));
+    o.set("weight", static_cast<double>(canonical_f32(fp.weight)));
+    o.set("pelvis_offset_y", static_cast<double>(canonical_f32(fp.pelvis_offset_y)));
+    o.set("pelvis_offset_vel_y", static_cast<double>(canonical_f32(fp.pelvis_offset_vel_y)));
+    o.set("left_foot_offset_y", static_cast<double>(canonical_f32(fp.left_foot_offset_y)));
+    o.set("left_foot_vel_y", static_cast<double>(canonical_f32(fp.left_foot_vel_y)));
+    o.set("right_foot_offset_y", static_cast<double>(canonical_f32(fp.right_foot_offset_y)));
+    o.set("right_foot_vel_y", static_cast<double>(canonical_f32(fp.right_foot_vel_y)));
+    o.set("left_ground_normal", f3_to_json(fp.left_ground_normal));
+    o.set("right_ground_normal", f3_to_json(fp.right_ground_normal));
+    o.set("left_ankle_pitch_rad", static_cast<double>(canonical_f32(fp.left_ankle_pitch_rad)));
+    o.set("left_ankle_pitch_vel", static_cast<double>(canonical_f32(fp.left_ankle_pitch_vel)));
+    o.set("left_ankle_roll_rad", static_cast<double>(canonical_f32(fp.left_ankle_roll_rad)));
+    o.set("left_ankle_roll_vel", static_cast<double>(canonical_f32(fp.left_ankle_roll_vel)));
+    o.set("right_ankle_pitch_rad", static_cast<double>(canonical_f32(fp.right_ankle_pitch_rad)));
+    o.set("right_ankle_pitch_vel", static_cast<double>(canonical_f32(fp.right_ankle_pitch_vel)));
+    o.set("right_ankle_roll_rad", static_cast<double>(canonical_f32(fp.right_ankle_roll_rad)));
+    o.set("right_ankle_roll_vel", static_cast<double>(canonical_f32(fp.right_ankle_roll_vel)));
+    o.set("left_grounded", fp.left_grounded);
+    o.set("right_grounded", fp.right_grounded);
+    return o;
+}
+
+bool json_to_foot_placement(const JsonValue* v, SaveFootPlacementState& fp) {
+    if (!v || !v->is_object()) return false;
+    return json_to_bool(v->find("enabled"), fp.enabled) &&
+           json_to_u32(v->find("pelvis_joint"), fp.pelvis_joint) &&
+           json_to_u32(v->find("left_hip_joint"), fp.left_hip_joint) &&
+           json_to_u32(v->find("left_knee_joint"), fp.left_knee_joint) &&
+           json_to_u32(v->find("left_ankle_joint"), fp.left_ankle_joint) &&
+           json_to_u32(v->find("right_hip_joint"), fp.right_hip_joint) &&
+           json_to_u32(v->find("right_knee_joint"), fp.right_knee_joint) &&
+           json_to_u32(v->find("right_ankle_joint"), fp.right_ankle_joint) &&
+           json_to_f3(v->find("left_knee_pole_local"), fp.left_knee_pole_local) &&
+           json_to_f3(v->find("right_knee_pole_local"), fp.right_knee_pole_local) &&
+           json_to_f32(v->find("foot_height_offset"), fp.foot_height_offset) &&
+           json_to_f32(v->find("ray_start_height"), fp.ray_start_height) &&
+           json_to_f32(v->find("ray_length"), fp.ray_length) &&
+           json_to_f32(v->find("max_step_up"), fp.max_step_up) &&
+           json_to_f32(v->find("max_step_down"), fp.max_step_down) &&
+           json_to_f32(v->find("pelvis_half_life_sec"), fp.pelvis_half_life_sec) &&
+           json_to_f32(v->find("foot_offset_half_life_sec"), fp.foot_offset_half_life_sec) &&
+           json_to_f32(v->find("ankle_align_half_life_sec"), fp.ankle_align_half_life_sec) &&
+           json_to_f32(v->find("max_ankle_pitch_deg"), fp.max_ankle_pitch_deg) &&
+           json_to_f32(v->find("max_ankle_roll_deg"), fp.max_ankle_roll_deg) &&
+           json_to_f32(v->find("weight"), fp.weight) &&
+           json_to_f32(v->find("pelvis_offset_y"), fp.pelvis_offset_y) &&
+           json_to_f32(v->find("pelvis_offset_vel_y"), fp.pelvis_offset_vel_y) &&
+           json_to_f32(v->find("left_foot_offset_y"), fp.left_foot_offset_y) &&
+           json_to_f32(v->find("left_foot_vel_y"), fp.left_foot_vel_y) &&
+           json_to_f32(v->find("right_foot_offset_y"), fp.right_foot_offset_y) &&
+           json_to_f32(v->find("right_foot_vel_y"), fp.right_foot_vel_y) &&
+           json_to_f3(v->find("left_ground_normal"), fp.left_ground_normal) &&
+           json_to_f3(v->find("right_ground_normal"), fp.right_ground_normal) &&
+           json_to_f32(v->find("left_ankle_pitch_rad"), fp.left_ankle_pitch_rad) &&
+           json_to_f32(v->find("left_ankle_pitch_vel"), fp.left_ankle_pitch_vel) &&
+           json_to_f32(v->find("left_ankle_roll_rad"), fp.left_ankle_roll_rad) &&
+           json_to_f32(v->find("left_ankle_roll_vel"), fp.left_ankle_roll_vel) &&
+           json_to_f32(v->find("right_ankle_pitch_rad"), fp.right_ankle_pitch_rad) &&
+           json_to_f32(v->find("right_ankle_pitch_vel"), fp.right_ankle_pitch_vel) &&
+           json_to_f32(v->find("right_ankle_roll_rad"), fp.right_ankle_roll_rad) &&
+           json_to_f32(v->find("right_ankle_roll_vel"), fp.right_ankle_roll_vel) &&
+           json_to_bool(v->find("left_grounded"), fp.left_grounded) &&
+           json_to_bool(v->find("right_grounded"), fp.right_grounded);
+}
+
+JsonValue aim_ik_to_json(const SaveAimIkEntry& a) {
+    JsonValue o = JsonValue::make_object();
+    o.set("enabled", a.enabled);
+    JsonValue jc = JsonValue::make_array();
+    for (uint32_t j : a.chain_joints) jc.push_back(j);
+    o.set("chain_joints", std::move(jc));
+    JsonValue jw = JsonValue::make_array();
+    for (float w : a.bone_weights) jw.push_back(static_cast<double>(canonical_f32(w)));
+    o.set("bone_weights", std::move(jw));
+    o.set("local_aim_axis", f3_to_json(a.local_aim_axis));
+    o.set("local_up_axis", f3_to_json(a.local_up_axis));
+    o.set("target_world_pos", f3_to_json(a.target_world_pos));
+    o.set("max_yaw_deg", static_cast<double>(canonical_f32(a.max_yaw_deg)));
+    o.set("max_pitch_deg", static_cast<double>(canonical_f32(a.max_pitch_deg)));
+    o.set("deadzone_deg", static_cast<double>(canonical_f32(a.deadzone_deg)));
+    o.set("behind_fade_start_deg", static_cast<double>(canonical_f32(a.behind_fade_start_deg)));
+    o.set("behind_fade_end_deg", static_cast<double>(canonical_f32(a.behind_fade_end_deg)));
+    o.set("half_life_sec", static_cast<double>(canonical_f32(a.half_life_sec)));
+    o.set("weight", static_cast<double>(canonical_f32(a.weight)));
+    o.set("current_yaw_rad", static_cast<double>(canonical_f32(a.current_yaw_rad)));
+    o.set("yaw_vel_rad", static_cast<double>(canonical_f32(a.yaw_vel_rad)));
+    o.set("current_pitch_rad", static_cast<double>(canonical_f32(a.current_pitch_rad)));
+    o.set("pitch_vel_rad", static_cast<double>(canonical_f32(a.pitch_vel_rad)));
+    o.set("effective_weight", static_cast<double>(canonical_f32(a.effective_weight)));
+    return o;
+}
+
+bool json_to_aim_ik(const JsonValue* v, SaveAimIkEntry& a) {
+    if (!v || !v->is_object()) return false;
+    const JsonValue* jc = v->find("chain_joints");
+    const JsonValue* jw = v->find("bone_weights");
+    if (!jc || !jc->is_array() || jc->array_val.size() > kMaxSaveAdvAnimJoints ||
+        !jw || !jw->is_array() || jw->array_val.size() > kMaxSaveAdvAnimJoints) {
+        return false;
+    }
+    a.chain_joints.resize(jc->array_val.size());
+    for (size_t i = 0u; i < jc->array_val.size(); ++i) {
+        if (!json_to_u32(&jc->array_val[i], a.chain_joints[i])) return false;
+    }
+    a.bone_weights.resize(jw->array_val.size());
+    for (size_t i = 0u; i < jw->array_val.size(); ++i) {
+        if (!json_to_f32(&jw->array_val[i], a.bone_weights[i])) return false;
+    }
+    return json_to_bool(v->find("enabled"), a.enabled) &&
+           json_to_f3(v->find("local_aim_axis"), a.local_aim_axis) &&
+           json_to_f3(v->find("local_up_axis"), a.local_up_axis) &&
+           json_to_f3(v->find("target_world_pos"), a.target_world_pos) &&
+           json_to_f32(v->find("max_yaw_deg"), a.max_yaw_deg) &&
+           json_to_f32(v->find("max_pitch_deg"), a.max_pitch_deg) &&
+           json_to_f32(v->find("deadzone_deg"), a.deadzone_deg) &&
+           json_to_f32(v->find("behind_fade_start_deg"), a.behind_fade_start_deg) &&
+           json_to_f32(v->find("behind_fade_end_deg"), a.behind_fade_end_deg) &&
+           json_to_f32(v->find("half_life_sec"), a.half_life_sec) &&
+           json_to_f32(v->find("weight"), a.weight) &&
+           json_to_f32(v->find("current_yaw_rad"), a.current_yaw_rad) &&
+           json_to_f32(v->find("yaw_vel_rad"), a.yaw_vel_rad) &&
+           json_to_f32(v->find("current_pitch_rad"), a.current_pitch_rad) &&
+           json_to_f32(v->find("pitch_vel_rad"), a.pitch_vel_rad) &&
+           json_to_f32(v->find("effective_weight"), a.effective_weight);
+}
+
+JsonValue hand_ik_to_json(const SaveHandIkEntry& h) {
+    JsonValue o = JsonValue::make_object();
+    o.set("enabled", h.enabled);
+    o.set("shoulder_joint", h.shoulder_joint);
+    o.set("elbow_joint", h.elbow_joint);
+    o.set("wrist_joint", h.wrist_joint);
+    o.set("clavicle_joint", h.clavicle_joint);
+    o.set("target_world_pos", f3_to_json(h.target_world_pos));
+    o.set("target_world_rot", quat_to_json(h.target_world_rot));
+    o.set("align_wrist_rotation", h.align_wrist_rotation);
+    o.set("elbow_pole_local", f3_to_json(h.elbow_pole_local));
+    o.set("target_entity_id", h.target_entity_id.is_valid() ? h.target_entity_id.to_string() : std::string{});
+    o.set("target_socket_local_pos", f3_to_json(h.target_socket_local_pos));
+    o.set("target_socket_local_rot", quat_to_json(h.target_socket_local_rot));
+    o.set("max_reach_ratio", static_cast<double>(canonical_f32(h.max_reach_ratio)));
+    o.set("engage_blend_sec", static_cast<double>(canonical_f32(h.engage_blend_sec)));
+    o.set("release_blend_sec", static_cast<double>(canonical_f32(h.release_blend_sec)));
+    o.set("engage", h.engage);
+    o.set("weight", static_cast<double>(canonical_f32(h.weight)));
+    o.set("blend_alpha", static_cast<double>(canonical_f32(h.blend_alpha)));
+    o.set("last_resolved_world_pos", f3_to_json(h.last_resolved_world_pos));
+    o.set("last_resolved_world_rot", quat_to_json(h.last_resolved_world_rot));
+    o.set("last_final_error", static_cast<double>(canonical_f32(h.last_final_error)));
+    o.set("clamped", h.clamped);
+    return o;
+}
+
+bool json_to_hand_ik(const JsonValue* v, SaveHandIkEntry& h) {
+    if (!v || !v->is_object()) return false;
+    return json_to_bool(v->find("enabled"), h.enabled) &&
+           json_to_u32(v->find("shoulder_joint"), h.shoulder_joint) &&
+           json_to_u32(v->find("elbow_joint"), h.elbow_joint) &&
+           json_to_u32(v->find("wrist_joint"), h.wrist_joint) &&
+           json_to_u32(v->find("clavicle_joint"), h.clavicle_joint) &&
+           json_to_f3(v->find("target_world_pos"), h.target_world_pos) &&
+           json_to_quat(v->find("target_world_rot"), h.target_world_rot) &&
+           json_to_bool(v->find("align_wrist_rotation"), h.align_wrist_rotation) &&
+           json_to_f3(v->find("elbow_pole_local"), h.elbow_pole_local) &&
+           json_to_entity_id(v->find("target_entity_id"), h.target_entity_id, true) &&
+           json_to_f3(v->find("target_socket_local_pos"), h.target_socket_local_pos) &&
+           json_to_quat(v->find("target_socket_local_rot"), h.target_socket_local_rot) &&
+           json_to_f32(v->find("max_reach_ratio"), h.max_reach_ratio) &&
+           json_to_f32(v->find("engage_blend_sec"), h.engage_blend_sec) &&
+           json_to_f32(v->find("release_blend_sec"), h.release_blend_sec) &&
+           json_to_bool(v->find("engage"), h.engage) &&
+           json_to_f32(v->find("weight"), h.weight) &&
+           json_to_f32(v->find("blend_alpha"), h.blend_alpha) &&
+           json_to_f3(v->find("last_resolved_world_pos"), h.last_resolved_world_pos) &&
+           json_to_quat(v->find("last_resolved_world_rot"), h.last_resolved_world_rot) &&
+           json_to_f32(v->find("last_final_error"), h.last_final_error) &&
+           json_to_bool(v->find("clamped"), h.clamped);
+}
+
+JsonValue adv_anim_to_json(const SaveAdvancedAnimState& adv) {
+    JsonValue o = JsonValue::make_object();
+    if (adv.motion_matcher) o.set("motion_matcher", motion_matcher_to_json(*adv.motion_matcher));
+    if (adv.inertializer) o.set("inertializer", inertializer_to_json(*adv.inertializer));
+    if (adv.foot_placement) o.set("foot_placement", foot_placement_to_json(*adv.foot_placement));
+    if (!adv.aim_iks.empty()) {
+        JsonValue arr = JsonValue::make_array();
+        for (const auto& a : adv.aim_iks) arr.push_back(aim_ik_to_json(a));
+        o.set("aim_iks", std::move(arr));
+    }
+    if (!adv.hand_iks.empty()) {
+        JsonValue arr = JsonValue::make_array();
+        for (const auto& h : adv.hand_iks) arr.push_back(hand_ik_to_json(h));
+        o.set("hand_iks", std::move(arr));
+    }
+    if (adv.graph_motion_matcher) o.set("graph_motion_matcher", motion_matcher_to_json(*adv.graph_motion_matcher));
+    if (adv.graph_inertializer) o.set("graph_inertializer", inertializer_to_json(*adv.graph_inertializer));
+    if (adv.graph_foot_placement) o.set("graph_foot_placement", foot_placement_to_json(*adv.graph_foot_placement));
+    if (!adv.graph_aim_iks.empty()) {
+        JsonValue arr = JsonValue::make_array();
+        for (const auto& a : adv.graph_aim_iks) arr.push_back(aim_ik_to_json(a));
+        o.set("graph_aim_iks", std::move(arr));
+    }
+    if (!adv.graph_hand_iks.empty()) {
+        JsonValue arr = JsonValue::make_array();
+        for (const auto& h : adv.graph_hand_iks) arr.push_back(hand_ik_to_json(h));
+        o.set("graph_hand_iks", std::move(arr));
+    }
+    return o;
+}
+
+bool json_to_adv_anim(const JsonValue* v, SaveAdvancedAnimState& adv) {
+    if (!v || !v->is_object()) return false;
+    if (const JsonValue* j = v->find("motion_matcher")) {
+        SaveMotionMatcherState m{};
+        if (!json_to_motion_matcher(j, m)) return false;
+        adv.motion_matcher = m;
+    }
+    if (const JsonValue* j = v->find("inertializer")) {
+        SaveInertializerState in{};
+        if (!json_to_inertializer(j, in)) return false;
+        adv.inertializer = std::move(in);
+    }
+    if (const JsonValue* j = v->find("foot_placement")) {
+        SaveFootPlacementState fp{};
+        if (!json_to_foot_placement(j, fp)) return false;
+        adv.foot_placement = fp;
+    }
+    if (const JsonValue* j = v->find("aim_iks")) {
+        if (!j->is_array() || j->array_val.size() > kMaxSaveAnimIks) return false;
+        adv.aim_iks.resize(j->array_val.size());
+        for (size_t i = 0u; i < j->array_val.size(); ++i) {
+            if (!json_to_aim_ik(&j->array_val[i], adv.aim_iks[i])) return false;
+        }
+    }
+    if (const JsonValue* j = v->find("hand_iks")) {
+        if (!j->is_array() || j->array_val.size() > kMaxSaveAnimIks) return false;
+        adv.hand_iks.resize(j->array_val.size());
+        for (size_t i = 0u; i < j->array_val.size(); ++i) {
+            if (!json_to_hand_ik(&j->array_val[i], adv.hand_iks[i])) return false;
+        }
+    }
+    if (const JsonValue* j = v->find("graph_motion_matcher")) {
+        SaveMotionMatcherState m{};
+        if (!json_to_motion_matcher(j, m)) return false;
+        adv.graph_motion_matcher = m;
+    }
+    if (const JsonValue* j = v->find("graph_inertializer")) {
+        SaveInertializerState in{};
+        if (!json_to_inertializer(j, in)) return false;
+        adv.graph_inertializer = std::move(in);
+    }
+    if (const JsonValue* j = v->find("graph_foot_placement")) {
+        SaveFootPlacementState fp{};
+        if (!json_to_foot_placement(j, fp)) return false;
+        adv.graph_foot_placement = fp;
+    }
+    if (const JsonValue* j = v->find("graph_aim_iks")) {
+        if (!j->is_array() || j->array_val.size() > kMaxSaveAnimIks) return false;
+        adv.graph_aim_iks.resize(j->array_val.size());
+        for (size_t i = 0u; i < j->array_val.size(); ++i) {
+            if (!json_to_aim_ik(&j->array_val[i], adv.graph_aim_iks[i])) return false;
+        }
+    }
+    if (const JsonValue* j = v->find("graph_hand_iks")) {
+        if (!j->is_array() || j->array_val.size() > kMaxSaveAnimIks) return false;
+        adv.graph_hand_iks.resize(j->array_val.size());
+        for (size_t i = 0u; i < j->array_val.size(); ++i) {
+            if (!json_to_hand_ik(&j->array_val[i], adv.graph_hand_iks[i])) return false;
+        }
+    }
+    return true;
+}
+
+bool validate_adv_anim_state(const SaveAdvancedAnimState& adv) noexcept {
+    auto ok_unit = [](float v) noexcept { return is_finite_f(v) && v >= 0.0f && v <= 1.0f; };
+    auto ok_mm = [&](const SaveMotionMatcherState& m) noexcept {
+        return ok_unit(m.blend_weight) &&
+               is_finite_f(m.current_time_sec) && is_finite_f(m.time_since_last_search) &&
+               is_finite_f(m.search_interval_sec) && m.search_interval_sec >= 0.0f &&
+               is_finite_f(m.continue_cost_bias) &&
+               is_finite_f3(m.desired_velocity_world) && is_finite_f3(m.desired_facing_world) &&
+               is_finite_f(m.weight_traj_pos) && m.weight_traj_pos >= 0.0f &&
+               is_finite_f(m.weight_traj_dir) && m.weight_traj_dir >= 0.0f &&
+               is_finite_f(m.weight_pose_pos) && m.weight_pose_pos >= 0.0f &&
+               is_finite_f(m.weight_pose_vel) && m.weight_pose_vel >= 0.0f &&
+               is_finite_f(m.weight_hip_vel) && m.weight_hip_vel >= 0.0f &&
+               is_finite_f(m.inertialize_half_life_sec) && m.inertialize_half_life_sec > 0.0f &&
+               is_finite_f(m.last_search_cost) && ok_unit(m.last_pruned_ratio) &&
+               is_finite_f2(m.pred_vel_xz) && is_finite_f2(m.pred_acc_xz) &&
+               is_finite_f(m.pred_facing_yaw) && is_finite_f(m.pred_yaw_vel) &&
+               is_finite_f(m.pred_vel_half_life) && m.pred_vel_half_life > 0.0f &&
+               is_finite_f(m.pred_facing_half_life) && m.pred_facing_half_life > 0.0f &&
+               is_finite_f3(m.fl_left_pole) && is_finite_f3(m.fl_right_pole) &&
+               is_finite_f(m.fl_unlock_blend_sec) && m.fl_unlock_blend_sec > 0.0f &&
+               is_finite_f(m.fl_max_stretch_m) && m.fl_max_stretch_m > 0.0f &&
+               is_finite_f3(m.fl_left.locked_world_pos) && ok_unit(m.fl_left.lock_weight) &&
+               is_finite_f(m.fl_left.last_skate_m) && m.fl_left.last_skate_m >= 0.0f &&
+               is_finite_f3(m.fl_right.locked_world_pos) && ok_unit(m.fl_right.lock_weight) &&
+               is_finite_f(m.fl_right.last_skate_m) && m.fl_right.last_skate_m >= 0.0f &&
+               is_finite_f(m.fl_max_skate_m) && m.fl_max_skate_m >= 0.0f;
+    };
+    auto ok_in = [](const SaveInertializerState& in) noexcept {
+        if (in.mode > 1u || !is_finite_f(in.half_life_sec) || in.half_life_sec <= 0.0f ||
+            !is_finite_f(in.duration_sec) || in.duration_sec <= 0.0f ||
+            !is_finite_f(in.elapsed_sec) || !is_finite_f(in.prev_dt) ||
+            in.offsets.size() > kMaxSaveAdvAnimJoints ||
+            in.prev_output_pose.size() > kMaxSaveAdvAnimJoints ||
+            in.prev_output_vel.size() > kMaxSaveAdvAnimJoints) {
+            return false;
+        }
+        for (const auto& o : in.offsets) {
+            if (!is_finite_f3(o.pos) || !is_finite_f3(o.pos_vel) ||
+                !is_finite_f3(o.rot_vec) || !is_finite_f3(o.rot_vel) ||
+                !is_finite_f3(o.scale) || !is_finite_f3(o.scale_vel) ||
+                !is_finite_f3(o.pos_x0) || !is_finite_f3(o.pos_v0) ||
+                !is_finite_f3(o.rot_x0) || !is_finite_f3(o.rot_v0) ||
+                !is_finite_f3(o.scale_x0) || !is_finite_f3(o.scale_v0)) {
+                return false;
+            }
+        }
+        for (const auto& p : in.prev_output_pose) {
+            if (!is_finite_f3(p.position) || !is_valid_quat(p.rotation) || !is_finite_f3(p.scale)) return false;
+        }
+        for (const auto& vel : in.prev_output_vel) {
+            if (!is_finite_f3(vel.linear_vel) || !is_finite_f3(vel.angular_vel) || !is_finite_f3(vel.scale_vel)) return false;
+        }
+        return true;
+    };
+    auto ok_fp = [&](const SaveFootPlacementState& fp) noexcept {
+        return is_finite_f3(fp.left_knee_pole_local) && is_finite_f3(fp.right_knee_pole_local) &&
+               is_finite_f(fp.foot_height_offset) && is_finite_f(fp.ray_start_height) && is_finite_f(fp.ray_length) &&
+               is_finite_f(fp.max_step_up) && fp.max_step_up >= 0.0f &&
+               is_finite_f(fp.max_step_down) && fp.max_step_down >= 0.0f &&
+               is_finite_f(fp.pelvis_half_life_sec) && fp.pelvis_half_life_sec > 0.0f &&
+               is_finite_f(fp.foot_offset_half_life_sec) && fp.foot_offset_half_life_sec > 0.0f &&
+               is_finite_f(fp.ankle_align_half_life_sec) && fp.ankle_align_half_life_sec > 0.0f &&
+               is_finite_f(fp.max_ankle_pitch_deg) && is_finite_f(fp.max_ankle_roll_deg) && ok_unit(fp.weight) &&
+               is_finite_f(fp.pelvis_offset_y) && is_finite_f(fp.pelvis_offset_vel_y) &&
+               is_finite_f(fp.left_foot_offset_y) && is_finite_f(fp.left_foot_vel_y) &&
+               is_finite_f(fp.right_foot_offset_y) && is_finite_f(fp.right_foot_vel_y) &&
+               is_finite_f3(fp.left_ground_normal) && is_finite_f3(fp.right_ground_normal) &&
+               is_finite_f(fp.left_ankle_pitch_rad) && is_finite_f(fp.left_ankle_pitch_vel) &&
+               is_finite_f(fp.left_ankle_roll_rad) && is_finite_f(fp.left_ankle_roll_vel) &&
+               is_finite_f(fp.right_ankle_pitch_rad) && is_finite_f(fp.right_ankle_pitch_vel) &&
+               is_finite_f(fp.right_ankle_roll_rad) && is_finite_f(fp.right_ankle_roll_vel);
+    };
+    auto ok_aim = [&](const SaveAimIkEntry& a) noexcept {
+        if (a.chain_joints.size() > kMaxSaveAdvAnimJoints || a.bone_weights.size() > kMaxSaveAdvAnimJoints) return false;
+        for (float w : a.bone_weights) if (!is_finite_f(w) || w < 0.0f) return false;
+        return is_finite_f3(a.local_aim_axis) && is_finite_f3(a.local_up_axis) && is_finite_f3(a.target_world_pos) &&
+               is_finite_f(a.max_yaw_deg) && is_finite_f(a.max_pitch_deg) && is_finite_f(a.deadzone_deg) &&
+               is_finite_f(a.behind_fade_start_deg) && is_finite_f(a.behind_fade_end_deg) &&
+               is_finite_f(a.half_life_sec) && a.half_life_sec > 0.0f && ok_unit(a.weight) &&
+               is_finite_f(a.current_yaw_rad) && is_finite_f(a.yaw_vel_rad) &&
+               is_finite_f(a.current_pitch_rad) && is_finite_f(a.pitch_vel_rad) && ok_unit(a.effective_weight);
+    };
+    auto ok_hand = [&](const SaveHandIkEntry& h) noexcept {
+        return is_finite_f3(h.target_world_pos) && is_valid_quat(h.target_world_rot) &&
+               is_finite_f3(h.elbow_pole_local) &&
+               is_finite_f3(h.target_socket_local_pos) && is_valid_quat(h.target_socket_local_rot) &&
+               is_finite_f(h.max_reach_ratio) && h.max_reach_ratio > 0.0f && h.max_reach_ratio <= 1.0f &&
+               is_finite_f(h.engage_blend_sec) && h.engage_blend_sec > 0.0f &&
+               is_finite_f(h.release_blend_sec) && h.release_blend_sec > 0.0f &&
+               ok_unit(h.weight) && ok_unit(h.blend_alpha) &&
+               is_finite_f3(h.last_resolved_world_pos) && is_valid_quat(h.last_resolved_world_rot) &&
+               is_finite_f(h.last_final_error);
+    };
+
+    if (adv.motion_matcher && !ok_mm(*adv.motion_matcher)) return false;
+    if (adv.inertializer && !ok_in(*adv.inertializer)) return false;
+    if (adv.foot_placement && !ok_fp(*adv.foot_placement)) return false;
+    if (adv.aim_iks.size() > kMaxSaveAnimIks || adv.hand_iks.size() > kMaxSaveAnimIks) return false;
+    for (const auto& a : adv.aim_iks) if (!ok_aim(a)) return false;
+    for (const auto& h : adv.hand_iks) if (!ok_hand(h)) return false;
+
+    if (adv.graph_motion_matcher && !ok_mm(*adv.graph_motion_matcher)) return false;
+    if (adv.graph_inertializer && !ok_in(*adv.graph_inertializer)) return false;
+    if (adv.graph_foot_placement && !ok_fp(*adv.graph_foot_placement)) return false;
+    if (adv.graph_aim_iks.size() > kMaxSaveAnimIks || adv.graph_hand_iks.size() > kMaxSaveAnimIks) return false;
+    for (const auto& a : adv.graph_aim_iks) if (!ok_aim(a)) return false;
+    for (const auto& h : adv.graph_hand_iks) if (!ok_hand(h)) return false;
+    return true;
+}
+
 std::string_view body_type_to_str(ecs::BodyType t) noexcept {
     switch (t) {
         case ecs::BodyType::Static:    return "static";
@@ -3513,6 +4690,9 @@ Status validate_save_data(const SaveGameData& data) {
                 for (float ca : ik.max_cone_angles_deg) {
                     if (!is_finite_f(ca)) return fail("Non-finite FABRIK cone angle");
                 }
+            }
+            if (sk.advanced_anim && !validate_adv_anim_state(*sk.advanced_anim)) {
+                return fail("Invalid SkinnedMesh advanced animation state");
             }
         }
         if (ent.audio_source) {
@@ -4337,6 +5517,9 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
                     jfb.push_back(std::move(o));
                 }
                 jsk.set("fabrik_iks", std::move(jfb));
+            }
+            if (sk.advanced_anim && has_adv_anim_det2_ext(sk)) {
+                jsk.set("advanced_anim", adv_anim_to_json(*sk.advanced_anim));
             }
             je.set("skinned_mesh", std::move(jsk));
         }
@@ -5341,6 +6524,11 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
                         if (!json_to_f32(&jca->array_val[ci], ik.max_cone_angles_deg[ci])) return fail("Invalid JSON fabrik cone");
                     }
                 }
+            }
+            if (const JsonValue* jadv = jsk->find("advanced_anim")) {
+                SaveAdvancedAnimState adv{};
+                if (!json_to_adv_anim(jadv, adv)) return fail("Invalid JSON advanced_anim");
+                sk.advanced_anim = std::move(adv);
             }
             ent.skinned_mesh = std::move(sk);
         }

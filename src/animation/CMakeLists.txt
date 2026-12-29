@@ -7,6 +7,9 @@ add_library(stratum_animation_core STATIC
     state_machine.cpp
     blend_space.cpp
     ik.cpp
+    inertializer.cpp
+    motion_matching.cpp
+    procedural_ik.cpp
     root_motion.cpp
     layers.cpp
     gltf_skin.cpp

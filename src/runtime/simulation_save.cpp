@@ -112,6 +112,375 @@ scene::SaveAnimSmState to_save_sm(const animation::AnimationStateMachine::StateS
     return out;
 }
 
+scene::SaveMotionMatcherState to_save_mm(const animation::MotionMatcherSnapshot& s) {
+    scene::SaveMotionMatcherState o{};
+    o.enabled = s.enabled;
+    o.blend_weight = s.blend_weight;
+    o.current_clip_index = s.current_clip_index;
+    o.current_db_frame_index = s.current_db_frame_index;
+    o.current_time_sec = s.current_time_sec;
+    o.current_looping = s.current_looping;
+    o.current_left_planted = s.current_left_planted;
+    o.current_right_planted = s.current_right_planted;
+    o.time_since_last_search = s.time_since_last_search;
+    o.search_interval_sec = s.search_interval_sec;
+    o.continue_cost_bias = s.continue_cost_bias;
+    o.required_tag_mask = s.required_tag_mask;
+    o.allowed_tag_mask = s.allowed_tag_mask;
+    o.desired_velocity_world = s.desired_velocity_world;
+    o.desired_facing_world = s.desired_facing_world;
+    o.weight_traj_pos = s.weights.trajectory_pos_w;
+    o.weight_traj_dir = s.weights.trajectory_dir_w;
+    o.weight_pose_pos = s.weights.pose_pos_w;
+    o.weight_pose_vel = s.weights.pose_vel_w;
+    o.weight_hip_vel = s.weights.hip_vel_w;
+    o.use_inertialization = s.use_inertialization;
+    o.inertialize_half_life_sec = s.inertialize_half_life_sec;
+    o.total_searches = s.total_searches;
+    o.total_cuts = s.total_cuts;
+    o.last_search_cost = s.last_search_cost;
+    o.last_pruned_ratio = s.last_pruned_ratio;
+    o.pred_vel_xz = s.predictor.current_vel_xz;
+    o.pred_acc_xz = s.predictor.current_acc_xz;
+    o.pred_facing_yaw = s.predictor.current_facing_yaw;
+    o.pred_yaw_vel = s.predictor.current_yaw_vel;
+    o.pred_vel_half_life = s.predictor.velocity_half_life_sec;
+    o.pred_facing_half_life = s.predictor.facing_half_life_sec;
+    o.foot_lock_enabled = s.foot_lock.config.enabled;
+    o.fl_left_hip = s.foot_lock.config.left_hip_joint;
+    o.fl_left_knee = s.foot_lock.config.left_knee_joint;
+    o.fl_left_ankle = s.foot_lock.config.left_ankle_joint;
+    o.fl_right_hip = s.foot_lock.config.right_hip_joint;
+    o.fl_right_knee = s.foot_lock.config.right_knee_joint;
+    o.fl_right_ankle = s.foot_lock.config.right_ankle_joint;
+    o.fl_left_pole = s.foot_lock.config.left_knee_pole_local;
+    o.fl_right_pole = s.foot_lock.config.right_knee_pole_local;
+    o.fl_unlock_blend_sec = s.foot_lock.config.unlock_blend_sec;
+    o.fl_max_stretch_m = s.foot_lock.config.max_lock_stretch_m;
+    o.fl_left = scene::SaveFootLockChannel{
+        s.foot_lock.left.locked, s.foot_lock.left.prev_planted,
+        s.foot_lock.left.locked_world_pos, s.foot_lock.left.lock_weight, s.foot_lock.left.last_skate_m
+    };
+    o.fl_right = scene::SaveFootLockChannel{
+        s.foot_lock.right.locked, s.foot_lock.right.prev_planted,
+        s.foot_lock.right.locked_world_pos, s.foot_lock.right.lock_weight, s.foot_lock.right.last_skate_m
+    };
+    o.fl_max_skate_m = s.foot_lock.max_planted_skate_m;
+    o.fl_engagements = s.foot_lock.lock_engagements;
+    return o;
+}
+
+animation::MotionMatcherSnapshot from_save_mm(const scene::SaveMotionMatcherState& s) {
+    animation::MotionMatcherSnapshot o{};
+    o.enabled = s.enabled;
+    o.blend_weight = s.blend_weight;
+    o.current_clip_index = s.current_clip_index;
+    o.current_db_frame_index = s.current_db_frame_index;
+    o.current_time_sec = s.current_time_sec;
+    o.current_looping = s.current_looping;
+    o.current_left_planted = s.current_left_planted;
+    o.current_right_planted = s.current_right_planted;
+    o.time_since_last_search = s.time_since_last_search;
+    o.search_interval_sec = s.search_interval_sec;
+    o.continue_cost_bias = s.continue_cost_bias;
+    o.required_tag_mask = s.required_tag_mask;
+    o.allowed_tag_mask = s.allowed_tag_mask;
+    o.desired_velocity_world = s.desired_velocity_world;
+    o.desired_facing_world = s.desired_facing_world;
+    o.weights.trajectory_pos_w = s.weight_traj_pos;
+    o.weights.trajectory_dir_w = s.weight_traj_dir;
+    o.weights.pose_pos_w = s.weight_pose_pos;
+    o.weights.pose_vel_w = s.weight_pose_vel;
+    o.weights.hip_vel_w = s.weight_hip_vel;
+    o.use_inertialization = s.use_inertialization;
+    o.inertialize_half_life_sec = s.inertialize_half_life_sec;
+    o.total_searches = s.total_searches;
+    o.total_cuts = s.total_cuts;
+    o.last_search_cost = s.last_search_cost;
+    o.last_pruned_ratio = s.last_pruned_ratio;
+    o.predictor.current_vel_xz = s.pred_vel_xz;
+    o.predictor.current_acc_xz = s.pred_acc_xz;
+    o.predictor.current_facing_yaw = s.pred_facing_yaw;
+    o.predictor.current_yaw_vel = s.pred_yaw_vel;
+    o.predictor.velocity_half_life_sec = s.pred_vel_half_life;
+    o.predictor.facing_half_life_sec = s.pred_facing_half_life;
+    o.foot_lock.config.enabled = s.foot_lock_enabled;
+    o.foot_lock.config.left_hip_joint = s.fl_left_hip;
+    o.foot_lock.config.left_knee_joint = s.fl_left_knee;
+    o.foot_lock.config.left_ankle_joint = s.fl_left_ankle;
+    o.foot_lock.config.right_hip_joint = s.fl_right_hip;
+    o.foot_lock.config.right_knee_joint = s.fl_right_knee;
+    o.foot_lock.config.right_ankle_joint = s.fl_right_ankle;
+    o.foot_lock.config.left_knee_pole_local = s.fl_left_pole;
+    o.foot_lock.config.right_knee_pole_local = s.fl_right_pole;
+    o.foot_lock.config.unlock_blend_sec = s.fl_unlock_blend_sec;
+    o.foot_lock.config.max_lock_stretch_m = s.fl_max_stretch_m;
+    o.foot_lock.left = animation::FootLockChannel{
+        s.fl_left.locked, s.fl_left.prev_planted,
+        s.fl_left.locked_world_pos, s.fl_left.lock_weight, s.fl_left.last_skate_m
+    };
+    o.foot_lock.right = animation::FootLockChannel{
+        s.fl_right.locked, s.fl_right.prev_planted,
+        s.fl_right.locked_world_pos, s.fl_right.lock_weight, s.fl_right.last_skate_m
+    };
+    o.foot_lock.max_planted_skate_m = s.fl_max_skate_m;
+    o.foot_lock.lock_engagements = s.fl_engagements;
+    return o;
+}
+
+scene::SaveInertializerState to_save_in(const animation::InertializerState& in) {
+    scene::SaveInertializerState o{};
+    o.enabled = in.enabled;
+    o.mode = static_cast<uint8_t>(in.mode);
+    o.half_life_sec = in.half_life_sec;
+    o.duration_sec = in.duration_sec;
+    o.elapsed_sec = in.elapsed_sec;
+    o.active = in.active;
+    o.has_prev_pose = in.has_prev_pose;
+    o.prev_dt = in.prev_dt;
+    o.cut_count = in.cut_count;
+    o.offsets.reserve(in.offsets.size());
+    for (const auto& j : in.offsets) {
+        o.offsets.push_back(scene::SaveInertializerJointOffset{
+            j.pos, j.pos_vel, j.rot_vec, j.rot_vel, j.scale, j.scale_vel,
+            j.pos_x0, j.pos_v0, j.rot_x0, j.rot_v0, j.scale_x0, j.scale_v0
+        });
+    }
+    o.prev_output_pose.reserve(in.prev_output_pose.size());
+    for (const auto& p : in.prev_output_pose) {
+        o.prev_output_pose.push_back(scene::SavePoseTrs{p.position, p.rotation, p.scale});
+    }
+    o.prev_output_vel.reserve(in.prev_output_vel.size());
+    for (const auto& v : in.prev_output_vel) {
+        o.prev_output_vel.push_back(scene::SaveJointVelocity{v.linear_vel, v.angular_vel, v.scale_vel});
+    }
+    return o;
+}
+
+animation::InertializerState from_save_in(const scene::SaveInertializerState& in) {
+    animation::InertializerState o{};
+    o.enabled = in.enabled;
+    o.mode = (in.mode == 1u) ? animation::InertializeMode::QuinticPolynomial
+                             : animation::InertializeMode::CriticallyDampedSpring;
+    o.half_life_sec = in.half_life_sec;
+    o.duration_sec = in.duration_sec;
+    o.elapsed_sec = in.elapsed_sec;
+    o.active = in.active;
+    o.has_prev_pose = in.has_prev_pose;
+    o.prev_dt = in.prev_dt;
+    o.cut_count = in.cut_count;
+    o.offsets.reserve(in.offsets.size());
+    for (const auto& j : in.offsets) {
+        o.offsets.push_back(animation::InertializerJointOffset{
+            j.pos, j.pos_vel, j.rot_vec, j.rot_vel, j.scale, j.scale_vel,
+            j.pos_x0, j.pos_v0, j.rot_x0, j.rot_v0, j.scale_x0, j.scale_v0
+        });
+    }
+    o.prev_output_pose.reserve(in.prev_output_pose.size());
+    for (const auto& p : in.prev_output_pose) {
+        o.prev_output_pose.push_back(animation::PoseTrs{p.position, p.rotation, p.scale});
+    }
+    o.prev_output_vel.reserve(in.prev_output_vel.size());
+    for (const auto& v : in.prev_output_vel) {
+        o.prev_output_vel.push_back(animation::JointVelocity{v.linear_vel, v.angular_vel, v.scale_vel});
+    }
+    return o;
+}
+
+scene::SaveFootPlacementState to_save_fp(const animation::FootPlacementConfig& cfg,
+                                         const animation::FootPlacementState& st) {
+    scene::SaveFootPlacementState o{};
+    o.enabled = cfg.enabled;
+    o.pelvis_joint = cfg.pelvis_joint;
+    o.left_hip_joint = cfg.left_hip_joint;
+    o.left_knee_joint = cfg.left_knee_joint;
+    o.left_ankle_joint = cfg.left_ankle_joint;
+    o.right_hip_joint = cfg.right_hip_joint;
+    o.right_knee_joint = cfg.right_knee_joint;
+    o.right_ankle_joint = cfg.right_ankle_joint;
+    o.left_knee_pole_local = cfg.left_knee_pole_local;
+    o.right_knee_pole_local = cfg.right_knee_pole_local;
+    o.foot_height_offset = cfg.foot_height_offset;
+    o.ray_start_height = cfg.ray_start_height;
+    o.ray_length = cfg.ray_length;
+    o.max_step_up = cfg.max_step_up;
+    o.max_step_down = cfg.max_step_down;
+    o.pelvis_half_life_sec = cfg.pelvis_half_life_sec;
+    o.foot_offset_half_life_sec = cfg.foot_offset_half_life_sec;
+    o.ankle_align_half_life_sec = cfg.ankle_align_half_life_sec;
+    o.max_ankle_pitch_deg = cfg.max_ankle_pitch_deg;
+    o.max_ankle_roll_deg = cfg.max_ankle_roll_deg;
+    o.weight = cfg.weight;
+    o.pelvis_offset_y = st.pelvis_offset_y;
+    o.pelvis_offset_vel_y = st.pelvis_offset_vel_y;
+    o.left_foot_offset_y = st.left_foot_offset_y;
+    o.left_foot_vel_y = st.left_foot_vel_y;
+    o.right_foot_offset_y = st.right_foot_offset_y;
+    o.right_foot_vel_y = st.right_foot_vel_y;
+    o.left_ground_normal = st.left_ground_normal;
+    o.right_ground_normal = st.right_ground_normal;
+    o.left_ankle_pitch_rad = st.left_ankle_pitch_rad;
+    o.left_ankle_pitch_vel = st.left_ankle_pitch_vel;
+    o.left_ankle_roll_rad = st.left_ankle_roll_rad;
+    o.left_ankle_roll_vel = st.left_ankle_roll_vel;
+    o.right_ankle_pitch_rad = st.right_ankle_pitch_rad;
+    o.right_ankle_pitch_vel = st.right_ankle_pitch_vel;
+    o.right_ankle_roll_rad = st.right_ankle_roll_rad;
+    o.right_ankle_roll_vel = st.right_ankle_roll_vel;
+    o.left_grounded = st.left_grounded;
+    o.right_grounded = st.right_grounded;
+    return o;
+}
+
+void from_save_fp(const scene::SaveFootPlacementState& s,
+                  animation::FootPlacementConfig& cfg,
+                  animation::FootPlacementState& st) {
+    cfg.enabled = s.enabled;
+    cfg.pelvis_joint = s.pelvis_joint;
+    cfg.left_hip_joint = s.left_hip_joint;
+    cfg.left_knee_joint = s.left_knee_joint;
+    cfg.left_ankle_joint = s.left_ankle_joint;
+    cfg.right_hip_joint = s.right_hip_joint;
+    cfg.right_knee_joint = s.right_knee_joint;
+    cfg.right_ankle_joint = s.right_ankle_joint;
+    cfg.left_knee_pole_local = s.left_knee_pole_local;
+    cfg.right_knee_pole_local = s.right_knee_pole_local;
+    cfg.foot_height_offset = s.foot_height_offset;
+    cfg.ray_start_height = s.ray_start_height;
+    cfg.ray_length = s.ray_length;
+    cfg.max_step_up = s.max_step_up;
+    cfg.max_step_down = s.max_step_down;
+    cfg.pelvis_half_life_sec = s.pelvis_half_life_sec;
+    cfg.foot_offset_half_life_sec = s.foot_offset_half_life_sec;
+    cfg.ankle_align_half_life_sec = s.ankle_align_half_life_sec;
+    cfg.max_ankle_pitch_deg = s.max_ankle_pitch_deg;
+    cfg.max_ankle_roll_deg = s.max_ankle_roll_deg;
+    cfg.weight = s.weight;
+    st.pelvis_offset_y = s.pelvis_offset_y;
+    st.pelvis_offset_vel_y = s.pelvis_offset_vel_y;
+    st.left_foot_offset_y = s.left_foot_offset_y;
+    st.left_foot_vel_y = s.left_foot_vel_y;
+    st.right_foot_offset_y = s.right_foot_offset_y;
+    st.right_foot_vel_y = s.right_foot_vel_y;
+    st.left_ground_normal = s.left_ground_normal;
+    st.right_ground_normal = s.right_ground_normal;
+    st.left_ankle_pitch_rad = s.left_ankle_pitch_rad;
+    st.left_ankle_pitch_vel = s.left_ankle_pitch_vel;
+    st.left_ankle_roll_rad = s.left_ankle_roll_rad;
+    st.left_ankle_roll_vel = s.left_ankle_roll_vel;
+    st.right_ankle_pitch_rad = s.right_ankle_pitch_rad;
+    st.right_ankle_pitch_vel = s.right_ankle_pitch_vel;
+    st.right_ankle_roll_rad = s.right_ankle_roll_rad;
+    st.right_ankle_roll_vel = s.right_ankle_roll_vel;
+    st.left_grounded = s.left_grounded;
+    st.right_grounded = s.right_grounded;
+}
+
+scene::SaveAimIkEntry to_save_aim(const animation::AimIkConfig& cfg,
+                                  const animation::AimIkState& st) {
+    scene::SaveAimIkEntry o{};
+    o.enabled = cfg.enabled;
+    o.chain_joints = cfg.chain_joints;
+    o.bone_weights = cfg.bone_weights;
+    o.local_aim_axis = cfg.local_aim_axis;
+    o.local_up_axis = cfg.local_up_axis;
+    o.target_world_pos = cfg.target_world_pos;
+    o.max_yaw_deg = cfg.max_yaw_deg;
+    o.max_pitch_deg = cfg.max_pitch_deg;
+    o.deadzone_deg = cfg.deadzone_deg;
+    o.behind_fade_start_deg = cfg.behind_fade_start_deg;
+    o.behind_fade_end_deg = cfg.behind_fade_end_deg;
+    o.half_life_sec = cfg.half_life_sec;
+    o.weight = cfg.weight;
+    o.current_yaw_rad = st.current_yaw_rad;
+    o.yaw_vel_rad = st.yaw_vel_rad;
+    o.current_pitch_rad = st.current_pitch_rad;
+    o.pitch_vel_rad = st.pitch_vel_rad;
+    o.effective_weight = st.effective_weight;
+    return o;
+}
+
+void from_save_aim(const scene::SaveAimIkEntry& s,
+                   animation::AimIkConfig& cfg,
+                   animation::AimIkState& st) {
+    cfg.enabled = s.enabled;
+    cfg.chain_joints = s.chain_joints;
+    cfg.bone_weights = s.bone_weights;
+    cfg.local_aim_axis = s.local_aim_axis;
+    cfg.local_up_axis = s.local_up_axis;
+    cfg.target_world_pos = s.target_world_pos;
+    cfg.max_yaw_deg = s.max_yaw_deg;
+    cfg.max_pitch_deg = s.max_pitch_deg;
+    cfg.deadzone_deg = s.deadzone_deg;
+    cfg.behind_fade_start_deg = s.behind_fade_start_deg;
+    cfg.behind_fade_end_deg = s.behind_fade_end_deg;
+    cfg.half_life_sec = s.half_life_sec;
+    cfg.weight = s.weight;
+    st.current_yaw_rad = s.current_yaw_rad;
+    st.yaw_vel_rad = s.yaw_vel_rad;
+    st.current_pitch_rad = s.current_pitch_rad;
+    st.pitch_vel_rad = s.pitch_vel_rad;
+    st.effective_weight = s.effective_weight;
+}
+
+scene::SaveHandIkEntry to_save_hand(const animation::HandIkConfig& cfg,
+                                    const animation::HandIkState& st,
+                                    const ecs::World& world) {
+    scene::SaveHandIkEntry o{};
+    o.enabled = cfg.enabled;
+    o.shoulder_joint = cfg.shoulder_joint;
+    o.elbow_joint = cfg.elbow_joint;
+    o.wrist_joint = cfg.wrist_joint;
+    o.clavicle_joint = cfg.clavicle_joint;
+    o.target_world_pos = cfg.target_world_pos;
+    o.target_world_rot = cfg.target_world_rot;
+    o.align_wrist_rotation = cfg.align_wrist_rotation;
+    o.elbow_pole_local = cfg.elbow_pole_local;
+    o.target_entity_id = entity_to_pid(world, cfg.target_entity);
+    o.target_socket_local_pos = cfg.target_socket_local_pos;
+    o.target_socket_local_rot = cfg.target_socket_local_rot;
+    o.max_reach_ratio = cfg.max_reach_ratio;
+    o.engage_blend_sec = cfg.engage_blend_sec;
+    o.release_blend_sec = cfg.release_blend_sec;
+    o.engage = cfg.engage;
+    o.weight = cfg.weight;
+    o.blend_alpha = st.blend_alpha;
+    o.last_resolved_world_pos = st.last_resolved_world_pos;
+    o.last_resolved_world_rot = st.last_resolved_world_rot;
+    o.last_final_error = st.last_final_error;
+    o.clamped = st.clamped;
+    return o;
+}
+
+void from_save_hand(const scene::SaveHandIkEntry& s,
+                    animation::HandIkConfig& cfg,
+                    animation::HandIkState& st,
+                    const ecs::World& world,
+                    const scene::EntityMap& emap) {
+    cfg.enabled = s.enabled;
+    cfg.shoulder_joint = s.shoulder_joint;
+    cfg.elbow_joint = s.elbow_joint;
+    cfg.wrist_joint = s.wrist_joint;
+    cfg.clavicle_joint = s.clavicle_joint;
+    cfg.target_world_pos = s.target_world_pos;
+    cfg.target_world_rot = s.target_world_rot;
+    cfg.align_wrist_rotation = s.align_wrist_rotation;
+    cfg.elbow_pole_local = s.elbow_pole_local;
+    cfg.target_entity = pid_to_entity(world, emap, s.target_entity_id);
+    cfg.target_socket_local_pos = s.target_socket_local_pos;
+    cfg.target_socket_local_rot = s.target_socket_local_rot;
+    cfg.max_reach_ratio = s.max_reach_ratio;
+    cfg.engage_blend_sec = s.engage_blend_sec;
+    cfg.release_blend_sec = s.release_blend_sec;
+    cfg.engage = s.engage;
+    cfg.weight = s.weight;
+    st.blend_alpha = s.blend_alpha;
+    st.last_resolved_world_pos = s.last_resolved_world_pos;
+    st.last_resolved_world_rot = s.last_resolved_world_rot;
+    st.last_final_error = s.last_final_error;
+    st.clamped = s.clamped;
+}
+
 animation::AnimationStateMachine::StateSnapshot from_save_sm(const scene::SaveAnimSmState& s) {
     animation::AnimationStateMachine::StateSnapshot out{};
     out.current_state = s.current_state;
@@ -620,6 +989,38 @@ Result<scene::SaveGameData> SimulationSession::capture_save_data(
             }
         }
 
+        // Rank 8 Advanced Animation State (Motion Matching, Inertializer, FootPlacement, AimIK, HandIK)
+        scene::SaveAdvancedAnimState adv{};
+        bool has_adv = false;
+        if (const auto* mm = anim_->get_motion_matcher(e)) {
+            adv.motion_matcher = to_save_mm(mm->capture_snapshot());
+            has_adv = true;
+        }
+        if (const auto* in = anim_->get_inertializer(e); in && in->enabled) {
+            adv.inertializer = to_save_in(*in);
+            has_adv = true;
+        }
+        if (const auto fpc = anim_->foot_placement_config(e); fpc.enabled) {
+            adv.foot_placement = to_save_fp(fpc, anim_->foot_placement_state(e));
+            has_adv = true;
+        }
+        {
+            const auto acfgs = anim_->entity_aim_iks(e);
+            const auto asts = anim_->entity_aim_ik_states(e);
+            for (size_t ai = 0u; ai < acfgs.size(); ++ai) {
+                const animation::AimIkState st = (ai < asts.size()) ? asts[ai] : animation::AimIkState{};
+                adv.aim_iks.push_back(to_save_aim(acfgs[ai], st));
+                has_adv = true;
+            }
+            const auto hcfgs = anim_->entity_hand_iks(e);
+            const auto hsts = anim_->entity_hand_ik_states(e);
+            for (size_t hi = 0u; hi < hcfgs.size(); ++hi) {
+                const animation::HandIkState st = (hi < hsts.size()) ? hsts[hi] : animation::HandIkState{};
+                adv.hand_iks.push_back(to_save_hand(hcfgs[hi], st, world_));
+                has_adv = true;
+            }
+        }
+
         if (const animation::AnimGraphInstance* ag = anim_->get_anim_graph(e)) {
             const animation::AnimGraphRuntimeSnapshot snap = ag->capture_snapshot();
             scene::SaveAnimGraphState ags{};
@@ -657,7 +1058,50 @@ Result<scene::SaveGameData> SimulationSession::capture_save_data(
                 });
             }
             io_state.anim_graph = std::move(ags);
+
+            if (snap.motion_matcher) {
+                adv.graph_motion_matcher = to_save_mm(*snap.motion_matcher);
+                has_adv = true;
+            }
+            if (snap.inertializer) {
+                adv.graph_inertializer = to_save_in(*snap.inertializer);
+                has_adv = true;
+            }
+            if (snap.foot_placement_state) {
+                animation::FootPlacementConfig dummy_cfg{};
+                if (ag->compiled().foot_placement_ik) dummy_cfg = ag->compiled().foot_placement_ik->config;
+                adv.graph_foot_placement = to_save_fp(dummy_cfg, *snap.foot_placement_state);
+                has_adv = true;
+            }
+            for (size_t ai = 0u; ai < snap.aim_ik_states.size(); ++ai) {
+                animation::AimIkConfig live_cfg{};
+                if (ai < ag->compiled().aim_iks.size()) live_cfg = ag->compiled().aim_iks[ai].config;
+                if (ai < snap.aim_ik_targets.size()) {
+                    live_cfg.target_world_pos = snap.aim_ik_targets[ai].target_world_pos;
+                    live_cfg.weight = snap.aim_ik_targets[ai].weight;
+                }
+                adv.graph_aim_iks.push_back(to_save_aim(live_cfg, snap.aim_ik_states[ai]));
+                has_adv = true;
+            }
+            for (size_t hi = 0u; hi < snap.hand_ik_states.size(); ++hi) {
+                animation::HandIkConfig live_cfg{};
+                if (hi < ag->compiled().hand_iks.size()) live_cfg = ag->compiled().hand_iks[hi].config;
+                if (hi < snap.hand_ik_targets.size()) {
+                    live_cfg.target_world_pos = snap.hand_ik_targets[hi].target_world_pos;
+                    live_cfg.target_world_rot = snap.hand_ik_targets[hi].target_world_rot;
+                    live_cfg.engage = snap.hand_ik_targets[hi].engage;
+                    live_cfg.weight = snap.hand_ik_targets[hi].weight;
+                }
+                adv.graph_hand_iks.push_back(to_save_hand(live_cfg, snap.hand_ik_states[hi], world_));
+                has_adv = true;
+            }
+            if (has_adv) {
+                io_state.advanced_anim = std::move(adv);
+            }
             return;
+        }
+        if (has_adv) {
+            io_state.advanced_anim = std::move(adv);
         }
 
         if (const animation::AnimationStateMachine* sm = anim_->get_state_machine(e);
@@ -1945,6 +2389,51 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
                     }
                     anim_->set_entity_fabrik_iks(e, fb);
                 }
+
+                // Rank 8 Advanced Animation State restore
+                if (sk.advanced_anim.has_value()) {
+                    const auto& adv = *sk.advanced_anim;
+                    if (adv.motion_matcher.has_value()) {
+                        if (auto* mm = anim_->get_motion_matcher(e)) {
+                            mm->restore_snapshot(from_save_mm(*adv.motion_matcher));
+                        }
+                    } else {
+                        anim_->clear_motion_matcher(e);
+                    }
+                    if (adv.inertializer.has_value()) {
+                        anim_->set_inertializer_state(e, from_save_in(*adv.inertializer));
+                    } else {
+                        anim_->disable_inertializer(e);
+                    }
+                    if (adv.foot_placement.has_value()) {
+                        animation::FootPlacementConfig fpc{};
+                        animation::FootPlacementState fps{};
+                        from_save_fp(*adv.foot_placement, fpc, fps);
+                        anim_->restore_foot_placement(e, fpc, fps);
+                    } else {
+                        anim_->clear_foot_placement(e);
+                    }
+                    {
+                        std::vector<animation::AimIkConfig> acfgs(adv.aim_iks.size());
+                        std::vector<animation::AimIkState> asts(adv.aim_iks.size());
+                        for (size_t ai = 0u; ai < adv.aim_iks.size(); ++ai) {
+                            from_save_aim(adv.aim_iks[ai], acfgs[ai], asts[ai]);
+                        }
+                        anim_->set_entity_aim_iks(e, acfgs, asts);
+                    }
+                    {
+                        std::vector<animation::HandIkConfig> hcfgs(adv.hand_iks.size());
+                        std::vector<animation::HandIkState> hsts(adv.hand_iks.size());
+                        for (size_t hi = 0u; hi < adv.hand_iks.size(); ++hi) {
+                            from_save_hand(adv.hand_iks[hi], hcfgs[hi], hsts[hi], world_, entity_map_);
+                        }
+                        anim_->set_entity_hand_iks(e, hcfgs, hsts);
+                    }
+                } else {
+                    anim_->clear_motion_matcher(e);
+                    anim_->disable_inertializer(e);
+                    anim_->clear_procedural_ik(e);
+                }
             };
 
             if (animation::AnimGraphInstance* ag = anim_->get_anim_graph(e)) {
@@ -1991,8 +2480,61 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
                         snap.fabrik_iks[ki].target_pos = ags.fabrik_iks[ki].target_pos;
                         snap.fabrik_iks[ki].weight = ags.fabrik_iks[ki].weight;
                     }
+                    // Always clear live Rank 8 snapshot fields first so stale state never survives older saves
+                    snap.motion_matcher.reset();
+                    snap.inertializer.reset();
+                    snap.foot_placement_state.reset();
+                    snap.aim_ik_targets.clear();
+                    snap.aim_ik_states.clear();
+                    snap.hand_ik_targets.clear();
+                    snap.hand_ik_states.clear();
+                    if (sk.advanced_anim.has_value()) {
+                        const auto& adv = *sk.advanced_anim;
+                        if (adv.graph_motion_matcher.has_value()) {
+                            snap.motion_matcher = from_save_mm(*adv.graph_motion_matcher);
+                        }
+                        if (adv.graph_inertializer.has_value()) {
+                            snap.inertializer = from_save_in(*adv.graph_inertializer);
+                        }
+                        if (adv.graph_foot_placement.has_value()) {
+                            animation::FootPlacementConfig dummy_cfg{};
+                            animation::FootPlacementState fps{};
+                            from_save_fp(*adv.graph_foot_placement, dummy_cfg, fps);
+                            snap.foot_placement_state = fps;
+                        }
+                        snap.aim_ik_targets.resize(adv.graph_aim_iks.size());
+                        snap.aim_ik_states.resize(adv.graph_aim_iks.size());
+                        for (size_t ai = 0u; ai < adv.graph_aim_iks.size(); ++ai) {
+                            animation::AimIkConfig live_cfg{};
+                            from_save_aim(adv.graph_aim_iks[ai], live_cfg, snap.aim_ik_states[ai]);
+                            snap.aim_ik_targets[ai] = animation::AnimGraphRuntimeSnapshot::AimIkTargetSnap{
+                                live_cfg.target_world_pos,
+                                live_cfg.weight
+                            };
+                        }
+                        snap.hand_ik_targets.resize(adv.graph_hand_iks.size());
+                        snap.hand_ik_states.resize(adv.graph_hand_iks.size());
+                        for (size_t hi = 0u; hi < adv.graph_hand_iks.size(); ++hi) {
+                            animation::HandIkConfig live_cfg{};
+                            from_save_hand(adv.graph_hand_iks[hi], live_cfg, snap.hand_ik_states[hi], world_, entity_map_);
+                            snap.hand_ik_targets[hi] = animation::AnimGraphRuntimeSnapshot::HandIkTargetSnap{
+                                live_cfg.target_world_pos,
+                                live_cfg.target_world_rot,
+                                live_cfg.engage,
+                                live_cfg.weight
+                            };
+                        }
+                    }
                     ag->restore_snapshot(snap);
                 } else {
+                    // Legacy AnimGraph save without Rank 8 advanced_anim: clear Rank 8 snapshot fields cleanly
+                    snap.motion_matcher.reset();
+                    snap.inertializer.reset();
+                    snap.foot_placement_state.reset();
+                    snap.aim_ik_targets.clear();
+                    snap.aim_ik_states.clear();
+                    snap.hand_ik_targets.clear();
+                    snap.hand_ik_states.clear();
                     bool has_hdr = false;
                     for (const scene::SaveAnimLayerState& ls : sk.layers) {
                         if (ls.layer_index == 0x41470000u) {
@@ -2029,7 +2571,7 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
                             snap.params[pi].trigger_pending = ls.looping;
                         }
                     }
-                    if (has_hdr) {
+                    if (has_hdr || !sk.advanced_anim.has_value()) {
                         ag->restore_snapshot(snap);
                     }
                 }
@@ -3076,6 +3618,29 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
     }
     if (host_hooks && host_hooks->reset_gpu_cloth_and_atmosphere) {
         host_hooks->reset_gpu_cloth_and_atmosphere();
+    }
+    // Second-pass Rank 8 HandIK target_entity resolution & post-propagation procedural IK refresh
+    // (all entities & propagated world transforms now exist!).
+    if (anim_) {
+        bool any_adv_anim = false;
+        for (const scene::SaveEntitySnapshot& se : save.entities) {
+            if (!se.skinned_mesh || !se.skinned_mesh->advanced_anim) continue;
+            const ecs::Entity target = pid_to_entity(world_, entity_map_, se.id);
+            if (!target.is_valid()) continue;
+            const auto& adv = *se.skinned_mesh->advanced_anim;
+            any_adv_anim = true;
+            if (!adv.hand_iks.empty()) {
+                std::vector<animation::HandIkConfig> hcfgs(adv.hand_iks.size());
+                std::vector<animation::HandIkState> hsts(adv.hand_iks.size());
+                for (size_t hi = 0u; hi < adv.hand_iks.size(); ++hi) {
+                    from_save_hand(adv.hand_iks[hi], hcfgs[hi], hsts[hi], world_, entity_map_);
+                }
+                anim_->set_entity_hand_iks(target, hcfgs, hsts);
+            }
+        }
+        if (any_adv_anim) {
+            anim_->refresh_ik_and_skin_matrices(world_, 0.0f);
+        }
     }
     if (config_.enable_cloth_hair) {
         sync_world_cloth_meshes();

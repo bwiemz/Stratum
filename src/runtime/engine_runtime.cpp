@@ -228,7 +228,7 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
             if (staged.cpu.pending_anim) {
                 sim_.anim_storage() = std::move(staged.cpu.pending_anim);
             } else {
-                sim_.anim_storage() = std::make_unique<animation::AnimationSystem>();
+                (void)sim_.ensure_animation_system();
             }
         }
         if (auto* gpu_anim = animation();

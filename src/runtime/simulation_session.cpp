@@ -85,10 +85,25 @@ std::filesystem::path SimulationSession::resolve_uri_path(
 }
 
 std::unique_ptr<animation::AnimationSystemCpu> SimulationSession::create_animation_system() const {
-    if (anim_factory_) {
-        return anim_factory_();
+    std::unique_ptr<animation::AnimationSystemCpu> anim =
+        anim_factory_ ? anim_factory_() : std::make_unique<animation::AnimationSystemCpu>();
+    if (anim) {
+        anim->set_defer_procedural_ik_to_post_physics(true);
+        anim->set_ik_raycast_callback([this](Vec3 origin, Vec3 dir, float max_dist) -> animation::IkRaycastHit {
+            physics::QueryFilter filter{};
+            filter.include_triggers = false;
+            const physics::RaycastHit hit = physics_.raycast(origin, dir, max_dist, filter);
+            return animation::IkRaycastHit{hit.hit, hit.point, hit.normal, hit.distance};
+        });
     }
-    return std::make_unique<animation::AnimationSystemCpu>();
+    return anim;
+}
+
+animation::AnimationSystemCpu* SimulationSession::ensure_animation_system() {
+    if (!anim_ && config_.enable_animation) {
+        anim_ = create_animation_system();
+    }
+    return anim_.get();
 }
 
 void SimulationSession::set_physics_event_observer(PhysicsEventObserver observer) {
@@ -1737,9 +1752,9 @@ Status SimulationSession::rebuild_scheduler() {
             .write_resource("AnimationSystem")
             .after("TransformPropagation")
             .main_thread_only(true)
-            .execute([this](ecs::SystemContext&) {
+            .execute([this](ecs::SystemContext& ctx) {
                 if (anim_) {
-                    anim_->refresh_ik_and_skin_matrices(world_);
+                    anim_->refresh_ik_and_skin_matrices(world_, ctx.dt);
                 }
             }).build()); !st) return st;
 

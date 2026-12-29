@@ -3,7 +3,10 @@
 #include "stratum/animation/anim_graph.hpp"
 #include "stratum/animation/gltf_skin.hpp"
 #include "stratum/animation/ik.hpp"
+#include "stratum/animation/inertializer.hpp"
 #include "stratum/animation/layers.hpp"
+#include "stratum/animation/motion_matching.hpp"
+#include "stratum/animation/procedural_ik.hpp"
 #include "stratum/animation/root_motion.hpp"
 #include "stratum/animation/state_machine.hpp"
 #include "stratum/assets/asset_registry.hpp"
@@ -94,6 +97,56 @@ public:
 
     void clear_ik(ecs::Entity entity) noexcept;
 
+    // --- Rank 8 Motion Matching, Inertialization & Procedural IK ---
+    void set_ik_raycast_callback(IkRaycastFn fn) noexcept { ik_raycast_fn_ = std::move(fn); }
+    [[nodiscard]] const IkRaycastFn& ik_raycast_callback() const noexcept { return ik_raycast_fn_; }
+    void set_defer_procedural_ik_to_post_physics(bool defer) noexcept {
+        defer_procedural_ik_to_post_physics_ = defer;
+    }
+    [[nodiscard]] bool defer_procedural_ik_to_post_physics() const noexcept {
+        return defer_procedural_ik_to_post_physics_;
+    }
+
+    void set_motion_matcher(ecs::Entity entity, MotionMatcherInstance matcher);
+    [[nodiscard]] MotionMatcherInstance* get_motion_matcher(ecs::Entity entity) noexcept;
+    [[nodiscard]] const MotionMatcherInstance* get_motion_matcher(ecs::Entity entity) const noexcept;
+    void clear_motion_matcher(ecs::Entity entity) noexcept;
+
+    void enable_inertializer(ecs::Entity entity,
+                             float half_life_sec = 0.12f,
+                             InertializeMode mode = InertializeMode::CriticallyDampedSpring);
+    void disable_inertializer(ecs::Entity entity) noexcept;
+    [[nodiscard]] InertializerState* get_inertializer(ecs::Entity entity) noexcept;
+    [[nodiscard]] const InertializerState* get_inertializer(ecs::Entity entity) const noexcept;
+    void set_inertializer_state(ecs::Entity entity, InertializerState state);
+
+    void set_foot_placement(ecs::Entity entity, FootPlacementConfig config);
+    [[nodiscard]] FootPlacementConfig foot_placement_config(ecs::Entity entity) const noexcept;
+    [[nodiscard]] FootPlacementState foot_placement_state(ecs::Entity entity) const noexcept;
+    [[nodiscard]] FootPlacementResult last_foot_placement_result(ecs::Entity entity) const noexcept;
+    void restore_foot_placement(ecs::Entity entity, FootPlacementConfig config, FootPlacementState state);
+    void clear_foot_placement(ecs::Entity entity) noexcept;
+
+    size_t add_aim_ik(ecs::Entity entity, AimIkConfig config);
+    bool set_aim_ik(ecs::Entity entity, size_t idx, const AimIkConfig& config) noexcept;
+    [[nodiscard]] AimIkResult last_aim_ik_result(ecs::Entity entity, size_t idx) const noexcept;
+    [[nodiscard]] std::span<const AimIkConfig> entity_aim_iks(ecs::Entity entity) const noexcept;
+    [[nodiscard]] std::span<const AimIkState> entity_aim_ik_states(ecs::Entity entity) const noexcept;
+    void set_entity_aim_iks(ecs::Entity entity,
+                            std::span<const AimIkConfig> cfgs,
+                            std::span<const AimIkState> states = {});
+
+    size_t add_hand_ik(ecs::Entity entity, HandIkConfig config);
+    bool set_hand_ik(ecs::Entity entity, size_t idx, const HandIkConfig& config) noexcept;
+    [[nodiscard]] HandIkResult last_hand_ik_result(ecs::Entity entity, size_t idx) const noexcept;
+    [[nodiscard]] std::span<const HandIkConfig> entity_hand_iks(ecs::Entity entity) const noexcept;
+    [[nodiscard]] std::span<const HandIkState> entity_hand_ik_states(ecs::Entity entity) const noexcept;
+    void set_entity_hand_iks(ecs::Entity entity,
+                             std::span<const HandIkConfig> cfgs,
+                             std::span<const HandIkState> states = {});
+
+    void clear_procedural_ik(ecs::Entity entity) noexcept;
+
     // --- Rank 12 Root Motion ---
     void set_root_motion_config(ecs::Entity entity, RootMotionConfig config);
     [[nodiscard]] RootMotionConfig root_motion_config(ecs::Entity entity) const noexcept;
@@ -128,7 +181,9 @@ public:
 
     // Re-evaluates IK constraints and skinning matrices from the current post-layer base pose
     // without advancing animation time or re-firing events (for post-physics IK refresh).
-    void refresh_ik_and_skin_matrices(ecs::World& world);
+    // When `proc_ik_dt > 0.0f`, advances procedural FootPlacement / Aim / Hand IK smoothing springs
+    // using live post-physics world transforms and `ik_raycast_fn_`.
+    void refresh_ik_and_skin_matrices(ecs::World& world, float proc_ik_dt = 0.0f);
 
     [[nodiscard]] std::span<const Mat4> entity_skin_matrices(ecs::Entity entity) const noexcept;
     [[nodiscard]] std::span<const PoseTrs> entity_local_pose(ecs::Entity entity) const noexcept;
@@ -161,6 +216,17 @@ public:
         std::vector<Mat4> skin_matrices;
         std::vector<float> morph_weights;
         std::unordered_map<uint32_t, float> morph_overrides;
+        std::optional<MotionMatcherInstance> motion_matcher;
+        InertializerState inertializer{};
+        FootPlacementConfig foot_placement_cfg{};
+        FootPlacementState foot_placement_state{};
+        FootPlacementResult last_foot_placement_result{};
+        std::vector<AimIkConfig> aim_iks;
+        std::vector<AimIkState> aim_ik_states;
+        std::vector<AimIkResult> aim_ik_results;
+        std::vector<HandIkConfig> hand_iks;
+        std::vector<HandIkState> hand_ik_states;
+        std::vector<HandIkResult> hand_ik_results;
     };
 
     struct SkinnedAssetSnapshot {
@@ -201,19 +267,42 @@ protected:
         std::vector<Mat4> skin_matrices;
         std::vector<float> morph_weights;
         std::unordered_map<uint32_t, float> morph_overrides;
+        std::optional<MotionMatcherInstance> motion_matcher;
+        InertializerState inertializer{};
+        FootPlacementConfig foot_placement_cfg{};
+        FootPlacementState foot_placement_state{};
+        FootPlacementResult last_foot_placement_result{};
+        std::vector<AimIkConfig> aim_iks;
+        std::vector<AimIkState> aim_ik_states;
+        std::vector<AimIkResult> aim_ik_results;
+        std::vector<HandIkConfig> hand_iks;
+        std::vector<HandIkState> hand_ik_states;
+        std::vector<HandIkResult> hand_ik_results;
         uint64_t tracked_bytes = 0;
+
+        [[nodiscard]] bool has_advanced_anim_state() const noexcept {
+            return motion_matcher.has_value() || inertializer.enabled ||
+                   foot_placement_cfg.enabled || !aim_iks.empty() || !hand_iks.empty();
+        }
     };
 
     void shutdown_cpu() noexcept;
     [[nodiscard]] static uint64_t compute_asset_bytes(const SkinnedMeshAsset& asset) noexcept;
     void update_entity_tracked_bytes(EntityAnimState& inst);
-    void solve_entity_ik_and_skin(const Skeleton& skel, EntityAnimState& inst);
+    void solve_entity_ik_and_skin(const Skeleton& skel,
+                                  EntityAnimState& inst,
+                                  const Mat4& entity_world_matrix,
+                                  const ecs::World& world,
+                                  float proc_ik_dt,
+                                  bool apply_procedural_ik);
 
     std::unordered_map<uint64_t, AssetEntry> assets_;
     std::unordered_map<std::string, uint64_t> uri_to_id_;
     std::unordered_map<uint64_t, EntityAnimState> entities_;
     std::vector<AnimEventCallback> event_callbacks_;
     std::vector<FiredAnimEvent> last_events_;
+    IkRaycastFn ik_raycast_fn_{};
+    bool defer_procedural_ik_to_post_physics_ = false;
 
     const ecs::World* last_world_ = nullptr;
     uint64_t tracked_bytes_ = 0;
