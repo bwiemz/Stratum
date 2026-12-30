@@ -4,6 +4,7 @@
 
 #include "stratum/animation/animation_cpu.hpp"
 #include "stratum/core/frame_debugger.hpp"
+#include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/runtime/simulation_session.hpp"
@@ -56,6 +57,8 @@ struct RuntimeConfig {
     bool rt_reflections = true;
     bool rt_gi = true;
     bool enable_upscaling = false;
+    render::UpscalerBackend upscaler_backend = render::UpscalerBackend::Auto;
+    render::UpscalerQuality upscaler_quality = render::UpscalerQuality::Quality;
     float upscaler_sharpness = 0.35f;
     bool upscaler_bilinear_only = false;
     bool enable_cloth_hair = false;

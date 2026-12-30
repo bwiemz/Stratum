@@ -1143,6 +1143,7 @@ struct ProbedPhysicalDevice {
     VulkanDeviceSummary summary{};
     uint32_t queue_family = UINT32_MAX;
     bool has_dyn_sampled_array = false;
+    bool has_independent_blend = false;
     bool has_demote_to_helper = false;
     bool has_maintenance4 = false;
     bool has_push_descriptor = false;
@@ -1398,6 +1399,7 @@ ProbedPhysicalDevice probe_physical_device(const VkDispatchTable& vk,
     s.has_synchronization2 = (f13.synchronization2 != 0);
 
     out.has_dyn_sampled_array = (f2.features.shaderSampledImageArrayDynamicIndexing != 0);
+    out.has_independent_blend = (f2.features.independentBlend != 0);
     out.has_demote_to_helper = (f13.shaderDemoteToHelperInvocation != 0);
     out.has_maintenance4 = (f13.maintenance4 != 0);
 
@@ -1650,6 +1652,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     has_scrgb_linear_ = best.summary.has_scrgb_linear;
     has_bindless_textures_ = best.summary.has_bindless_textures;
     has_fill_mode_non_solid_ = best.summary.has_fill_mode_non_solid;
+    has_independent_blend_ = best.has_independent_blend;
     has_texture_compression_bc_ = best.summary.has_texture_compression_bc;
     has_mesh_shader_ = best.summary.has_mesh_shader;
     has_fragment_stores_and_atomics_ = best.summary.has_fragment_stores_and_atomics;
@@ -1775,6 +1778,7 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     en2.features.drawIndirectFirstInstance = has_draw_indirect_first_instance_ ? VK_TRUE : VK_FALSE;
     en2.features.fillModeNonSolid = has_fill_mode_non_solid_ ? VK_TRUE : VK_FALSE;
     en2.features.shaderSampledImageArrayDynamicIndexing = best.has_dyn_sampled_array ? VK_TRUE : VK_FALSE;
+    en2.features.independentBlend = has_independent_blend_ ? VK_TRUE : VK_FALSE;
     en2.features.textureCompressionBC = has_texture_compression_bc_ ? VK_TRUE : VK_FALSE;
     en2.features.fragmentStoresAndAtomics = has_fragment_stores_and_atomics_ ? VK_TRUE : VK_FALSE;
     en2.features.sparseBinding = has_sparse_binding_ ? VK_TRUE : VK_FALSE;
@@ -2066,6 +2070,7 @@ void VkContext::shutdown() noexcept {
     has_timeline_semaphore_ = false;
     has_multi_draw_indirect_ = false;
     has_draw_indirect_first_instance_ = false;
+    has_independent_blend_ = false;
     validation_layer_available_ = false;
     sync_validation_available_ = false;
     sync_validation_requested_ = false;

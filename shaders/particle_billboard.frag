@@ -6,6 +6,8 @@ layout(location = 2) in float in_soft_fade;
 layout(location = 3) in float in_is_ribbon;
 
 layout(location = 0) out vec4 out_hdr_color;
+layout(location = 1) out float out_reactive;
+layout(location = 2) out float out_transparency;
 
 layout(std140, set = 0, binding = 0) uniform SceneUBO {
     mat4 view;
@@ -108,5 +110,11 @@ void main() {
         discard;
     }
 
-    out_hdr_color = vec4(rgb, clamp(alpha, 0.0, 1.0));
+    float clamped_a = clamp(alpha, 0.0, 1.0);
+    float p_luma = dot(max(rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+    out_hdr_color = vec4(rgb, clamped_a);
+    // Additive sparks & alpha smoke both emit real GPU reactive + transparency masks to prevent ghosting
+    float add_w = (pc.blend_mode == 0u) ? clamp(p_luma * 0.55, 0.0, 1.0) : 0.0;
+    out_reactive = clamp(max(clamped_a * 0.92, add_w), 0.0, 1.0);
+    out_transparency = clamp(max(clamped_a, add_w * 0.75), 0.0, 1.0);
 }

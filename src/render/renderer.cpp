@@ -770,15 +770,53 @@ Status Renderer::create_render_targets(uint32_t render_w,
     if (!ldr_res) return std::unexpected(ldr_res.error());
     ldr_img_ = *ldr_res;
 
+    auto react_res = ctx_.create_image(
+        render_w, render_h,
+        VK_FORMAT_R8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        core::GpuMemoryCategory::RenderGraph);
+    if (!react_res) return std::unexpected(react_res.error());
+    reactive_mask_img_ = *react_res;
+
+    auto transp_res = ctx_.create_image(
+        render_w, render_h,
+        VK_FORMAT_R8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        core::GpuMemoryCategory::RenderGraph);
+    if (!transp_res) return std::unexpected(transp_res.error());
+    transparency_mask_img_ = *transp_res;
+
+    auto exp_res = ctx_.create_image(
+        1u, 1u,
+        VK_FORMAT_R32_SFLOAT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        core::GpuMemoryCategory::RenderGraph);
+    if (!exp_res) return std::unexpected(exp_res.error());
+    exposure_img_ = *exp_res;
+
     shadow_state_ = RenderGraph::RGImageState{};
     hdr_state_ = RenderGraph::RGImageState{};
     depth_state_ = RenderGraph::RGImageState{};
     ldr_state_ = RenderGraph::RGImageState{};
+    reactive_mask_state_ = RenderGraph::RGImageState{};
+    transparency_mask_state_ = RenderGraph::RGImageState{};
+    exposure_state_ = RenderGraph::RGImageState{};
     return {};
 }
 
 void Renderer::destroy_render_targets() noexcept {
     destroy_nextgen_targets();
+    ctx_.destroy_image(exposure_img_);
+    ctx_.destroy_image(transparency_mask_img_);
+    ctx_.destroy_image(reactive_mask_img_);
     ctx_.destroy_image(ldr_img_);
     ctx_.destroy_image(depth_img_);
     ctx_.destroy_image(hdr_img_);
@@ -948,9 +986,25 @@ Status Renderer::ensure_nextgen_targets(uint32_t width, uint32_t height) {
             bars.push_back(b);
         };
 
+        auto push_clear_dst = [&](VkImage img) {
+            VkImageMemoryBarrier2 b{};
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            b.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            b.srcAccessMask = VK_ACCESS_2_NONE;
+            b.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+            b.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = img;
+            b.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            bars.push_back(b);
+        };
+
         for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
-            push_ro(gi_probe_imgs_[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
-            push_ro(taa_history_imgs_[i].image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+            push_clear_dst(gi_probe_imgs_[i].image);
+            push_clear_dst(taa_history_imgs_[i].image);
         }
         push_ro(ibl_brdf_lut_img_.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
         push_ro(ibl_irradiance_img_.image, VK_IMAGE_ASPECT_COLOR_BIT, 1, 6);
@@ -980,6 +1034,38 @@ Status Renderer::ensure_nextgen_targets(uint32_t width, uint32_t height) {
         dep0.imageMemoryBarrierCount = static_cast<uint32_t>(bars.size());
         dep0.pImageMemoryBarriers = bars.data();
         vk.cmd_pipeline_barrier2(cmd, &dep0);
+
+        // Zero-initialize GI probe 3D volumes and TAA history targets so mid-run resizes never read stale VRAM
+        const VkClearColorValue zero_col{{0.0f, 0.0f, 0.0f, 0.0f}};
+        const VkImageSubresourceRange color_rng{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        std::vector<VkImageMemoryBarrier2> clear_to_ro;
+        clear_to_ro.reserve(kMaxFramesInFlight * 2u);
+        for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+            vk.cmd_clear_color_image(cmd, gi_probe_imgs_[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero_col, 1u, &color_rng);
+            vk.cmd_clear_color_image(cmd, taa_history_imgs_[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero_col, 1u, &color_rng);
+            auto push_post = [&](VkImage img) {
+                VkImageMemoryBarrier2 b{};
+                b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                b.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+                b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                b.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = img;
+                b.subresourceRange = color_rng;
+                clear_to_ro.push_back(b);
+            };
+            push_post(gi_probe_imgs_[i].image);
+            push_post(taa_history_imgs_[i].image);
+        }
+        VkDependencyInfo dep_clr{};
+        dep_clr.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep_clr.imageMemoryBarrierCount = static_cast<uint32_t>(clear_to_ro.size());
+        dep_clr.pImageMemoryBarriers = clear_to_ro.data();
+        vk.cmd_pipeline_barrier2(cmd, &dep_clr);
 
         for (uint32_t c = 0; c < kMaxCascades; ++c) {
             VkRenderingAttachmentInfo datt{};
@@ -1767,7 +1853,7 @@ Status Renderer::create_pipelines() {
         if (auto st = make_set_layout(b_up, 3, bloom_up_set_layout_); !st) return st;
     }
 
-    // 11. Tonemap Set Layout (bindings 0..5: UBO, HDR, LDR, Bloom, SSAO, Depth for opt-in Rank 12 DOF)
+    // 11. Tonemap Set Layout (bindings 0..7: UBO, HDR, LDR, Bloom, SSAO, Depth, ReactiveMask, TransparencyMask)
     {
         const VkDescriptorSetLayoutBinding b[] = {
             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1776,8 +1862,10 @@ Status Renderer::create_pipelines() {
             {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
-        if (auto st = make_set_layout(b, 6, tonemap_set_layout_); !st) return st;
+        if (auto st = make_set_layout(b, 8, tonemap_set_layout_); !st) return st;
     }
 
     // 12. Rank 11 Light Cluster Set Layout (bindings 0..4) & IBL Prefilter Set Layout (bindings 0..1)
@@ -2138,7 +2226,7 @@ Status Renderer::create_pipelines() {
         }
     }
 
-    // Next-Gen PBR Graphics Pipeline (3 color attachments: HDR, Velocity, Normal/Roughness)
+    // Next-Gen PBR Graphics Pipeline (4 color attachments: HDR, Velocity, Normal/Roughness, ReactiveMask)
     {
         const VkPipelineShaderStageCreateInfo stages[2] = {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, pbr_ng_vert_mod, "main", nullptr},
@@ -2159,8 +2247,8 @@ Status Renderer::create_pipelines() {
         rsci.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
         rsci.lineWidth = 1.0f;
 
-        VkPipelineColorBlendAttachmentState cbas[3]{};
-        for (int i = 0; i < 3; ++i) {
+        VkPipelineColorBlendAttachmentState cbas[4]{};
+        for (int i = 0; i < 4; ++i) {
             cbas[i].blendEnable = VK_FALSE;
             cbas[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -2168,7 +2256,7 @@ Status Renderer::create_pipelines() {
 
         VkPipelineColorBlendStateCreateInfo cbsci{};
         cbsci.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-        cbsci.attachmentCount = 3;
+        cbsci.attachmentCount = 4;
         cbsci.pAttachments = cbas;
 
         const VkDynamicState dyn_states[] = {
@@ -2180,14 +2268,15 @@ Status Renderer::create_pipelines() {
         dsci.dynamicStateCount = 2;
         dsci.pDynamicStates = dyn_states;
 
-        const VkFormat color_fmts[3] = {
+        const VkFormat color_fmts[4] = {
             VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_R16G16_SFLOAT,
             VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_FORMAT_R8_UNORM,
         };
         VkPipelineRenderingCreateInfo prci{};
         prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-        prci.colorAttachmentCount = 3;
+        prci.colorAttachmentCount = 4;
         prci.pColorAttachmentFormats = color_fmts;
         prci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
 
@@ -2229,7 +2318,7 @@ Status Renderer::create_pipelines() {
             VkPipelineDepthStencilStateCreateInfo od_ds = dssci;
             od_ds.depthTestEnable = VK_FALSE;
             od_ds.depthWriteEnable = VK_FALSE;
-            VkPipelineColorBlendAttachmentState od_cbas[3]{};
+            VkPipelineColorBlendAttachmentState od_cbas[4]{};
             od_cbas[0] = cbas[0];
             od_cbas[0].blendEnable = VK_TRUE;
             od_cbas[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -2240,6 +2329,7 @@ Status Renderer::create_pipelines() {
             od_cbas[0].alphaBlendOp = VK_BLEND_OP_ADD;
             od_cbas[1] = od_cbas[0];
             od_cbas[2] = od_cbas[0];
+            od_cbas[3] = od_cbas[0];
             VkPipelineColorBlendStateCreateInfo od_cb = cbsci;
             od_cb.pAttachments = od_cbas;
             gpci.pRasterizationState = &od_rsci;
@@ -2283,7 +2373,7 @@ Status Renderer::create_pipelines() {
                 VkPipelineDepthStencilStateCreateInfo od_ds = dssci;
                 od_ds.depthTestEnable = VK_FALSE;
                 od_ds.depthWriteEnable = VK_FALSE;
-                VkPipelineColorBlendAttachmentState od_cbas[3]{};
+                VkPipelineColorBlendAttachmentState od_cbas[4]{};
                 od_cbas[0] = cbas[0];
                 od_cbas[0].blendEnable = VK_TRUE;
                 od_cbas[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -2294,6 +2384,7 @@ Status Renderer::create_pipelines() {
                 od_cbas[0].alphaBlendOp = VK_BLEND_OP_ADD;
                 od_cbas[1] = od_cbas[0];
                 od_cbas[2] = od_cbas[0];
+                od_cbas[3] = od_cbas[0];
                 VkPipelineColorBlendStateCreateInfo od_cb = cbsci;
                 od_cb.pAttachments = od_cbas;
                 gpci.pRasterizationState = &od_rsci;
@@ -2311,7 +2402,7 @@ Status Renderer::create_pipelines() {
         }
     }
 
-    // Rank 11 Sorted Back-to-Front Transparent PBR Graphics Pipeline (1 HDR color attachment, read-only depth)
+    // Rank 11 Sorted Back-to-Front Transparent PBR Graphics Pipeline (3 attachments: HDR + ReactiveMask + TransparencyMask)
     {
         const VkPipelineShaderStageCreateInfo stages[2] = {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, pbr_tr_vert_mod, "main", nullptr},
@@ -2337,21 +2428,35 @@ Status Renderer::create_pipelines() {
         tr_ds.depthWriteEnable = VK_FALSE;
         tr_ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 
-        VkPipelineColorBlendAttachmentState cba{};
-        cba.blendEnable = VK_TRUE;
-        cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        cba.colorBlendOp = VK_BLEND_OP_ADD;
-        cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        cba.alphaBlendOp = VK_BLEND_OP_ADD;
-        cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                             VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendAttachmentState tr_cbas[3]{};
+        tr_cbas[0].blendEnable = VK_TRUE;
+        tr_cbas[0].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        tr_cbas[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        tr_cbas[0].colorBlendOp = VK_BLEND_OP_ADD;
+        tr_cbas[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        tr_cbas[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        tr_cbas[0].alphaBlendOp = VK_BLEND_OP_ADD;
+        tr_cbas[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                    VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        for (int ci = 1; ci < 3; ++ci) {
+            if (ctx_.has_independent_blend()) {
+                tr_cbas[ci].blendEnable = VK_TRUE;
+                tr_cbas[ci].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                tr_cbas[ci].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                tr_cbas[ci].colorBlendOp = VK_BLEND_OP_MAX;
+                tr_cbas[ci].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                tr_cbas[ci].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                tr_cbas[ci].alphaBlendOp = VK_BLEND_OP_MAX;
+                tr_cbas[ci].colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+            } else {
+                tr_cbas[ci] = tr_cbas[0];
+            }
+        }
 
         VkPipelineColorBlendStateCreateInfo cbsci{};
         cbsci.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-        cbsci.attachmentCount = 1;
-        cbsci.pAttachments = &cba;
+        cbsci.attachmentCount = 3;
+        cbsci.pAttachments = tr_cbas;
 
         const VkDynamicState dyn_states[] = {
             VK_DYNAMIC_STATE_VIEWPORT,
@@ -2362,11 +2467,15 @@ Status Renderer::create_pipelines() {
         dsci.dynamicStateCount = 2;
         dsci.pDynamicStates = dyn_states;
 
-        const VkFormat color_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+        const VkFormat color_fmts[3] = {
+            VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_FORMAT_R8_UNORM,
+            VK_FORMAT_R8_UNORM
+        };
         VkPipelineRenderingCreateInfo prci{};
         prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-        prci.colorAttachmentCount = 1;
-        prci.pColorAttachmentFormats = &color_fmt;
+        prci.colorAttachmentCount = 3;
+        prci.pColorAttachmentFormats = color_fmts;
         prci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
 
         VkGraphicsPipelineCreateInfo gpci{};
@@ -2400,16 +2509,20 @@ Status Renderer::create_pipelines() {
         }
 
         {
-            VkPipelineColorBlendAttachmentState tr_od_cba = cba;
-            tr_od_cba.blendEnable = VK_TRUE;
-            tr_od_cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-            tr_od_cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-            tr_od_cba.colorBlendOp = VK_BLEND_OP_ADD;
-            tr_od_cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-            tr_od_cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-            tr_od_cba.alphaBlendOp = VK_BLEND_OP_ADD;
+            VkPipelineColorBlendAttachmentState tr_od_cbas[3] = {tr_cbas[0], tr_cbas[1], tr_cbas[2]};
+            tr_od_cbas[0].blendEnable = VK_TRUE;
+            tr_od_cbas[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            tr_od_cbas[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            tr_od_cbas[0].colorBlendOp = VK_BLEND_OP_ADD;
+            tr_od_cbas[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            tr_od_cbas[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            tr_od_cbas[0].alphaBlendOp = VK_BLEND_OP_ADD;
+            if (!ctx_.has_independent_blend()) {
+                tr_od_cbas[1] = tr_od_cbas[0];
+                tr_od_cbas[2] = tr_od_cbas[0];
+            }
             VkPipelineColorBlendStateCreateInfo tr_od_cbsci = cbsci;
-            tr_od_cbsci.pAttachments = &tr_od_cba;
+            tr_od_cbsci.pAttachments = tr_od_cbas;
             VkGraphicsPipelineCreateInfo tr_od_gpci = gpci;
             tr_od_gpci.pColorBlendState = &tr_od_cbsci;
             if (vk.create_graphics_pipelines(dev, ctx_.pipeline_cache(), 1, &tr_od_gpci, nullptr, &pbr_transparent_overdraw_pipeline_) != VK_SUCCESS) {
@@ -3374,6 +3487,12 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
                 ? depth_img_.view
                 : default_white_img_.view,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    add_img(fr.tonemap_set, 6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
+            reactive_mask_img_.is_valid() ? reactive_mask_img_.view : default_black_img_.view,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    add_img(fr.tonemap_set, 7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
+            transparency_mask_img_.is_valid() ? transparency_mask_img_.view : default_black_img_.view,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     for (const PendingImgWrite& pw : pending_img_writes) {
         VkWriteDescriptorSet w{};
@@ -3436,6 +3555,12 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
         up_views.velocity_view = velocity_img_.view;
         up_views.normal_roughness_image = normal_roughness_img_.image;
         up_views.normal_roughness_view = normal_roughness_img_.view;
+        up_views.reactive_image = reactive_mask_img_.image;
+        up_views.reactive_view = reactive_mask_img_.view;
+        up_views.transparency_image = transparency_mask_img_.image;
+        up_views.transparency_view = transparency_mask_img_.view;
+        up_views.exposure_image = exposure_img_.image;
+        up_views.exposure_view = exposure_img_.view;
         up_views.out_upscaled_image = fr.graph.get_image(fr.rg_upscaled_hdr);
         up_views.out_upscaled_view = fr.graph.get_image_view(fr.rg_upscaled_hdr);
         upscaler_manager_.update_pass_views(slot, up_views);
@@ -3537,6 +3662,18 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         "LdrOutput", ldr_img_.image, ldr_img_.view,
         ldr_img_.width, ldr_img_.height, ldr_img_.format,
         VK_IMAGE_ASPECT_COLOR_BIT, ldr_state_.layout);
+    fr.rg_reactive_mask = fr.graph.import_image(
+        "ReactiveMask", reactive_mask_img_.image, reactive_mask_img_.view,
+        reactive_mask_img_.width, reactive_mask_img_.height, reactive_mask_img_.format,
+        VK_IMAGE_ASPECT_COLOR_BIT, reactive_mask_state_.layout);
+    fr.rg_transparency_mask = fr.graph.import_image(
+        "TransparencyMask", transparency_mask_img_.image, transparency_mask_img_.view,
+        transparency_mask_img_.width, transparency_mask_img_.height, transparency_mask_img_.format,
+        VK_IMAGE_ASPECT_COLOR_BIT, transparency_mask_state_.layout);
+    fr.rg_exposure = fr.graph.import_image(
+        "PreExposure", exposure_img_.image, exposure_img_.view,
+        exposure_img_.width, exposure_img_.height, exposure_img_.format,
+        VK_IMAGE_ASPECT_COLOR_BIT, exposure_state_.layout);
     fr.graph.mark_output(fr.rg_ldr);
 
     if (nextgen_pbr) {
@@ -3729,7 +3866,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         d.width = render_width_;
         d.height = render_height_;
         d.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-        d.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        d.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         fr.rg_hdr_lit = fr.graph.create_image(d);
     } else {
         fr.rg_hdr_lit = {};
@@ -3741,7 +3878,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         d.width = render_width_;
         d.height = render_height_;
         d.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-        d.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        d.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         fr.rg_atmo_hdr = fr.graph.create_image(d);
     } else {
         fr.rg_atmo_hdr = {};
@@ -4310,6 +4447,23 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             });
     }
 
+    // Clear ReactiveMask, TransparencyMask, and update 1x1 R32F PreExposure GPU texture before geometry passes
+    fr.graph.add_transfer_pass(
+        "ClearUpscaleMasks",
+        [&](RGPassBuilder& b) {
+            b.write(fr.rg_reactive_mask, RGUsage::TransferDst);
+            b.write(fr.rg_transparency_mask, RGUsage::TransferDst);
+            b.write(fr.rg_exposure, RGUsage::TransferDst);
+        },
+        [&](VkCommandBuffer cmd, const RenderGraph&) {
+            const VkClearColorValue zero_col{{0.0f, 0.0f, 0.0f, 0.0f}};
+            const VkClearColorValue exp_col{{std::max(config_.exposure, 0.01f), 0.0f, 0.0f, 0.0f}};
+            const VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+            vk.cmd_clear_color_image(cmd, reactive_mask_img_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero_col, 1u, &rng);
+            vk.cmd_clear_color_image(cmd, transparency_mask_img_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero_col, 1u, &rng);
+            vk.cmd_clear_color_image(cmd, exposure_img_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &exp_col, 1u, &rng);
+        });
+
     // Pass 3: Main PBR (Baseline or Next-Gen)
     fr.graph.add_graphics_pass(
         "PBR",
@@ -4344,6 +4498,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             if (nextgen_pbr) {
                 b.write(fr.rg_velocity, RGUsage::ColorAttachment);
                 b.write(fr.rg_normal_roughness, RGUsage::ColorAttachment);
+                b.write(fr.rg_reactive_mask, RGUsage::ColorAttachment);
             }
             b.write(fr.rg_depth, RGUsage::DepthAttachment);
         },
@@ -4351,7 +4506,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             fr.submitted_pass_ts_mask |= (1u << 2);
             write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 4);
 
-            VkRenderingAttachmentInfo color_atts[3]{};
+            VkRenderingAttachmentInfo color_atts[4]{};
             color_atts[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
             color_atts[0].imageView = hdr_img_.view;
             color_atts[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -4396,6 +4551,12 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 color_atts[2].clearValue.color.float32[1] = 1.0f;
                 color_atts[2].clearValue.color.float32[2] = 0.5f;
                 color_atts[2].clearValue.color.float32[3] = 1.0f;
+
+                color_atts[3].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                color_atts[3].imageView = reactive_mask_img_.view;
+                color_atts[3].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                color_atts[3].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                color_atts[3].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             }
 
             VkRenderingAttachmentInfo depth_att{};
@@ -4410,7 +4571,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
             ri.renderArea = VkRect2D{{0, 0}, {hdr_img_.width, hdr_img_.height}};
             ri.layerCount = 1;
-            ri.colorAttachmentCount = nextgen_pbr ? 3u : 1u;
+            ri.colorAttachmentCount = nextgen_pbr ? 4u : 1u;
             ri.pColorAttachments = color_atts;
             ri.pDepthAttachment = &depth_att;
 
@@ -4552,6 +4713,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 b.write(fr.rg_hdr, RGUsage::ColorAttachment);
                 b.write(fr.rg_velocity, RGUsage::ColorAttachment);
                 b.write(fr.rg_normal_roughness, RGUsage::ColorAttachment);
+                b.write(fr.rg_reactive_mask, RGUsage::ColorAttachment);
                 b.write(fr.rg_depth, RGUsage::DepthAttachment);
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
@@ -4560,7 +4722,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 vgeo_renderer_.record_draw_phase(
                     cmd, fr.slot_index, 0u,
                     fr.pbr_nextgen_set, bindless_tex_set_,
-                    hdr_img_.view, velocity_img_.view, normal_roughness_img_.view, depth_img_.view,
+                    hdr_img_.view, velocity_img_.view, normal_roughness_img_.view, reactive_mask_img_.view, depth_img_.view,
                     hdr_img_.width, hdr_img_.height);
             });
 
@@ -4611,13 +4773,14 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 b.write(fr.rg_hdr, RGUsage::ColorAttachment);
                 b.write(fr.rg_velocity, RGUsage::ColorAttachment);
                 b.write(fr.rg_normal_roughness, RGUsage::ColorAttachment);
+                b.write(fr.rg_reactive_mask, RGUsage::ColorAttachment);
                 b.write(fr.rg_depth, RGUsage::DepthAttachment);
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
                 vgeo_renderer_.record_draw_phase(
                     cmd, fr.slot_index, 1u,
                     fr.pbr_nextgen_set, bindless_tex_set_,
-                    hdr_img_.view, velocity_img_.view, normal_roughness_img_.view, depth_img_.view,
+                    hdr_img_.view, velocity_img_.view, normal_roughness_img_.view, reactive_mask_img_.view, depth_img_.view,
                     hdr_img_.width, hdr_img_.height);
             });
 
@@ -4662,6 +4825,8 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                     b.read(fr.rg_local_shadow_atlas, RGUsage::ShaderRead);
                 }
                 b.write(fr.rg_hdr, RGUsage::ColorAttachment);
+                b.write(fr.rg_reactive_mask, RGUsage::ColorAttachment);
+                b.write(fr.rg_transparency_mask, RGUsage::ColorAttachment);
                 b.write(fr.rg_depth, RGUsage::DepthAttachment);
             },
             [&](VkCommandBuffer cmd, const RenderGraph&) {
@@ -4670,12 +4835,15 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 }
                 fr.submitted_pass_ts_mask |= (1u << 11);
                 write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 22);
-                VkRenderingAttachmentInfo color_att{};
-                color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-                color_att.imageView = hdr_img_.view;
-                color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-                color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                VkRenderingAttachmentInfo color_atts[3]{};
+                const VkImageView tr_views[3] = {hdr_img_.view, reactive_mask_img_.view, transparency_mask_img_.view};
+                for (int ci = 0; ci < 3; ++ci) {
+                    color_atts[ci].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                    color_atts[ci].imageView = tr_views[ci];
+                    color_atts[ci].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    color_atts[ci].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                    color_atts[ci].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                }
 
                 VkRenderingAttachmentInfo depth_att{};
                 depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -4688,8 +4856,8 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
                 ri.renderArea = VkRect2D{{0, 0}, {hdr_img_.width, hdr_img_.height}};
                 ri.layerCount = 1;
-                ri.colorAttachmentCount = 1;
-                ri.pColorAttachments = &color_att;
+                ri.colorAttachmentCount = 3;
+                ri.pColorAttachments = color_atts;
                 ri.pDepthAttachment = &depth_att;
 
                 vk.cmd_begin_rendering(cmd, &ri);
@@ -4759,12 +4927,17 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 b.read(rg_ppool, RGUsage::StorageRead);
                 b.read(fr.rg_depth, RGUsage::ShaderRead);
                 b.write(fr.rg_hdr, RGUsage::ColorAttachment);
+                b.write(fr.rg_reactive_mask, RGUsage::ColorAttachment);
+                b.write(fr.rg_transparency_mask, RGUsage::ColorAttachment);
             },
             [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1u << 13);
                 write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 26);
-                if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Lit) {
-                    particle_renderer_.record_graphics(cmd, slot, hdr_img_.view, hdr_img_.width, hdr_img_.height);
+                if (fr.submitted_debug_view_mode == rhi::DebugViewMode::Lit ||
+                    fr.submitted_debug_view_mode == rhi::DebugViewMode::ReactiveMask) {
+                    particle_renderer_.record_graphics(
+                        cmd, slot, hdr_img_.view, reactive_mask_img_.view, transparency_mask_img_.view,
+                        hdr_img_.width, hdr_img_.height);
                 }
                 write_timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, fr.timestamp_pool, 27);
             });
@@ -4914,6 +5087,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
                 b.read(fr.rg_depth, RGUsage::ShaderRead);
                 b.read(fr.rg_velocity, RGUsage::ShaderRead);
                 b.read(fr.rg_normal_roughness, RGUsage::ShaderRead);
+                b.read(fr.rg_reactive_mask, RGUsage::ShaderRead);
+                b.read(fr.rg_transparency_mask, RGUsage::ShaderRead);
+                b.read(fr.rg_exposure, RGUsage::ShaderRead);
                 b.write(fr.rg_upscaled_hdr, RGUsage::StorageWrite);
             },
             [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
@@ -5057,6 +5233,8 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             if (dof_active) {
                 b.read(fr.rg_depth, RGUsage::ShaderRead);
             }
+            b.read(fr.rg_reactive_mask, RGUsage::ShaderRead);
+            b.read(fr.rg_transparency_mask, RGUsage::ShaderRead);
             b.write(fr.rg_ldr, RGUsage::StorageWrite);
         },
         [&](VkCommandBuffer cmd, const RenderGraph&) {
@@ -8109,6 +8287,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     float fov_deg = 60.0f;
     float near_z = 0.1f;
     float far_z = 500.0f;
+    bool cam_force_reset = false;
     bool found_primary_cam = false;
 
     world.each<ecs::CameraComponent, ecs::TransformComponent>(
@@ -8123,6 +8302,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 fov_deg = cc.fov_y_deg;
                 near_z = std::max(cc.near_z, 0.01f);
                 far_z = std::max(cc.far_z, near_z + 1.0f);
+                cam_force_reset = cc.force_history_reset;
                 found_primary_cam = true;
             }
         });
@@ -8931,11 +9111,19 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         last_stats_.vt_evicted_tiles = vts.evicted_tiles_last_frame;
     }
 
-    // Prepare Rank 30 Temporal Upscaling uniforms & camera-cut reset detection
+    // Prepare Rank 30 / Rank 14 Temporal Upscaling uniforms & camera-cut reset detection
     if (upscale_active) {
-        const bool cam_cut = !has_prev_frame_ || upscale_reset_pending_ ||
-                             length(cam_pos - prev_cam_pos_) > 4.0f ||
-                             dot(cam_fwd, prev_cam_fwd_) < 0.7f;
+        CameraCutCheckInput cut_in{};
+        cut_in.has_prev_frame = has_prev_frame_;
+        cut_in.explicit_reset = upscale_reset_pending_ || cam_force_reset;
+        cut_in.prev_pos = prev_cam_pos_;
+        cut_in.curr_pos = cam_pos;
+        cut_in.prev_fwd = prev_cam_fwd_;
+        cut_in.curr_fwd = cam_fwd;
+        cut_in.prev_fov_deg = prev_cam_fov_deg_;
+        cut_in.curr_fov_deg = fov_deg;
+        const bool cam_cut = detect_upscaler_camera_cut(cut_in);
+
         UpscalerDispatchDesc udisp{};
         udisp.frame_index = static_cast<uint32_t>(frame_index_);
         udisp.curr_jitter_px = curr_jitter_px;
@@ -8943,9 +9131,13 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         udisp.sharpness = config_.upscaler_sharpness;
         udisp.near_z = near_z;
         udisp.far_z = far_z;
+        udisp.fov_y_rad = fov_deg * (3.14159265358979323846f / 180.0f);
+        udisp.delta_ms = 16.666666f;
         udisp.exposure = config_.exposure;
         udisp.reset_history = cam_cut;
         udisp.bilinear_only = config_.upscaler_bilinear_only;
+        udisp.inv_view_proj = ubo.inv_view_proj;
+        udisp.prev_view_proj = ubo.prev_view_proj;
         fr.submitted_upscale_dispatch = udisp;
         upscaler_manager_.prepare_frame(slot, fr.submitted_upscale_dispatch);
         const UpscalerStats& ust = upscaler_manager_.stats();
@@ -8965,6 +9157,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     prev_jitter_px_ = curr_jitter_px;
     prev_cam_pos_ = cam_pos;
     prev_cam_fwd_ = cam_fwd;
+    prev_cam_fov_deg_ = fov_deg;
     upscale_reset_pending_ = false;
 
     // Sync external layouts & stages into cached RenderGraph and execute with zero per-frame allocs
@@ -8973,6 +9166,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     fr.graph.set_image_state(fr.rg_hdr, hdr_state_);
     fr.graph.set_image_state(fr.rg_depth, depth_state_);
     fr.graph.set_image_state(fr.rg_ldr, ldr_state_);
+    fr.graph.set_image_state(fr.rg_reactive_mask, reactive_mask_state_);
+    fr.graph.set_image_state(fr.rg_transparency_mask, transparency_mask_state_);
+    fr.graph.set_image_state(fr.rg_exposure, exposure_state_);
     if (nextgen_pbr) {
         fr.graph.set_image_state(fr.rg_velocity, velocity_state_);
         fr.graph.set_image_state(fr.rg_normal_roughness, normal_roughness_state_);
@@ -9032,10 +9228,16 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     hdr_state_ = fr.graph.get_image_state(fr.rg_hdr);
     depth_state_ = fr.graph.get_image_state(fr.rg_depth);
     ldr_state_ = fr.graph.get_image_state(fr.rg_ldr);
+    reactive_mask_state_ = fr.graph.get_image_state(fr.rg_reactive_mask);
+    transparency_mask_state_ = fr.graph.get_image_state(fr.rg_transparency_mask);
+    exposure_state_ = fr.graph.get_image_state(fr.rg_exposure);
     shadow_img_.layout = shadow_state_.layout;
     hdr_img_.layout = hdr_state_.layout;
     depth_img_.layout = depth_state_.layout;
     ldr_img_.layout = ldr_state_.layout;
+    reactive_mask_img_.layout = reactive_mask_state_.layout;
+    transparency_mask_img_.layout = transparency_mask_state_.layout;
+    exposure_img_.layout = exposure_state_.layout;
     if (nextgen_pbr) {
         velocity_state_ = fr.graph.get_image_state(fr.rg_velocity);
         normal_roughness_state_ = fr.graph.get_image_state(fr.rg_normal_roughness);
@@ -9988,15 +10190,35 @@ Status Renderer::ensure_custom_error_fallback_pipelines() {
         dssci.depthWriteEnable = blend ? VK_FALSE : VK_TRUE;
         dssci.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 
-        VkPipelineColorBlendAttachmentState cbas[3]{};
-        for (int i = 0; i < 3; ++i) {
-            cbas[i].blendEnable = VK_FALSE;
-            cbas[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+        VkPipelineColorBlendAttachmentState cbas[4]{};
+        if (blend) {
+            cbas[0].blendEnable = VK_FALSE;
+            cbas[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+            for (int i = 1; i < 3; ++i) {
+                if (ctx_.has_independent_blend()) {
+                    cbas[i].blendEnable = VK_TRUE;
+                    cbas[i].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                    cbas[i].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                    cbas[i].colorBlendOp = VK_BLEND_OP_MAX;
+                    cbas[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                    cbas[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                    cbas[i].alphaBlendOp = VK_BLEND_OP_MAX;
+                    cbas[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+                } else {
+                    cbas[i] = cbas[0];
+                }
+            }
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                cbas[i].blendEnable = VK_FALSE;
+                cbas[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+            }
         }
         VkPipelineColorBlendStateCreateInfo cbsci{};
         cbsci.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-        cbsci.attachmentCount = blend ? 1u : 3u;
+        cbsci.attachmentCount = blend ? 3u : 4u;
         cbsci.pAttachments = cbas;
 
         const VkDynamicState dyn_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -10005,15 +10227,21 @@ Status Renderer::ensure_custom_error_fallback_pipelines() {
         dsci.dynamicStateCount = 2;
         dsci.pDynamicStates = dyn_states;
 
-        const VkFormat color_fmts[3] = {
+        const VkFormat opaque_color_fmts[4] = {
             VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_FORMAT_R16G16_SFLOAT,
             VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_FORMAT_R8_UNORM,
+        };
+        const VkFormat blend_color_fmts[3] = {
+            VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_FORMAT_R8_UNORM,
+            VK_FORMAT_R8_UNORM,
         };
         VkPipelineRenderingCreateInfo prci{};
         prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-        prci.colorAttachmentCount = blend ? 1u : 3u;
-        prci.pColorAttachmentFormats = color_fmts;
+        prci.colorAttachmentCount = blend ? 3u : 4u;
+        prci.pColorAttachmentFormats = blend ? blend_color_fmts : opaque_color_fmts;
         prci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
 
         VkGraphicsPipelineCreateInfo gpci{};
@@ -10231,7 +10459,7 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
     dssci.depthWriteEnable = alpha_blend ? VK_FALSE : VK_TRUE;
     dssci.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 
-    VkPipelineColorBlendAttachmentState cbas[3]{};
+    VkPipelineColorBlendAttachmentState cbas[4]{};
     if (alpha_blend) {
         cbas[0].blendEnable = VK_TRUE;
         cbas[0].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
@@ -10242,8 +10470,22 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
         cbas[0].alphaBlendOp = VK_BLEND_OP_ADD;
         cbas[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                  VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        for (int i = 1; i < 3; ++i) {
+            if (ctx_.has_independent_blend()) {
+                cbas[i].blendEnable = VK_TRUE;
+                cbas[i].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbas[i].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbas[i].colorBlendOp = VK_BLEND_OP_MAX;
+                cbas[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbas[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbas[i].alphaBlendOp = VK_BLEND_OP_MAX;
+                cbas[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+            } else {
+                cbas[i] = cbas[0];
+            }
+        }
     } else {
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             cbas[i].blendEnable = VK_FALSE;
             cbas[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -10252,7 +10494,7 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
 
     VkPipelineColorBlendStateCreateInfo cbsci{};
     cbsci.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    cbsci.attachmentCount = alpha_blend ? 1u : 3u;
+    cbsci.attachmentCount = alpha_blend ? 3u : 4u;
     cbsci.pAttachments = cbas;
 
     const VkDynamicState dyn_states[] = {
@@ -10264,15 +10506,21 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
     dsci.dynamicStateCount = 2;
     dsci.pDynamicStates = dyn_states;
 
-    const VkFormat color_fmts[3] = {
+    const VkFormat opaque_color_fmts[4] = {
         VK_FORMAT_R16G16B16A16_SFLOAT,
         VK_FORMAT_R16G16_SFLOAT,
         VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_R8_UNORM,
+    };
+    const VkFormat blend_color_fmts[3] = {
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_R8_UNORM,
+        VK_FORMAT_R8_UNORM,
     };
     VkPipelineRenderingCreateInfo prci{};
     prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    prci.colorAttachmentCount = alpha_blend ? 1u : 3u;
-    prci.pColorAttachmentFormats = color_fmts;
+    prci.colorAttachmentCount = alpha_blend ? 3u : 4u;
+    prci.pColorAttachmentFormats = alpha_blend ? blend_color_fmts : opaque_color_fmts;
     prci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
 
     VkGraphicsPipelineCreateInfo gpci{};
@@ -10555,15 +10803,143 @@ rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
         : (vt_fallback_active_ ? "standard_pbr_fallback" : "inactive");
 
     rep.upscaler_requested = std::string(upscaler_backend_name(config_.upscaler_backend));
+    rep.upscaler_quality = std::string(upscaler_quality_name(config_.upscaler_quality));
+    rep.upscaler_render_width = render_width_;
+    rep.upscaler_render_height = render_height_;
+    rep.upscaler_display_width = config_.width;
+    rep.upscaler_display_height = config_.height;
+    rep.upscaler_mip_lod_bias = upscaling_active() ? upscale_mip_lod_bias_ : 0.0f;
+    rep.upscaler_jitter_phase_count = upscaling_active()
+        ? compute_jitter_phase_count(render_width_, config_.width)
+        : 0u;
+
     const bool upscaler_on = upscaling_active();
-    if (upscaler_on) {
-        const UpscalerStats& us = upscaler_manager_.stats();
-        rep.upscaler_active = us.active_backend_name;
-        rep.upscaler_ngx_detected = us.ngx_runtime_detected;
-        rep.upscaler_dlss_supported = us.ngx_dlss_supported;
-        rep.upscaler_fsr_detected = us.fsr_runtime_detected;
+    const UpscalerStats* us_ptr = upscaler_on ? &upscaler_manager_.stats() : nullptr;
+    if (us_ptr != nullptr) {
+        rep.upscaler_active = us_ptr->active_backend_name;
+        rep.upscaler_ngx_detected = us_ptr->ngx_runtime_detected;
+        rep.upscaler_dlss_supported = us_ptr->ngx_dlss_supported;
+        rep.upscaler_fsr_detected = us_ptr->fsr_runtime_detected;
+        rep.upscaler_fsr_supported = us_ptr->fsr_supported;
+        rep.upscaler_xess_detected = us_ptr->xess_runtime_detected;
+        rep.upscaler_xess_supported = us_ptr->xess_supported;
     } else {
         rep.upscaler_active = "none";
+    }
+
+    // Populate per-backend upscaler status table (all 4 backends: dlss, fsr, xess, native_tsr)
+    rep.upscalers.clear();
+    rep.upscalers.reserve(4u);
+    {
+        auto fill_common = [&](rhi::UpscalerBackendReport& ur) {
+            ur.render_width = rep.upscaler_render_width;
+            ur.render_height = rep.upscaler_render_height;
+            ur.display_width = rep.upscaler_display_width;
+            ur.display_height = rep.upscaler_display_height;
+            ur.mip_lod_bias = rep.upscaler_mip_lod_bias;
+            ur.jitter_phase_count = rep.upscaler_jitter_phase_count;
+        };
+
+        // 1. NVIDIA DLSS (NGX)
+        {
+            rhi::UpscalerBackendReport ur{};
+            ur.name = "dlss";
+            fill_common(ur);
+            ur.requested = config_.enable_upscaling &&
+                           (config_.upscaler_backend == UpscalerBackend::Dlss ||
+                            config_.upscaler_backend == UpscalerBackend::Auto);
+            if (us_ptr != nullptr) {
+                ur.runtime_library_found = us_ptr->ngx_runtime_detected;
+                ur.sdk_payload_present = us_ptr->ngx_sdk_payload_present;
+                ur.hardware_supported = us_ptr->ngx_dlss_supported;
+                ur.active = (us_ptr->active_backend == UpscalerBackend::Dlss);
+                ur.fallback_active = (config_.upscaler_backend == UpscalerBackend::Dlss) && us_ptr->used_fallback;
+                ur.active_path = ur.active ? "dlss_ngx"
+                                           : (ur.fallback_active ? "native_tsr_fallback" : "inactive");
+                ur.reason = !us_ptr->dlss_reason.empty()
+                    ? us_ptr->dlss_reason
+                    : (ur.active ? "NVIDIA DLSS Super Resolution active"
+                                 : "NVIDIA DLSS inactive (not probed or unavailable)");
+            } else {
+                ur.active_path = "inactive";
+                ur.reason = "Upscaling disabled in renderer config (run probe to inspect DLSS runtime)";
+            }
+            rep.upscalers.push_back(std::move(ur));
+        }
+        // 2. AMD FidelityFX FSR 2/3
+        {
+            rhi::UpscalerBackendReport ur{};
+            ur.name = "fsr";
+            fill_common(ur);
+            ur.requested = config_.enable_upscaling &&
+                           (config_.upscaler_backend == UpscalerBackend::Fsr ||
+                            config_.upscaler_backend == UpscalerBackend::Auto);
+            if (us_ptr != nullptr) {
+                ur.runtime_library_found = us_ptr->fsr_runtime_detected;
+                ur.sdk_payload_present = us_ptr->fsr_sdk_payload_present;
+                ur.hardware_supported = us_ptr->fsr_supported;
+                ur.active = (us_ptr->active_backend == UpscalerBackend::Fsr);
+                ur.fallback_active = (config_.upscaler_backend == UpscalerBackend::Fsr) && us_ptr->used_fallback;
+                ur.active_path = ur.active ? "fsr_ffx"
+                                           : (ur.fallback_active ? "native_tsr_fallback" : "inactive");
+                ur.reason = !us_ptr->fsr_reason.empty()
+                    ? us_ptr->fsr_reason
+                    : (ur.active ? "AMD FidelityFX FSR active"
+                                 : "AMD FidelityFX FSR inactive (not probed or unavailable)");
+            } else {
+                ur.active_path = "inactive";
+                ur.reason = "Upscaling disabled in renderer config (run probe to inspect FSR runtime)";
+            }
+            rep.upscalers.push_back(std::move(ur));
+        }
+        // 3. Intel XeSS
+        {
+            rhi::UpscalerBackendReport ur{};
+            ur.name = "xess";
+            fill_common(ur);
+            ur.requested = config_.enable_upscaling &&
+                           (config_.upscaler_backend == UpscalerBackend::Xess ||
+                            config_.upscaler_backend == UpscalerBackend::Auto);
+            if (us_ptr != nullptr) {
+                ur.runtime_library_found = us_ptr->xess_runtime_detected;
+                ur.sdk_payload_present = us_ptr->xess_sdk_payload_present;
+                ur.hardware_supported = us_ptr->xess_supported;
+                ur.active = (us_ptr->active_backend == UpscalerBackend::Xess);
+                ur.fallback_active = (config_.upscaler_backend == UpscalerBackend::Xess) && us_ptr->used_fallback;
+                ur.active_path = ur.active ? "xess_vk"
+                                           : (ur.fallback_active ? "native_tsr_fallback" : "inactive");
+                ur.reason = !us_ptr->xess_reason.empty()
+                    ? us_ptr->xess_reason
+                    : (ur.active ? "Intel XeSS active"
+                                 : "Intel XeSS inactive (not probed or unavailable)");
+            } else {
+                ur.active_path = "inactive";
+                ur.reason = "Upscaling disabled in renderer config (run probe to inspect XeSS runtime)";
+            }
+            rep.upscalers.push_back(std::move(ur));
+        }
+        // 4. Built-in NativeTSR + RCAS
+        {
+            rhi::UpscalerBackendReport ur{};
+            ur.name = "native_tsr";
+            fill_common(ur);
+            ur.runtime_library_found = true;
+            ur.sdk_payload_present = true;
+            ur.hardware_supported = true;
+            ur.requested = config_.enable_upscaling &&
+                           (config_.upscaler_backend == UpscalerBackend::NativeTsr ||
+                            config_.upscaler_backend == UpscalerBackend::Auto);
+            ur.active = (us_ptr != nullptr && us_ptr->active_backend == UpscalerBackend::NativeTsr);
+            ur.fallback_active = (us_ptr != nullptr && ur.active && us_ptr->used_fallback);
+            ur.active_path = ur.active ? (ur.fallback_active ? "native_tsr_fallback" : "native_tsr_rcas")
+                                       : "ready";
+            ur.reason = ur.active
+                ? (ur.fallback_active
+                       ? "Built-in NativeTSR + RCAS active as clean fallback with reactive/transparency masks"
+                       : "Built-in NativeTSR + RCAS Vulkan 1.3 compute upscaler active")
+                : "Built-in NativeTSR + RCAS Vulkan 1.3 compute upscaler ready";
+            rep.upscalers.push_back(std::move(ur));
+        }
     }
 
     rep.features.reserve(13u);
@@ -10829,7 +11205,7 @@ rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
         rep.features.push_back(std::move(e));
     }
 
-    // 11. upscaler (DLSS-NGX vs FSR vs Plugin vs NativeTSR fallback)
+    // 11. upscaler (DLSS-NGX vs FSR vs XeSS vs Plugin vs NativeTSR fallback)
     {
         rhi::FeatureStatusEntry e{};
         e.name = std::string(rhi::kFeatureUpscaler);
@@ -10839,7 +11215,9 @@ rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
             if (config_.upscaler_backend == UpscalerBackend::Dlss) {
                 e.hardware_supported = us.ngx_dlss_supported;
             } else if (config_.upscaler_backend == UpscalerBackend::Fsr) {
-                e.hardware_supported = us.fsr_runtime_detected && !us.used_fallback;
+                e.hardware_supported = us.fsr_supported;
+            } else if (config_.upscaler_backend == UpscalerBackend::Xess) {
+                e.hardware_supported = us.xess_supported;
             } else if (config_.upscaler_backend == UpscalerBackend::Plugin) {
                 e.hardware_supported = us.plugin_provider_active;
             } else {
@@ -11380,7 +11758,7 @@ Status Renderer::readback_attachment_preview_rgba8(std::string_view attachment_n
         return {};
     }
 
-    enum class TargetKind : uint8_t { Ldr, Hdr, Depth, Shadow, NormalRoughness };
+    enum class TargetKind : uint8_t { Ldr, Hdr, Depth, Shadow, NormalRoughness, ReactiveMask, TransparencyMask };
     TargetKind kind = TargetKind::Ldr;
     rhi::GpuImage* img = &ldr_img_;
     RenderGraph::RGImageState* state = &ldr_state_;
@@ -11405,6 +11783,14 @@ Status Renderer::readback_attachment_preview_rgba8(std::string_view attachment_n
         kind = TargetKind::NormalRoughness;
         img = &normal_roughness_img_;
         state = &normal_roughness_state_;
+    } else if (attachment_name == "ReactiveMask") {
+        kind = TargetKind::ReactiveMask;
+        img = &reactive_mask_img_;
+        state = &reactive_mask_state_;
+    } else if (attachment_name == "TransparencyMask") {
+        kind = TargetKind::TransparencyMask;
+        img = &transparency_mask_img_;
+        state = &transparency_mask_state_;
     } else {
         return std::unexpected(make_error(ErrorCode::Unsupported,
                                           "Unsupported preview attachment: " + std::string(attachment_name)));
@@ -11431,7 +11817,8 @@ Status Renderer::readback_attachment_preview_rgba8(std::string_view attachment_n
     const uint32_t w = img->width;
     const uint32_t h = img->height;
     const bool is_depth = (kind == TargetKind::Depth || kind == TargetKind::Shadow);
-    const VkDeviceSize bpp = is_depth ? 4ULL : 8ULL; // D32_SFLOAT = 4B, R16G16B16A16_SFLOAT = 8B
+    const bool is_r8_mask = (kind == TargetKind::ReactiveMask || kind == TargetKind::TransparencyMask);
+    const VkDeviceSize bpp = is_r8_mask ? 1ULL : (is_depth ? 4ULL : 8ULL); // R8=1B, D32F=4B, RGBA16F=8B
     const VkDeviceSize byte_size = static_cast<VkDeviceSize>(w) * h * bpp;
 
     auto staging_res = ctx_.create_buffer(
@@ -11524,7 +11911,23 @@ Status Renderer::readback_attachment_preview_rgba8(std::string_view attachment_n
     const size_t pixel_count = static_cast<size_t>(w) * h;
     std::vector<uint8_t> raw_rgba(pixel_count * 4u, 255u);
 
-    if (is_depth) {
+    if (is_r8_mask) {
+        const uint8_t* mptr = static_cast<const uint8_t*>(staging.alloc.mapped);
+        for (size_t i = 0u; i < pixel_count; ++i) {
+            const float v = static_cast<float>(mptr[i]) / 255.0f;
+            const size_t o = i * 4u;
+            if (kind == TargetKind::ReactiveMask) {
+                raw_rgba[o + 0u] = static_cast<uint8_t>(std::clamp(std::lround((0.04f + 0.96f * v) * 255.0f), 0L, 255L));
+                raw_rgba[o + 1u] = static_cast<uint8_t>(std::clamp(std::lround((0.06f + 0.54f * v * (1.0f - 0.5f * v)) * 255.0f), 0L, 255L));
+                raw_rgba[o + 2u] = static_cast<uint8_t>(std::clamp(std::lround((0.10f + 0.65f * (1.0f - v) * v) * 255.0f), 0L, 255L));
+            } else {
+                raw_rgba[o + 0u] = static_cast<uint8_t>(std::clamp(std::lround((0.05f + 0.90f * v) * 255.0f), 0L, 255L));
+                raw_rgba[o + 1u] = static_cast<uint8_t>(std::clamp(std::lround((0.04f + 0.22f * v) * 255.0f), 0L, 255L));
+                raw_rgba[o + 2u] = static_cast<uint8_t>(std::clamp(std::lround((0.08f + 0.85f * v) * 255.0f), 0L, 255L));
+            }
+            raw_rgba[o + 3u] = 255u;
+        }
+    } else if (is_depth) {
         const float* dptr = static_cast<const float*>(staging.alloc.mapped);
         float min_d = 1.0f;
         float max_d = 0.0f;

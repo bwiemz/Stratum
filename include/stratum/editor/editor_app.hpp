@@ -258,6 +258,7 @@ public:
     [[nodiscard]] assets::AssetDatabase& asset_database() noexcept { return asset_db_; }
     [[nodiscard]] const assets::AssetDatabase& asset_database() const noexcept { return asset_db_; }
     [[nodiscard]] UiRect asset_browser_rect() const noexcept;
+    [[nodiscard]] UiRect viewport_rect() const noexcept;
 
     void shutdown() noexcept;
 
@@ -517,6 +518,19 @@ public:
     void cycle_debug_view_mode(int32_t delta = 1) noexcept;
     [[nodiscard]] DebugViewMode debug_view_mode() const noexcept { return debug_view_mode_; }
 
+    // Rank 14 Editor Upscaler controls & Reactive Mask debug preview
+    void set_upscaler_enabled(bool enabled) noexcept;
+    void set_upscaler_backend(render::UpscalerBackend backend) noexcept;
+    void set_upscaler_quality(render::UpscalerQuality quality) noexcept;
+    void set_upscaler_sharpness(float sharpness) noexcept;
+    void cycle_upscaler_backend() noexcept;
+    void cycle_upscaler_quality() noexcept;
+    void toggle_reactive_mask_preview() noexcept;
+    [[nodiscard]] bool upscaler_enabled() const noexcept;
+    [[nodiscard]] render::UpscalerBackend upscaler_backend() const noexcept;
+    [[nodiscard]] render::UpscalerQuality upscaler_quality() const noexcept;
+    [[nodiscard]] float upscaler_sharpness() const noexcept;
+
     void set_debug_overlay_flags(DebugOverlayFlags flags) noexcept;
     void toggle_debug_overlay(DebugOverlayFlags bit) noexcept;
     [[nodiscard]] DebugOverlayFlags debug_overlay_flags() const noexcept { return debug_overlay_flags_; }
@@ -622,7 +636,6 @@ private:
     void handle_viewport_interaction(float dt);
     void resolve_selection_after_reconcile();
     void ensure_editor_camera();
-    [[nodiscard]] UiRect viewport_rect() const noexcept;
     [[nodiscard]] scene::SceneEntity* find_doc_entity(std::string_view name) noexcept;
 
     EditorConfig config_{};

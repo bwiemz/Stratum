@@ -156,6 +156,26 @@ struct VulkanDeviceSummary {
 [[nodiscard]] bool matches_vk_device_selection(const VulkanDeviceSummary& dev,
                                                const VkDeviceSelection& sel) noexcept;
 
+struct UpscalerBackendReport {
+    std::string name; // "dlss", "fsr", "xess", "native_tsr"
+    bool runtime_library_found = false;
+    bool sdk_payload_present = false;
+    bool hardware_supported = false;
+    bool requested = false;
+    bool active = false;
+    bool fallback_active = false;
+    std::string active_path;
+    uint32_t render_width = 0u;
+    uint32_t render_height = 0u;
+    uint32_t display_width = 0u;
+    uint32_t display_height = 0u;
+    float mip_lod_bias = 0.0f;
+    uint32_t jitter_phase_count = 0u;
+    std::string reason;
+
+    bool operator==(const UpscalerBackendReport&) const = default;
+};
+
 struct HardwareFeatureReport {
     std::string backend = "software";
     bool vulkan_active = false;
@@ -169,13 +189,25 @@ struct HardwareFeatureReport {
 
     std::string upscaler_requested = "auto";
     std::string upscaler_active = "none";
+    std::string upscaler_quality = "quality";
     bool upscaler_ngx_detected = false;
     bool upscaler_dlss_supported = false;
     bool upscaler_fsr_detected = false;
+    bool upscaler_fsr_supported = false;
+    bool upscaler_xess_detected = false;
+    bool upscaler_xess_supported = false;
+    uint32_t upscaler_render_width = 0u;
+    uint32_t upscaler_render_height = 0u;
+    uint32_t upscaler_display_width = 0u;
+    uint32_t upscaler_display_height = 0u;
+    float upscaler_mip_lod_bias = 0.0f;
+    uint32_t upscaler_jitter_phase_count = 0u;
+    std::vector<UpscalerBackendReport> upscalers;
 
     std::vector<FeatureStatusEntry> features;
 
     [[nodiscard]] const FeatureStatusEntry* find_feature(std::string_view name) const noexcept;
+    [[nodiscard]] const UpscalerBackendReport* find_upscaler(std::string_view name) const noexcept;
     [[nodiscard]] uint32_t count_by_state(FeatureState st) const noexcept;
     [[nodiscard]] std::vector<std::string> feature_names_with_state(FeatureState st) const;
     [[nodiscard]] std::vector<std::string> active_feature_names() const;
@@ -206,6 +238,7 @@ inline constexpr std::string_view kFeatureSyncValidation = "sync_validation";
 
 // Deterministic JSON serialization & strict round-trip parsing (zero external deps).
 [[nodiscard]] std::string to_json(const FeatureStatusEntry& entry, int indent = 2);
+[[nodiscard]] std::string to_json(const UpscalerBackendReport& entry, int indent = 2);
 [[nodiscard]] std::string to_json(const VulkanDeviceSummary& dev, int indent = 2);
 [[nodiscard]] std::string to_json(const HardwareFeatureReport& report, int indent = 2);
 

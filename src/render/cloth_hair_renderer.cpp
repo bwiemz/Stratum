@@ -359,14 +359,14 @@ Status ClothHairRenderer::create_pipelines(const ClothHairRendererInit& info) {
             ds.depthWriteEnable = VK_TRUE;
             ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 
-            VkPipelineColorBlendAttachmentState blends[3]{};
+            VkPipelineColorBlendAttachmentState blends[4]{};
             for (auto& bl : blends) {
                 bl.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                     VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
             }
             VkPipelineColorBlendStateCreateInfo cb{};
             cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-            cb.attachmentCount = nextgen_mrt ? 3u : 1u;
+            cb.attachmentCount = nextgen_mrt ? 4u : 1u;
             cb.pAttachments = blends;
 
             const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -375,10 +375,15 @@ Status ClothHairRenderer::create_pipelines(const ClothHairRendererInit& info) {
             dyn_ci.dynamicStateCount = 2u;
             dyn_ci.pDynamicStates = dyn;
 
-            const VkFormat fmts[3] = {info.hdr_format, info.velocity_format, info.normal_roughness_format};
+            const VkFormat fmts[4] = {
+                info.hdr_format,
+                info.velocity_format,
+                info.normal_roughness_format,
+                VK_FORMAT_R8_UNORM
+            };
             VkPipelineRenderingCreateInfo rci{};
             rci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-            rci.colorAttachmentCount = nextgen_mrt ? 3u : 1u;
+            rci.colorAttachmentCount = nextgen_mrt ? 4u : 1u;
             rci.pColorAttachmentFormats = fmts;
             rci.depthAttachmentFormat = info.depth_format;
 

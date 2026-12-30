@@ -15,6 +15,7 @@
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/joints.hpp"
 #include "stratum/platform/input.hpp"
+#include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
@@ -110,6 +111,13 @@ struct GameOptions {
     bool cpu_only = false;
     bool verify_completion = false;
     bool p3_all = false;
+    bool upscaler_specified = false;
+    bool upscaler_enabled = false;
+    render::UpscalerBackend upscaler_backend = render::UpscalerBackend::Auto;
+    render::UpscalerQuality upscaler_quality = render::UpscalerQuality::Quality;
+    bool upscaler_quality_specified = false;
+    float upscaler_sharpness = 0.35f;
+    bool upscaler_sharpness_specified = false;
     bool multiplayer_test = false;
     network::NetworkImpairmentPreset net_profile = network::NetworkImpairmentPreset::Hostile;
     bool no_plugin = false;
@@ -201,6 +209,9 @@ void print_usage(const char* argv0) {
         "  --verify-completion     Enforce strict exit-0 completion gate across all milestones\n"
         "  --json-report <path>    Write structured JSON completion & HardwareFeatureReport telemetry\n"
         "  --no-plugin             Disable dynamic solaris_vanguard_plugin loading\n"
+        "  --upscaler <mode>       Temporal upscaler: off|auto|native_tsr|dlss|fsr|xess\n"
+        "  --upscaler-quality <q>  Quality: native_aa|ultra_quality|quality|balanced|performance|ultra_performance\n"
+        "  --upscaler-sharpness <v> Sharpening strength in [0.0, 1.0] (default 0.35)\n"
         "  --p3-all                Enable P3 rendering suite (DDGI+VGeo+VT+RT+Upscale+Cloth+Atmosphere/Clouds)\n"
         "  --multiplayer-test      Run live sharded DedicatedServer + impaired multiplayer recovery verification\n"
         "  --net-profile <name>    Impairment profile for --multiplayer-test: none|lan|wifi|mobile_4g|hostile|blackout_3s\n"
@@ -225,6 +236,27 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             opts.verify_completion = true;
         } else if (arg == "--p3-all") {
             opts.p3_all = true;
+        } else if (arg == "--upscaler" && i + 1 < argc) {
+            if (!render::parse_upscaler_cli_option(argv[++i], opts.upscaler_enabled, opts.upscaler_backend)) {
+                std::fprintf(stderr, "Invalid --upscaler value (expected off|auto|native_tsr|dlss|fsr|xess)\n");
+                return false;
+            }
+            opts.upscaler_specified = true;
+        } else if (arg == "--upscaler-quality" && i + 1 < argc) {
+            if (!render::parse_upscaler_quality(argv[++i], opts.upscaler_quality)) {
+                std::fprintf(stderr, "Invalid --upscaler-quality value\n");
+                return false;
+            }
+            opts.upscaler_quality_specified = true;
+        } else if (arg == "--upscaler-sharpness" && i + 1 < argc) {
+            char* endp = nullptr;
+            const double v = std::strtod(argv[++i], &endp);
+            if (endp == argv[i] || *endp != '\0' || !std::isfinite(v) || v < 0.0 || v > 1.0) {
+                std::fprintf(stderr, "Invalid --upscaler-sharpness value (expected 0.0..1.0)\n");
+                return false;
+            }
+            opts.upscaler_sharpness = static_cast<float>(v);
+            opts.upscaler_sharpness_specified = true;
         } else if (arg == "--multiplayer-test") {
             opts.multiplayer_test = true;
         } else if ((arg == "--net-profile" || arg == "--profile") && i + 1 < argc) {
@@ -429,6 +461,25 @@ int main(int argc, char** argv) {
     bool vt_on = false;
     bool rt_on = false;
     bool up_on = false;
+    std::string up_requested = "off";
+    std::string up_backend = "none";
+    bool up_fallback = false;
+    std::string up_quality = "quality";
+    uint32_t up_rw = 0u;
+    uint32_t up_rh = 0u;
+    uint32_t up_dw = 0u;
+    uint32_t up_dh = 0u;
+    float up_lod_bias = 0.0f;
+    uint32_t up_jitter_phases = 0u;
+    float up_sharpness = 0.35f;
+    uint64_t up_camera_cut_resets = 0ULL;
+    bool up_ngx_detected = false;
+    bool up_dlss_supported = false;
+    bool up_fsr_detected = false;
+    bool up_fsr_supported = false;
+    bool up_xess_detected = false;
+    bool up_xess_supported = false;
+    std::string up_probe_detail;
     bool ch_on = false;
     bool atmo_on = false;
     bool clouds_on = false;
@@ -476,7 +527,7 @@ int main(int argc, char** argv) {
             : "Solaris Vanguard: Orbital Bastion";
         cfg.backend = opts.backend;
         cfg.device_selection = opts.gpu_selection;
-        cfg.nextgen = opts.p3_all;
+        cfg.nextgen = opts.p3_all || (opts.upscaler_specified && opts.upscaler_enabled);
         if (opts.p3_all) {
             cfg.enable_ddgi = true;
             cfg.enable_virtual_geometry = true;
@@ -487,9 +538,25 @@ int main(int argc, char** argv) {
             cfg.rt_reflections = true;
             cfg.rt_gi = true;
             cfg.enable_upscaling = true;
+            cfg.upscaler_backend = render::UpscalerBackend::Auto;
+            cfg.upscaler_quality = render::UpscalerQuality::Quality;
+            cfg.upscaler_sharpness = 0.35f;
             cfg.enable_cloth_hair = true;
             cfg.enable_atmosphere = true;
             cfg.enable_volumetric_clouds = true;
+        }
+        if (opts.upscaler_specified) {
+            cfg.enable_upscaling = opts.upscaler_enabled;
+            cfg.upscaler_backend = opts.upscaler_backend;
+            if (opts.upscaler_enabled) {
+                cfg.nextgen = true;
+            }
+        }
+        if (opts.upscaler_quality_specified) {
+            cfg.upscaler_quality = opts.upscaler_quality;
+        }
+        if (opts.upscaler_sharpness_specified) {
+            cfg.upscaler_sharpness = opts.upscaler_sharpness;
         }
         if (!opts.no_plugin) {
             cfg.scene_path = arena_path;
@@ -2155,7 +2222,31 @@ int main(int argc, char** argv) {
                 vgeo_on = rcfg.enable_virtual_geometry;
                 vt_on = rcfg.enable_virtual_texturing;
                 rt_on = rt.renderer().rt_gpu_stats().active;
-                up_on = rt.renderer().upscaler_stats().active;
+                const auto& ups = rt.renderer().upscaler_stats();
+                up_requested = rcfg.enable_upscaling
+                    ? std::string(render::upscaler_backend_name(rcfg.upscaler_backend))
+                    : std::string("off");
+                up_quality = std::string(render::upscaler_quality_name(rcfg.upscaler_quality));
+                up_sharpness = rcfg.upscaler_sharpness;
+                up_on = ups.active;
+                if (ups.active) {
+                    up_backend = ups.active_backend_name;
+                    up_fallback = ups.used_fallback;
+                    up_rw = ups.render_width;
+                    up_rh = ups.render_height;
+                    up_dw = ups.display_width;
+                    up_dh = ups.display_height;
+                    up_lod_bias = ups.mip_lod_bias;
+                    up_jitter_phases = ups.jitter_phase_count;
+                    up_camera_cut_resets = ups.camera_cut_reset_count;
+                    up_ngx_detected = ups.ngx_runtime_detected;
+                    up_dlss_supported = ups.ngx_dlss_supported;
+                    up_fsr_detected = ups.fsr_runtime_detected;
+                    up_fsr_supported = ups.fsr_supported;
+                    up_xess_detected = ups.xess_runtime_detected;
+                    up_xess_supported = ups.xess_supported;
+                    up_probe_detail = ups.probe_detail;
+                }
                 ch_on = fs.cloth_hair_active;
                 atmo_on = fs.atmosphere_active;
                 clouds_on = fs.volumetric_clouds_active;
@@ -2445,6 +2536,30 @@ int main(int argc, char** argv) {
         }
         if (auto parsed_hfr = scene::parse_json(rhi::to_json(hw_feature_report, 0))) {
             root.set("hardware_feature_report", std::move(*parsed_hfr));
+        }
+        {
+            scene::JsonValue upj = scene::JsonValue::make_object();
+            upj.set("enabled", up_on);
+            upj.set("requested", up_requested);
+            upj.set("active", up_backend);
+            upj.set("fallback_active", up_fallback);
+            upj.set("quality", up_quality);
+            upj.set("render_width", static_cast<uint64_t>(up_rw));
+            upj.set("render_height", static_cast<uint64_t>(up_rh));
+            upj.set("display_width", static_cast<uint64_t>(up_dw));
+            upj.set("display_height", static_cast<uint64_t>(up_dh));
+            upj.set("mip_lod_bias", static_cast<double>(up_lod_bias));
+            upj.set("jitter_phase_count", static_cast<uint64_t>(up_jitter_phases));
+            upj.set("sharpness", static_cast<double>(up_sharpness));
+            upj.set("camera_cut_resets", up_camera_cut_resets);
+            upj.set("ngx_detected", up_ngx_detected);
+            upj.set("dlss_supported", up_dlss_supported);
+            upj.set("fsr_detected", up_fsr_detected);
+            upj.set("fsr_supported", up_fsr_supported);
+            upj.set("xess_detected", up_xess_detected);
+            upj.set("xess_supported", up_xess_supported);
+            upj.set("probe_detail", up_probe_detail);
+            root.set("upscaler", std::move(upj));
         }
         root.set("p3_active", opts.p3_all);
         root.set("verify_completion", opts.verify_completion);

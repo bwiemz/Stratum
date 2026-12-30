@@ -192,6 +192,15 @@ vec3 eval_debug_view(uint debug_mode,
         vec3 base_irrad = mix(ubo.ambient_color.rgb * 0.65, ubo.ambient_color.rgb * 1.9 + vec3(0.14, 0.22, 0.30), hemi);
         return clamp(base_irrad + vec3(0.12, 0.55, 0.68) * grid_line * 0.45 + vec3(0.35, 0.96, 0.88) * node_glow, 0.0, 1.0);
     }
+    if (debug_mode == 12u) {
+        float spec_w = (roughness < 0.22) ? (1.0 - roughness / 0.22) * 0.45 : 0.0;
+        float r_val = clamp(max(spec_w, metallic * 0.35), 0.0, 1.0);
+        vec3 c_lo = vec3(0.05, 0.12, 0.30);
+        vec3 c_mid = vec3(0.10, 0.78, 0.85);
+        vec3 c_hi = vec3(0.98, 0.30, 0.10);
+        vec3 h = (r_val < 0.45) ? mix(c_lo, c_mid, r_val / 0.45) : mix(c_mid, c_hi, (r_val - 0.45) / 0.55);
+        return h * (0.78 + 0.22 * max(dot(N, L), 0.15));
+    }
     // 11u: Shader Complexity Heatmap
     float t = clamp(float((mat_flags >> 24u) & 0xFFu) / 255.0, 0.0, 1.0);
     vec3 c0 = vec3(0.06, 0.22, 0.88);

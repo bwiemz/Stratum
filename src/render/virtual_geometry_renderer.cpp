@@ -437,15 +437,15 @@ Status VirtualGeometryRenderer::create_pipelines() {
     dssci.depthWriteEnable = VK_TRUE;
     dssci.depthCompareOp = VK_COMPARE_OP_LESS;
 
-    VkPipelineColorBlendAttachmentState cbas[3]{};
-    for (int i = 0; i < 3; ++i) {
+    VkPipelineColorBlendAttachmentState cbas[4]{};
+    for (int i = 0; i < 4; ++i) {
         cbas[i].blendEnable = VK_FALSE;
         cbas[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                  VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
     }
     VkPipelineColorBlendStateCreateInfo cbsci{};
     cbsci.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    cbsci.attachmentCount = 3u;
+    cbsci.attachmentCount = 4u;
     cbsci.pAttachments = cbas;
 
     const VkDynamicState dyn_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
@@ -454,14 +454,15 @@ Status VirtualGeometryRenderer::create_pipelines() {
     dsci.dynamicStateCount = 2u;
     dsci.pDynamicStates = dyn_states;
 
-    const VkFormat color_fmts[3] = {
+    const VkFormat color_fmts[4] = {
         VK_FORMAT_R16G16B16A16_SFLOAT,
         VK_FORMAT_R16G16_SFLOAT,
         VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_R8_UNORM,
     };
     VkPipelineRenderingCreateInfo prci{};
     prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    prci.colorAttachmentCount = 3u;
+    prci.colorAttachmentCount = 4u;
     prci.pColorAttachmentFormats = color_fmts;
     prci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
 
@@ -1313,6 +1314,7 @@ void VirtualGeometryRenderer::record_draw_phase(VkCommandBuffer cmd,
                                                 VkImageView hdr_view,
                                                 VkImageView velocity_view,
                                                 VkImageView normal_roughness_view,
+                                                VkImageView reactive_view,
                                                 VkImageView depth_view,
                                                 uint32_t width,
                                                 uint32_t height) {
@@ -1322,9 +1324,9 @@ void VirtualGeometryRenderer::record_draw_phase(VkCommandBuffer cmd,
 
     const auto& vk = ctx_->vk();
 
-    VkRenderingAttachmentInfo color_atts[3]{};
-    const VkImageView views[3] = {hdr_view, velocity_view, normal_roughness_view};
-    for (int i = 0; i < 3; ++i) {
+    VkRenderingAttachmentInfo color_atts[4]{};
+    const VkImageView views[4] = {hdr_view, velocity_view, normal_roughness_view, reactive_view};
+    for (int i = 0; i < 4; ++i) {
         color_atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         color_atts[i].imageView = views[i];
         color_atts[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -1342,7 +1344,7 @@ void VirtualGeometryRenderer::record_draw_phase(VkCommandBuffer cmd,
     ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     ri.renderArea = VkRect2D{{0, 0}, {width, height}};
     ri.layerCount = 1u;
-    ri.colorAttachmentCount = 3u;
+    ri.colorAttachmentCount = 4u;
     ri.pColorAttachments = color_atts;
     ri.pDepthAttachment = &depth_att;
 

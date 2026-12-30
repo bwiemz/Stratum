@@ -13,6 +13,7 @@ layout(location = 7) in vec4 in_prev_clip;
 layout(location = 0) out vec4 out_hdr_color;
 layout(location = 1) out vec2 out_velocity;
 layout(location = 2) out vec4 out_normal_roughness;
+layout(location = 3) out float out_reactive;
 
 const uint kMaxCascades = 4u;
 const uint kMaxLocalShadowSlots = 16u;
@@ -886,7 +887,7 @@ void main() {
                 irr = mix(ubo.ambient_color.rgb * 0.65, ubo.ambient_color.rgb * 1.9 + vec3(0.14, 0.22, 0.30), hemi);
             }
             color = clamp(irr + vec3(0.12, 0.55, 0.68) * grid_line * 0.45 + vec3(0.35, 0.96, 0.88) * node_glow, 0.0, 1.0);
-        } else {
+        } else if (debug_mode == 11u) {
             // 11u: Shader Complexity Heatmap (per-material normalized SPIR-V cost packed in mat.flags[24..31])
             float t = clamp(float((mat.flags >> 24u) & 0xFFu) / 255.0, 0.0, 1.0);
             vec3 c0 = vec3(0.06, 0.22, 0.88);
@@ -903,6 +904,15 @@ void main() {
             else               heat = mix(c4, c5, (t - 0.86) / 0.14);
             vec3 L_sun = normalize(-ubo.sun_dir.xyz);
             color = heat * (0.82 + 0.18 * max(dot(N, L_sun), 0.15));
+        } else if (debug_mode == 12u) {
+            float em_l = dot(max(emissive, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            float r_pred = max(
+                (alpha_mode == 1u) ? 0.72 : 0.0,
+                max(clamp(em_l * 0.45, 0.0, 0.92), (roughness < 0.16) ? 0.30 : 0.0));
+            vec3 c_lo = vec3(0.05, 0.12, 0.30);
+            vec3 c_mid = vec3(0.10, 0.78, 0.85);
+            vec3 c_hi = vec3(0.98, 0.30, 0.10);
+            color = (r_pred < 0.45) ? mix(c_lo, c_mid, r_pred / 0.45) : mix(c_mid, c_hi, (r_pred - 0.45) / 0.55);
         }
     }
 
@@ -912,4 +922,10 @@ void main() {
     vec2 prev_ndc = in_prev_clip.xy / max(in_prev_clip.w, 1e-5);
     out_velocity = (curr_ndc - prev_ndc) * 0.5;
     out_normal_roughness = vec4(N * 0.5 + 0.5, roughness);
+
+    float em_luma = dot(max(emissive, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+    float reactive_alpha = (alpha_mode == 1u) ? 0.72 : 0.0;
+    float reactive_emissive = clamp(em_luma * 0.45, 0.0, 0.92);
+    float reactive_spec = (roughness < 0.14 && (metallic > 0.5 || mat.clearcoat > 0.25)) ? 0.22 : 0.0;
+    out_reactive = clamp(max(reactive_alpha, max(reactive_emissive, reactive_spec)), 0.0, 1.0);
 }

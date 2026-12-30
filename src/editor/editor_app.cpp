@@ -3706,6 +3706,36 @@ struct ViewportOverlayLayout {
     UiRect watch{};
 };
 
+namespace {
+
+constexpr float kDebugStripTwoRowThreshold = 768.0f;
+
+[[nodiscard]] const char* compact_upscaler_backend_label(render::UpscalerBackend b) noexcept {
+    switch (b) {
+        case render::UpscalerBackend::Auto:      return "Up:Auto";
+        case render::UpscalerBackend::NativeTsr: return "Up:TSR";
+        case render::UpscalerBackend::Dlss:      return "Up:DLSS";
+        case render::UpscalerBackend::Fsr:       return "Up:FSR";
+        case render::UpscalerBackend::Xess:      return "Up:XeSS";
+        case render::UpscalerBackend::Plugin:    return "Up:Plug";
+    }
+    return "Up:Auto";
+}
+
+[[nodiscard]] const char* compact_upscaler_quality_label(render::UpscalerQuality q) noexcept {
+    switch (q) {
+        case render::UpscalerQuality::NativeAA:         return "Q:NatAA";
+        case render::UpscalerQuality::UltraQuality:     return "Q:UQual";
+        case render::UpscalerQuality::Quality:          return "Q:Qual";
+        case render::UpscalerQuality::Balanced:         return "Q:Bal";
+        case render::UpscalerQuality::Performance:      return "Q:Perf";
+        case render::UpscalerQuality::UltraPerformance: return "Q:UPerf";
+    }
+    return "Q:Qual";
+}
+
+} // namespace
+
 [[nodiscard]] ViewportOverlayLayout compute_viewport_overlay_layout(
     const UiRect& vp,
     bool strip_visible,
@@ -3716,7 +3746,7 @@ struct ViewportOverlayLayout {
     const float pad = 8.0f;
     const float gap = 6.0f;
     const float strip_w = std::max(220.0f, vp.w - 2.0f * pad);
-    const bool strip_two_rows = (strip_w < 590.0f);
+    const bool strip_two_rows = (strip_w < kDebugStripTwoRowThreshold);
     // Viewport Debug Strip occupies [vp.y + 6, vp.y + 6 + (two_rows ? 54 : 28)]
     const float top_y = vp.y + (strip_visible ? (strip_two_rows ? 66.0f : 40.0f) : pad);
     const float avail_w = std::max(220.0f, vp.w - 2.0f * pad);
@@ -4143,7 +4173,7 @@ FrameMemPanelRects compute_frame_mem_panel_rects(const UiRect& vp,
     const float pad = 8.0f;
     const float gap = 6.0f;
     const float strip_w = std::max(220.0f, vp.w - 2.0f * pad);
-    const bool strip_two_rows = (strip_w < 590.0f);
+    const bool strip_two_rows = (strip_w < kDebugStripTwoRowThreshold);
     const float top_y = vp.y + (strip_visible ? (strip_two_rows ? 66.0f : 40.0f) : pad);
     const float avail_w = std::max(220.0f, vp.w - 2.0f * pad);
     const float avail_h = std::max(200.0f, (vp.y + vp.h - pad) - top_y);
@@ -8771,6 +8801,117 @@ void EditorApp::cycle_debug_view_mode(int32_t delta) noexcept {
     set_debug_view_mode(rhi::cycle_debug_view_mode(debug_view_mode_, delta));
 }
 
+void EditorApp::set_upscaler_enabled(bool enabled) noexcept {
+    if (!runtime_.renderer().is_initialized()) return;
+    render::RendererConfig cfg = runtime_.renderer().config();
+    if (enabled && !cfg.enable_bindless_textures) {
+        cfg.enable_nextgen_defaults();
+    }
+    cfg.enable_upscaling = enabled;
+    if (auto st = runtime_.renderer().set_config(cfg); !st) {
+        status_message_ = "Upscaler update failed: " + st.error().message;
+        return;
+    }
+    status_message_ = enabled
+        ? std::format("Upscaler ON ({}/{})",
+                      render::upscaler_backend_name(cfg.upscaler_backend),
+                      render::upscaler_quality_name(cfg.upscaler_quality))
+        : "Upscaler OFF";
+}
+
+void EditorApp::set_upscaler_backend(render::UpscalerBackend backend) noexcept {
+    if (!runtime_.renderer().is_initialized()) return;
+    render::RendererConfig cfg = runtime_.renderer().config();
+    cfg.upscaler_backend = backend;
+    if (cfg.enable_upscaling) {
+        if (auto st = runtime_.renderer().set_config(cfg); !st) {
+            status_message_ = "Upscaler backend change failed: " + st.error().message;
+            return;
+        }
+    } else {
+        cfg.enable_nextgen_defaults();
+        cfg.enable_upscaling = true;
+        if (auto st = runtime_.renderer().set_config(cfg); !st) {
+            status_message_ = "Upscaler enable failed: " + st.error().message;
+            return;
+        }
+    }
+    status_message_ = std::format("Upscaler backend: {}", render::upscaler_backend_name(backend));
+}
+
+void EditorApp::set_upscaler_quality(render::UpscalerQuality quality) noexcept {
+    if (!runtime_.renderer().is_initialized()) return;
+    render::RendererConfig cfg = runtime_.renderer().config();
+    cfg.upscaler_quality = quality;
+    if (auto st = runtime_.renderer().set_config(cfg); !st) {
+        status_message_ = "Upscaler quality change failed: " + st.error().message;
+        return;
+    }
+    status_message_ = std::format("Upscaler quality: {}", render::upscaler_quality_name(quality));
+}
+
+void EditorApp::set_upscaler_sharpness(float sharpness) noexcept {
+    if (!runtime_.renderer().is_initialized()) return;
+    render::RendererConfig cfg = runtime_.renderer().config();
+    cfg.upscaler_sharpness = std::clamp(sharpness, 0.0f, 1.0f);
+    if (auto st = runtime_.renderer().set_config(cfg); !st) {
+        status_message_ = "Upscaler sharpness update failed: " + st.error().message;
+        return;
+    }
+    status_message_ = std::format("Upscaler sharpness: {:.2f}", static_cast<double>(cfg.upscaler_sharpness));
+}
+
+void EditorApp::cycle_upscaler_backend() noexcept {
+    if (!runtime_.renderer().is_initialized()) return;
+    const render::RendererConfig& cfg = runtime_.renderer().config();
+    if (!cfg.enable_upscaling) {
+        set_upscaler_backend(render::UpscalerBackend::Auto);
+        return;
+    }
+    switch (cfg.upscaler_backend) {
+        case render::UpscalerBackend::Auto:      set_upscaler_backend(render::UpscalerBackend::NativeTsr); break;
+        case render::UpscalerBackend::NativeTsr: set_upscaler_backend(render::UpscalerBackend::Dlss); break;
+        case render::UpscalerBackend::Dlss:      set_upscaler_backend(render::UpscalerBackend::Fsr); break;
+        case render::UpscalerBackend::Fsr:       set_upscaler_backend(render::UpscalerBackend::Xess); break;
+        case render::UpscalerBackend::Xess:
+        case render::UpscalerBackend::Plugin:
+        default:                                 set_upscaler_enabled(false); break;
+    }
+}
+
+void EditorApp::cycle_upscaler_quality() noexcept {
+    const uint32_t next = (static_cast<uint32_t>(upscaler_quality()) + 1u) % 6u;
+    set_upscaler_quality(static_cast<render::UpscalerQuality>(next));
+}
+
+void EditorApp::toggle_reactive_mask_preview() noexcept {
+    set_debug_view_mode(debug_view_mode_ == DebugViewMode::ReactiveMask
+                            ? DebugViewMode::Lit
+                            : DebugViewMode::ReactiveMask);
+}
+
+bool EditorApp::upscaler_enabled() const noexcept {
+    return runtime_.renderer().is_initialized() && runtime_.renderer().config().enable_upscaling;
+}
+
+render::UpscalerBackend EditorApp::upscaler_backend() const noexcept {
+    return runtime_.renderer().is_initialized()
+        ? runtime_.renderer().config().upscaler_backend
+        : render::UpscalerBackend::Auto;
+}
+
+render::UpscalerQuality EditorApp::upscaler_quality() const noexcept {
+    return runtime_.renderer().is_initialized()
+        ? runtime_.renderer().config().upscaler_quality
+        : render::UpscalerQuality::Quality;
+}
+
+float EditorApp::upscaler_sharpness() const noexcept {
+    return runtime_.renderer().is_initialized()
+        ? runtime_.renderer().config().upscaler_sharpness
+        : 0.35f;
+}
+
 void EditorApp::set_debug_overlay_flags(DebugOverlayFlags flags) noexcept {
     debug_overlay_flags_ = flags;
     if (flags == DebugOverlayFlags::None) {
@@ -8978,12 +9119,13 @@ void EditorApp::build_debug_toolbar_ui() {
     const float sx = vp.x + 8.0f;
     const float sy = vp.y + 6.0f;
     const float sw = std::max(220.0f, vp.w - 16.0f);
-    const bool two_rows = (sw < 590.0f);
+    const bool two_rows = (sw < kDebugStripTwoRowThreshold);
     const float sh = two_rows ? 54.0f : 28.0f;
 
     ui_.register_blocker_rect(sx, sy, sw, sh);
     ui_.add_rect_filled(sx, sy, sw, sh, pack_rgba(18, 24, 34, 236));
     ui_.add_rect_border(sx, sy, sw, sh, 1.0f, pack_rgba(68, 108, 152, 245));
+    ui_.push_clip_rect(sx, sy, sw, sh);
 
     float bx = sx + 6.0f;
     float by = sy + 3.0f;
@@ -9029,13 +9171,40 @@ void EditorApp::build_debug_toolbar_ui() {
     if (ui_.button("dbg_watch", "Watch", bx, by, 52.0f, bh, entity_watch_visible_)) {
         entity_watch_visible_ = !entity_watch_visible_;
     }
-    bx += 58.0f;
+    bx += 56.0f;
+
+    // Rank 14 Upscaler + Reactive Mask preview controls inside Debug Toolbar.
+    // Every compact label strictly fits len * 8 + 10 <= bw so glyphs never clip or collide.
+    const bool up_on = upscaler_enabled();
+    const char* up_lbl = up_on ? compact_upscaler_backend_label(upscaler_backend()) : "Up:Off";
+    advance_or_wrap(68.0f);
+    if (ui_.button("dbg_upscale", up_lbl, bx, by, 68.0f, bh, up_on)) {
+        cycle_upscaler_backend();
+    }
+    bx += 72.0f;
+
+    if (up_on) {
+        const char* q_lbl = compact_upscaler_quality_label(upscaler_quality());
+        advance_or_wrap(68.0f);
+        if (ui_.button("dbg_up_qual", q_lbl, bx, by, 68.0f, bh, true)) {
+            cycle_upscaler_quality();
+        }
+        bx += 72.0f;
+    }
+
+    const bool react_on = (debug_view_mode_ == DebugViewMode::ReactiveMask);
+    advance_or_wrap(52.0f);
+    if (ui_.button("dbg_reactive", "React", bx, by, 52.0f, bh, react_on)) {
+        toggle_reactive_mask_preview();
+    }
+    bx += 56.0f;
 
     const float rem = (sx + sw - 6.0f) - bx;
     if (rem >= 88.0f) {
         const std::string line_info = std::format("Lines:{}", debug_draw_batch_.total_line_count());
         ui_.add_text(bx, by + 6.0f, line_info, pack_rgba(145, 220, 245, 255), 1.0f);
     }
+    ui_.pop_clip_rect();
 }
 
 void EditorApp::build_scheduler_dag_ui() {

@@ -19,12 +19,15 @@
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <numbers>
 #include <string>
@@ -4854,6 +4857,150 @@ scene "EditorReplayTest" {
 
         app.shutdown();
     }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank14_editor_upscaler_controls_reactive_preview_and_toolbar_layout) {
+    TempDirGuard tmp("editor_rank14_upscaler");
+    const fs::path scene_path = tmp.path / "upscaler_toolbar.stscene";
+    write_text(scene_path, R"stscene(
+scene "Rank14EditorToolbar" {
+  settings { gravity: [0, -9.81, 0], ambient: [0.14, 0.16, 0.22] }
+  camera "MainCam" { pos: [0, 3.2, 8.5], look_at: [0, 1.0, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.35], intensity: 2.6 }
+  entity "Floor" {
+    pos: [0, 0, 0]
+    scale: [12, 0.4, 12]
+    mesh: "proc://cube"
+    material: { albedo: [0.35, 0.38, 0.44], roughness: 0.7 }
+  }
+  entity "Beacon" {
+    pos: [0, 1.2, 0]
+    scale: [1.4, 1.4, 1.4]
+    mesh: "proc://sphere"
+    material: { albedo: [0.2, 0.75, 0.95], roughness: 0.2, metallic: 0.6, emissive: 2.5 }
+  }
+  entity "GlassPane" {
+    pos: [2.2, 1.2, 1.2]
+    scale: [1.6, 1.6, 0.12]
+    mesh: "proc://cube"
+    material: { albedo: [0.35, 0.85, 0.95], roughness: 0.08, alpha_mode: "blend" }
+  }
+}
+)stscene");
+
+    const char* dump_env = std::getenv("STRATUM_EDITOR_UPSCALER_DUMP_DIR");
+    const fs::path dump_dir = (dump_env && dump_env[0] != '\0') ? fs::path(dump_env) : fs::path{};
+    if (!dump_dir.empty()) {
+        std::error_code ec;
+        fs::create_directories(dump_dir, ec);
+    }
+
+    auto verify_layout = [&](uint32_t w, uint32_t h, bool expect_two_rows, const char* png_tag) {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = w;
+        cfg.height = h;
+        cfg.scene_path = scene_path;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+
+        // Exercise Rank 14 upscaler control API & ReactiveMask preview toggle
+        STRATUM_EXPECT_FALSE(app.upscaler_enabled());
+        app.set_upscaler_enabled(true);
+        STRATUM_EXPECT_TRUE(app.upscaler_enabled());
+        app.set_upscaler_backend(render::UpscalerBackend::Dlss);
+        STRATUM_EXPECT_EQ(app.upscaler_backend(), render::UpscalerBackend::Dlss);
+        app.set_upscaler_quality(render::UpscalerQuality::UltraPerformance);
+        STRATUM_EXPECT_EQ(app.upscaler_quality(), render::UpscalerQuality::UltraPerformance);
+        app.set_upscaler_sharpness(0.6f);
+        STRATUM_EXPECT_NEAR(app.upscaler_sharpness(), 0.6f, 1e-4f);
+
+        // Verify backend & quality cycling through all modes
+        app.cycle_upscaler_backend();
+        STRATUM_EXPECT_EQ(app.upscaler_backend(), render::UpscalerBackend::Fsr);
+        app.cycle_upscaler_backend();
+        STRATUM_EXPECT_EQ(app.upscaler_backend(), render::UpscalerBackend::Xess);
+        app.cycle_upscaler_backend();
+        STRATUM_EXPECT_FALSE(app.upscaler_enabled());
+        app.cycle_upscaler_backend();
+        STRATUM_EXPECT_TRUE(app.upscaler_enabled());
+        STRATUM_EXPECT_EQ(app.upscaler_backend(), render::UpscalerBackend::Auto);
+
+        app.set_upscaler_backend(render::UpscalerBackend::NativeTsr);
+        app.set_upscaler_quality(render::UpscalerQuality::Quality);
+        app.cycle_upscaler_quality();
+        STRATUM_EXPECT_EQ(app.upscaler_quality(), render::UpscalerQuality::Balanced);
+        app.set_upscaler_quality(render::UpscalerQuality::UltraPerformance);
+
+        // Toggle ReactiveMask preview on and back to Lit cleanly
+        app.set_debug_view_mode(rhi::DebugViewMode::Normals);
+        app.toggle_reactive_mask_preview();
+        STRATUM_EXPECT_EQ(app.debug_view_mode(), rhi::DebugViewMode::ReactiveMask);
+        app.toggle_reactive_mask_preview();
+        STRATUM_EXPECT_EQ(app.debug_view_mode(), rhi::DebugViewMode::Lit);
+
+        // Show debug toolbar with worst-case 7-char compact labels (Up:DLSS + Q:UPerf + React)
+        app.set_debug_toolbar_visible(true);
+        app.set_upscaler_backend(render::UpscalerBackend::Dlss);
+        app.set_upscaler_quality(render::UpscalerQuality::UltraPerformance);
+
+        for (int f = 0; f < 3; ++f) {
+            STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        }
+
+        const UiRect vp = app.viewport_rect();
+        const float sx = vp.x + 8.0f;
+        const float sy = vp.y + 6.0f;
+        const float sw = std::max(220.0f, vp.w - 16.0f);
+        const float expected_sh = expect_two_rows ? 54.0f : 28.0f;
+
+        bool found_strip_blocker = false;
+        for (const UiRect& br : app.ui().blocker_rects()) {
+            if (std::abs(br.x - sx) < 1.0f && std::abs(br.y - sy) < 1.0f &&
+                std::abs(br.w - sw) < 1.0f) {
+                found_strip_blocker = true;
+                STRATUM_EXPECT_NEAR(br.h, expected_sh, 0.5f);
+                STRATUM_EXPECT_TRUE(br.x + br.w <= vp.x + vp.w - 7.5f);
+            }
+        }
+        STRATUM_EXPECT_TRUE(found_strip_blocker);
+
+        // Every quad originating inside the debug toolbar must end strictly inside [sx, sx + sw]
+        // (proving zero button overflow into Inspector and zero clipped glyphs even before scissor).
+        const auto& verts = app.ui().vertices();
+        STRATUM_EXPECT_EQ(verts.size() % 4u, 0u);
+        uint32_t toolbar_quads = 0u;
+        for (size_t i = 0; i + 3 < verts.size(); i += 4u) {
+            const float x0 = std::min({verts[i].x, verts[i + 1].x, verts[i + 2].x, verts[i + 3].x});
+            const float x1 = std::max({verts[i].x, verts[i + 1].x, verts[i + 2].x, verts[i + 3].x});
+            const float y0 = std::min({verts[i].y, verts[i + 1].y, verts[i + 2].y, verts[i + 3].y});
+            const float y1 = std::max({verts[i].y, verts[i + 1].y, verts[i + 2].y, verts[i + 3].y});
+            if (x0 >= sx - 0.5f && x0 < sx + sw && y0 >= sy - 0.5f && y1 <= sy + expected_sh + 0.5f) {
+                ++toolbar_quads;
+                STRATUM_EXPECT_TRUE(x1 <= sx + sw + 0.5f);
+            }
+        }
+        STRATUM_EXPECT_TRUE(toolbar_quads >= 20u);
+
+        if (!dump_dir.empty() && png_tag) {
+            STRATUM_EXPECT_TRUE(app.dump_png(dump_dir / std::format("editor_toolbar_{}.png", png_tag)).has_value());
+            if (w == 1280u && h == 720u) {
+                app.toggle_reactive_mask_preview();
+                STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+                STRATUM_EXPECT_TRUE(app.dump_png(dump_dir / "editor_reactive_1280x720.png").has_value());
+            }
+        }
+
+        app.shutdown();
+    };
+
+    verify_layout(1280u, 720u, /*expect_two_rows=*/true, "1280x720");
+    verify_layout(960u, 600u, /*expect_two_rows=*/true, "960x600");
+    verify_layout(1920u, 1080u, /*expect_two_rows=*/false, nullptr);
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

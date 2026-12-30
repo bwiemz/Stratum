@@ -922,10 +922,13 @@ layout(location = 7) in vec4 in_prev_clip;
 constexpr const char* kGlslOutputsNextgen = R"GLSL(layout(location = 0) out vec4 out_hdr_color;
 layout(location = 1) out vec2 out_velocity;
 layout(location = 2) out vec4 out_normal_roughness;
+layout(location = 3) out float out_reactive;
 
 )GLSL";
 
 constexpr const char* kGlslOutputsSingle = R"GLSL(layout(location = 0) out vec4 out_hdr_color;
+layout(location = 1) out float out_reactive;
+layout(location = 2) out float out_transparency;
 
 )GLSL";
 
@@ -1011,7 +1014,7 @@ layout(std140, set = 0, binding = 7) uniform LightingUBO {
     uint local_shadow_count;
     uint csm_shadow_res;
     uint atlas_shadow_res;
-    uint pad;
+    float tex_lod_bias;
 } lgt;
 
 layout(std430, set = 0, binding = 8) readonly buffer LightBuffer {
@@ -2942,9 +2945,12 @@ std::string make_error_fallback_material_glsl(bool bindless_textures,
         glsl += "    out_hdr_color = vec4(color, 1.0);\n";
         glsl += "    out_velocity = vec2(0.0);\n";
         glsl += "    out_normal_roughness = vec4(N * 0.5 + 0.5, 0.5);\n";
+        glsl += "    out_reactive = 0.25;\n";
         glsl += "}\n";
     } else {
         glsl += "    out_hdr_color = vec4(color, 1.0);\n";
+        glsl += "    out_reactive = 0.5;\n";
+        glsl += "    out_transparency = 0.5;\n";
         glsl += "}\n";
     }
     if (!bindless_textures) {
@@ -3430,7 +3436,7 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                 const int resolved_slot = resolve_tex_slot(nid, n);
                 if (resolved_slot >= 0) {
                     nb << "    vec4 " << vn << " = texture(bindless_textures[nonuniformEXT("
-                       << slot_field_expr(static_cast<uint32_t>(resolved_slot)) << ")], " << uv_expr << ");\n";
+                       << slot_field_expr(static_cast<uint32_t>(resolved_slot)) << ")], " << uv_expr << ", lgt.tex_lod_bias);\n";
                 } else {
                     nb << "    vec4 " << vn << " = vec4(1.0);\n";
                 }
@@ -3474,9 +3480,9 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                     nb << "    vec3 " << pfx << "_w = pow(max(abs(" << pfx << "_wn), vec3(1e-4)), vec3(" << pfx << "_sh));\n";
                     nb << "    " << pfx << "_w /= max(" << pfx << "_w.x + " << pfx << "_w.y + " << pfx << "_w.z, 1e-6);\n";
                     nb << "    vec3 " << pfx << "_p = (" << wp_e << ") * (" << sc_e << ");\n";
-                    nb << "    vec4 " << pfx << "_sx = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << pfx << "_p.zy);\n";
-                    nb << "    vec4 " << pfx << "_sy = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << pfx << "_p.xz);\n";
-                    nb << "    vec4 " << pfx << "_sz = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << pfx << "_p.xy);\n";
+                    nb << "    vec4 " << pfx << "_sx = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << pfx << "_p.zy, lgt.tex_lod_bias);\n";
+                    nb << "    vec4 " << pfx << "_sy = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << pfx << "_p.xz, lgt.tex_lod_bias);\n";
+                    nb << "    vec4 " << pfx << "_sz = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << pfx << "_p.xy, lgt.tex_lod_bias);\n";
                     nb << "    vec4 " << vn << " = " << pfx << "_sx * " << pfx << "_w.x + " << pfx << "_sy * " << pfx << "_w.y + " << pfx << "_sz * " << pfx << "_w.z;\n";
                 } else {
                     nb << "    vec4 " << vn << " = vec4(1.0);\n";
@@ -3526,17 +3532,17 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
                     nb << "    vec2 " << pfx << "_duv = " << pfx << "_pdir * " << pfx << "_ldepth;\n";
                     nb << "    vec2 " << v_uv << " = (" << uv_e << ");\n";
                     nb << "    float " << pfx << "_cur_layer = 0.0;\n";
-                    nb << "    float " << v_h << " = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << ").r;\n";
+                    nb << "    float " << v_h << " = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << ", lgt.tex_lod_bias).r;\n";
                     nb << "    for (uint " << pfx << "_i = 0u; " << pfx << "_i < " << steps << "u; ++" << pfx << "_i) {\n";
                     nb << "        if (" << pfx << "_cur_layer >= (1.0 - " << v_h << ")) break;\n";
                     nb << "        " << v_uv << " -= " << pfx << "_duv;\n";
-                    nb << "        " << v_h << " = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << ").r;\n";
+                    nb << "        " << v_h << " = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << ", lgt.tex_lod_bias).r;\n";
                     nb << "        " << pfx << "_cur_layer += " << pfx << "_ldepth;\n";
                     nb << "    }\n";
-                    nb << "    float " << pfx << "_hL = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << " - vec2(0.004, 0.0)).r;\n";
-                    nb << "    float " << pfx << "_hR = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << " + vec2(0.004, 0.0)).r;\n";
-                    nb << "    float " << pfx << "_hD = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << " - vec2(0.0, 0.004)).r;\n";
-                    nb << "    float " << pfx << "_hU = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << " + vec2(0.0, 0.004)).r;\n";
+                    nb << "    float " << pfx << "_hL = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << " - vec2(0.004, 0.0), lgt.tex_lod_bias).r;\n";
+                    nb << "    float " << pfx << "_hR = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << " + vec2(0.004, 0.0), lgt.tex_lod_bias).r;\n";
+                    nb << "    float " << pfx << "_hD = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << " - vec2(0.0, 0.004), lgt.tex_lod_bias).r;\n";
+                    nb << "    float " << pfx << "_hU = texture(bindless_textures[nonuniformEXT(" << sfield << ")], " << v_uv << " + vec2(0.0, 0.004), lgt.tex_lod_bias).r;\n";
                     nb << "    vec3 " << v_nrm << " = normalize(vec3(clamp((" << pfx << "_hL - " << pfx << "_hR) * " << pfx << "_st, -32.0, 32.0), clamp(("
                        << pfx << "_hD - " << pfx << "_hU) * " << pfx << "_st, -32.0, 32.0), 1.0));\n";
                 } else {
@@ -4343,27 +4349,42 @@ Result<CompiledMaterialGraph> compile_material_graph(const MaterialGraph& graph,
             sb << "    vec2 prev_ndc = in_prev_clip.xy / max(in_prev_clip.w, 1e-5);\n";
             sb << "    out_velocity = (curr_ndc - prev_ndc) * 0.5;\n";
             sb << "    out_normal_roughness = vec4(geom_N * 0.5 + 0.5, 0.5);\n";
+            sb << "    out_reactive = 0.0;\n";
             sb << "}\n";
         } else {
             sb << "    out_hdr_color = vec4(solo_rgb, 1.0);\n";
+            sb << "    out_reactive = 0.0;\n";
+            sb << "    out_transparency = 0.0;\n";
             sb << "}\n";
         }
         glsl.append_block(sb.str(), sn.id, sn.name, "solo_preview");
     } else {
         glsl.append_block(kGlslLightingFooter, 0u, "", "lighting");
+        const float anim_react = (uses_time || uses_uv_pan) ? 0.82f : 0.0f;
+        const float alpha_mask_react = (graph.alpha_mode == 1u) ? 0.72f : 0.0f;
+        const float base_react = std::max(anim_react, alpha_mask_react);
         if (emit_mrt) {
             glsl.append_block(
-                "\n    out_hdr_color = vec4(color, 1.0);\n"
-                "    vec2 curr_ndc = in_curr_clip.xy / max(in_curr_clip.w, 1e-5);\n"
-                "    vec2 prev_ndc = in_prev_clip.xy / max(in_prev_clip.w, 1e-5);\n"
-                "    out_velocity = (curr_ndc - prev_ndc) * 0.5;\n"
-                "    out_normal_roughness = vec4(N * 0.5 + 0.5, roughness);\n"
-                "}\n",
+                std::format(
+                    "\n    out_hdr_color = vec4(color, 1.0);\n"
+                    "    vec2 curr_ndc = in_curr_clip.xy / max(in_curr_clip.w, 1e-5);\n"
+                    "    vec2 prev_ndc = in_prev_clip.xy / max(in_prev_clip.w, 1e-5);\n"
+                    "    out_velocity = (curr_ndc - prev_ndc) * 0.5;\n"
+                    "    out_normal_roughness = vec4(N * 0.5 + 0.5, roughness);\n"
+                    "    float mg_em_l = dot(max(mg_emissive, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));\n"
+                    "    out_reactive = clamp(max({:.3f}, clamp(mg_em_l * 0.5, 0.0, 0.94)), 0.0, 1.0);\n"
+                    "}}\n",
+                    static_cast<double>(base_react)),
                 0u, "", "lighting");
         } else {
             glsl.append_block(
-                "\n    out_hdr_color = vec4(color, mg_opacity);\n"
-                "}\n",
+                std::format(
+                    "\n    out_hdr_color = vec4(color, mg_opacity);\n"
+                    "    float mg_em_l = dot(max(mg_emissive, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));\n"
+                    "    out_reactive = clamp(max({:.3f}, max(mg_opacity * 0.88, clamp(mg_em_l * 0.55, 0.0, 0.95))), 0.0, 1.0);\n"
+                    "    out_transparency = clamp(max(mg_opacity, mg_em_l * 0.35), 0.0, 1.0);\n"
+                    "}}\n",
+                    static_cast<double>(base_react)),
                 0u, "", "lighting");
         }
     }

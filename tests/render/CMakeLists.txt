@@ -40,6 +40,7 @@ add_executable(test_upscaler_cpu
 target_link_libraries(test_upscaler_cpu
     PRIVATE
         stratum_lighting_core
+        stratum_rhi_core
 )
 
 add_test(NAME test_upscaler_cpu COMMAND test_upscaler_cpu)
@@ -294,4 +295,49 @@ if(NOT STRATUM_NO_VULKAN)
     endif()
 
     add_test(NAME test_cinematic_sequencer_gpu COMMAND test_cinematic_sequencer_gpu)
+
+    add_executable(test_upscaler_gpu
+        test_upscaler_gpu.cpp
+    )
+
+    target_compile_features(test_upscaler_gpu PRIVATE cxx_std_23)
+
+    target_link_libraries(test_upscaler_gpu
+        PRIVATE
+            stratum_runtime
+            stratum_editor
+            stratum_mcp
+            stratum_scene
+    )
+
+    target_compile_definitions(test_upscaler_gpu
+        PRIVATE
+            STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+            STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+            STRATUM_CLI_PATH="$<TARGET_FILE:stratum_cli>"
+    )
+
+    add_dependencies(test_upscaler_gpu stratum_cli)
+    if(TARGET aether_citadel)
+        target_compile_definitions(test_upscaler_gpu
+            PRIVATE
+                STRATUM_AETHER_CITADEL_PATH="$<TARGET_FILE:aether_citadel>"
+        )
+        add_dependencies(test_upscaler_gpu aether_citadel)
+    endif()
+    if(TARGET aether_game_plugin)
+        add_dependencies(test_upscaler_gpu aether_game_plugin)
+    endif()
+    if(TARGET solaris_vanguard)
+        target_compile_definitions(test_upscaler_gpu
+            PRIVATE
+                STRATUM_SOLARIS_VANGUARD_PATH="$<TARGET_FILE:solaris_vanguard>"
+        )
+        add_dependencies(test_upscaler_gpu solaris_vanguard)
+    endif()
+    if(TARGET solaris_vanguard_plugin)
+        add_dependencies(test_upscaler_gpu solaris_vanguard_plugin)
+    endif()
+
+    add_test(NAME test_upscaler_gpu COMMAND test_upscaler_gpu)
 endif()

@@ -22,6 +22,7 @@
 #include "stratum/platform/input.hpp"
 #include "stratum/platform/platform_caps.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
+#include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/pipeline_cache.hpp"
 #include "stratum/rhi/rhi_device.hpp"
@@ -147,6 +148,9 @@ void print_run_usage(FILE* stream, std::string_view argv0) {
         "  --backend <name>            Graphics RHI backend: auto|vulkan|opengl|software (default auto)\n"
         "  --gpu <sel>                 Vulkan GPU selector (index, discrete|integrated|cpu, vendor, or name)\n"
         "  --nextgen                   Enable Next-Gen rendering (bindless PBR, meshlets, GI, SSAO, bloom, TAA)\n"
+        "  --upscaler <mode>           Temporal upscaler: off|auto|native_tsr|dlss|fsr|xess\n"
+        "  --upscaler-quality <preset> Quality: native_aa|ultra_quality|quality|balanced|performance|ultra_performance\n"
+        "  --upscaler-sharpness <0..1> RCAS/upscaler sharpening strength in [0.0, 1.0] (default 0.35)\n"
         "  --record-replay <path>      Record deterministic fixed-step inputs & checkpoints to .streplay\n"
         "  --replay-out <path>         Alias for --record-replay <path>\n"
         "  --playback-replay <path>    Play back & strictly verify recorded .streplay trace\n"
@@ -213,6 +217,9 @@ void print_visual_test_usage(FILE* stream, std::string_view argv0) {
         "  --diff-dir <dir>        Write actual, side-by-side diff, and heatmap PPMs into <dir>\n"
         "  --backend <name>        auto|vulkan|opengl|software (default: auto)\n"
         "  --gpu <sel>             Vulkan GPU selector (index, discrete|integrated|cpu, vendor, or name)\n"
+        "  --upscaler <mode>       Override temporal upscaler: off|auto|native_tsr|dlss|fsr|xess\n"
+        "  --upscaler-quality <p>  Override quality: native_aa|ultra_quality|quality|balanced|performance|ultra_performance\n"
+        "  --upscaler-sharpness <v> Override sharpening strength in [0.0, 1.0]\n"
         "  --sync-validation       Enable Vulkan VK_EXT_validation_features Synchronization Validation\n"
         "  --best-practices        Enable Vulkan Best-Practices validation checks\n"
         "  --gpu-assisted          Enable Vulkan GPU-Assisted validation checks\n"
@@ -401,6 +408,13 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     bool headless = false;
     bool frames_specified = false;
     bool nextgen = false;
+    bool upscaler_specified = false;
+    bool upscaler_enabled = false;
+    stratum::render::UpscalerBackend upscaler_backend = stratum::render::UpscalerBackend::Auto;
+    stratum::render::UpscalerQuality upscaler_quality = stratum::render::UpscalerQuality::Quality;
+    bool upscaler_quality_specified = false;
+    float upscaler_sharpness = 0.35f;
+    bool upscaler_sharpness_specified = false;
     uint32_t frames = 0;
     uint32_t width = 1280;
     uint32_t height = 720;
@@ -436,6 +450,34 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
             headless = true;
         } else if (arg == "--nextgen") {
             nextgen = true;
+        } else if (arg == "--upscaler") {
+            const char* v = need_val(arg);
+            if (!v || !stratum::render::parse_upscaler_cli_option(v, upscaler_enabled, upscaler_backend)) {
+                std::fprintf(stderr, "Invalid --upscaler value (expected off|auto|native_tsr|dlss|fsr|xess)\n");
+                return 2;
+            }
+            upscaler_specified = true;
+            if (upscaler_enabled) {
+                nextgen = true;
+            }
+        } else if (arg == "--upscaler-quality") {
+            const char* v = need_val(arg);
+            if (!v || !stratum::render::parse_upscaler_quality(v, upscaler_quality)) {
+                std::fprintf(stderr, "Invalid --upscaler-quality value (expected native_aa|ultra_quality|quality|balanced|performance|ultra_performance)\n");
+                return 2;
+            }
+            upscaler_quality_specified = true;
+        } else if (arg == "--upscaler-sharpness") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            char* endp = nullptr;
+            const double parsed = std::strtod(v, &endp);
+            if (endp == v || *endp != '\0' || !std::isfinite(parsed) || parsed < 0.0 || parsed > 1.0) {
+                std::fprintf(stderr, "Invalid --upscaler-sharpness value (expected 0.0..1.0)\n");
+                return 2;
+            }
+            upscaler_sharpness = static_cast<float>(parsed);
+            upscaler_sharpness_specified = true;
         } else if (arg == "--frames") {
             const char* v = need_val(arg);
             if (!v || !parse_u32(v, frames)) {
@@ -591,6 +633,13 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
 
 #if defined(STRATUM_NO_VULKAN)
     (void)nextgen;
+    (void)upscaler_specified;
+    (void)upscaler_enabled;
+    (void)upscaler_backend;
+    (void)upscaler_quality;
+    (void)upscaler_quality_specified;
+    (void)upscaler_sharpness;
+    (void)upscaler_sharpness_specified;
     if (!gpu_selection.is_empty()) {
         std::fprintf(stderr, "Vulkan GPU selector '--gpu %s' is unavailable in CPU-only build\n",
                      gpu_selection.describe().c_str());
@@ -749,6 +798,23 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
         cfg.resizable = true;
         cfg.enable_validation = false;
         cfg.nextgen = nextgen;
+        if (upscaler_specified) {
+            cfg.enable_upscaling = upscaler_enabled;
+            cfg.upscaler_backend = upscaler_backend;
+            if (upscaler_enabled) {
+                cfg.nextgen = true;
+            }
+        } else if (upscaler_quality_specified || upscaler_sharpness_specified) {
+            cfg.enable_upscaling = true;
+            cfg.upscaler_backend = stratum::render::UpscalerBackend::Auto;
+            cfg.nextgen = true;
+        }
+        if (upscaler_quality_specified) {
+            cfg.upscaler_quality = upscaler_quality;
+        }
+        if (upscaler_sharpness_specified) {
+            cfg.upscaler_sharpness = upscaler_sharpness;
+        }
         cfg.enable_audio = false; // auto-enabled if scene has audio or script bindings
         cfg.enable_animation = true;
         cfg.enable_scripts = true;
@@ -3405,6 +3471,13 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
     std::string json_out;
     stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
     stratum::rhi::VkDeviceSelection gpu_selection{};
+    bool upscaler_specified = false;
+    bool upscaler_enabled = false;
+    stratum::render::UpscalerBackend upscaler_backend = stratum::render::UpscalerBackend::Auto;
+    stratum::render::UpscalerQuality upscaler_quality = stratum::render::UpscalerQuality::Quality;
+    bool upscaler_quality_specified = false;
+    float upscaler_sharpness = 0.35f;
+    bool upscaler_sharpness_specified = false;
     bool update_golden = false;
     bool sync_validation = false;
     bool best_practices = false;
@@ -3457,6 +3530,31 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
                 return 2;
             }
             gpu_selection = *parsed;
+        } else if (arg == "--upscaler") {
+            const char* v = need_val(arg);
+            if (!v || !stratum::render::parse_upscaler_cli_option(v, upscaler_enabled, upscaler_backend)) {
+                std::fprintf(stderr, "Invalid --upscaler value (expected off|auto|native_tsr|dlss|fsr|xess)\n");
+                return 2;
+            }
+            upscaler_specified = true;
+        } else if (arg == "--upscaler-quality") {
+            const char* v = need_val(arg);
+            if (!v || !stratum::render::parse_upscaler_quality(v, upscaler_quality)) {
+                std::fprintf(stderr, "Invalid --upscaler-quality value (expected native_aa|ultra_quality|quality|balanced|performance|ultra_performance)\n");
+                return 2;
+            }
+            upscaler_quality_specified = true;
+        } else if (arg == "--upscaler-sharpness") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            char* endp = nullptr;
+            const double parsed = std::strtod(v, &endp);
+            if (endp == v || *endp != '\0' || !std::isfinite(parsed) || parsed < 0.0 || parsed > 1.0) {
+                std::fprintf(stderr, "Invalid --upscaler-sharpness value (expected 0.0..1.0)\n");
+                return 2;
+            }
+            upscaler_sharpness = static_cast<float>(parsed);
+            upscaler_sharpness_specified = true;
         } else if (arg == "--sync-validation") {
             sync_validation = true;
         } else if (arg == "--best-practices") {
@@ -3559,6 +3657,13 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
         return 2;
     }
     backend = stratum::rhi::RhiBackendKind::Software;
+    (void)upscaler_specified;
+    (void)upscaler_enabled;
+    (void)upscaler_backend;
+    (void)upscaler_quality;
+    (void)upscaler_quality_specified;
+    (void)upscaler_sharpness;
+    (void)upscaler_sharpness_specified;
 #endif
 
     if (backend == stratum::rhi::RhiBackendKind::Software) {
@@ -3636,7 +3741,22 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
                 rcfg.enable_best_practices = is_vk_request && best_practices;
                 rcfg.enable_gpu_assisted = is_vk_request && gpu_assisted;
                 rcfg.allowed_validation_vuids = allowed_vuids;
-                rcfg.nextgen = spec.enable_nextgen;
+                rcfg.nextgen = spec.enable_nextgen ||
+                               (upscaler_specified && upscaler_enabled) ||
+                               (!upscaler_specified && (upscaler_quality_specified || upscaler_sharpness_specified));
+                if (upscaler_specified) {
+                    rcfg.enable_upscaling = upscaler_enabled;
+                    rcfg.upscaler_backend = upscaler_backend;
+                } else if (upscaler_quality_specified || upscaler_sharpness_specified) {
+                    rcfg.enable_upscaling = true;
+                    rcfg.upscaler_backend = stratum::render::UpscalerBackend::Auto;
+                }
+                if (upscaler_quality_specified) {
+                    rcfg.upscaler_quality = upscaler_quality;
+                }
+                if (upscaler_sharpness_specified) {
+                    rcfg.upscaler_sharpness = upscaler_sharpness;
+                }
                 rcfg.enable_ddgi = spec.enable_ddgi;
                 rcfg.enable_atmosphere = spec.enable_atmosphere;
                 rcfg.enable_volumetric_clouds = spec.enable_volumetric_clouds;
@@ -4077,8 +4197,37 @@ int cmd_info(int argc, char** argv) {
             upj.set("ngx_runtime_detected", stratum::scene::JsonValue(hw_report.upscaler_ngx_detected));
             upj.set("ngx_dlss_supported", stratum::scene::JsonValue(hw_report.upscaler_dlss_supported));
             upj.set("fsr_runtime_detected", stratum::scene::JsonValue(hw_report.upscaler_fsr_detected));
+            upj.set("fsr_supported", stratum::scene::JsonValue(hw_report.upscaler_fsr_supported));
+            upj.set("xess_runtime_detected", stratum::scene::JsonValue(hw_report.upscaler_xess_detected));
+            upj.set("xess_supported", stratum::scene::JsonValue(hw_report.upscaler_xess_supported));
             upj.set("requested", stratum::scene::JsonValue(hw_report.upscaler_requested));
             upj.set("active", stratum::scene::JsonValue(hw_report.upscaler_active));
+            upj.set("quality", stratum::scene::JsonValue(hw_report.upscaler_quality));
+            upj.set("render_width", stratum::scene::JsonValue(static_cast<uint64_t>(hw_report.upscaler_render_width)));
+            upj.set("render_height", stratum::scene::JsonValue(static_cast<uint64_t>(hw_report.upscaler_render_height)));
+            upj.set("display_width", stratum::scene::JsonValue(static_cast<uint64_t>(hw_report.upscaler_display_width)));
+            upj.set("display_height", stratum::scene::JsonValue(static_cast<uint64_t>(hw_report.upscaler_display_height)));
+            upj.set("mip_lod_bias", stratum::scene::JsonValue(static_cast<double>(hw_report.upscaler_mip_lod_bias)));
+            upj.set("jitter_phase_count", stratum::scene::JsonValue(static_cast<uint64_t>(hw_report.upscaler_jitter_phase_count)));
+            stratum::scene::JsonValue uarr = stratum::scene::JsonValue::make_array();
+            for (const auto& u : hw_report.upscalers) {
+                stratum::scene::JsonValue uo = stratum::scene::JsonValue::make_object();
+                uo.set("name", stratum::scene::JsonValue(u.name));
+                uo.set("runtime_library_found", stratum::scene::JsonValue(u.runtime_library_found));
+                uo.set("sdk_payload_present", stratum::scene::JsonValue(u.sdk_payload_present));
+                uo.set("hardware_supported", stratum::scene::JsonValue(u.hardware_supported));
+                uo.set("requested", stratum::scene::JsonValue(u.requested));
+                uo.set("active", stratum::scene::JsonValue(u.active));
+                uo.set("fallback_active", stratum::scene::JsonValue(u.fallback_active));
+                uo.set("active_path", stratum::scene::JsonValue(u.active_path));
+                uo.set("render_resolution", stratum::scene::JsonValue(std::format("{}x{}", u.render_width, u.render_height)));
+                uo.set("display_resolution", stratum::scene::JsonValue(std::format("{}x{}", u.display_width, u.display_height)));
+                uo.set("mip_lod_bias", stratum::scene::JsonValue(static_cast<double>(u.mip_lod_bias)));
+                uo.set("jitter_phase_count", stratum::scene::JsonValue(static_cast<uint64_t>(u.jitter_phase_count)));
+                uo.set("reason", stratum::scene::JsonValue(u.reason));
+                uarr.array_val.push_back(std::move(uo));
+            }
+            upj.set("upscalers", std::move(uarr));
             root.set("upscaler_probe", std::move(upj));
         }
         if (auto parsed_rep = stratum::scene::parse_json(stratum::rhi::to_json(hw_report, 0))) {
@@ -4159,12 +4308,15 @@ int cmd_info(int argc, char** argv) {
                         d.conformance_version.c_str(),
                         vram_mib);
         }
-        std::printf("Validation Layers: vvl=%s | sync_validation=%s | Upscaler Probe: ngx=%s (dlss=%s) fsr=%s\n",
+        std::printf("Validation Layers: vvl=%s | sync_validation=%s | Upscaler Probe: ngx=%s (dlss=%s) fsr=%s (ok=%s) xess=%s (ok=%s) native_tsr=ready\n",
                     vvl_avail ? "true" : "false",
                     syncval_avail ? "true" : "false",
                     hw_report.upscaler_ngx_detected ? "true" : "false",
                     hw_report.upscaler_dlss_supported ? "true" : "false",
-                    hw_report.upscaler_fsr_detected ? "true" : "false");
+                    hw_report.upscaler_fsr_detected ? "true" : "false",
+                    hw_report.upscaler_fsr_supported ? "true" : "false",
+                    hw_report.upscaler_xess_detected ? "true" : "false",
+                    hw_report.upscaler_xess_supported ? "true" : "false");
         std::printf("Hardware Features (%zu tracks): active=%u fallback=%u supported_inactive=%u unsupported=%u\n",
                     hw_report.features.size(),
                     hw_report.count_by_state(stratum::rhi::FeatureState::Active),

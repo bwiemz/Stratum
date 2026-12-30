@@ -5367,7 +5367,7 @@ STRATUM_TEST(rank30_temporal_upscaling_psnr_quality_switch_ngx_and_chained_p3) {
             STRATUM_EXPECT_TRUE(ust.active);
             STRATUM_EXPECT_EQ(fs.render_width, 640u);
             STRATUM_EXPECT_EQ(fs.render_height, 360u);
-            STRATUM_EXPECT_NEAR(ust.mip_lod_bias, -2.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(ust.mip_lod_bias, -1.0f, 1e-4f);
             STRATUM_EXPECT_TRUE(fs.upscale_ms >= 0.0f);
 
             uint32_t nw = 0u, nh = 0u, bw = 0u, bh = 0u, tw = 0u, th = 0u;

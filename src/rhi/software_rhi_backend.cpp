@@ -764,6 +764,11 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                                                       0.10f * (mat_rough < 0.35f ? 1.0f : 0.0f), 0.0f, 1.0f);
                         const float shade = 0.85f + 0.15f * std::max(dot(N, sun_l), 0.0f);
                         dbg = Vec3(eval_shader_complexity_heatmap(heat)) * shade;
+                    } else if (debug_view_mode_ == DebugViewMode::ReactiveMask) {
+                        const float rv = std::clamp(
+                            std::max(!write_depth ? 0.88f : 0.0f, (mat_rough < 0.22f ? 0.38f : 0.0f)),
+                            0.0f, 1.0f);
+                        dbg = lerp(Vec3(0.05f, 0.12f, 0.32f), Vec3(0.98f, 0.28f, 0.10f), rv);
                     }
                     if (write_depth) {
                         drow[px] = depth;

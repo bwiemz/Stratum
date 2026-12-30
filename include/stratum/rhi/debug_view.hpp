@@ -27,7 +27,8 @@ enum class DebugViewMode : uint8_t {
     MeshletClusters = 9,
     DdgiProbes = 10,
     ShaderComplexity = 11,
-    Count = 12
+    ReactiveMask = 12,
+    Count = 13
 };
 
 inline constexpr uint32_t kDebugViewModeCount = static_cast<uint32_t>(DebugViewMode::Count);
@@ -57,6 +58,7 @@ inline constexpr uint32_t kNextgenDebugModeShift = 24u;
         case DebugViewMode::MeshletClusters:  return "meshlet_clusters";
         case DebugViewMode::DdgiProbes:       return "ddgi_probes";
         case DebugViewMode::ShaderComplexity: return "shader_complexity";
+        case DebugViewMode::ReactiveMask:     return "reactive_mask";
         case DebugViewMode::Count:            break;
     }
     return "lit";
@@ -76,6 +78,7 @@ inline constexpr uint32_t kNextgenDebugModeShift = 24u;
         case DebugViewMode::MeshletClusters:  return "Clusters";
         case DebugViewMode::DdgiProbes:       return "DDGI";
         case DebugViewMode::ShaderComplexity: return "Complexity";
+        case DebugViewMode::ReactiveMask:     return "Reactive";
         case DebugViewMode::Count:            break;
     }
     return "Lit";
@@ -107,6 +110,8 @@ inline constexpr uint32_t kNextgenDebugModeShift = 24u;
         return DebugViewMode::DdgiProbes;
     if (lower == "shader_complexity" || lower == "complexity" || lower == "heat" || lower == "shader_heat")
         return DebugViewMode::ShaderComplexity;
+    if (lower == "reactive_mask" || lower == "reactive" || lower == "upscaler_reactive")
+        return DebugViewMode::ReactiveMask;
     return std::nullopt;
 }
 

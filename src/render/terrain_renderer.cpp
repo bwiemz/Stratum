@@ -288,24 +288,25 @@ Status TerrainRenderer::init(const TerrainRendererInit& info) {
         stages[1].module = ng_frag_mod;
         stages[1].pName = "main";
 
-        VkPipelineColorBlendAttachmentState cbas[3]{};
+        VkPipelineColorBlendAttachmentState cbas[4]{};
         for (auto& cba : cbas) {
             cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                  VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
         }
         VkPipelineColorBlendStateCreateInfo pcb{};
         pcb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-        pcb.attachmentCount = 3u;
+        pcb.attachmentCount = 4u;
         pcb.pAttachments = cbas;
 
-        const VkFormat color_fmts[3] = {
+        const VkFormat color_fmts[4] = {
             info.hdr_format,
             info.velocity_format,
-            info.normal_roughness_format
+            info.normal_roughness_format,
+            VK_FORMAT_R8_UNORM
         };
         VkPipelineRenderingCreateInfo prci{};
         prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-        prci.colorAttachmentCount = 3u;
+        prci.colorAttachmentCount = 4u;
         prci.pColorAttachmentFormats = color_fmts;
         prci.depthAttachmentFormat = info.depth_format;
 
@@ -349,7 +350,7 @@ Status TerrainRenderer::init(const TerrainRendererInit& info) {
             VkPipelineDepthStencilStateCreateInfo od_pds = pds;
             od_pds.depthTestEnable = VK_FALSE;
             od_pds.depthWriteEnable = VK_FALSE;
-            VkPipelineColorBlendAttachmentState od_cbas[3]{};
+            VkPipelineColorBlendAttachmentState od_cbas[4]{};
             od_cbas[0] = cbas[0];
             od_cbas[0].blendEnable = VK_TRUE;
             od_cbas[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -360,6 +361,7 @@ Status TerrainRenderer::init(const TerrainRendererInit& info) {
             od_cbas[0].alphaBlendOp = VK_BLEND_OP_ADD;
             od_cbas[1] = od_cbas[0];
             od_cbas[2] = od_cbas[0];
+            od_cbas[3] = od_cbas[0];
             VkPipelineColorBlendStateCreateInfo od_pcb = pcb;
             od_pcb.pAttachments = od_cbas;
             gpci.pRasterizationState = &od_prs;

@@ -12,6 +12,7 @@ layout(location = 7) in vec4 in_prev_clip;
 layout(location = 0) out vec4 out_hdr_color;
 layout(location = 1) out vec2 out_velocity;
 layout(location = 2) out vec4 out_normal_roughness;
+layout(location = 3) out float out_reactive;
 
 void main() {
     vec2 cell = floor(in_uv * 10.0) + floor(in_world_pos.xz * 2.0);
@@ -28,5 +29,6 @@ void main() {
     vec2 prev_ndc = in_prev_clip.xy / max(in_prev_clip.w, 1e-5);
     out_velocity = (curr_ndc - prev_ndc) * 0.5;
     out_normal_roughness = vec4(N * 0.5 + 0.5, 0.5);
+    out_reactive = 0.25;
     //ERR_FB_MRT_END
 }

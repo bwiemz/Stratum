@@ -155,6 +155,7 @@ struct CameraComponent {
     float near_z = 0.1f;
     float far_z = 500.0f;
     bool primary = true;
+    bool force_history_reset = false;
 };
 
 struct DirectionalLightComponent {

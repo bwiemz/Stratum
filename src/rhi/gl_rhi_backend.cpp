@@ -207,6 +207,9 @@ void main() {
             float vz = max(length(u_cam_pos - v_world_pos), 0.1);
             float d = clamp(1.0 - log2(vz / 0.1) / log2(200.0 / 0.1), 0.0, 1.0);
             dbg = vec3(d);
+        } else if (u_debug_view_mode == 12) {
+            float r_val = clamp(max((u_alpha_mode != 0 ? 0.80 : 0.0), (rough < 0.20 ? 0.35 : 0.0)), 0.0, 1.0);
+            dbg = mix(vec3(0.05, 0.14, 0.34), vec3(0.98, 0.30, 0.10), r_val);
         } else if (u_debug_view_mode == 11) {
             float t = clamp(0.32 + (u_use_albedo_tex != 0 ? 0.08 : 0.0)
                             + float(u_point_count + u_spot_count) * 0.05
@@ -347,6 +350,8 @@ void main() {
             dbg = mix(vec3(0.06, 0.09, 0.16), vec3(1.0, 0.92, 0.58), v_rm.y);
         } else if (u_debug_view_mode == 5) {
             dbg = pow(clamp(v_albedo, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+        } else if (u_debug_view_mode == 12) {
+            dbg = vec3(0.05, 0.14, 0.34);
         } else if (u_debug_view_mode == 11) {
             float t = 0.44;
             vec3 c2 = vec3(0.18, 0.86, 0.28);

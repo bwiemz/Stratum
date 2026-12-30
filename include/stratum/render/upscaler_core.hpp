@@ -10,16 +10,17 @@
 namespace stratum::render {
 
 // ============================================================================
-// Rank 30 DLSS, FSR & Temporal Upscaling Pure-CPU Core
+// Production Temporal Upscaling Pure-CPU Core
 // (0 Vulkan / 0 SDL3 dependencies — compiled in stratum_lighting_core)
 // ============================================================================
 
 enum class UpscalerBackend : uint8_t {
-    Auto = 0,      // Prefer DLSS (if payload ready) -> FSR (if runtime ready) -> Plugin -> NativeTSR
-    NativeTsr = 1, // Built-in MIT GLSL compute FSR2/TSR-class temporal upscaler + RCAS
+    Auto = 0,      // Prefer DLSS -> FSR -> XeSS -> Plugin -> NativeTSR
+    NativeTsr = 1, // Built-in MIT GLSL compute TSR + RCAS
     Dlss = 2,      // NVIDIA NGX / DLSS Super Resolution dynamic runtime bridge (auto-fallback NativeTSR)
-    Fsr = 3,       // AMD FidelityFX FSR2/FSR3 dynamic runtime bridge (auto-fallback NativeTSR)
-    Plugin = 4     // External Rank 25 PluginManager upscaler provider (auto-fallback NativeTSR)
+    Fsr = 3,       // AMD FidelityFX FSR 2/3 dynamic runtime bridge (auto-fallback NativeTSR)
+    Xess = 4,      // Intel XeSS Vulkan dynamic runtime bridge (auto-fallback NativeTSR)
+    Plugin = 5     // External PluginManager upscaler provider (auto-fallback NativeTSR)
 };
 
 enum class UpscalerQuality : uint8_t {
@@ -53,26 +54,55 @@ struct UpscalerStats {
     float scale_factor = 1.0f;
     float mip_lod_bias = 0.0f;
     float sharpness = 0.35f;
+    float pre_exposure = 1.0f;
     uint32_t jitter_phase_count = 8u;
     bool bilinear_only = false;
     bool ngx_runtime_detected = false;
+    bool ngx_sdk_payload_present = false;
     bool ngx_dlss_supported = false;
     bool fsr_runtime_detected = false;
+    bool fsr_sdk_payload_present = false;
+    bool fsr_supported = false;
+    bool xess_runtime_detected = false;
+    bool xess_sdk_payload_present = false;
+    bool xess_supported = false;
     bool plugin_provider_active = false;
     bool used_fallback = false;
+    bool camera_cut_reset_last_frame = false;
+    uint64_t camera_cut_reset_count = 0ULL;
     std::string active_backend_name = "none";
     std::string probe_detail;
+    std::string dlss_reason;
+    std::string fsr_reason;
+    std::string xess_reason;
+    std::string native_tsr_reason;
 };
 
-// Matches GLSL std140 UpscaleUBO (80 bytes = 5 * vec4)
+struct CameraCutCheckInput {
+    bool has_prev_frame = false;
+    bool explicit_reset = false;
+    Vec3 prev_pos{0.0f, 0.0f, 0.0f};
+    Vec3 curr_pos{0.0f, 0.0f, 0.0f};
+    Vec3 prev_fwd{0.0f, 0.0f, -1.0f};
+    Vec3 curr_fwd{0.0f, 0.0f, -1.0f};
+    float prev_fov_deg = 60.0f;
+    float curr_fov_deg = 60.0f;
+    float position_jump_threshold_m = 4.0f;
+    float forward_dot_threshold = 0.70f;
+    float fov_delta_threshold_deg = 10.0f;
+};
+
+// Matches GLSL std140 UpscaleUBO (208 bytes = 5 * vec4 + 2 * mat4)
 struct alignas(16) GpuUpscaleUniforms {
     uint32_t dims[4]{1280u, 720u, 1280u, 720u};            // x=render_w, y=render_h, z=display_w, w=display_h
     Float4 jitter_px{0.0f, 0.0f, 0.0f, 0.0f};              // xy=curr jitter (render px), zw=prev jitter (render px)
     Float4 params0{0.35f, 0.06f, 0.14f, 0.04f};            // x=sharpness, y=alpha_min, z=alpha_max, w=disocc_depth_thresh
-    Float4 params1{0.1f, 500.0f, 1.0f, 1.0f};              // x=near_z, y=far_z, z=reactive_scale, w=exposure
+    Float4 params1{0.1f, 500.0f, 1.0f, 1.0f};              // x=near_z, y=far_z, z=reactive_scale, w=pre_exposure
     uint32_t frame_flags[4]{0u, 1u, 0u, 1u};               // x=frame_index, y=reset_history, z=bilinear_only, w=rcas_enabled
+    Mat4 inv_view_proj{Mat4::identity()};                  // Current unjittered inverse view-proj (analytical sky velocity)
+    Mat4 prev_view_proj{Mat4::identity()};                 // Previous unjittered view-proj (analytical sky velocity)
 };
-static_assert(sizeof(GpuUpscaleUniforms) == 80);
+static_assert(sizeof(GpuUpscaleUniforms) == 208);
 static_assert(sizeof(GpuUpscaleUniforms) % 16 == 0);
 
 // Returns canonical linear resolution scale factor for each preset.
@@ -84,16 +114,22 @@ static_assert(sizeof(GpuUpscaleUniforms) % 16 == 0);
 [[nodiscard]] bool parse_upscaler_quality(std::string_view text, UpscalerQuality& out) noexcept;
 [[nodiscard]] bool parse_upscaler_backend(std::string_view text, UpscalerBackend& out) noexcept;
 
+// Parses CLI --upscaler off|auto|native_tsr|dlss|fsr|xess|plugin.
+[[nodiscard]] bool parse_upscaler_cli_option(std::string_view text,
+                                             bool& out_enabled,
+                                             UpscalerBackend& out_backend) noexcept;
+
 // Computes internal (render_w, render_h) rounded safely to even integers >= 2 and <= display size,
 // together with actual scale factor, texture mip-LOD bias, and Halton jitter phase count.
 [[nodiscard]] UpscalerResolution compute_upscaler_resolution(uint32_t display_width,
                                                              uint32_t display_height,
                                                              UpscalerQuality quality) noexcept;
 
-// Computes recommended texture & VT mip-LOD bias: log2(render_w / display_w) - 1.0 when upscaling,
-// clamped to [-3.5, 0.0]; returns 0.0 at native resolution (render_w >= display_w).
+// Computes spec texture & VT mip-LOD bias: -log2(display_w / render_w) + extra_offset,
+// clamped to [-3.5, 0.0]; returns 0.0 at native resolution (render_w >= display_w) when extra_offset == 0.
 [[nodiscard]] float compute_upscaler_mip_lod_bias(uint32_t render_width,
-                                                  uint32_t display_width) noexcept;
+                                                  uint32_t display_width,
+                                                  float extra_offset = 0.0f) noexcept;
 
 // Computes Halton(2, 3) jitter phase count = clamp(ceil(8 * (display_w / render_w)^2), 8, 64).
 [[nodiscard]] uint32_t compute_jitter_phase_count(uint32_t render_width,
@@ -116,6 +152,9 @@ static_assert(sizeof(GpuUpscaleUniforms) % 16 == 0);
                                            uint32_t render_width,
                                            uint32_t render_height) noexcept;
 
+// Detects camera cuts, teleports, orientation snaps, FOV jumps, or explicit resets to flush temporal history.
+[[nodiscard]] bool detect_upscaler_camera_cut(const CameraCutCheckInput& input) noexcept;
+
 // Computes reactive-mask weight in [0, 1] from current/previous luminance delta, emissive/alpha spike,
 // and surface glossiness (higher weight -> faster temporal response, eliminating ghosting).
 [[nodiscard]] float compute_reactive_weight(float luma_curr,
@@ -137,10 +176,23 @@ void catmull_rom_weights(float frac, float out_w[4]) noexcept;
                                                         float exposure,
                                                         uint32_t frame_index,
                                                         bool reset_history,
-                                                        bool bilinear_only) noexcept;
+                                                        bool bilinear_only,
+                                                        const Mat4& inv_view_proj = Mat4::identity(),
+                                                        const Mat4& prev_view_proj = Mat4::identity()) noexcept;
 
 // Pure-CPU RGB8 PSNR helper (dB; returns +inf when identical, 0 on mismatched/empty inputs).
 [[nodiscard]] double compute_rgb_psnr_db(std::span<const uint8_t> img_a,
                                          std::span<const uint8_t> img_b) noexcept;
+
+// Pure-CPU RGB8 SSIM helper ([0, 1]; returns 1.0 when identical, 0 on mismatched/empty inputs).
+[[nodiscard]] double compute_rgb_ssim(std::span<const uint8_t> img_a,
+                                      std::span<const uint8_t> img_b,
+                                      uint32_t width,
+                                      uint32_t height) noexcept;
+
+// Pure-CPU Laplacian edge sharpness metric (higher = crisper micro-edges).
+[[nodiscard]] double compute_rgb_laplacian_sharpness(std::span<const uint8_t> img_rgb,
+                                                     uint32_t width,
+                                                     uint32_t height) noexcept;
 
 } // namespace stratum::render

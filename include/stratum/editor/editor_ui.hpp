@@ -172,6 +172,8 @@ public:
     [[nodiscard]] size_t vertex_count() const noexcept { return vertices_.size(); }
     [[nodiscard]] size_t index_count() const noexcept { return indices_.size(); }
     [[nodiscard]] size_t batch_count() const noexcept { return batches_.size(); }
+    [[nodiscard]] const std::vector<UiVertex>& vertices() const noexcept { return vertices_; }
+    [[nodiscard]] const std::vector<UiRect>& blocker_rects() const noexcept { return blocker_rects_; }
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
 
 private:

@@ -6,16 +6,22 @@ layout(std140, set = 0, binding = 0) uniform UpscaleUBO {
     uvec4 dims;        // x=render_w, y=render_h, z=display_w, w=display_h
     vec4 jitter_px;    // xy=curr jitter (render px), zw=prev jitter (render px)
     vec4 params0;      // x=sharpness, y=alpha_min, z=alpha_max, w=disocc_depth_thresh
-    vec4 params1;      // x=near_z, y=far_z, z=reactive_scale, w=exposure
+    vec4 params1;      // x=near_z, y=far_z, z=reactive_scale, w=pre_exposure
     uvec4 frame_flags; // x=frame_index, y=reset_history, z=bilinear_only, w=rcas_enabled
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
 } up;
 
 layout(set = 0, binding = 1) uniform sampler2D curr_hdr;
 layout(set = 0, binding = 2) uniform sampler2D depth_map;
 layout(set = 0, binding = 3) uniform sampler2D velocity_map;
 layout(set = 0, binding = 4) uniform sampler2D normal_roughness_map;
-layout(set = 0, binding = 5, rg16f) uniform writeonly image2D out_dilated_vel;
-layout(set = 0, binding = 6, r8) uniform writeonly image2D out_reactive;
+layout(set = 0, binding = 5) uniform sampler2D in_reactive_mask;
+layout(set = 0, binding = 6) uniform sampler2D in_transparency_mask;
+layout(set = 0, binding = 7, rg16f) uniform writeonly image2D out_dilated_vel;
+layout(set = 0, binding = 8, r8) uniform writeonly image2D out_reactive;
+layout(set = 0, binding = 9, r8) uniform writeonly image2D out_transparency;
+layout(set = 0, binding = 10, r32f) uniform writeonly image2D out_linear_depth;
 
 float luma(vec3 c) {
     return dot(max(c, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
@@ -27,6 +33,19 @@ float linearize_depth(float d) {
     return (near_z * far_z) / max(far_z - d * (far_z - near_z), 1e-5);
 }
 
+vec2 compute_analytical_sky_velocity(ivec2 px) {
+    vec2 uv = (vec2(px) + 0.5) / max(vec2(up.dims.xy), vec2(1.0));
+    vec2 curr_ndc = uv * 2.0 - 1.0;
+    vec4 wp_far = up.inv_view_proj * vec4(curr_ndc, 1.0, 1.0);
+    vec4 prev_clip = up.prev_view_proj * wp_far;
+    if (abs(prev_clip.w) <= 1e-5) {
+        return vec2(0.0);
+    }
+    vec2 prev_ndc = prev_clip.xy / prev_clip.w;
+    vec2 vel = (curr_ndc - prev_ndc) * 0.5;
+    return clamp(vel, vec2(-1.0), vec2(1.0));
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 r_max = ivec2(up.dims.xy) - ivec2(1);
@@ -34,11 +53,14 @@ void main() {
         return;
     }
 
-    // 1. 3x3 Closest-Depth Velocity Dilation (eliminates trailing silhouettes on moving objects)
+    // 1. 3x3 Closest-Depth Velocity Dilation + Hardware Reactive/Transparency Mask Dilation
     float min_d = 1.0;
     float max_d = 0.0;
     ivec2 best_px = px;
     float max_luma = 0.0;
+    float hw_reactive_max = 0.0;
+    float hw_transp_max = 0.0;
+    float pre_exp = max(up.params1.w, 0.01);
 
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
@@ -49,14 +71,24 @@ void main() {
                 best_px = q;
             }
             max_d = max(max_d, d);
-            max_luma = max(max_luma, luma(texelFetch(curr_hdr, q, 0).rgb));
+            max_luma = max(max_luma, luma(texelFetch(curr_hdr, q, 0).rgb * pre_exp));
+
+            float w_mask = (dx == 0 && dy == 0) ? 1.0 : 0.78;
+            hw_reactive_max = max(hw_reactive_max, texelFetch(in_reactive_mask, q, 0).r * w_mask);
+            hw_transp_max = max(hw_transp_max, texelFetch(in_transparency_mask, q, 0).r * w_mask);
         }
     }
 
-    vec2 dilated_vel = texelFetch(velocity_map, best_px, 0).rg;
-
-    // 2. Reactive Mask: HDR emissive/particle bursts + high-speed motion + silhouette depth edges
     float center_d = texelFetch(depth_map, px, 0).r;
+    float center_hw_reactive = texelFetch(in_reactive_mask, px, 0).r;
+    float center_hw_transp = texelFetch(in_transparency_mask, px, 0).r;
+
+    // 2. Dilated velocity: analytical camera reprojection for pure sky, closest-depth geometry MV otherwise
+    vec2 dilated_vel = (min_d >= 0.99999)
+        ? compute_analytical_sky_velocity(px)
+        : texelFetch(velocity_map, best_px, 0).rg;
+
+    // 3. Fuse Hardware Reactive/Transparency Masks with depth-edge, motion, emissive, and specular signals
     float z_min = linearize_depth(min_d);
     float z_max = linearize_depth(max_d);
     float rel_depth_diff = (z_max - z_min) / max(z_min, 0.25);
@@ -65,18 +97,27 @@ void main() {
     float mot_disp_px = length(dilated_vel * vec2(up.dims.zw));
     float motion_w = clamp((mot_disp_px - 0.75) / 6.0, 0.0, 0.65);
 
-    // Bright emissives/particles (> 1.25 HDR luma) get reactive weight to avoid glowing trails
+    // Bright emissives/particles (> 1.25 exposed luma) boost reactivity
     float hdr_spike = clamp((max_luma - 1.25) * 0.40, 0.0, 0.72);
-    // Very glossy mirror/chrome reflections respond faster when moving
+    // Glossy reflections respond faster when moving across view angles
     float roughness = texelFetch(normal_roughness_map, px, 0).a;
-    float glossy_mot = (center_d < 0.99999 && roughness < 0.15) ? (motion_w * 0.35) : 0.0;
+    float glossy_mot = (center_d < 0.99999 && roughness < 0.16) ? (motion_w * 0.45) : 0.0;
 
-    float reactive = clamp(max(max(hdr_spike, motion_w), max(depth_edge * 0.45, glossy_mot)) * up.params1.z, 0.0, 1.0);
+    float heuristic_reactive = max(max(hdr_spike, motion_w), max(depth_edge * 0.45, glossy_mot));
+    float combined_reactive = max(max(center_hw_reactive, hw_reactive_max), heuristic_reactive);
+    float combined_transp = clamp(max(center_hw_transp, hw_transp_max), 0.0, 1.0);
+
     if (center_d >= 0.99999) {
-        // Sky pixels have exact analytical camera motion; keep reactive low for clean sky convergence
-        reactive = clamp(motion_w * 0.25, 0.0, 0.35);
+        // Sky pixels use exact analytical velocity: keep base sky reactivity calm unless particles/transparents overlap sky!
+        float sky_base = clamp(motion_w * 0.22, 0.0, 0.30);
+        combined_reactive = max(max(center_hw_reactive, hw_reactive_max), sky_base);
     }
+
+    float reactive = clamp(combined_reactive * up.params1.z, 0.0, 1.0);
+    float lin_depth = (center_d >= 0.99999) ? up.params1.y : linearize_depth(center_d);
 
     imageStore(out_dilated_vel, px, vec4(dilated_vel, 0.0, 0.0));
     imageStore(out_reactive, px, vec4(reactive, 0.0, 0.0, 1.0));
+    imageStore(out_transparency, px, vec4(combined_transp, 0.0, 0.0, 1.0));
+    imageStore(out_linear_depth, px, vec4(lin_depth, 0.0, 0.0, 1.0));
 }

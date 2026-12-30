@@ -15,6 +15,7 @@ layout(location = 5) in vec4 in_prev_clip;
 layout(location = 0) out vec4 out_hdr_color;
 layout(location = 1) out vec2 out_velocity;
 layout(location = 2) out vec4 out_normal_roughness;
+layout(location = 3) out float out_reactive;
 
 const uint kMaxCascades = 4u;
 const uint kMaxLocalShadowSlots = 16u;
@@ -724,6 +725,8 @@ void main() {
                 ? sample_ddgi_irradiance(in_world_pos, N, V).rgb
                 : mix(ubo.ambient_color.rgb * 0.65, ubo.ambient_color.rgb * 1.9 + vec3(0.14, 0.22, 0.30), 0.5 * N.y + 0.5);
             color = clamp(irr + vec3(0.12, 0.55, 0.68) * grid_line * 0.45 + vec3(0.35, 0.96, 0.88) * node_glow, 0.0, 1.0);
+        } else if (debug_mode == 12u) {
+            color = vec3(0.05, 0.14, 0.34);
         } else {
             vec3 L_sun = normalize(-ubo.sun_dir.xyz);
             color = vec3(0.68, 0.87, 0.20) * (0.82 + 0.18 * max(dot(N, L_sun), 0.15));
@@ -736,5 +739,6 @@ void main() {
     vec2 prev_ndc = in_prev_clip.xy / max(in_prev_clip.w, 1e-5);
     out_velocity = (curr_ndc - prev_ndc) * 0.5;
     out_normal_roughness = vec4(N * 0.5 + 0.5, roughness);
+    out_reactive = 0.0;
     //TERRAIN_NEXTGEN_OUTPUTS_END
 }

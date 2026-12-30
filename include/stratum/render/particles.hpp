@@ -80,6 +80,8 @@ public:
     void record_graphics(VkCommandBuffer cmd,
                          uint32_t frame_slot,
                          VkImageView hdr_view,
+                         VkImageView reactive_view,
+                         VkImageView transparency_view,
                          uint32_t width,
                          uint32_t height);
 

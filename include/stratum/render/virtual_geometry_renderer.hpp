@@ -161,6 +161,7 @@ public:
                            VkImageView hdr_view,
                            VkImageView velocity_view,
                            VkImageView normal_roughness_view,
+                           VkImageView reactive_view,
                            VkImageView depth_view,
                            uint32_t width,
                            uint32_t height);

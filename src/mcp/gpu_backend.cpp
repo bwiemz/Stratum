@@ -491,12 +491,65 @@ public:
             }
             rcfg.upscaler_backend = parsed_up;
         }
+        if (!req.upscaler_quality.empty()) {
+            render::UpscalerQuality parsed_q = render::UpscalerQuality::Quality;
+            if (!render::parse_upscaler_quality(req.upscaler_quality, parsed_q)) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidArgument,
+                    "Unknown render.capabilities 'upscaler_quality': " + req.upscaler_quality));
+            }
+            rcfg.upscaler_quality = parsed_q;
+        }
 
         render::Renderer renderer;
         if (auto st = renderer.init(rcfg); !st) {
             return std::unexpected(st.error());
         }
         rhi::HardwareFeatureReport report = renderer.hardware_feature_report();
+        if (!rcfg.enable_upscaling && renderer.context().is_initialized()) {
+            render::UpscalerCreateDesc udesc{};
+            udesc.render_width = 64u;
+            udesc.render_height = 64u;
+            udesc.display_width = 64u;
+            udesc.display_height = 64u;
+            udesc.quality = rcfg.upscaler_quality;
+            auto update_ur = [&](std::string_view name, bool lib_found, bool payload, bool hw_sup, std::string_view detail) {
+                for (auto& ur : report.upscalers) {
+                    if (ur.name == name) {
+                        ur.runtime_library_found = lib_found;
+                        ur.sdk_payload_present = payload;
+                        ur.hardware_supported = hw_sup;
+                        ur.active_path = hw_sup ? "ready" : "unavailable";
+                        if (!detail.empty()) ur.reason = std::string(detail);
+                        return;
+                    }
+                }
+            };
+            if (auto dlss = render::create_dlss_ngx_upscaler()) {
+                (void)dlss->init(renderer.context(), udesc);
+                report.upscaler_ngx_detected = dlss->runtime_detected();
+                report.upscaler_dlss_supported = dlss->hardware_supported();
+                update_ur("dlss", dlss->runtime_detected(), dlss->sdk_payload_present(),
+                          dlss->hardware_supported(), dlss->probe_detail());
+                dlss->shutdown();
+            }
+            if (auto fsr = render::create_fsr_dynamic_upscaler()) {
+                (void)fsr->init(renderer.context(), udesc);
+                report.upscaler_fsr_detected = fsr->runtime_detected();
+                report.upscaler_fsr_supported = fsr->hardware_supported();
+                update_ur("fsr", fsr->runtime_detected(), fsr->sdk_payload_present(),
+                          fsr->hardware_supported(), fsr->probe_detail());
+                fsr->shutdown();
+            }
+            if (auto xess = render::create_xess_dynamic_upscaler()) {
+                (void)xess->init(renderer.context(), udesc);
+                report.upscaler_xess_detected = xess->runtime_detected();
+                report.upscaler_xess_supported = xess->hardware_supported();
+                update_ur("xess", xess->runtime_detected(), xess->sdk_payload_present(),
+                          xess->hardware_supported(), xess->probe_detail());
+                xess->shutdown();
+            }
+        }
         renderer.shutdown();
         return report;
     }

@@ -3,6 +3,7 @@ add_library(stratum_lighting_core STATIC
     gi_core.cpp
     rt_core.cpp
     upscaler_core.cpp
+    upscaler_vendor_abi.cpp
     atmosphere_core.cpp
 )
 
@@ -39,6 +40,7 @@ if(NOT STRATUM_NO_VULKAN)
         upscaler.cpp
         upscaler_ngx.cpp
         upscaler_fsr.cpp
+        upscaler_xess.cpp
         cloth_hair_renderer.cpp
         atmosphere_renderer.cpp
         renderer.cpp
@@ -124,6 +126,7 @@ if(NOT STRATUM_NO_VULKAN)
 
     string(REPLACE "layout(location = 1) out vec2 out_velocity;" "" _terrain_base "${_terrain_src}")
     string(REPLACE "layout(location = 2) out vec4 out_normal_roughness;" "" _terrain_base "${_terrain_base}")
+    string(REPLACE "layout(location = 3) out float out_reactive;" "" _terrain_base "${_terrain_base}")
     string(REGEX REPLACE "//TERRAIN_NEXTGEN_OUTPUTS_BEGIN.*//TERRAIN_NEXTGEN_OUTPUTS_END" "" _terrain_base "${_terrain_base}")
     file(WRITE "${_terrain_base_frag}" "${_terrain_base}")
 
@@ -145,6 +148,7 @@ if(NOT STRATUM_NO_VULKAN)
 
     string(REPLACE "layout(location = 1) out vec2 out_velocity;" "" _foliage_base "${_foliage_src}")
     string(REPLACE "layout(location = 2) out vec4 out_normal_roughness;" "" _foliage_base "${_foliage_base}")
+    string(REPLACE "layout(location = 3) out float out_reactive;" "" _foliage_base "${_foliage_base}")
     string(REGEX REPLACE "//FOLIAGE_NEXTGEN_OUTPUTS_BEGIN.*//FOLIAGE_NEXTGEN_OUTPUTS_END" "" _foliage_base "${_foliage_base}")
     file(WRITE "${_foliage_base_frag}" "${_foliage_base}")
 
@@ -186,6 +190,7 @@ if(NOT STRATUM_NO_VULKAN)
     file(READ "${_hair_frag}" _hair_src)
     string(REPLACE "layout(location = 1) out vec2 out_velocity;" "" _hair_base "${_hair_src}")
     string(REPLACE "layout(location = 2) out vec4 out_normal_roughness;" "" _hair_base "${_hair_base}")
+    string(REPLACE "layout(location = 3) out float out_reactive;" "" _hair_base "${_hair_base}")
     string(REGEX REPLACE "//HAIR_NEXTGEN_OUTPUTS_BEGIN.*//HAIR_NEXTGEN_OUTPUTS_END" "" _hair_base "${_hair_base}")
     file(WRITE "${_hair_base_frag}" "${_hair_base}")
 
@@ -193,9 +198,10 @@ if(NOT STRATUM_NO_VULKAN)
     set(_err_fb_blend_frag "${CMAKE_CURRENT_BINARY_DIR}/generated/pbr_error_fallback_blend.frag")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_err_fb_frag}")
     file(READ "${_err_fb_frag}" _err_fb_src)
-    string(REPLACE "layout(location = 1) out vec2 out_velocity;" "" _err_fb_blend "${_err_fb_src}")
-    string(REPLACE "layout(location = 2) out vec4 out_normal_roughness;" "" _err_fb_blend "${_err_fb_blend}")
-    string(REGEX REPLACE "//ERR_FB_MRT_BEGIN.*//ERR_FB_MRT_END" "" _err_fb_blend "${_err_fb_blend}")
+    string(REPLACE "layout(location = 1) out vec2 out_velocity;" "layout(location = 1) out float out_reactive;" _err_fb_blend "${_err_fb_src}")
+    string(REPLACE "layout(location = 2) out vec4 out_normal_roughness;" "layout(location = 2) out float out_transparency;" _err_fb_blend "${_err_fb_blend}")
+    string(REPLACE "layout(location = 3) out float out_reactive;" "" _err_fb_blend "${_err_fb_blend}")
+    string(REGEX REPLACE "//ERR_FB_MRT_BEGIN.*//ERR_FB_MRT_END" "out_reactive = 0.5;\n    out_transparency = 0.5;" _err_fb_blend "${_err_fb_blend}")
     file(WRITE "${_err_fb_blend_frag}" "${_err_fb_blend}")
 
     stratum_compile_shaders(

@@ -35,6 +35,7 @@ target_link_libraries(stratum_runtime_cpu
         stratum_assets
         stratum_terrain_core
         stratum_rhi_core
+        stratum_lighting_core
         stratum_physics
         stratum_scene
         stratum_particles_core

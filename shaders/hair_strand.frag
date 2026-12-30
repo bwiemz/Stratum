@@ -12,6 +12,7 @@ layout(location = 7) in vec4 in_prev_clip;
 layout(location = 0) out vec4 out_hdr_color;
 layout(location = 1) out vec2 out_velocity;
 layout(location = 2) out vec4 out_normal_roughness;
+layout(location = 3) out float out_reactive;
 
 const uint kMaxCascades = 4u;
 const uint kMaxLocalShadowSlots = 16u;
@@ -413,5 +414,6 @@ void main() {
     vec2 prev_ndc = in_prev_clip.xy / max(in_prev_clip.w, 1e-5);
     out_velocity = (curr_ndc - prev_ndc) * 0.5;
     out_normal_roughness = vec4(N * 0.5 + 0.5, clamp(mat.root_color_roughness.a, 0.05, 1.0));
+    out_reactive = 0.65;
     //HAIR_NEXTGEN_OUTPUTS_END
 }

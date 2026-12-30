@@ -9,6 +9,8 @@ layout(location = 4) flat in uint in_material_id;
 layout(location = 5) in vec4 in_instance_tint;
 
 layout(location = 0) out vec4 out_hdr_color;
+layout(location = 1) out float out_reactive;
+layout(location = 2) out float out_transparency;
 
 const uint kMaxCascades = 4u;
 const uint kMaxLocalShadowSlots = 16u;
@@ -362,6 +364,10 @@ void main() {
             float hemi = 0.5 * N.y + 0.5;
             vec3 irr = mix(ubo.ambient_color.rgb * 0.65, ubo.ambient_color.rgb * 1.9 + vec3(0.14, 0.22, 0.30), hemi);
             dbg_col = clamp(irr + vec3(0.12, 0.55, 0.68) * grid_line * 0.45 + vec3(0.35, 0.96, 0.88) * node_glow, 0.0, 1.0);
+        } else if (debug_mode == 12u) {
+            float tr_r = clamp(max(alpha * 0.85, (1.0 - roughness) * 0.35), 0.0, 1.0);
+            dbg_col = mix(vec3(0.10, 0.78, 0.85), vec3(1.0, 0.22, 0.55), tr_r);
+            dbg_alpha = max(alpha, 0.75);
         } else {
             float t = clamp(float((mat.flags >> 24u) & 0xFFu) / 255.0, 0.0, 1.0);
             vec3 c0 = vec3(0.06, 0.22, 0.88);
@@ -380,6 +386,8 @@ void main() {
             dbg_alpha = max(alpha, 0.65);
         }
         out_hdr_color = vec4(dbg_col, dbg_alpha);
+        out_reactive = clamp(max(alpha * 0.85, (1.0 - roughness) * 0.30 * alpha), 0.0, 1.0);
+        out_transparency = clamp(alpha, 0.0, 1.0);
         return;
     }
 
@@ -503,4 +511,8 @@ void main() {
     color = mix(color, lgt.fog_color.rgb, fog_f);
 
     out_hdr_color = vec4(color, alpha);
+    float em_luma = dot(max(emissive, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+    // Transparent & refractive/glass draws always emit real GPU reactive & transparency masks
+    out_reactive = clamp(max(alpha * 0.88, max(em_luma * 0.55, (1.0 - roughness) * 0.35 * alpha)), 0.0, 1.0);
+    out_transparency = clamp(max(alpha, em_luma * 0.35), 0.0, 1.0);
 }

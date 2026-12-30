@@ -180,6 +180,44 @@ void serialize_feature_entry(std::string& out, const FeatureStatusEntry& e, int 
     out.push_back('}');
 }
 
+void serialize_upscaler_entry(std::string& out, const UpscalerBackendReport& u, int indent, int depth) {
+    const std::string_view sep = (indent > 0) ? ": " : ":";
+    out.push_back('{');
+    bool first = true;
+    auto key = [&](std::string_view k) {
+        if (!first) out.push_back(',');
+        first = false;
+        append_nl_indent(out, indent, depth + 1);
+        append_json_escaped(out, k);
+        out += sep;
+    };
+    auto kv_str = [&](std::string_view k, std::string_view v) { key(k); append_json_escaped(out, v); };
+    auto kv_bool = [&](std::string_view k, bool v) { key(k); out += (v ? "true" : "false"); };
+    auto kv_u32 = [&](std::string_view k, uint32_t v) { key(k); out += std::to_string(v); };
+
+    kv_str("name", u.name);
+    kv_bool("runtime_library_found", u.runtime_library_found);
+    kv_bool("sdk_payload_present", u.sdk_payload_present);
+    kv_bool("hardware_supported", u.hardware_supported);
+    kv_bool("requested", u.requested);
+    kv_bool("active", u.active);
+    kv_bool("fallback_active", u.fallback_active);
+    kv_str("active_path", u.active_path);
+    kv_str("render_resolution", std::format("{}x{}", u.render_width, u.render_height));
+    kv_str("display_resolution", std::format("{}x{}", u.display_width, u.display_height));
+    kv_u32("render_width", u.render_width);
+    kv_u32("render_height", u.render_height);
+    kv_u32("display_width", u.display_width);
+    kv_u32("display_height", u.display_height);
+    key("mip_lod_bias");
+    out += format_f32_json(u.mip_lod_bias);
+    kv_u32("jitter_phase_count", u.jitter_phase_count);
+    kv_str("reason", u.reason);
+
+    append_nl_indent(out, indent, depth);
+    out.push_back('}');
+}
+
 void serialize_device_summary(std::string& out, const VulkanDeviceSummary& d, int indent, int depth) {
     const std::string_view sep = (indent > 0) ? ": " : ":";
     out.push_back('{');
@@ -782,6 +820,70 @@ Result<FeatureStatusEntry> decode_feature_entry(const MiniJson& obj) {
     return e;
 }
 
+Result<UpscalerBackendReport> decode_upscaler_entry(const MiniJson& obj) {
+    if (obj.kind != MiniJson::Kind::Object) {
+        return std::unexpected(make_error(ErrorCode::ParseError, "UpscalerBackendReport JSON must be an object"));
+    }
+    UpscalerBackendReport u{};
+    bool has_name = false;
+    if (auto st = parse_opt_str_field(obj, "name", u.name, &has_name); !st) {
+        return std::unexpected(st.error());
+    }
+    if (!has_name || u.name.empty()) {
+        return std::unexpected(make_error(ErrorCode::ParseError, "UpscalerBackendReport missing 'name'"));
+    }
+    if (auto st = parse_opt_bool_field(obj, "runtime_library_found", u.runtime_library_found); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_bool_field(obj, "sdk_payload_present", u.sdk_payload_present); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_bool_field(obj, "hardware_supported", u.hardware_supported); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_bool_field(obj, "requested", u.requested); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_bool_field(obj, "active", u.active); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_bool_field(obj, "fallback_active", u.fallback_active); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_str_field(obj, "active_path", u.active_path); !st) {
+        return std::unexpected(st.error());
+    }
+    std::string ignored_res;
+    if (auto st = parse_opt_str_field(obj, "render_resolution", ignored_res); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_str_field(obj, "display_resolution", ignored_res); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u32_field(obj, "render_width", u.render_width); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u32_field(obj, "render_height", u.render_height); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u32_field(obj, "display_width", u.display_width); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u32_field(obj, "display_height", u.display_height); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_f32_field(obj, "mip_lod_bias", u.mip_lod_bias); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u32_field(obj, "jitter_phase_count", u.jitter_phase_count); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_str_field(obj, "reason", u.reason); !st) {
+        return std::unexpected(st.error());
+    }
+    return u;
+}
+
 } // namespace
 
 bool parse_feature_state(std::string_view text, FeatureState& out) noexcept {
@@ -1054,6 +1156,15 @@ const FeatureStatusEntry* HardwareFeatureReport::find_feature(std::string_view n
     return nullptr;
 }
 
+const UpscalerBackendReport* HardwareFeatureReport::find_upscaler(std::string_view name) const noexcept {
+    for (const UpscalerBackendReport& u : upscalers) {
+        if (u.name == name) {
+            return &u;
+        }
+    }
+    return nullptr;
+}
+
 uint32_t HardwareFeatureReport::count_by_state(FeatureState st) const noexcept {
     uint32_t count = 0u;
     for (const FeatureStatusEntry& e : features) {
@@ -1124,6 +1235,18 @@ HardwareFeatureReport make_non_vulkan_feature_report(std::string_view backend_na
         e.reason = fallback_reason;
         rep.features.push_back(std::move(e));
     }
+
+    static constexpr std::array<std::string_view, 4> kAllUpscalers = {
+        "dlss", "fsr", "xess", "native_tsr"
+    };
+    rep.upscalers.reserve(kAllUpscalers.size());
+    for (std::string_view uname : kAllUpscalers) {
+        UpscalerBackendReport u{};
+        u.name = std::string(uname);
+        u.active_path = path;
+        u.reason = fallback_reason;
+        rep.upscalers.push_back(std::move(u));
+    }
     return rep;
 }
 
@@ -1131,6 +1254,13 @@ std::string to_json(const FeatureStatusEntry& entry, int indent) {
     std::string out;
     out.reserve(256u);
     serialize_feature_entry(out, entry, indent, 0);
+    return out;
+}
+
+std::string to_json(const UpscalerBackendReport& entry, int indent) {
+    std::string out;
+    out.reserve(384u);
+    serialize_upscaler_entry(out, entry, indent, 0);
     return out;
 }
 
@@ -1166,9 +1296,31 @@ std::string to_json(const HardwareFeatureReport& report, int indent) {
     kv_str("vt_active_mode", report.vt_active_mode);
     kv_str("upscaler_requested", report.upscaler_requested);
     kv_str("upscaler_active", report.upscaler_active);
+    kv_str("upscaler_quality", report.upscaler_quality);
     kv_bool("upscaler_ngx_detected", report.upscaler_ngx_detected);
     kv_bool("upscaler_dlss_supported", report.upscaler_dlss_supported);
     kv_bool("upscaler_fsr_detected", report.upscaler_fsr_detected);
+    kv_bool("upscaler_fsr_supported", report.upscaler_fsr_supported);
+    kv_bool("upscaler_xess_detected", report.upscaler_xess_detected);
+    kv_bool("upscaler_xess_supported", report.upscaler_xess_supported);
+    key("upscaler_render_width"); out += std::to_string(report.upscaler_render_width);
+    key("upscaler_render_height"); out += std::to_string(report.upscaler_render_height);
+    key("upscaler_display_width"); out += std::to_string(report.upscaler_display_width);
+    key("upscaler_display_height"); out += std::to_string(report.upscaler_display_height);
+    key("upscaler_mip_lod_bias"); out += format_f32_json(report.upscaler_mip_lod_bias);
+    key("upscaler_jitter_phase_count"); out += std::to_string(report.upscaler_jitter_phase_count);
+
+    key("upscalers");
+    out.push_back('[');
+    for (size_t i = 0; i < report.upscalers.size(); ++i) {
+        if (i > 0u) out.push_back(',');
+        append_nl_indent(out, indent, 2);
+        serialize_upscaler_entry(out, report.upscalers[i], indent, 2);
+    }
+    if (!report.upscalers.empty()) {
+        append_nl_indent(out, indent, 1);
+    }
+    out.push_back(']');
 
     key("selected_device");
     if (report.selected_device.has_value()) {
@@ -1268,6 +1420,9 @@ Result<HardwareFeatureReport> parse_hardware_feature_report_json(std::string_vie
     if (auto st = parse_opt_str_field(obj, "upscaler_active", rep.upscaler_active); !st) {
         return std::unexpected(st.error());
     }
+    if (auto st = parse_opt_str_field(obj, "upscaler_quality", rep.upscaler_quality); !st) {
+        return std::unexpected(st.error());
+    }
     if (auto st = parse_opt_bool_field(obj, "upscaler_ngx_detected", rep.upscaler_ngx_detected); !st) {
         return std::unexpected(st.error());
     }
@@ -1276,6 +1431,45 @@ Result<HardwareFeatureReport> parse_hardware_feature_report_json(std::string_vie
     }
     if (auto st = parse_opt_bool_field(obj, "upscaler_fsr_detected", rep.upscaler_fsr_detected); !st) {
         return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_bool_field(obj, "upscaler_fsr_supported", rep.upscaler_fsr_supported); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_bool_field(obj, "upscaler_xess_detected", rep.upscaler_xess_detected); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_bool_field(obj, "upscaler_xess_supported", rep.upscaler_xess_supported); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u32_field(obj, "upscaler_render_width", rep.upscaler_render_width); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u32_field(obj, "upscaler_render_height", rep.upscaler_render_height); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u32_field(obj, "upscaler_display_width", rep.upscaler_display_width); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u32_field(obj, "upscaler_display_height", rep.upscaler_display_height); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_f32_field(obj, "upscaler_mip_lod_bias", rep.upscaler_mip_lod_bias); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u32_field(obj, "upscaler_jitter_phase_count", rep.upscaler_jitter_phase_count); !st) {
+        return std::unexpected(st.error());
+    }
+
+    if (const MiniJson* ups = obj.find("upscalers")) {
+        if (ups->kind != MiniJson::Kind::Array) {
+            return std::unexpected(make_error(ErrorCode::ParseError, "'upscalers' must be a JSON array"));
+        }
+        rep.upscalers.reserve(ups->arr.size());
+        for (const MiniJson& item : ups->arr) {
+            auto ur = decode_upscaler_entry(item);
+            if (!ur) return std::unexpected(ur.error());
+            rep.upscalers.push_back(std::move(*ur));
+        }
     }
 
     if (const MiniJson* sel = obj.find("selected_device"); sel && sel->kind != MiniJson::Kind::Null) {

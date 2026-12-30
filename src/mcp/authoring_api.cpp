@@ -3106,7 +3106,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("width", make_schema_prop("integer", "Render width in pixels (default 640)"));
         p.set("height", make_schema_prop("integer", "Render height in pixels (default 480)"));
         p.set("nextgen", make_schema_prop("boolean", "Enable Next-Gen PBR rendering pipeline"));
-        p.set("debug_view", make_schema_prop("string", "Optional DebugViewMode: lit|wireframe|normals|roughness|metallic|albedo|depth|shadow_cascades|overdraw|meshlet_clusters|ddgi_probes|shader_complexity"));
+        p.set("debug_view", make_schema_prop("string", "Optional DebugViewMode: lit|wireframe|normals|roughness|metallic|albedo|depth|shadow_cascades|overdraw|meshlet_clusters|ddgi_probes|shader_complexity|reactive_mask"));
         p.set("debug_overlays", make_schema_prop("array", "Optional array of 3D debug overlays: physics|nav|ai|lights|ddgi|cells"));
         p.set("reference_path", make_schema_prop("string", "Optional reference PPM path for SSIM/PSNR/MAE visual diff"));
         p.set("diff_out_path", make_schema_prop("string", "Optional path to write amplified visual diff PPM"));
@@ -3118,7 +3118,8 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("nextgen", make_schema_prop("boolean", "Probe capabilities under Next-Gen PBR rendering configuration (default false)"));
         p.set("p3_all", make_schema_prop("boolean", "Probe capabilities under full Phase 3 rendering configuration (VGeo, VT, RT, Upscaler; default false)"));
         p.set("prefer_mesh_shaders", make_schema_prop("boolean", "Prefer VK_EXT_mesh_shader over compute+indirect fallback during probe (default true)"));
-        p.set("upscaler_backend", make_schema_prop("string", "Upscaler backend to probe when p3_all=true: auto|native_tsr|dlss|fsr|plugin (default auto)"));
+        p.set("upscaler_backend", make_schema_prop("string", "Upscaler backend to probe when p3_all=true: auto|native_tsr|dlss|fsr|xess|plugin (default auto)"));
+        p.set("upscaler_quality", make_schema_prop("string", "Upscaler quality preset when p3_all=true: native_aa|ultra_quality|quality|balanced|performance|ultra_performance (default quality)"));
         p.set("enable_sync_validation", make_schema_prop("boolean", "Request Vulkan synchronization validation during probe (default false)"));
         defs.push_back({"render.capabilities", "Return structured HardwareFeatureReport across all 13 feature tracks, enumerated Vulkan devices, RHI backends, and active-vs-fallback paths", make_tool_schema(std::move(p))});
     }
@@ -5530,6 +5531,7 @@ Result<JsonValue> AuthoringSession::tool_render_capabilities(const JsonValue& ar
     (void)try_get_bool(args.find("p3_all"), req.p3_all);
     (void)try_get_bool(args.find("prefer_mesh_shaders"), req.prefer_mesh_shaders);
     (void)try_get_str(args.find("upscaler_backend"), req.upscaler_backend);
+    (void)try_get_str(args.find("upscaler_quality"), req.upscaler_quality);
     (void)try_get_bool(args.find("enable_sync_validation"), req.enable_sync_validation);
 
     rhi::HardwareFeatureReport rep{};

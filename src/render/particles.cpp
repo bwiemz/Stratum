@@ -215,21 +215,35 @@ Status ParticleRenderer::init(const ParticleRendererInit& info) {
         ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
-        VkPipelineColorBlendAttachmentState cba{};
-        cba.blendEnable = VK_TRUE;
-        cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        cba.dstColorBlendFactor = additive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        cba.colorBlendOp = VK_BLEND_OP_ADD;
-        cba.srcAlphaBlendFactor = additive ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
-        cba.dstAlphaBlendFactor = additive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        cba.alphaBlendOp = VK_BLEND_OP_ADD;
-        cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                             VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendAttachmentState cbas[3]{};
+        cbas[0].blendEnable = VK_TRUE;
+        cbas[0].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        cbas[0].dstColorBlendFactor = additive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cbas[0].colorBlendOp = VK_BLEND_OP_ADD;
+        cbas[0].srcAlphaBlendFactor = additive ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
+        cbas[0].dstAlphaBlendFactor = additive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cbas[0].alphaBlendOp = VK_BLEND_OP_ADD;
+        cbas[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        for (int ci = 1; ci < 3; ++ci) {
+            if (ctx_->has_independent_blend()) {
+                cbas[ci].blendEnable = VK_TRUE;
+                cbas[ci].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbas[ci].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbas[ci].colorBlendOp = VK_BLEND_OP_MAX;
+                cbas[ci].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbas[ci].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbas[ci].alphaBlendOp = VK_BLEND_OP_MAX;
+                cbas[ci].colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+            } else {
+                cbas[ci] = cbas[0];
+            }
+        }
 
         VkPipelineColorBlendStateCreateInfo cb{};
         cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-        cb.attachmentCount = 1u;
-        cb.pAttachments = &cba;
+        cb.attachmentCount = 3u;
+        cb.pAttachments = cbas;
 
         const VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
         VkPipelineDynamicStateCreateInfo ds{};
@@ -237,11 +251,15 @@ Status ParticleRenderer::init(const ParticleRendererInit& info) {
         ds.dynamicStateCount = 2u;
         ds.pDynamicStates = dyn_states;
 
-        const VkFormat color_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+        const VkFormat color_fmts[3] = {
+            VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_FORMAT_R8_UNORM,
+            VK_FORMAT_R8_UNORM
+        };
         VkPipelineRenderingCreateInfo prci{};
         prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-        prci.colorAttachmentCount = 1u;
-        prci.pColorAttachmentFormats = &color_fmt;
+        prci.colorAttachmentCount = 3u;
+        prci.pColorAttachmentFormats = color_fmts;
 
         VkGraphicsPipelineCreateInfo gpci{};
         gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -1271,29 +1289,35 @@ void ParticleRenderer::record_compute(VkCommandBuffer cmd, uint32_t frame_slot) 
 void ParticleRenderer::record_graphics(VkCommandBuffer cmd,
                                        uint32_t frame_slot,
                                        VkImageView hdr_view,
+                                       VkImageView reactive_view,
+                                       VkImageView transparency_view,
                                        uint32_t width,
                                        uint32_t height) {
     if (!initialized_ || !ctx_) return;
     const FrameData& fd = frames_[frame_slot % kMaxFramesInFlight];
-    if (!fd.has_any_draws || width == 0u || height == 0u) {
+    if (!fd.has_any_draws || width == 0u || height == 0u ||
+        hdr_view == VK_NULL_HANDLE || reactive_view == VK_NULL_HANDLE || transparency_view == VK_NULL_HANDLE) {
         return;
     }
 
     const auto& vk = ctx_->vk();
 
-    VkRenderingAttachmentInfo color_att{};
-    color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    color_att.imageView = hdr_view;
-    color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    color_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingAttachmentInfo color_atts[3]{};
+    const VkImageView views[3] = {hdr_view, reactive_view, transparency_view};
+    for (int i = 0; i < 3; ++i) {
+        color_atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        color_atts[i].imageView = views[i];
+        color_atts[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        color_atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    }
 
     VkRenderingInfo ri{};
     ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     ri.renderArea = VkRect2D{{0, 0}, {width, height}};
     ri.layerCount = 1u;
-    ri.colorAttachmentCount = 1u;
-    ri.pColorAttachments = &color_att;
+    ri.colorAttachmentCount = 3u;
+    ri.pColorAttachments = color_atts;
 
     vk.cmd_begin_rendering(cmd, &ri);
 

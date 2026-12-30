@@ -178,6 +178,7 @@ struct RenderCapabilitiesRequest {
     bool p3_all = false;
     bool prefer_mesh_shaders = true;
     std::string upscaler_backend = "auto";
+    std::string upscaler_quality = "quality";
     bool enable_sync_validation = false;
 };
 

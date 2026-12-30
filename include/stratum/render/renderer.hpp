@@ -734,6 +734,9 @@ private:
         RGImageHandle rg_ldr{};
         RGImageHandle rg_velocity{};
         RGImageHandle rg_normal_roughness{};
+        RGImageHandle rg_reactive_mask{};
+        RGImageHandle rg_transparency_mask{};
+        RGImageHandle rg_exposure{};
         RGImageHandle rg_gi_probes{};
         RGImageHandle rg_ddgi_irradiance{};
         RGImageHandle rg_ddgi_visibility{};
@@ -867,10 +870,16 @@ private:
     rhi::GpuImage hdr_img_{};
     rhi::GpuImage depth_img_{};
     rhi::GpuImage ldr_img_{};
+    rhi::GpuImage reactive_mask_img_{};
+    rhi::GpuImage transparency_mask_img_{};
+    rhi::GpuImage exposure_img_{};
     RenderGraph::RGImageState shadow_state_{};
     RenderGraph::RGImageState hdr_state_{};
     RenderGraph::RGImageState depth_state_{};
     RenderGraph::RGImageState ldr_state_{};
+    RenderGraph::RGImageState reactive_mask_state_{};
+    RenderGraph::RGImageState transparency_mask_state_{};
+    RenderGraph::RGImageState exposure_state_{};
 
     // Next-Gen persistent render targets (allocated only when Next-Gen is active)
     rhi::GpuImage velocity_img_{};
@@ -1099,6 +1108,7 @@ private:
     Float2 prev_jitter_px_{0.0f, 0.0f};
     Vec3 prev_cam_pos_{0.0f, 0.0f, 0.0f};
     Vec3 prev_cam_fwd_{0.0f, 0.0f, -1.0f};
+    float prev_cam_fov_deg_ = 60.0f;
     bool upscale_reset_pending_ = true;
     rhi::GpuBuffer dummy_ddgi_ubo_buf_{};
     rhi::GpuBuffer dummy_vt_ubo_buf_{};

@@ -284,11 +284,37 @@ Result<HardwareFeatureReport> probe_vulkan_hardware_feature_report(
         udesc.display_height = 64u;
         udesc.quality = render::UpscalerQuality::Quality;
 
+        auto update_entry = [&](std::string_view name,
+                                bool lib_found,
+                                bool sdk_payload,
+                                bool hw_supported,
+                                std::string_view reason) {
+            for (UpscalerBackendReport& ur : report.upscalers) {
+                if (ur.name == name) {
+                    ur.runtime_library_found = lib_found;
+                    ur.sdk_payload_present = sdk_payload;
+                    ur.hardware_supported = hw_supported;
+                    ur.active = false;
+                    ur.fallback_active = false;
+                    ur.active_path = hw_supported ? "ready" : "unavailable";
+                    if (!reason.empty()) {
+                        ur.reason = std::string(reason);
+                    }
+                    return;
+                }
+            }
+        };
+
         std::string probe_notes;
         if (auto dlss = render::create_dlss_ngx_upscaler()) {
             (void)dlss->init(renderer.context(), udesc);
             report.upscaler_ngx_detected = dlss->runtime_detected();
             report.upscaler_dlss_supported = dlss->hardware_supported();
+            update_entry("dlss",
+                         dlss->runtime_detected(),
+                         dlss->sdk_payload_present(),
+                         dlss->hardware_supported(),
+                         dlss->probe_detail());
             if (!dlss->probe_detail().empty()) {
                 probe_notes += "DLSS: " + std::string(dlss->probe_detail());
             }
@@ -297,12 +323,35 @@ Result<HardwareFeatureReport> probe_vulkan_hardware_feature_report(
         if (auto fsr = render::create_fsr_dynamic_upscaler()) {
             (void)fsr->init(renderer.context(), udesc);
             report.upscaler_fsr_detected = fsr->runtime_detected();
+            report.upscaler_fsr_supported = fsr->hardware_supported();
+            update_entry("fsr",
+                         fsr->runtime_detected(),
+                         fsr->sdk_payload_present(),
+                         fsr->hardware_supported(),
+                         fsr->probe_detail());
             if (!fsr->probe_detail().empty()) {
                 if (!probe_notes.empty()) probe_notes += "; ";
                 probe_notes += "FSR: " + std::string(fsr->probe_detail());
             }
             fsr->shutdown();
         }
+        if (auto xess = render::create_xess_dynamic_upscaler()) {
+            (void)xess->init(renderer.context(), udesc);
+            report.upscaler_xess_detected = xess->runtime_detected();
+            report.upscaler_xess_supported = xess->hardware_supported();
+            update_entry("xess",
+                         xess->runtime_detected(),
+                         xess->sdk_payload_present(),
+                         xess->hardware_supported(),
+                         xess->probe_detail());
+            if (!xess->probe_detail().empty()) {
+                if (!probe_notes.empty()) probe_notes += "; ";
+                probe_notes += "XeSS: " + std::string(xess->probe_detail());
+            }
+            xess->shutdown();
+        }
+        update_entry("native_tsr", true, true, true,
+                     "Built-in NativeTSR + RCAS Vulkan 1.3 compute upscaler ready");
 
         for (FeatureStatusEntry& e : report.features) {
             if (e.name == kFeatureUpscaler && !probe_notes.empty()) {

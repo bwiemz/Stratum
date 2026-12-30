@@ -55,7 +55,7 @@ float upscaler_quality_scale(UpscalerQuality quality) noexcept {
 
 std::string_view upscaler_quality_name(UpscalerQuality quality) noexcept {
     switch (quality) {
-        case UpscalerQuality::NativeAA:         return "native";
+        case UpscalerQuality::NativeAA:         return "native_aa";
         case UpscalerQuality::UltraQuality:     return "ultra_quality";
         case UpscalerQuality::Quality:          return "quality";
         case UpscalerQuality::Balanced:         return "balanced";
@@ -68,16 +68,18 @@ std::string_view upscaler_quality_name(UpscalerQuality quality) noexcept {
 std::string_view upscaler_backend_name(UpscalerBackend backend) noexcept {
     switch (backend) {
         case UpscalerBackend::Auto:      return "auto";
-        case UpscalerBackend::NativeTsr: return "tsr";
+        case UpscalerBackend::NativeTsr: return "native_tsr";
         case UpscalerBackend::Dlss:      return "dlss";
         case UpscalerBackend::Fsr:       return "fsr";
+        case UpscalerBackend::Xess:      return "xess";
         case UpscalerBackend::Plugin:    return "plugin";
     }
-    return "tsr";
+    return "native_tsr";
 }
 
 bool parse_upscaler_quality(std::string_view text, UpscalerQuality& out) noexcept {
-    if (iequals_ascii(text, "native") || iequals_ascii(text, "nativeaa") || iequals_ascii(text, "native_aa")) {
+    if (iequals_ascii(text, "native") || iequals_ascii(text, "nativeaa") ||
+        iequals_ascii(text, "native_aa") || iequals_ascii(text, "dlaa")) {
         out = UpscalerQuality::NativeAA;
         return true;
     }
@@ -109,16 +111,21 @@ bool parse_upscaler_backend(std::string_view text, UpscalerBackend& out) noexcep
         out = UpscalerBackend::Auto;
         return true;
     }
-    if (iequals_ascii(text, "tsr") || iequals_ascii(text, "native_tsr") || iequals_ascii(text, "native")) {
+    if (iequals_ascii(text, "tsr") || iequals_ascii(text, "native_tsr") ||
+        iequals_ascii(text, "native") || iequals_ascii(text, "nativetsr")) {
         out = UpscalerBackend::NativeTsr;
         return true;
     }
-    if (iequals_ascii(text, "dlss") || iequals_ascii(text, "ngx")) {
+    if (iequals_ascii(text, "dlss") || iequals_ascii(text, "ngx") || iequals_ascii(text, "dlss_ngx")) {
         out = UpscalerBackend::Dlss;
         return true;
     }
     if (iequals_ascii(text, "fsr") || iequals_ascii(text, "fsr2") || iequals_ascii(text, "fsr3")) {
         out = UpscalerBackend::Fsr;
+        return true;
+    }
+    if (iequals_ascii(text, "xess") || iequals_ascii(text, "intel_xess")) {
+        out = UpscalerBackend::Xess;
         return true;
     }
     if (iequals_ascii(text, "plugin")) {
@@ -128,12 +135,33 @@ bool parse_upscaler_backend(std::string_view text, UpscalerBackend& out) noexcep
     return false;
 }
 
-float compute_upscaler_mip_lod_bias(uint32_t render_width, uint32_t display_width) noexcept {
-    if (render_width == 0u || display_width == 0u || render_width >= display_width) {
-        return 0.0f;
+bool parse_upscaler_cli_option(std::string_view text,
+                               bool& out_enabled,
+                               UpscalerBackend& out_backend) noexcept {
+    if (iequals_ascii(text, "off") || iequals_ascii(text, "none") ||
+        iequals_ascii(text, "disabled") || iequals_ascii(text, "0") || iequals_ascii(text, "false")) {
+        out_enabled = false;
+        out_backend = UpscalerBackend::Auto;
+        return true;
     }
-    const float ratio = static_cast<float>(render_width) / static_cast<float>(display_width);
-    const float bias = std::log2(ratio) - 1.0f;
+    UpscalerBackend parsed = UpscalerBackend::Auto;
+    if (!parse_upscaler_backend(text, parsed)) {
+        return false;
+    }
+    out_enabled = true;
+    out_backend = parsed;
+    return true;
+}
+
+float compute_upscaler_mip_lod_bias(uint32_t render_width,
+                                    uint32_t display_width,
+                                    float extra_offset) noexcept {
+    const float safe_off = sanitize_finite(extra_offset, 0.0f);
+    if (render_width == 0u || display_width == 0u || render_width >= display_width) {
+        return std::clamp(safe_off, -3.5f, 0.0f);
+    }
+    const float inv_ratio = static_cast<float>(display_width) / static_cast<float>(render_width);
+    const float bias = -std::log2(inv_ratio) + safe_off;
     return std::clamp(bias, -3.5f, 0.0f);
 }
 
@@ -207,6 +235,32 @@ Mat4 apply_projection_jitter(const Mat4& proj,
     return out;
 }
 
+bool detect_upscaler_camera_cut(const CameraCutCheckInput& in) noexcept {
+    if (!in.has_prev_frame || in.explicit_reset) {
+        return true;
+    }
+    const float pos_thresh = std::max(sanitize_finite(in.position_jump_threshold_m, 4.0f), 0.01f);
+    const Vec3 dp = in.curr_pos - in.prev_pos;
+    if (!std::isfinite(dp.x) || !std::isfinite(dp.y) || !std::isfinite(dp.z)) {
+        return true;
+    }
+    if (length_sq(dp) > pos_thresh * pos_thresh) {
+        return true;
+    }
+    const Vec3 pf = normalize(in.prev_fwd);
+    const Vec3 cf = normalize(in.curr_fwd);
+    const float fwd_dot = dot(pf, cf);
+    if (!std::isfinite(fwd_dot) || fwd_dot < std::clamp(sanitize_finite(in.forward_dot_threshold, 0.70f), -1.0f, 1.0f)) {
+        return true;
+    }
+    const float fov_delta = std::abs(sanitize_finite(in.curr_fov_deg, 60.0f) - sanitize_finite(in.prev_fov_deg, 60.0f));
+    const float fov_thresh = std::max(sanitize_finite(in.fov_delta_threshold_deg, 10.0f), 0.5f);
+    if (fov_delta > fov_thresh) {
+        return true;
+    }
+    return false;
+}
+
 float compute_reactive_weight(float luma_curr,
                               float luma_neighbor_max,
                               float motion_px,
@@ -257,7 +311,9 @@ GpuUpscaleUniforms build_upscale_uniforms(const UpscalerResolution& res,
                                           float exposure,
                                           uint32_t frame_index,
                                           bool reset_history,
-                                          bool bilinear_only) noexcept {
+                                          bool bilinear_only,
+                                          const Mat4& inv_view_proj,
+                                          const Mat4& prev_view_proj) noexcept {
     GpuUpscaleUniforms u{};
     u.dims[0] = std::max(res.render_width, 1u);
     u.dims[1] = std::max(res.render_height, 1u);
@@ -287,6 +343,8 @@ GpuUpscaleUniforms build_upscale_uniforms(const UpscalerResolution& res,
     u.frame_flags[1] = (reset_history || frame_index == 0u) ? 1u : 0u;
     u.frame_flags[2] = bilinear_only ? 1u : 0u;
     u.frame_flags[3] = (!bilinear_only && sharp > 0.001f) ? 1u : 0u;
+    u.inv_view_proj = inv_view_proj;
+    u.prev_view_proj = prev_view_proj;
     return u;
 }
 
@@ -305,6 +363,98 @@ double compute_rgb_psnr_db(std::span<const uint8_t> img_a,
         return std::numeric_limits<double>::infinity();
     }
     return 10.0 * std::log10((255.0 * 255.0) / mse);
+}
+
+double compute_rgb_ssim(std::span<const uint8_t> img_a,
+                        std::span<const uint8_t> img_b,
+                        uint32_t width,
+                        uint32_t height) noexcept {
+    const size_t expected = static_cast<size_t>(width) * height * 3u;
+    if (width == 0u || height == 0u || img_a.size() != expected || img_b.size() != expected) {
+        return 0.0;
+    }
+    constexpr double kC1 = (0.01 * 255.0) * (0.01 * 255.0);
+    constexpr double kC2 = (0.03 * 255.0) * (0.03 * 255.0);
+    constexpr uint32_t kBlock = 8u;
+
+    auto luma_at = [&](std::span<const uint8_t> rgb, uint32_t x, uint32_t y) noexcept -> double {
+        const size_t o = (static_cast<size_t>(y) * width + x) * 3u;
+        return 0.2126 * static_cast<double>(rgb[o + 0u]) +
+               0.7152 * static_cast<double>(rgb[o + 1u]) +
+               0.0722 * static_cast<double>(rgb[o + 2u]);
+    };
+
+    double ssim_sum = 0.0;
+    uint64_t blocks = 0ULL;
+    for (uint32_t by = 0u; by < height; by += kBlock) {
+        const uint32_t y_end = std::min(by + kBlock, height);
+        for (uint32_t bx = 0u; bx < width; bx += kBlock) {
+            const uint32_t x_end = std::min(bx + kBlock, width);
+            double ma = 0.0;
+            double mb = 0.0;
+            uint32_t n = 0u;
+            for (uint32_t y = by; y < y_end; ++y) {
+                for (uint32_t x = bx; x < x_end; ++x) {
+                    ma += luma_at(img_a, x, y);
+                    mb += luma_at(img_b, x, y);
+                    ++n;
+                }
+            }
+            if (n == 0u) continue;
+            ma /= static_cast<double>(n);
+            mb /= static_cast<double>(n);
+
+            double va = 0.0;
+            double vb = 0.0;
+            double cab = 0.0;
+            for (uint32_t y = by; y < y_end; ++y) {
+                for (uint32_t x = bx; x < x_end; ++x) {
+                    const double da = luma_at(img_a, x, y) - ma;
+                    const double db = luma_at(img_b, x, y) - mb;
+                    va += da * da;
+                    vb += db * db;
+                    cab += da * db;
+                }
+            }
+            const double inv_n = 1.0 / static_cast<double>(n);
+            va *= inv_n;
+            vb *= inv_n;
+            cab *= inv_n;
+
+            const double num = (2.0 * ma * mb + kC1) * (2.0 * cab + kC2);
+            const double den = (ma * ma + mb * mb + kC1) * (va + vb + kC2);
+            ssim_sum += (den > 1e-12) ? (num / den) : 1.0;
+            ++blocks;
+        }
+    }
+    return (blocks > 0ULL) ? std::clamp(ssim_sum / static_cast<double>(blocks), 0.0, 1.0) : 0.0;
+}
+
+double compute_rgb_laplacian_sharpness(std::span<const uint8_t> img_rgb,
+                                       uint32_t width,
+                                       uint32_t height) noexcept {
+    const size_t expected = static_cast<size_t>(width) * height * 3u;
+    if (width < 3u || height < 3u || img_rgb.size() != expected) {
+        return 0.0;
+    }
+    auto luma_at = [&](uint32_t x, uint32_t y) noexcept -> double {
+        const size_t o = (static_cast<size_t>(y) * width + x) * 3u;
+        return 0.2126 * static_cast<double>(img_rgb[o + 0u]) +
+               0.7152 * static_cast<double>(img_rgb[o + 1u]) +
+               0.0722 * static_cast<double>(img_rgb[o + 2u]);
+    };
+    double acc = 0.0;
+    uint64_t count = 0ULL;
+    for (uint32_t y = 1u; y + 1u < height; ++y) {
+        for (uint32_t x = 1u; x + 1u < width; ++x) {
+            const double c = luma_at(x, y);
+            const double lap = -4.0 * c + luma_at(x - 1u, y) + luma_at(x + 1u, y) +
+                               luma_at(x, y - 1u) + luma_at(x, y + 1u);
+            acc += std::abs(lap);
+            ++count;
+        }
+    }
+    return (count > 0ULL) ? (acc / static_cast<double>(count)) : 0.0;
 }
 
 } // namespace stratum::render

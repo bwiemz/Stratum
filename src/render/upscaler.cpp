@@ -48,7 +48,7 @@ namespace {
     return b;
 }
 
-// Adapter wrapping an external Rank 25 PluginManager upscaler provider into ITemporalUpscaler.
+// Adapter wrapping an external PluginManager upscaler provider into ITemporalUpscaler.
 class PluginUpscalerAdapter final : public ITemporalUpscaler {
 public:
     explicit PluginUpscalerAdapter(plugin::RegisteredUpscalerProviderInfo info)
@@ -60,6 +60,7 @@ public:
     [[nodiscard]] std::string_view name() const noexcept override { return info_.name; }
     [[nodiscard]] bool is_initialized() const noexcept override { return initialized_; }
     [[nodiscard]] bool runtime_detected() const noexcept override { return true; }
+    [[nodiscard]] bool sdk_payload_present() const noexcept override { return true; }
     [[nodiscard]] bool hardware_supported() const noexcept override { return supported_; }
     [[nodiscard]] std::string_view probe_detail() const noexcept override { return detail_; }
 
@@ -228,8 +229,8 @@ Status NativeTsrUpscaler::init(rhi::VkContext& ctx, const UpscalerCreateDesc& de
     {
         const VkDescriptorPoolSize pool_sizes[3] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxSlots * 3u},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxSlots * 10u},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMaxSlots * 4u},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxSlots * 14u},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMaxSlots * 6u},
         };
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -283,10 +284,11 @@ Status NativeTsrUpscaler::init(rhi::VkContext& ctx, const UpscalerCreateDesc& de
 
     history_needs_reset_ = true;
     initialized_ = true;
-    detail_ = std::format("NativeTSR+RCAS ({}x{} -> {}x{}, {:.0f}% scale, {} phases)",
+    detail_ = std::format("NativeTSR+RCAS ({}x{} -> {}x{}, {:.0f}% scale, lod_bias={:.2f}, {} phases)",
                           res_.render_width, res_.render_height,
                           res_.display_width, res_.display_height,
                           static_cast<double>(res_.scale_factor * 100.0f),
+                          static_cast<double>(res_.mip_lod_bias),
                           res_.jitter_phase_count);
     return {};
 }
@@ -304,20 +306,24 @@ Status NativeTsrUpscaler::create_pipelines() {
         return lb;
     };
 
-    // 1. Prepare layout (0=UBO, 1..4=sampled, 5..6=storage)
+    // 1. Prepare layout (0=UBO, 1..6=sampled, 7..10=storage)
     {
-        const VkDescriptorSetLayoutBinding bindings[7] = {
+        const VkDescriptorSetLayoutBinding bindings[11] = {
             make_binding(0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
             make_binding(1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
             make_binding(2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
             make_binding(3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
             make_binding(4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-            make_binding(5u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-            make_binding(6u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            make_binding(5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+            make_binding(6u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+            make_binding(7u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            make_binding(8u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            make_binding(9u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            make_binding(10u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         };
         VkDescriptorSetLayoutCreateInfo dslci{};
         dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        dslci.bindingCount = 7u;
+        dslci.bindingCount = 11u;
         dslci.pBindings = bindings;
         if (vk.create_descriptor_set_layout(dev, &dslci, nullptr, &prepare_set_layout_) != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create upscale_prepare DSL"));
@@ -347,20 +353,22 @@ Status NativeTsrUpscaler::create_pipelines() {
         }
     }
 
-    // 2. Accumulate layout (0=UBO, 1..5=sampled, 6=storage)
+    // 2. Accumulate layout (0=UBO, 1..7=sampled, 8=storage)
     {
-        const VkDescriptorSetLayoutBinding bindings[7] = {
+        const VkDescriptorSetLayoutBinding bindings[9] = {
             make_binding(0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
             make_binding(1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
             make_binding(2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
             make_binding(3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
             make_binding(4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
             make_binding(5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-            make_binding(6u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            make_binding(6u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+            make_binding(7u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+            make_binding(8u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         };
         VkDescriptorSetLayoutCreateInfo dslci{};
         dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        dslci.bindingCount = 7u;
+        dslci.bindingCount = 9u;
         dslci.pBindings = bindings;
         if (vk.create_descriptor_set_layout(dev, &dslci, nullptr, &accum_set_layout_) != VK_SUCCESS) {
             return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to create upscale_accumulate DSL"));
@@ -438,9 +446,18 @@ Status NativeTsrUpscaler::allocate_images() {
     const VkImageUsageFlags usage =
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
+    auto z0 = ctx_->create_image(1u, 1u, VK_FORMAT_R8_UNORM,
+                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                 VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!z0) return std::unexpected(z0.error());
+    default_zero_r8_img_ = *z0;
+
     auto dv = ctx_->create_image(res_.render_width, res_.render_height,
                                  VK_FORMAT_R16G16_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT);
-    if (!dv) return std::unexpected(dv.error());
+    if (!dv) {
+        destroy_images();
+        return std::unexpected(dv.error());
+    }
     dilated_vel_img_ = *dv;
 
     auto rv = ctx_->create_image(res_.render_width, res_.render_height,
@@ -451,7 +468,23 @@ Status NativeTsrUpscaler::allocate_images() {
     }
     reactive_img_ = *rv;
 
+    auto tv = ctx_->create_image(res_.render_width, res_.render_height,
+                                 VK_FORMAT_R8_UNORM, usage, VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!tv) {
+        destroy_images();
+        return std::unexpected(tv.error());
+    }
+    transparency_img_ = *tv;
+
     for (uint32_t i = 0u; i < kMaxSlots; ++i) {
+        auto pd = ctx_->create_image(res_.render_width, res_.render_height,
+                                     VK_FORMAT_R32_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (!pd) {
+            destroy_images();
+            return std::unexpected(pd.error());
+        }
+        prev_depth_imgs_[i] = *pd;
+
         auto hi = ctx_->create_image(res_.display_width, res_.display_height,
                                      VK_FORMAT_R16G16B16A16_SFLOAT, usage, VK_IMAGE_ASPECT_COLOR_BIT);
         if (!hi) {
@@ -461,16 +494,22 @@ Status NativeTsrUpscaler::allocate_images() {
         history_imgs_[i] = *hi;
     }
 
-    // Clear all 4 internal images to 0 and leave them cleanly in SHADER_READ_ONLY_OPTIMAL
+    // Clear all 8 internal images and transition cleanly into SHADER_READ_ONLY_OPTIMAL
     Status st = ctx_->immediate_submit([&](VkCommandBuffer cmd) {
         const auto& vk = ctx_->vk();
-        VkImage imgs[4] = {
-            dilated_vel_img_.image, reactive_img_.image,
-            history_imgs_[0].image, history_imgs_[1].image
+        VkImage imgs[8] = {
+            default_zero_r8_img_.image,
+            dilated_vel_img_.image,
+            reactive_img_.image,
+            transparency_img_.image,
+            prev_depth_imgs_[0].image,
+            prev_depth_imgs_[1].image,
+            history_imgs_[0].image,
+            history_imgs_[1].image
         };
 
-        VkImageMemoryBarrier2 to_dst[4]{};
-        for (uint32_t i = 0u; i < 4u; ++i) {
+        VkImageMemoryBarrier2 to_dst[8]{};
+        for (uint32_t i = 0u; i < 8u; ++i) {
             to_dst[i] = make_img_barrier(
                 imgs[i],
                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -479,18 +518,20 @@ Status NativeTsrUpscaler::allocate_images() {
         }
         VkDependencyInfo dep0{};
         dep0.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        dep0.imageMemoryBarrierCount = 4u;
+        dep0.imageMemoryBarrierCount = 8u;
         dep0.pImageMemoryBarriers = to_dst;
         vk.cmd_pipeline_barrier2(cmd, &dep0);
 
         const VkClearColorValue zero_col{{0.0f, 0.0f, 0.0f, 0.0f}};
+        const VkClearColorValue far_col{{500.0f, 0.0f, 0.0f, 0.0f}};
         const VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            vk.cmd_clear_color_image(cmd, imgs[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero_col, 1u, &rng);
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const VkClearColorValue& cv = (i == 4u || i == 5u) ? far_col : zero_col;
+            vk.cmd_clear_color_image(cmd, imgs[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1u, &rng);
         }
 
-        VkImageMemoryBarrier2 to_ro[4]{};
-        for (uint32_t i = 0u; i < 4u; ++i) {
+        VkImageMemoryBarrier2 to_ro[8]{};
+        for (uint32_t i = 0u; i < 8u; ++i) {
             to_ro[i] = make_img_barrier(
                 imgs[i],
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -499,7 +540,7 @@ Status NativeTsrUpscaler::allocate_images() {
         }
         VkDependencyInfo dep1{};
         dep1.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        dep1.imageMemoryBarrierCount = 4u;
+        dep1.imageMemoryBarrierCount = 8u;
         dep1.pImageMemoryBarriers = to_ro;
         vk.cmd_pipeline_barrier2(cmd, &dep1);
     });
@@ -508,8 +549,12 @@ Status NativeTsrUpscaler::allocate_images() {
         return st;
     }
 
+    default_zero_r8_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     dilated_vel_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     reactive_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    transparency_img_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    prev_depth_imgs_[0].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    prev_depth_imgs_[1].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     history_imgs_[0].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     history_imgs_[1].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     return {};
@@ -520,27 +565,37 @@ void NativeTsrUpscaler::destroy_images() noexcept {
     for (rhi::GpuImage& hi : history_imgs_) {
         ctx_->destroy_image(hi);
     }
+    for (rhi::GpuImage& pd : prev_depth_imgs_) {
+        ctx_->destroy_image(pd);
+    }
+    ctx_->destroy_image(transparency_img_);
     ctx_->destroy_image(reactive_img_);
     ctx_->destroy_image(dilated_vel_img_);
+    ctx_->destroy_image(default_zero_r8_img_);
 }
 
 void NativeTsrUpscaler::write_static_descriptors(uint32_t slot) {
     if (!ctx_ || slot >= kMaxSlots) return;
     const SlotResources& sr = slots_[slot];
-    const uint32_t read_hist = (slot + 1u) % kMaxSlots;
-    const uint32_t write_hist = slot % kMaxSlots;
+    const uint32_t read_slot = (slot + 1u) % kMaxSlots;
+    const uint32_t write_slot = slot % kMaxSlots;
 
     const VkDescriptorBufferInfo ubo_bi{sr.ubo_buf.buffer, 0ULL, sizeof(GpuUpscaleUniforms)};
     const VkDescriptorImageInfo dv_st{VK_NULL_HANDLE, dilated_vel_img_.view, VK_IMAGE_LAYOUT_GENERAL};
     const VkDescriptorImageInfo rv_st{VK_NULL_HANDLE, reactive_img_.view, VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo tv_st{VK_NULL_HANDLE, transparency_img_.view, VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo pd_st{VK_NULL_HANDLE, prev_depth_imgs_[write_slot].view, VK_IMAGE_LAYOUT_GENERAL};
+
     const VkDescriptorImageInfo dv_sp{linear_sampler_, dilated_vel_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo rv_sp{linear_sampler_, reactive_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo hist_rd{linear_sampler_, history_imgs_[read_hist].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo hist_wr{VK_NULL_HANDLE, history_imgs_[write_hist].view, VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorImageInfo hist_rcas{nearest_sampler_, history_imgs_[write_hist].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo tv_sp{linear_sampler_, transparency_img_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo pd_sp{linear_sampler_, prev_depth_imgs_[read_slot].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo hist_rd{linear_sampler_, history_imgs_[read_slot].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo hist_wr{VK_NULL_HANDLE, history_imgs_[write_slot].view, VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo hist_rcas{nearest_sampler_, history_imgs_[write_slot].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
     std::vector<VkWriteDescriptorSet> writes;
-    writes.reserve(12);
+    writes.reserve(16);
     auto push_b = [&](VkDescriptorSet s, uint32_t b, const VkDescriptorBufferInfo* bi) {
         VkWriteDescriptorSet w{};
         w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -563,14 +618,18 @@ void NativeTsrUpscaler::write_static_descriptors(uint32_t slot) {
     };
 
     push_b(sr.prepare_set, 0u, &ubo_bi);
-    push_i(sr.prepare_set, 5u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dv_st);
-    push_i(sr.prepare_set, 6u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rv_st);
+    push_i(sr.prepare_set, 7u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dv_st);
+    push_i(sr.prepare_set, 8u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &rv_st);
+    push_i(sr.prepare_set, 9u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &tv_st);
+    push_i(sr.prepare_set, 10u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &pd_st);
 
     push_b(sr.accum_set, 0u, &ubo_bi);
     push_i(sr.accum_set, 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dv_sp);
     push_i(sr.accum_set, 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &rv_sp);
     push_i(sr.accum_set, 4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hist_rd);
-    push_i(sr.accum_set, 6u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hist_wr);
+    push_i(sr.accum_set, 6u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &tv_sp);
+    push_i(sr.accum_set, 7u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &pd_sp);
+    push_i(sr.accum_set, 8u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hist_wr);
 
     push_b(sr.rcas_set, 0u, &ubo_bi);
     push_i(sr.rcas_set, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hist_rcas);
@@ -605,18 +664,17 @@ Status NativeTsrUpscaler::resize(const UpscalerCreateDesc& desc) {
             return st;
         }
         for (uint32_t s = 0u; s < kMaxSlots; ++s) {
-            // Clear stale external pass views (caller recreates render targets &
-            // re-binds fresh views via update_pass_views() after resize).
             slots_[s].cached_views = UpscalerPassViews{};
             write_static_descriptors(s);
         }
         history_needs_reset_ = true;
     }
 
-    detail_ = std::format("NativeTSR+RCAS ({}x{} -> {}x{}, {:.0f}% scale, {} phases)",
+    detail_ = std::format("NativeTSR+RCAS ({}x{} -> {}x{}, {:.0f}% scale, lod_bias={:.2f}, {} phases)",
                           res_.render_width, res_.render_height,
                           res_.display_width, res_.display_height,
                           static_cast<double>(res_.scale_factor * 100.0f),
+                          static_cast<double>(res_.mip_lod_bias),
                           res_.jitter_phase_count);
     return {};
 }
@@ -632,13 +690,20 @@ void NativeTsrUpscaler::update_pass_views(uint32_t slot, const UpscalerPassViews
     SlotResources& sr = slots_[slot];
     sr.cached_views = views;
 
+    const VkImageView r_view = (views.reactive_view != VK_NULL_HANDLE)
+        ? views.reactive_view : default_zero_r8_img_.view;
+    const VkImageView t_view = (views.transparency_view != VK_NULL_HANDLE)
+        ? views.transparency_view : default_zero_r8_img_.view;
+
     const VkDescriptorImageInfo hdr_lin{linear_sampler_, views.curr_hdr_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo depth_n{nearest_sampler_, views.depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo vel_n{nearest_sampler_, views.velocity_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo nr_n{nearest_sampler_, views.normal_roughness_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo react_n{nearest_sampler_, r_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo transp_n{nearest_sampler_, t_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo out_st{VK_NULL_HANDLE, views.out_upscaled_view, VK_IMAGE_LAYOUT_GENERAL};
 
-    VkWriteDescriptorSet writes[7]{};
+    VkWriteDescriptorSet writes[9]{};
     auto set_i = [&](uint32_t idx, VkDescriptorSet s, uint32_t b, VkDescriptorType t, const VkDescriptorImageInfo* ii) {
         writes[idx].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[idx].dstSet = s;
@@ -652,13 +717,15 @@ void NativeTsrUpscaler::update_pass_views(uint32_t slot, const UpscalerPassViews
     set_i(1u, sr.prepare_set, 2u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depth_n);
     set_i(2u, sr.prepare_set, 3u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &vel_n);
     set_i(3u, sr.prepare_set, 4u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &nr_n);
+    set_i(4u, sr.prepare_set, 5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &react_n);
+    set_i(5u, sr.prepare_set, 6u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &transp_n);
 
-    set_i(4u, sr.accum_set, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hdr_lin);
-    set_i(5u, sr.accum_set, 5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depth_n);
+    set_i(6u, sr.accum_set, 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hdr_lin);
+    set_i(7u, sr.accum_set, 5u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depth_n);
 
-    set_i(6u, sr.rcas_set, 2u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &out_st);
+    set_i(8u, sr.rcas_set, 2u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &out_st);
 
-    ctx_->vk().update_descriptor_sets(ctx_->device(), 7u, writes, 0u, nullptr);
+    ctx_->vk().update_descriptor_sets(ctx_->device(), 9u, writes, 0u, nullptr);
 }
 
 void NativeTsrUpscaler::prepare_frame(uint32_t slot, const UpscalerDispatchDesc& desc) {
@@ -677,7 +744,9 @@ void NativeTsrUpscaler::prepare_frame(uint32_t slot, const UpscalerDispatchDesc&
         desc.exposure,
         desc.frame_index,
         do_reset,
-        desc.bilinear_only);
+        desc.bilinear_only,
+        desc.inv_view_proj,
+        desc.prev_view_proj);
     std::memcpy(slots_[slot].ubo_buf.alloc.mapped, &u, sizeof(u));
 }
 
@@ -688,11 +757,11 @@ void NativeTsrUpscaler::record_upscale(VkCommandBuffer cmd, uint32_t slot, const
     }
     const auto& vk = ctx_->vk();
     const SlotResources& sr = slots_[slot];
-    const uint32_t write_hist = slot % kMaxSlots;
+    const uint32_t write_slot = slot % kMaxSlots;
 
-    // 1. Transition internal scratch & target history image SHADER_READ_ONLY_OPTIMAL -> GENERAL
+    // 1. Transition internal scratch, current linear-depth & target history SHADER_READ_ONLY_OPTIMAL -> GENERAL
     {
-        const VkImageMemoryBarrier2 bars[3] = {
+        const VkImageMemoryBarrier2 bars[5] = {
             make_img_barrier(dilated_vel_img_.image,
                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
@@ -701,27 +770,35 @@ void NativeTsrUpscaler::record_upscale(VkCommandBuffer cmd, uint32_t slot, const
                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
-            make_img_barrier(history_imgs_[write_hist].image,
+            make_img_barrier(transparency_img_.image,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
+            make_img_barrier(prev_depth_imgs_[write_slot].image,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
+            make_img_barrier(history_imgs_[write_slot].image,
                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT),
         };
         VkDependencyInfo dep{};
         dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        dep.imageMemoryBarrierCount = 3u;
+        dep.imageMemoryBarrierCount = 5u;
         dep.pImageMemoryBarriers = bars;
         vk.cmd_pipeline_barrier2(cmd, &dep);
     }
 
-    // 2. Pass 1 (internal render resolution): Dilated velocity + reactive mask
+    // 2. Pass 1 (internal render resolution): Dilated velocity + sky MV + fused reactive/transparency + linear depth
     vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prepare_pipeline_);
     vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 prepare_pipe_layout_, 0u, 1u, &sr.prepare_set, 0u, nullptr);
     vk.cmd_dispatch(cmd, (res_.render_width + 7u) / 8u, (res_.render_height + 7u) / 8u, 1u);
 
-    // 3. Barrier: dilated_vel & reactive GENERAL -> SHADER_READ_ONLY_OPTIMAL
+    // 3. Barrier: dilated_vel, reactive, transparency, prev_depth[write] GENERAL -> SHADER_READ_ONLY_OPTIMAL
     {
-        const VkImageMemoryBarrier2 bars[2] = {
+        const VkImageMemoryBarrier2 bars[4] = {
             make_img_barrier(dilated_vel_img_.image,
                              VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -730,15 +807,23 @@ void NativeTsrUpscaler::record_upscale(VkCommandBuffer cmd, uint32_t slot, const
                              VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+            make_img_barrier(transparency_img_.image,
+                             VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+            make_img_barrier(prev_depth_imgs_[write_slot].image,
+                             VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
         };
         VkDependencyInfo dep{};
         dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        dep.imageMemoryBarrierCount = 2u;
+        dep.imageMemoryBarrierCount = 4u;
         dep.pImageMemoryBarriers = bars;
         vk.cmd_pipeline_barrier2(cmd, &dep);
     }
 
-    // 4. Pass 2 (display resolution): Lanczos-2 + Catmull-Rom history + Karis YCoCg variance clip -> history[write]
+    // 4. Pass 2 (display resolution): Lanczos-2 + Catmull-Rom history + depth disocc + YCoCg clip -> history[write]
     vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, accum_pipeline_);
     vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 accum_pipe_layout_, 0u, 1u, &sr.accum_set, 0u, nullptr);
@@ -747,7 +832,7 @@ void NativeTsrUpscaler::record_upscale(VkCommandBuffer cmd, uint32_t slot, const
     // 5. Barrier: history[write] GENERAL -> SHADER_READ_ONLY_OPTIMAL
     {
         const VkImageMemoryBarrier2 bar = make_img_barrier(
-            history_imgs_[write_hist].image,
+            history_imgs_[write_slot].image,
             VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -874,7 +959,7 @@ Status UpscalerManager::init(rhi::VkContext& ctx,
 
     initialized_ = true;
     core::log_info("Upscaler",
-                   "Initialized {} ({}x{} -> {}x{}, quality={}, lod_bias={:.2f}, phases={}, ngx_rt={}, fsr_rt={}, detail={})",
+                   "Initialized {} ({}x{} -> {}x{}, quality={}, lod_bias={:.2f}, phases={}, ngx_rt={}, fsr_rt={}, xess_rt={}, detail={})",
                    stats_.active_backend_name,
                    res_.render_width, res_.render_height,
                    res_.display_width, res_.display_height,
@@ -883,6 +968,7 @@ Status UpscalerManager::init(rhi::VkContext& ctx,
                    res_.jitter_phase_count,
                    stats_.ngx_runtime_detected ? "yes" : "no",
                    stats_.fsr_runtime_detected ? "yes" : "no",
+                   stats_.xess_runtime_detected ? "yes" : "no",
                    stats_.probe_detail);
     return {};
 }
@@ -908,6 +994,44 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
     stats_.sharpness = desc.sharpness;
     stats_.jitter_phase_count = res_.jitter_phase_count;
     stats_.bilinear_only = desc.bilinear_only;
+    stats_.native_tsr_reason = std::string(fallback_tsr_.probe_detail());
+
+    bool probed_dlss = false;
+    bool probed_fsr = false;
+    bool probed_xess = false;
+
+    auto populate_unprobed_vendor_status = [&]() {
+        if (!probed_dlss) {
+            if (auto dlss = create_dlss_ngx_upscaler()) {
+                dlss->probe_availability(*ctx_);
+                stats_.ngx_runtime_detected = dlss->runtime_detected();
+                stats_.ngx_sdk_payload_present = dlss->sdk_payload_present();
+                stats_.ngx_dlss_supported = dlss->hardware_supported();
+                stats_.dlss_reason = std::string(dlss->probe_detail());
+            }
+            probed_dlss = true;
+        }
+        if (!probed_fsr) {
+            if (auto fsr = create_fsr_dynamic_upscaler()) {
+                fsr->probe_availability(*ctx_);
+                stats_.fsr_runtime_detected = fsr->runtime_detected();
+                stats_.fsr_sdk_payload_present = fsr->sdk_payload_present();
+                stats_.fsr_supported = fsr->hardware_supported();
+                stats_.fsr_reason = std::string(fsr->probe_detail());
+            }
+            probed_fsr = true;
+        }
+        if (!probed_xess) {
+            if (auto xess = create_xess_dynamic_upscaler()) {
+                xess->probe_availability(*ctx_);
+                stats_.xess_runtime_detected = xess->runtime_detected();
+                stats_.xess_sdk_payload_present = xess->sdk_payload_present();
+                stats_.xess_supported = xess->hardware_supported();
+                stats_.xess_reason = std::string(xess->probe_detail());
+            }
+            probed_xess = true;
+        }
+    };
 
     // Bilinear-only A/B mode always routes cleanly through NativeTSR bilinear path
     if (desc.bilinear_only) {
@@ -915,17 +1039,21 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
         stats_.active_backend = UpscalerBackend::NativeTsr;
         stats_.active_backend_name = "Bilinear";
         stats_.probe_detail = "Unjittered bilinear upsample baseline";
+        populate_unprobed_vendor_status();
         return {};
     }
 
     auto try_dlss = [&]() -> bool {
+        probed_dlss = true;
         auto dlss = create_dlss_ngx_upscaler();
         if (!dlss) return false;
         Status st = dlss->init(*ctx_, desc);
         stats_.ngx_runtime_detected = dlss->runtime_detected();
+        stats_.ngx_sdk_payload_present = dlss->sdk_payload_present();
         stats_.ngx_dlss_supported = dlss->hardware_supported();
+        stats_.dlss_reason = std::string(dlss->probe_detail());
         if (!stats_.probe_detail.empty()) stats_.probe_detail += "; ";
-        stats_.probe_detail += std::string(dlss->probe_detail());
+        stats_.probe_detail += stats_.dlss_reason;
         if (st.has_value() && dlss->is_initialized()) {
             active_ = std::move(dlss);
             stats_.active_backend = UpscalerBackend::Dlss;
@@ -937,12 +1065,16 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
     };
 
     auto try_fsr = [&]() -> bool {
+        probed_fsr = true;
         auto fsr = create_fsr_dynamic_upscaler();
         if (!fsr) return false;
         Status st = fsr->init(*ctx_, desc);
         stats_.fsr_runtime_detected = fsr->runtime_detected();
+        stats_.fsr_sdk_payload_present = fsr->sdk_payload_present();
+        stats_.fsr_supported = fsr->hardware_supported();
+        stats_.fsr_reason = std::string(fsr->probe_detail());
         if (!stats_.probe_detail.empty()) stats_.probe_detail += "; ";
-        stats_.probe_detail += std::string(fsr->probe_detail());
+        stats_.probe_detail += stats_.fsr_reason;
         if (st.has_value() && fsr->is_initialized()) {
             active_ = std::move(fsr);
             stats_.active_backend = UpscalerBackend::Fsr;
@@ -950,6 +1082,27 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
             return true;
         }
         fsr->shutdown();
+        return false;
+    };
+
+    auto try_xess = [&]() -> bool {
+        probed_xess = true;
+        auto xess = create_xess_dynamic_upscaler();
+        if (!xess) return false;
+        Status st = xess->init(*ctx_, desc);
+        stats_.xess_runtime_detected = xess->runtime_detected();
+        stats_.xess_sdk_payload_present = xess->sdk_payload_present();
+        stats_.xess_supported = xess->hardware_supported();
+        stats_.xess_reason = std::string(xess->probe_detail());
+        if (!stats_.probe_detail.empty()) stats_.probe_detail += "; ";
+        stats_.probe_detail += stats_.xess_reason;
+        if (st.has_value() && xess->is_initialized()) {
+            active_ = std::move(xess);
+            stats_.active_backend = UpscalerBackend::Xess;
+            stats_.active_backend_name = std::string(active_->name());
+            return true;
+        }
+        xess->shutdown();
         return false;
     };
 
@@ -987,6 +1140,9 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
         case UpscalerBackend::Fsr:
             selected = try_fsr();
             break;
+        case UpscalerBackend::Xess:
+            selected = try_xess();
+            break;
         case UpscalerBackend::Plugin:
             selected = try_plugin();
             if (!selected) {
@@ -995,7 +1151,7 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
             break;
         case UpscalerBackend::Auto:
         default:
-            selected = try_dlss() || try_fsr() || try_plugin();
+            selected = try_dlss() || try_fsr() || try_xess() || try_plugin();
             break;
     }
 
@@ -1011,6 +1167,7 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
         }
     }
 
+    populate_unprobed_vendor_status();
     return {};
 }
 
@@ -1051,7 +1208,6 @@ Status UpscalerManager::reconfigure(UpscalerBackend requested_backend,
         }
     } else if (active_ && !using_fallback_) {
         if (auto st = active_->resize(desc); !st) {
-            // Fall back seamlessly to NativeTSR if external backend resize fails
             active_->shutdown();
             active_.reset();
             using_fallback_ = true;
@@ -1072,6 +1228,7 @@ Status UpscalerManager::reconfigure(UpscalerBackend requested_backend,
     stats_.sharpness = desc.sharpness;
     stats_.jitter_phase_count = res_.jitter_phase_count;
     stats_.bilinear_only = desc.bilinear_only;
+    stats_.native_tsr_reason = std::string(fallback_tsr_.probe_detail());
     return {};
 }
 
@@ -1087,7 +1244,12 @@ void UpscalerManager::prepare_frame(uint32_t slot, const UpscalerDispatchDesc& d
     if (!initialized_) return;
     stats_.active = true;
     stats_.sharpness = desc.sharpness;
+    stats_.pre_exposure = desc.exposure;
     stats_.bilinear_only = desc.bilinear_only;
+    stats_.camera_cut_reset_last_frame = desc.reset_history;
+    if (desc.reset_history) {
+        ++stats_.camera_cut_reset_count;
+    }
     if (active_ && !using_fallback_) {
         active_->prepare_frame(slot, desc);
     } else {
