@@ -1,8 +1,10 @@
 #include "stratum/rhi/rhi_device.hpp"
+#include "stratum/assets/texture.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/rhi/d3d12_rhi_backend.hpp"
 #include "stratum/rhi/metal_rhi_backend.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
+#include "stratum/rhi/wgpu_rhi_backend.hpp"
 
 #include <algorithm>
 #include <array>
@@ -38,7 +40,7 @@ struct BackendRegistryEntry {
 
 struct BackendRegistryState {
     std::mutex mutex;
-    std::array<BackendRegistryEntry, 6> entries{};
+    std::array<BackendRegistryEntry, 7> entries{};
     bool builtins_initialized = false;
 };
 
@@ -70,6 +72,10 @@ std::unique_ptr<IRhiDevice> create_metal_device() {
     return std::make_unique<MetalRhiBackend>();
 }
 
+std::unique_ptr<IRhiDevice> create_webgpu_device() {
+    return std::make_unique<WgpuRhiBackend>();
+}
+
 RhiBackendInfo default_unavailable_probe(RhiBackendKind kind) {
     RhiBackendInfo info{};
     info.kind = kind;
@@ -88,6 +94,8 @@ RhiBackendInfo default_unavailable_probe(RhiBackendKind kind) {
             return probe_d3d12_backend();
         case RhiBackendKind::Metal:
             return probe_metal_backend();
+        case RhiBackendKind::WebGPU:
+            return probe_webgpu_backend();
         case RhiBackendKind::Software:
             return probe_software_device();
         case RhiBackendKind::Auto:
@@ -123,6 +131,13 @@ void ensure_builtins_locked(BackendRegistryState& st) noexcept {
     if (!st.entries[mtl_idx].probe) {
         st.entries[mtl_idx].probe = &probe_metal_backend;
     }
+    const size_t wgpu_idx = static_cast<size_t>(RhiBackendKind::WebGPU);
+    if (!st.entries[wgpu_idx].factory) {
+        st.entries[wgpu_idx].factory = &create_webgpu_device;
+    }
+    if (!st.entries[wgpu_idx].probe) {
+        st.entries[wgpu_idx].probe = &probe_webgpu_backend;
+    }
 }
 
 float srgb_channel(float c) noexcept {
@@ -156,6 +171,10 @@ bool parse_rhi_backend(std::string_view text, RhiBackendKind& out) noexcept {
         out = RhiBackendKind::Metal;
         return true;
     }
+    if (eq_icase(text, "webgpu") || eq_icase(text, "wgpu")) {
+        out = RhiBackendKind::WebGPU;
+        return true;
+    }
     if (eq_icase(text, "software") || eq_icase(text, "sw") || eq_icase(text, "cpu")) {
         out = RhiBackendKind::Software;
         return true;
@@ -163,11 +182,28 @@ bool parse_rhi_backend(std::string_view text, RhiBackendKind& out) noexcept {
     return false;
 }
 
+Status IRhiDevice::dump_png(const std::filesystem::path& out_path) {
+    std::vector<uint8_t> rgba;
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+    if (auto st = readback_rgba8(rgba, w, h); !st) {
+        return st;
+    }
+    assets::TextureData tex{};
+    tex.width = w;
+    tex.height = h;
+    tex.mip_levels = 1u;
+    tex.srgb = true;
+    tex.format = assets::TextureFormat::RGBA8;
+    tex.rgba8 = std::move(rgba);
+    return assets::save_png(out_path, tex);
+}
+
 void register_rhi_backend(RhiBackendKind kind,
                           RhiDeviceFactoryFn factory,
                           RhiBackendProbeFn probe) noexcept {
     const size_t idx = static_cast<size_t>(kind);
-    if (idx == 0u || idx >= 6u) {
+    if (idx == 0u || idx >= 7u) {
         return;
     }
     auto& st = registry_state();
@@ -178,7 +214,7 @@ void register_rhi_backend(RhiBackendKind kind,
 }
 
 std::vector<RhiBackendInfo> enumerate_rhi_backends() {
-    std::array<BackendRegistryEntry, 6> snapshot{};
+    std::array<BackendRegistryEntry, 7> snapshot{};
     {
         auto& st = registry_state();
         std::lock_guard<std::mutex> lock(st.mutex);
@@ -186,11 +222,12 @@ std::vector<RhiBackendInfo> enumerate_rhi_backends() {
         snapshot = st.entries;
     }
 
-    static constexpr std::array<RhiBackendKind, 5> kOrder = {
+    static constexpr std::array<RhiBackendKind, 6> kOrder = {
         RhiBackendKind::Vulkan,
         RhiBackendKind::OpenGL,
         RhiBackendKind::Direct3D12,
         RhiBackendKind::Metal,
+        RhiBackendKind::WebGPU,
         RhiBackendKind::Software
     };
 
@@ -237,6 +274,7 @@ RhiBackendKind resolve_rhi_backend_from(
         return RhiBackendKind::Software;
     }
     if (target == platform::PlatformTarget::WebAssembly) {
+        if (is_avail(RhiBackendKind::WebGPU)) return RhiBackendKind::WebGPU;
         return RhiBackendKind::Software;
     }
     // Linux / Android: Vulkan primary -> OpenGL -> Software
@@ -256,7 +294,7 @@ RhiBackendKind resolve_rhi_backend(RhiBackendKind requested) noexcept {
 Result<std::unique_ptr<IRhiDevice>> create_rhi_device(RhiBackendKind requested) {
     const RhiBackendKind resolved = resolve_rhi_backend(requested);
     const size_t idx = static_cast<size_t>(resolved);
-    if (idx == 0u || idx >= 6u) {
+    if (idx == 0u || idx >= 7u) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid RHI backend kind"));
     }
 

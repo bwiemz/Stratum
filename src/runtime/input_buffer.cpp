@@ -42,6 +42,15 @@ void FixedStepInputBuffer::clear() noexcept {
     ttl_aged_this_step_ = false;
     pending_text_input_.clear();
     step_text_input_.clear();
+    pending_touches_.fill(platform::TouchPoint{});
+    step_touches_.fill(platform::TouchPoint{});
+    pending_gamepads_.fill(platform::GamepadState{});
+    step_gamepads_.fill(platform::GamepadState{});
+    in_background_ = false;
+    pending_low_memory_ = false;
+    step_low_memory_ = false;
+    pending_lifecycle_events_.clear();
+    step_lifecycle_events_.clear();
     step_input_.clear_all();
 }
 
@@ -97,6 +106,57 @@ void FixedStepInputBuffer::latch_frame(const platform::InputSystem& raw_input, f
         } catch (...) {
         }
     }
+
+    // Latch multi-touch points (accumulating per-frame deltas and preserving press/release edges across 0-substep frames)
+    const auto raw_touches = raw_input.touch_points();
+    for (size_t i = 0; i < kMaxTouchPoints && i < raw_touches.size(); ++i) {
+        const platform::TouchPoint& rt = raw_touches[i];
+        platform::TouchPoint& pt = pending_touches_[i];
+        if (!rt.active && !rt.just_released) {
+            if (!pt.just_pressed && !pt.just_released) {
+                pt = platform::TouchPoint{};
+            }
+            continue;
+        }
+        const bool same_finger = (pt.finger_id == rt.finger_id && (pt.active || pt.just_pressed || pt.just_released));
+        pt.finger_id = rt.finger_id;
+        pt.position = rt.position;
+        pt.delta = same_finger ? Float2{pt.delta.x + rt.delta.x, pt.delta.y + rt.delta.y} : rt.delta;
+        pt.pressure = rt.pressure;
+        pt.active = rt.active;
+        pt.just_pressed = (same_finger && pt.just_pressed) || rt.just_pressed;
+        pt.just_released = (same_finger && pt.just_released) || rt.just_released;
+    }
+
+    // Latch gamepads (preserving discrete edges across 0-substep frames)
+    for (uint32_t s = 0u; s < kMaxGamepads; ++s) {
+        const platform::GamepadState& rg = raw_input.gamepad(s);
+        platform::GamepadState& pg = pending_gamepads_[s];
+        pg.instance_id = rg.instance_id;
+        pg.connected = rg.connected;
+        pg.deadzone = rg.deadzone;
+        pg.axes = rg.axes;
+        for (size_t b = 0; b < platform::GamepadState::kButtonCount; ++b) {
+            const auto gb = static_cast<platform::GamepadButton>(b);
+            pg.curr_buttons[b] = rg.is_pressed(gb);
+            if (rg.just_pressed(gb)) pg.step_just_pressed[b] = true;
+            if (rg.just_released(gb)) pg.step_just_released[b] = true;
+        }
+    }
+
+    // Latch mobile lifecycle events
+    in_background_ = raw_input.is_in_background();
+    if (raw_input.received_low_memory()) {
+        pending_low_memory_ = true;
+    }
+    for (platform::AppLifecycleEvent ev : raw_input.lifecycle_events()) {
+        try {
+            if (pending_lifecycle_events_.size() < 16u) {
+                pending_lifecycle_events_.push_back(ev);
+            }
+        } catch (...) {
+        }
+    }
 }
 
 void FixedStepInputBuffer::rebuild_step_input_system() noexcept {
@@ -130,6 +190,31 @@ void FixedStepInputBuffer::rebuild_step_input_system() noexcept {
             step_input_.inject_text_input(step_text_input_);
         } catch (...) {
         }
+    }
+    for (const platform::TouchPoint& tp : step_touches_) {
+        if (tp.active || tp.just_released) {
+            step_input_.inject_touch_point(tp);
+        }
+    }
+    for (uint32_t s = 0u; s < kMaxGamepads; ++s) {
+        const platform::GamepadState& sg = step_gamepads_[s];
+        if (!sg.connected) continue;
+        step_input_.inject_gamepad_connected(s, sg.instance_id, true);
+        step_input_.inject_gamepad_deadzone(s, sg.deadzone);
+        for (size_t b = 0; b < platform::GamepadState::kButtonCount; ++b) {
+            step_input_.inject_gamepad_button_step_state(
+                s, static_cast<platform::GamepadButton>(b),
+                sg.curr_buttons[b], sg.step_just_pressed[b], sg.step_just_released[b]);
+        }
+        for (size_t a = 0; a < platform::GamepadState::kAxisCount; ++a) {
+            step_input_.inject_gamepad_axis(s, static_cast<platform::GamepadAxis>(a), sg.axes[a]);
+        }
+    }
+    if (in_background_) {
+        step_input_.inject_lifecycle_event(platform::AppLifecycleEvent::Background);
+    }
+    for (platform::AppLifecycleEvent ev : step_lifecycle_events_) {
+        step_input_.inject_lifecycle_event(ev);
     }
 }
 
@@ -181,6 +266,37 @@ void FixedStepInputBuffer::begin_fixed_step(float fixed_dt) noexcept {
 
     step_text_input_ = std::move(pending_text_input_);
     pending_text_input_.clear();
+
+    step_touches_ = pending_touches_;
+    for (platform::TouchPoint& pt : pending_touches_) {
+        if (!pt.active && pt.just_released) {
+            pt = platform::TouchPoint{};
+        } else {
+            pt.just_pressed = false;
+            pt.just_released = false;
+            pt.delta = Float2{0.0f, 0.0f};
+        }
+    }
+
+    for (uint32_t s = 0u; s < kMaxGamepads; ++s) {
+        platform::GamepadState& sg = step_gamepads_[s];
+        platform::GamepadState& pg = pending_gamepads_[s];
+        sg.instance_id = pg.instance_id;
+        sg.connected = pg.connected;
+        sg.deadzone = pg.deadzone;
+        sg.axes = pg.axes;
+        sg.curr_buttons = pg.curr_buttons;
+        sg.step_edge_override.fill(true);
+        sg.step_just_pressed = pg.step_just_pressed;
+        sg.step_just_released = pg.step_just_released;
+        pg.step_just_pressed.fill(false);
+        pg.step_just_released.fill(false);
+    }
+
+    step_low_memory_ = pending_low_memory_;
+    pending_low_memory_ = false;
+    step_lifecycle_events_ = std::move(pending_lifecycle_events_);
+    pending_lifecycle_events_.clear();
 
     rebuild_step_input_system();
 }
@@ -270,6 +386,21 @@ void FixedStepInputBuffer::end_fixed_step() noexcept {
     step_key_pressed_.fill(false);
     step_key_released_.fill(false);
     step_text_input_.clear();
+    for (platform::TouchPoint& tp : step_touches_) {
+        if (!tp.active && tp.just_released) {
+            tp = platform::TouchPoint{};
+        } else {
+            tp.just_pressed = false;
+            tp.just_released = false;
+            tp.delta = Float2{0.0f, 0.0f};
+        }
+    }
+    for (platform::GamepadState& sg : step_gamepads_) {
+        sg.step_just_pressed.fill(false);
+        sg.step_just_released.fill(false);
+    }
+    step_low_memory_ = false;
+    step_lifecycle_events_.clear();
     ttl_aged_this_step_ = false;
     axes_[static_cast<size_t>(platform::AxisId::LookX)] = 0.0f;
     axes_[static_cast<size_t>(platform::AxisId::LookY)] = 0.0f;
@@ -350,6 +481,52 @@ bool FixedStepInputBuffer::just_key_released(int scancode) const noexcept {
     return step_key_released_[static_cast<size_t>(scancode)];
 }
 
+uint32_t FixedStepInputBuffer::active_touch_count() const noexcept {
+    uint32_t cnt = 0u;
+    for (const platform::TouchPoint& tp : step_touches_) {
+        if (tp.active) ++cnt;
+    }
+    return cnt;
+}
+
+const platform::TouchPoint* FixedStepInputBuffer::find_touch(uint64_t finger_id) const noexcept {
+    for (const platform::TouchPoint& tp : step_touches_) {
+        if ((tp.active || tp.just_released) && tp.finger_id == finger_id) {
+            return &tp;
+        }
+    }
+    return nullptr;
+}
+
+uint32_t FixedStepInputBuffer::connected_gamepad_count() const noexcept {
+    uint32_t cnt = 0u;
+    for (const platform::GamepadState& gp : step_gamepads_) {
+        if (gp.connected) ++cnt;
+    }
+    return cnt;
+}
+
+const platform::GamepadState& FixedStepInputBuffer::gamepad(uint32_t slot) const noexcept {
+    static const platform::GamepadState kEmpty{};
+    return (slot < kMaxGamepads) ? step_gamepads_[slot] : kEmpty;
+}
+
+bool FixedStepInputBuffer::is_gamepad_button_pressed(platform::GamepadButton btn, uint32_t slot) const noexcept {
+    return (slot < kMaxGamepads) && step_gamepads_[slot].is_pressed(btn);
+}
+
+bool FixedStepInputBuffer::just_gamepad_button_pressed(platform::GamepadButton btn, uint32_t slot) const noexcept {
+    return (slot < kMaxGamepads) && step_gamepads_[slot].just_pressed(btn);
+}
+
+bool FixedStepInputBuffer::just_gamepad_button_released(platform::GamepadButton btn, uint32_t slot) const noexcept {
+    return (slot < kMaxGamepads) && step_gamepads_[slot].just_released(btn);
+}
+
+float FixedStepInputBuffer::gamepad_axis(platform::GamepadAxis ax, uint32_t slot) const noexcept {
+    return (slot < kMaxGamepads) ? step_gamepads_[slot].axis(ax) : 0.0f;
+}
+
 FixedStepInputBuffer::StateSnapshot FixedStepInputBuffer::capture_snapshot() const {
     StateSnapshot snap{};
     snap.buffer_window_sec = buffer_window_sec_;
@@ -377,6 +554,13 @@ FixedStepInputBuffer::StateSnapshot FixedStepInputBuffer::capture_snapshot() con
     snap.key_mods = key_mods_;
     snap.pending_text_input = pending_text_input_;
     snap.step_text_input = step_text_input_;
+    snap.touches = step_touches_;
+    snap.gamepads = step_gamepads_;
+    snap.in_background = in_background_;
+    snap.pending_low_memory = pending_low_memory_;
+    snap.step_low_memory = step_low_memory_;
+    snap.pending_lifecycle_events = pending_lifecycle_events_;
+    snap.step_lifecycle_events = step_lifecycle_events_;
     return snap;
 }
 
@@ -421,6 +605,15 @@ void FixedStepInputBuffer::restore_snapshot(const StateSnapshot& snap) {
     ttl_aged_this_step_ = false;
     pending_text_input_ = snap.pending_text_input;
     step_text_input_ = snap.step_text_input;
+    pending_touches_ = snap.touches;
+    step_touches_ = snap.touches;
+    pending_gamepads_ = snap.gamepads;
+    step_gamepads_ = snap.gamepads;
+    in_background_ = snap.in_background;
+    pending_low_memory_ = snap.pending_low_memory;
+    step_low_memory_ = snap.step_low_memory;
+    pending_lifecycle_events_ = snap.pending_lifecycle_events;
+    step_lifecycle_events_ = snap.step_lifecycle_events;
     rebuild_step_input_system();
 }
 
@@ -465,6 +658,21 @@ uint64_t FixedStepInputBuffer::compute_state_hash() const noexcept {
         }
     }
     mix_u8(key_mods_);
+    for (const platform::TouchPoint& tp : step_touches_) {
+        if (tp.active) {
+            mix_u32(static_cast<uint32_t>(tp.finger_id & 0xFFFFFFFFULL));
+            mix_f32(tp.position.x);
+            mix_f32(tp.position.y);
+        }
+    }
+    for (const platform::GamepadState& gp : step_gamepads_) {
+        if (gp.connected) {
+            mix_u32(gp.instance_id);
+            for (bool b : gp.curr_buttons) mix_u8(b ? 1u : 0u);
+            for (float a : gp.axes) mix_f32(a);
+        }
+    }
+    if (in_background_) mix_u8(1u);
     return h;
 }
 

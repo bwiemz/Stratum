@@ -40,13 +40,22 @@ public:
         uint32_t& out_width,
         uint32_t& out_height) override;
     [[nodiscard]] Status dump_ppm(const std::filesystem::path& out_path) override;
+    [[nodiscard]] Status dump_png(const std::filesystem::path& out_path) override;
 
     [[nodiscard]] uint64_t allocated_bytes() const noexcept override { return tracked_cpu_bytes_; }
 
     void set_exposure(float exposure) noexcept { config_.exposure = exposure; }
     void set_ambient_color(Float3 ambient) noexcept { config_.ambient_color = ambient; }
+    void set_bloom(bool enabled, float intensity = 0.35f) noexcept {
+        config_.enable_bloom = enabled;
+        config_.bloom_intensity = intensity;
+    }
+    void set_atmosphere_enabled(bool enabled) noexcept { config_.enable_atmosphere = enabled; }
+    void set_pbr_maps_enabled(bool enabled) noexcept { config_.enable_pbr_maps = enabled; }
     void set_debug_view_mode(DebugViewMode mode) noexcept override { debug_view_mode_ = mode; }
     void set_ui_overlay(const RhiUiOverlayData* overlay) noexcept override { ui_overlay_ = overlay; }
+    void set_skinned_meshes(std::span<const RhiSkinnedMeshOverlay> skinned) noexcept override { skinned_meshes_ = skinned; }
+    void set_particles(std::span<const RhiParticleBillboard> particles) noexcept override { particles_ = particles; }
     void set_cinematic_post_params(const CinematicPostParams& params) noexcept override { cinematic_post_ = params; }
 
     // Compiles a GLSL 460 Core shader on the live OpenGL driver to validate cross-compiled output.
@@ -81,6 +90,32 @@ private:
         uint32_t index_count = 0u;
     };
 
+    struct CachedGlLocs {
+        gl::GLint shadow_light_mvp = -1;
+        gl::GLint pbr_model = -1;
+        gl::GLint pbr_normal_mat = -1;
+        gl::GLint pbr_base_color = -1;
+        gl::GLint pbr_params = -1;
+        gl::GLint pbr_emissive_color = -1;
+        gl::GLint pbr_tex_flags = -1;
+        gl::GLint pbr_alpha_mode = -1;
+        gl::GLint terrain_offset = -1;
+        gl::GLint bloom_down_texel = -1;
+        gl::GLint bloom_down_threshold = -1;
+        gl::GLint bloom_up_texel = -1;
+        gl::GLint tonemap_exposure = -1;
+        gl::GLint tonemap_bloom_int = -1;
+        gl::GLint tonemap_debug_mode = -1;
+        gl::GLint tonemap_dof_params = -1;
+        gl::GLint tonemap_fade_rgba = -1;
+        gl::GLint tonemap_cine_misc = -1;
+        gl::GLint particle_vp = -1;
+        gl::GLint particle_cam_right = -1;
+        gl::GLint particle_cam_up = -1;
+        gl::GLint particle_use_tex = -1;
+        gl::GLint ui_inv_viewport = -1;
+    };
+
     [[nodiscard]] bool make_context_current() noexcept;
     [[nodiscard]] Status create_shaders();
     void destroy_shaders() noexcept;
@@ -89,20 +124,30 @@ private:
     [[nodiscard]] Status create_default_textures();
     void destroy_cached_resources() noexcept;
     [[nodiscard]] const GlMesh* ensure_mesh(uint64_t mesh_id, const assets::AssetRegistry& assets);
-    [[nodiscard]] gl::GLuint ensure_texture(uint64_t tex_id, const assets::AssetRegistry& assets);
+    [[nodiscard]] gl::GLuint ensure_texture(uint64_t tex_id, const assets::AssetRegistry& assets, bool force_linear = false);
 
     RhiDeviceConfig config_{};
     RhiCapabilities caps_{};
 
     EglDispatchTable egl_{};
     HeadlessEglContext headless_egl_{};
+    HeadlessWglContext headless_wgl_{};
+    HeadlessCglContext headless_cgl_{};
     void* sdl_gl_ctx_ = nullptr;
     GlDispatchTable gl_{};
 
     gl::GLuint empty_vao_ = 0u;
+    gl::GLuint scene_ubo_ = 0u;
     gl::GLuint default_white_tex_ = 0u;
+    gl::GLuint default_normal_tex_ = 0u;
+    gl::GLuint default_orm_tex_ = 0u;
+    gl::GLuint default_black_tex_ = 0u;
 
-    // Offscreen FBOs: Shadow (D32F), HDR (RGBA16F + D32F), LDR (RGBA8)
+    // Offscreen FBOs: 3-cascade CSM Shadow (GL_TEXTURE_2D_ARRAY D32F), HDR (RGBA16F + D32F),
+    // 3-mip half-res Bloom (RGBA16F), LDR (RGBA8)
+    static constexpr uint32_t kCsmCascades = 3u;
+    static constexpr uint32_t kBloomMips = 3u;
+
     gl::GLuint shadow_fbo_ = 0u;
     gl::GLuint shadow_tex_ = 0u;
     uint32_t shadow_size_ = 1024u;
@@ -111,16 +156,32 @@ private:
     gl::GLuint hdr_color_tex_ = 0u;
     gl::GLuint hdr_depth_tex_ = 0u;
 
+    gl::GLuint bloom_fbo_[kBloomMips]{0u, 0u, 0u};
+    gl::GLuint bloom_tex_[kBloomMips]{0u, 0u, 0u};
+    uint32_t bloom_w_[kBloomMips]{0u, 0u, 0u};
+    uint32_t bloom_h_[kBloomMips]{0u, 0u, 0u};
+
     gl::GLuint ldr_fbo_ = 0u;
     gl::GLuint ldr_color_tex_ = 0u;
 
-    // Shader programs
+    // Shader programs + cached uniform locations (zero per-frame glGetUniformLocation!)
     gl::GLuint shadow_prog_ = 0u;
     gl::GLuint sky_prog_ = 0u;
     gl::GLuint pbr_prog_ = 0u;
     gl::GLuint terrain_prog_ = 0u;
+    gl::GLuint bloom_down_prog_ = 0u;
+    gl::GLuint bloom_up_prog_ = 0u;
     gl::GLuint tonemap_prog_ = 0u;
+    gl::GLuint particle_prog_ = 0u;
     gl::GLuint ui_prog_ = 0u;
+    CachedGlLocs locs_{};
+
+    // Dynamic GPU buffers for skinned meshes & billboard particles
+    gl::GLuint skinned_vao_ = 0u;
+    gl::GLuint skinned_vbo_ = 0u;
+    gl::GLuint skinned_ebo_ = 0u;
+    gl::GLuint particle_vao_ = 0u;
+    gl::GLuint particle_vbo_ = 0u;
 
     // Native GPU OpenGL UI pass resources
     gl::GLuint ui_vao_ = 0u;
@@ -131,11 +192,14 @@ private:
     uint32_t ui_font_h_ = 0u;
     uint64_t ui_font_hash_ = 0ULL;
     const RhiUiOverlayData* ui_overlay_ = nullptr;
+    std::span<const RhiSkinnedMeshOverlay> skinned_meshes_{};
+    std::span<const RhiParticleBillboard> particles_{};
     CinematicPostParams cinematic_post_{};
     DebugViewMode debug_view_mode_ = DebugViewMode::Lit;
 
     std::unordered_map<uint64_t, GlMesh> meshes_;
     std::unordered_map<uint64_t, gl::GLuint> textures_;
+    std::unordered_map<uint64_t, gl::GLuint> linear_textures_;
     std::unordered_map<uint64_t, GlTerrainMesh> terrains_;
 
     uint8_t* readback_scratch_ = nullptr;

@@ -13,6 +13,7 @@
 #endif
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/rhi/vk_rhi_backend.hpp"
+#include "stratum/rhi/wgpu_rhi_backend.hpp"
 #include "stratum_shaders.hpp"
 
 #include <algorithm>
@@ -157,6 +158,10 @@ Status Renderer::init(const RendererConfig& config) {
         dcfg.shadow_bias = config_.shadow_bias;
         dcfg.ambient_color = config_.ambient_color;
         dcfg.enable_validation = config_.enable_validation;
+        dcfg.enable_bloom = config_.enable_bloom;
+        dcfg.bloom_intensity = config_.enable_bloom ? 0.35f : 0.0f;
+        dcfg.enable_atmosphere = config_.enable_atmosphere;
+        dcfg.enable_pbr_maps = config_.enable_pbr_maps;
         dcfg.window = config_.window;
 
         std::unique_ptr<rhi::IRhiDevice> dev;
@@ -7040,11 +7045,17 @@ Status Renderer::set_config(const RendererConfig& config) {
             auto* gl_dev = static_cast<rhi::GlRhiBackend*>(alt_backend_.get());
             gl_dev->set_exposure(config_.exposure);
             gl_dev->set_ambient_color(config_.ambient_color);
+            gl_dev->set_bloom(config_.enable_bloom, config_.enable_bloom ? 0.35f : 0.0f);
+            gl_dev->set_atmosphere_enabled(config_.enable_atmosphere);
+            gl_dev->set_pbr_maps_enabled(config_.enable_pbr_maps);
 #endif
         } else if (active_backend_ == rhi::RhiBackendKind::Software) {
             auto* sw_dev = static_cast<rhi::SoftwareRhiBackend*>(alt_backend_.get());
             sw_dev->set_exposure(config_.exposure);
             sw_dev->set_ambient_color(config_.ambient_color);
+            sw_dev->set_bloom(config_.enable_bloom, config_.enable_bloom ? 0.35f : 0.0f);
+            sw_dev->set_atmosphere_enabled(config_.enable_atmosphere);
+            sw_dev->set_pbr_maps_enabled(config_.enable_pbr_maps);
         }
         return {};
     }
@@ -11293,6 +11304,13 @@ rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
         }
         e.reason = ctx_.sync_validation_reason();
         rep.features.push_back(std::move(e));
+    }
+
+    {
+        const rhi::RhiBackendInfo wgpu_info = rhi::probe_webgpu_backend();
+        rep.webgpu_compiled_in = wgpu_info.compiled_in;
+        rep.webgpu_runtime_available = wgpu_info.runtime_available;
+        rep.webgpu_detail = wgpu_info.detail;
     }
 
     return rep;

@@ -1,6 +1,7 @@
 # Pure-CPU RHI core library: ZERO Vulkan, SDL3, or OpenGL link dependencies.
 # Built across ALL CMake presets including cpu-only-release, sanitizers, and WebAssembly.
 set(_rhi_core_sources
+    backend_plan.cpp
     feature_report.cpp
     pipeline_cache.cpp
     rhi_device.cpp
@@ -11,6 +12,7 @@ set(_rhi_core_sources
     software_rhi_backend.cpp
     d3d12_rhi_backend.cpp
     metal_rhi_common.cpp
+    wgpu_rhi_backend.cpp
 )
 
 if(APPLE AND STRATUM_ENABLE_METAL)
@@ -47,6 +49,10 @@ target_link_libraries(stratum_rhi_core
         stratum_platform
         stratum_terrain_core
 )
+
+if(STRATUM_ENABLE_WEBGPU)
+    target_compile_definitions(stratum_rhi_core PUBLIC STRATUM_ENABLE_WEBGPU=1)
+endif()
 
 if(WIN32 AND STRATUM_ENABLE_D3D12)
     target_compile_definitions(stratum_rhi_core PUBLIC STRATUM_ENABLE_D3D12=1)

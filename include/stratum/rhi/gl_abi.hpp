@@ -103,6 +103,7 @@ inline constexpr GLenum kGlLess = 0x0201u;
 inline constexpr GLenum kGlLequal = 0x0203u;
 inline constexpr GLenum kGlAlways = 0x0207u;
 
+inline constexpr GLenum kGlOne = 0x0001u;
 inline constexpr GLenum kGlSrcAlpha = 0x0302u;
 inline constexpr GLenum kGlOneMinusSrcAlpha = 0x0303u;
 inline constexpr GLenum kGlFront = 0x0404u;
@@ -123,6 +124,7 @@ inline constexpr GLenum kGlPackAlignment = 0x0D05u;
 inline constexpr GLenum kGlMaxTextureSize = 0x0D33u;
 
 inline constexpr GLenum kGlTexture2D = 0x0DE1u;
+inline constexpr GLenum kGlTexture2DArray = 0x8C1Au;
 inline constexpr GLenum kGlUnsignedByte = 0x1401u;
 inline constexpr GLenum kGlUnsignedInt = 0x1405u;
 inline constexpr GLenum kGlFloat = 0x1406u;
@@ -221,6 +223,7 @@ using PFN_glDeleteTextures = void (STRATUM_GL_APIENTRY*)(GLsizei, const GLuint*)
 using PFN_glActiveTexture = void (STRATUM_GL_APIENTRY*)(GLenum);
 using PFN_glBindTexture = void (STRATUM_GL_APIENTRY*)(GLenum, GLuint);
 using PFN_glTexImage2D = void (STRATUM_GL_APIENTRY*)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
+using PFN_glTexImage3D = void (STRATUM_GL_APIENTRY*)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
 using PFN_glTexParameteri = void (STRATUM_GL_APIENTRY*)(GLenum, GLenum, GLint);
 using PFN_glTexParameterfv = void (STRATUM_GL_APIENTRY*)(GLenum, GLenum, const GLfloat*);
 using PFN_glGenerateMipmap = void (STRATUM_GL_APIENTRY*)(GLenum);
@@ -229,6 +232,7 @@ using PFN_glGenFramebuffers = void (STRATUM_GL_APIENTRY*)(GLsizei, GLuint*);
 using PFN_glDeleteFramebuffers = void (STRATUM_GL_APIENTRY*)(GLsizei, const GLuint*);
 using PFN_glBindFramebuffer = void (STRATUM_GL_APIENTRY*)(GLenum, GLuint);
 using PFN_glFramebufferTexture2D = void (STRATUM_GL_APIENTRY*)(GLenum, GLenum, GLenum, GLuint, GLint);
+using PFN_glFramebufferTextureLayer = void (STRATUM_GL_APIENTRY*)(GLenum, GLenum, GLuint, GLint, GLint);
 using PFN_glCheckFramebufferStatus = GLenum (STRATUM_GL_APIENTRY*)(GLenum);
 using PFN_glBlitFramebuffer = void (STRATUM_GL_APIENTRY*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 
@@ -248,11 +252,14 @@ using PFN_glGetProgramInfoLog = void (STRATUM_GL_APIENTRY*)(GLuint, GLsizei, GLs
 using PFN_glUseProgram = void (STRATUM_GL_APIENTRY*)(GLuint);
 
 using PFN_glGetUniformLocation = GLint (STRATUM_GL_APIENTRY*)(GLuint, const GLchar*);
+using PFN_glGetUniformBlockIndex = GLuint (STRATUM_GL_APIENTRY*)(GLuint, const GLchar*);
+using PFN_glUniformBlockBinding = void (STRATUM_GL_APIENTRY*)(GLuint, GLuint, GLuint);
 using PFN_glUniform1i = void (STRATUM_GL_APIENTRY*)(GLint, GLint);
 using PFN_glUniform1f = void (STRATUM_GL_APIENTRY*)(GLint, GLfloat);
 using PFN_glUniform2f = void (STRATUM_GL_APIENTRY*)(GLint, GLfloat, GLfloat);
 using PFN_glUniform3f = void (STRATUM_GL_APIENTRY*)(GLint, GLfloat, GLfloat, GLfloat);
 using PFN_glUniform4f = void (STRATUM_GL_APIENTRY*)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
+using PFN_glUniform4i = void (STRATUM_GL_APIENTRY*)(GLint, GLint, GLint, GLint, GLint);
 using PFN_glUniformMatrix4fv = void (STRATUM_GL_APIENTRY*)(GLint, GLsizei, GLboolean, const GLfloat*);
 using PFN_glUniformMatrix3fv = void (STRATUM_GL_APIENTRY*)(GLint, GLsizei, GLboolean, const GLfloat*);
 

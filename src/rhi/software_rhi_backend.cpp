@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <unordered_set>
 
 namespace stratum::rhi {
 
@@ -24,6 +25,7 @@ struct ClipVert {
     Vec4 clip{0.0f, 0.0f, 0.0f, 1.0f};
     Vec3 world_pos{0.0f, 0.0f, 0.0f};
     Vec3 world_normal{0.0f, 1.0f, 0.0f};
+    Vec3 world_tangent{1.0f, 0.0f, 0.0f};
     Float2 uv{0.0f, 0.0f};
     Float3 vert_color{1.0f, 1.0f, 1.0f};
     float roughness_override = -1.0f;
@@ -35,6 +37,7 @@ ClipVert lerp_clip_vert(const ClipVert& a, const ClipVert& b, float t) noexcept 
     out.clip = a.clip + (b.clip - a.clip) * t;
     out.world_pos = a.world_pos + (b.world_pos - a.world_pos) * t;
     out.world_normal = a.world_normal + (b.world_normal - a.world_normal) * t;
+    out.world_tangent = a.world_tangent + (b.world_tangent - a.world_tangent) * t;
     out.uv = Float2{a.uv.x + (b.uv.x - a.uv.x) * t, a.uv.y + (b.uv.y - a.uv.y) * t};
     out.vert_color = Float3{
         a.vert_color.x + (b.vert_color.x - a.vert_color.x) * t,
@@ -53,7 +56,7 @@ uint32_t clip_triangle_near(const ClipVert in_tri[3], ClipVert out_poly[6]) noex
         return v.clip.w >= kMinW && v.clip.z >= 0.0f;
     };
     auto eval_dist = [](const ClipVert& v) noexcept {
-        return v.clip.z; // near plane z >= 0
+        return v.clip.z;
     };
 
     ClipVert tmp[6];
@@ -154,7 +157,6 @@ Vec3 shade_pbr_direct(Vec3 N, Vec3 V, Vec3 L, Vec3 albedo, float metallic, float
 }
 
 void compute_normal_matrix_3x3(const Mat4& wm, float out_m[9]) noexcept {
-    // Cofactor transpose (adjugate^T) of upper-left 3x3 for accurate non-uniform scale normals
     const float a00 = wm.cols[0].x, a01 = wm.cols[1].x, a02 = wm.cols[2].x;
     const float a10 = wm.cols[0].y, a11 = wm.cols[1].y, a12 = wm.cols[2].y;
     const float a20 = wm.cols[0].z, a21 = wm.cols[1].z, a22 = wm.cols[2].z;
@@ -249,7 +251,6 @@ float sample_shadow_pcf(const float* shadow_buf, uint32_t sres,
     }
 
     const float ndotl = std::max(dot(N, L), 0.0f);
-    // Scale slope bias inversely with shadow map resolution (tighter at 1024px, safe at 512px)
     const float res_scale = 512.0f / static_cast<float>(std::max(sres, 256u));
     const float bias = std::max(base_bias * (1.8f + 2.7f * res_scale) * (1.0f - ndotl),
                                 base_bias * (0.9f + 1.3f * res_scale));
@@ -268,6 +269,109 @@ float sample_shadow_pcf(const float* shadow_buf, uint32_t sres,
     return vis * 0.25f;
 }
 
+assets::MeshData sw_skin_mesh_lbs(const RhiSkinnedMeshOverlay& sm) {
+    assets::MeshData md{};
+    const size_t vcount = sm.rest_vertices.size();
+    md.vertices.resize(vcount);
+    md.indices.reserve(sm.indices.size());
+    for (size_t t = 0u; t + 2u < sm.indices.size(); t += 3u) {
+        const uint32_t i0 = sm.indices[t];
+        const uint32_t i1 = sm.indices[t + 1u];
+        const uint32_t i2 = sm.indices[t + 2u];
+        if (i0 < vcount && i1 < vcount && i2 < vcount) {
+            md.indices.push_back(i0);
+            md.indices.push_back(i1);
+            md.indices.push_back(i2);
+        }
+    }
+    const size_t bone_count = sm.bone_matrices.size();
+    for (size_t i = 0u; i < sm.rest_vertices.size(); ++i) {
+        const RhiSkinnedVertex& sv = sm.rest_vertices[i];
+        Vec3 sp(0.0f);
+        Vec3 sn(0.0f);
+        Vec3 st(0.0f);
+        float wsum = 0.0f;
+        const Vec4 p4(sv.pos[0], sv.pos[1], sv.pos[2], 1.0f);
+        const Vec4 n4(sv.normal[0], sv.normal[1], sv.normal[2], 0.0f);
+        const Vec4 t4(sv.tangent[0], sv.tangent[1], sv.tangent[2], 0.0f);
+        for (int b = 0; b < 4; ++b) {
+            const float bw = sv.weights[b];
+            if (bw <= 0.0f) continue;
+            const uint16_t j = sv.joints[b];
+            if (j < bone_count) {
+                const Mat4& bm = sm.bone_matrices[j];
+                sp += (bm * p4).xyz() * bw;
+                sn += (bm * n4).xyz() * bw;
+                st += (bm * t4).xyz() * bw;
+                wsum += bw;
+            }
+        }
+        if (wsum <= 1e-4f) {
+            sp = p4.xyz();
+            sn = n4.xyz();
+            st = t4.xyz();
+        }
+        const Vec3 nn = (length_sq(sn) > 1e-6f) ? normalize(sn) : Vec3(0.0f, 1.0f, 0.0f);
+        const Vec3 nt = (length_sq(st) > 1e-6f) ? normalize(st) : Vec3(1.0f, 0.0f, 0.0f);
+        md.vertices[i] = assets::pack_vertex(sp.to_float3(), nn.to_float3(), nt.to_float3(),
+                                             Float2{sv.uv[0], sv.uv[1]});
+    }
+    assets::compute_mesh_bounds(md);
+    return md;
+}
+
+float sw_smoothstep(float e0, float e1, float x) noexcept {
+    const float t = std::clamp((x - e0) / std::max(e1 - e0, 1e-6f), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Analytical Rayleigh + Mie sky dome + crisp solar disk matching GlRhiBackend
+Float3 eval_analytical_sky(Vec3 rd, Vec3 sun_l, Vec3 sun_tint, float sun_scale) noexcept {
+    const float elev = std::clamp(rd.y, 0.0f, 1.0f);
+    const float sun_elev = std::clamp(sun_l.y, -0.2f, 1.0f);
+    const Vec3 zenith_col = lerp(Vec3(0.06f, 0.14f, 0.34f), Vec3(0.11f, 0.32f, 0.78f),
+                                 std::clamp(sun_elev * 1.6f + 0.25f, 0.0f, 1.0f));
+    const Vec3 horizon_col = lerp(Vec3(0.86f, 0.44f, 0.24f), Vec3(0.58f, 0.76f, 0.96f),
+                                  std::clamp(sun_elev * 1.8f + 0.15f, 0.0f, 1.0f));
+    const float rayleigh_t = std::pow(1.0f - elev, 3.2f);
+    Vec3 sky = lerp(zenith_col, horizon_col, rayleigh_t);
+
+    const float cos_theta = std::clamp(dot(rd, sun_l), -1.0f, 1.0f);
+    constexpr float g = 0.76f;
+    constexpr float g2 = g * g;
+    const float denom = std::max(1.0f + g2 - 2.0f * g * cos_theta, 0.02f);
+    const float mie_phase = (1.0f - g2) / (4.0f * kSwPi * std::pow(denom, 1.5f));
+    sky += sun_tint * (mie_phase * 0.18f * sun_scale);
+
+    const float disk = sw_smoothstep(0.9991f, 0.99975f, cos_theta);
+    sky += sun_tint * (disk * 14.0f * sun_scale) * sw_smoothstep(-0.02f, 0.03f, rd.y);
+
+    if (rd.y < 0.0f) {
+        const Vec3 ground = lerp(horizon_col * 0.45f, Vec3(0.07f, 0.08f, 0.10f),
+                                 std::clamp(-rd.y * 4.0f, 0.0f, 1.0f));
+        sky = lerp(sky, ground, sw_smoothstep(0.0f, -0.06f, rd.y));
+    }
+    return sky.to_float3();
+}
+
+float sample_r8_bilinear(std::span<const uint8_t> data, uint32_t w, uint32_t h, float u, float v) noexcept {
+    const float fx = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(w) - 0.5f;
+    const float fy = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(h) - 0.5f;
+    const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, static_cast<int>(w) - 1);
+    const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, static_cast<int>(h) - 1);
+    const int x1 = std::min(static_cast<int>(w) - 1, x0 + 1);
+    const int y1 = std::min(static_cast<int>(h) - 1, y0 + 1);
+    const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+    const float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+    const float c00 = static_cast<float>(data[static_cast<size_t>(y0) * w + static_cast<size_t>(x0)]) * (1.0f / 255.0f);
+    const float c10 = static_cast<float>(data[static_cast<size_t>(y0) * w + static_cast<size_t>(x1)]) * (1.0f / 255.0f);
+    const float c01 = static_cast<float>(data[static_cast<size_t>(y1) * w + static_cast<size_t>(x0)]) * (1.0f / 255.0f);
+    const float c11 = static_cast<float>(data[static_cast<size_t>(y1) * w + static_cast<size_t>(x1)]) * (1.0f / 255.0f);
+    const float top = c00 + (c10 - c00) * tx;
+    const float bot = c01 + (c11 - c01) * tx;
+    return top + (bot - top) * ty;
+}
+
 } // namespace
 
 SoftwareRhiBackend::~SoftwareRhiBackend() {
@@ -278,8 +382,8 @@ RhiCapabilities SoftwareRhiBackend::static_capabilities() {
     RhiCapabilities caps{};
     caps.backend = RhiBackendKind::Software;
     caps.device_name = "Stratum Software PBR Rasterizer (CPU)";
-    caps.api_version = "Software 1.0 (C++23)";
-    caps.driver_info = "Pure-CPU Zero-GPU Barycentric PBR";
+    caps.api_version = "Software 1.1 (C++23)";
+    caps.driver_info = "Pure-CPU Zero-GPU Barycentric PBR + Normal/ORM/Skinned/Particles";
     caps.hardware_accelerated = false;
     caps.supports_compute = false;
     caps.supports_mesh_shaders = false;
@@ -404,11 +508,15 @@ const SoftwareRhiBackend::CachedTexture* SoftwareRhiBackend::resolve_texture(
     ct.height = td->height;
     ct.srgb = td->srgb;
 
+    const size_t expected_bytes = static_cast<size_t>(td->width) * static_cast<size_t>(td->height) * 4u;
     if (!td->rgba8.empty()) {
+        if (td->rgba8.size() < expected_bytes) {
+            return nullptr;
+        }
         ct.rgba8 = td->rgba8;
     } else if (td->is_block_compressed()) {
         auto dec = assets::decompress_texture_to_rgba8(*td, false);
-        if (!dec || dec->rgba8.empty()) {
+        if (!dec || dec->rgba8.size() < expected_bytes) {
             return nullptr;
         }
         ct.rgba8 = std::move(dec->rgba8);
@@ -436,8 +544,11 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
     const RhiSceneCameraAndLights sc = extract_rhi_scene_camera_and_lights(world, config_.ambient_color);
 
     const float aspect = static_cast<float>(w) / static_cast<float>(h);
+    const float fov_rad = radians(sc.fov_deg);
+    const Vec3 cam_right = normalize(cross(sc.cam_fwd, sc.cam_up));
+    const Vec3 cam_up_ortho = normalize(cross(cam_right, sc.cam_fwd));
     const Mat4 view = Mat4::look_at(sc.cam_pos, sc.cam_pos + sc.cam_fwd, sc.cam_up);
-    const Mat4 proj = Mat4::perspective_vk(radians(sc.fov_deg), aspect, sc.near_z, sc.far_z);
+    const Mat4 proj = Mat4::perspective_vk(fov_rad, aspect, sc.near_z, sc.far_z);
     const Mat4 view_proj = proj * view;
     const Frustum cam_frustum = Frustum::from_view_proj(view_proj);
 
@@ -450,28 +561,64 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
     const Mat4 light_proj = Mat4::ortho_vk(-ext, ext, -ext, ext, 0.5f, ext * 3.2f);
     const Mat4 light_vp = light_proj * light_view;
 
-    // 1. Clear depth, shadow depth, and atmospheric sky gradient background
+    // 1. Clear depth, shadow depth, and sky background
     std::fill_n(depth_buf_, total_px, 1.0f);
     std::fill_n(shadow_buf_, static_cast<size_t>(shadow_size_) * shadow_size_, 1.0f);
 
-    const Float3 sky_zenith = sc.fog_density > 0.0f
-        ? Float3{sc.fog_color.x * 0.12f, sc.fog_color.y * 0.16f, sc.fog_color.z * 0.24f}
-        : Float3{0.04f, 0.06f, 0.10f};
-    const Float3 sky_horizon = sc.fog_density > 0.0f
-        ? Float3{sc.fog_color.x * 0.32f, sc.fog_color.y * 0.38f, sc.fog_color.z * 0.48f}
-        : Float3{0.04f, 0.06f, 0.10f};
+    bool enable_atmo = config_.enable_atmosphere;
+    float atmo_sun_scale = 1.0f;
+    world.each<ecs::AtmosphereComponent>([&](ecs::Entity, const ecs::AtmosphereComponent& atmo) {
+        if (atmo.enabled) {
+            enable_atmo = true;
+            atmo_sun_scale = std::clamp(atmo.sun_illuminance * 0.0625f, 0.25f, 2.5f);
+        }
+    });
 
-    for (uint32_t y = 0u; y < h; ++y) {
-        const float ty = static_cast<float>(y) / static_cast<float>(std::max(1u, h - 1u));
-        const float blend = std::clamp(ty * 1.35f, 0.0f, 1.0f);
-        const Float3 row_col{
-            sky_zenith.x + (sky_horizon.x - sky_zenith.x) * blend,
-            sky_zenith.y + (sky_horizon.y - sky_zenith.y) * blend,
-            sky_zenith.z + (sky_horizon.z - sky_zenith.z) * blend
-        };
-        Float3* row = hdr_buf_ + static_cast<size_t>(y) * w;
-        for (uint32_t x = 0u; x < w; ++x) {
-            row[x] = row_col;
+    if (enable_atmo) {
+        const float tan_half = std::tan(fov_rad * 0.5f);
+        const Vec3 sun_tint(sc.sun_color);
+        const float inv_w = 1.0f / static_cast<float>(std::max(1u, w));
+        const float inv_h = 1.0f / static_cast<float>(std::max(1u, h));
+        for (uint32_t y = 0u; y < h; ++y) {
+            // y = 0 is top of screen (+1 NDC Y in world up)
+            const float ndc_y = 1.0f - ((static_cast<float>(y) + 0.5f) * inv_h) * 2.0f;
+            Float3* row = hdr_buf_ + static_cast<size_t>(y) * w;
+            for (uint32_t x = 0u; x < w; ++x) {
+                const float ndc_x = ((static_cast<float>(x) + 0.5f) * inv_w) * 2.0f - 1.0f;
+                const Vec3 rd = normalize(sc.cam_fwd
+                                          + cam_right * (ndc_x * tan_half * aspect)
+                                          + cam_up_ortho * (ndc_y * tan_half));
+                row[x] = eval_analytical_sky(rd, sun_l, sun_tint, atmo_sun_scale);
+            }
+        }
+    } else {
+        const Float3 sky_zenith = sc.fog_density > 0.0f
+            ? Float3{sc.fog_color.x * 0.12f, sc.fog_color.y * 0.16f, sc.fog_color.z * 0.24f}
+            : Float3{0.04f, 0.06f, 0.10f};
+        const Float3 sky_horizon = sc.fog_density > 0.0f
+            ? Float3{sc.fog_color.x * 0.32f, sc.fog_color.y * 0.38f, sc.fog_color.z * 0.48f}
+            : Float3{0.04f, 0.06f, 0.10f};
+
+        for (uint32_t y = 0u; y < h; ++y) {
+            const float ty = static_cast<float>(y) / static_cast<float>(std::max(1u, h - 1u));
+            const float blend = std::clamp(ty * 1.35f, 0.0f, 1.0f);
+            const Float3 row_col{
+                sky_zenith.x + (sky_horizon.x - sky_zenith.x) * blend,
+                sky_zenith.y + (sky_horizon.y - sky_zenith.y) * blend,
+                sky_zenith.z + (sky_horizon.z - sky_zenith.z) * blend
+            };
+            Float3* row = hdr_buf_ + static_cast<size_t>(y) * w;
+            for (uint32_t x = 0u; x < w; ++x) {
+                row[x] = row_col;
+            }
+        }
+    }
+
+    // Track entities overridden by explicit skinned meshes to avoid duplicate static draws
+    std::unordered_set<uint64_t> skinned_override_entities;
+    for (const auto& sm : skinned_meshes_) {
+        if (sm.entity_packed_id != 0ULL && !sm.rest_vertices.empty() && !sm.indices.empty()) {
+            skinned_override_entities.insert(sm.entity_packed_id);
         }
     }
 
@@ -480,6 +627,8 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
         Mat4 model{Mat4::identity()};
         float normal_mat[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
         Float4 base_color{1.0f, 1.0f, 1.0f, 1.0f};
+        Float3 emissive_color{0.0f, 0.0f, 0.0f};
+        bool has_emissive_color = false;
         float metallic = 0.0f;
         float roughness = 0.5f;
         float emissive = 0.0f;
@@ -488,7 +637,30 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
         bool cast_shadows = true;
         bool double_sided = false;
         const CachedTexture* albedo_tex = nullptr;
+        const CachedTexture* normal_tex = nullptr;
+        const CachedTexture* orm_tex = nullptr;
+        const CachedTexture* emissive_tex = nullptr;
         float dist_sq = 0.0f;
+    };
+
+    auto populate_sw_material = [&](SwDrawItem& item, const ecs::MaterialComponent* mc) {
+        if (!mc) return;
+        item.base_color = mc->base_color;
+        item.metallic = std::clamp(mc->metallic, 0.0f, 1.0f);
+        item.roughness = std::clamp(mc->roughness, 0.045f, 1.0f);
+        item.emissive = std::max(0.0f, mc->emissive);
+        item.emissive_color = mc->emissive_color;
+        item.has_emissive_color = (mc->emissive_color.x > 0.0f ||
+                                   mc->emissive_color.y > 0.0f ||
+                                   mc->emissive_color.z > 0.0f);
+        item.alpha_mode = mc->alpha_mode;
+        item.alpha_cutoff = std::clamp(mc->alpha_cutoff, 0.0f, 1.0f);
+        item.albedo_tex = resolve_texture(mc->albedo_tex_id, assets);
+        if (config_.enable_pbr_maps) {
+            item.normal_tex = resolve_texture(mc->normal_tex_id, assets);
+            item.orm_tex = resolve_texture(mc->orm_tex_id, assets);
+            item.emissive_tex = resolve_texture(mc->emissive_tex_id, assets);
+        }
     };
 
     std::vector<SwDrawItem> opaque_draws;
@@ -498,6 +670,7 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
     world.each<ecs::TransformComponent, ecs::MeshRendererComponent>(
         [&](ecs::Entity e, const ecs::TransformComponent& tf, const ecs::MeshRendererComponent& mr) {
             if (!mr.visible) return;
+            if (skinned_override_entities.contains(e.packed())) return;
             const assets::MeshData* md = assets.get_mesh(mr.mesh_asset_id);
             if (!md || md->vertices.empty() || md->indices.empty()) return;
             ++total_instances;
@@ -511,15 +684,7 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
             item.model = wm;
             compute_normal_matrix_3x3(wm, item.normal_mat);
             item.cast_shadows = mr.cast_shadows;
-            if (const auto* mc = world.get<ecs::MaterialComponent>(e)) {
-                item.base_color = mc->base_color;
-                item.metallic = std::clamp(mc->metallic, 0.0f, 1.0f);
-                item.roughness = std::clamp(mc->roughness, 0.045f, 1.0f);
-                item.emissive = std::max(0.0f, mc->emissive);
-                item.alpha_mode = mc->alpha_mode;
-                item.alpha_cutoff = std::clamp(mc->alpha_cutoff, 0.0f, 1.0f);
-                item.albedo_tex = resolve_texture(mc->albedo_tex_id, assets);
-            }
+            populate_sw_material(item, world.get<ecs::MaterialComponent>(e));
             const Vec3 diff = wm.cols[3].xyz() - sc.cam_pos;
             item.dist_sq = dot(diff, diff);
 
@@ -529,6 +694,45 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                 opaque_draws.push_back(item);
             }
         });
+
+    // Deform explicit skinned-mesh overlays via CPU 4-bone LBS
+    std::vector<assets::MeshData> deformed_skinned_meshes;
+    deformed_skinned_meshes.reserve(skinned_meshes_.size());
+    for (const RhiSkinnedMeshOverlay& sm : skinned_meshes_) {
+        if (sm.rest_vertices.empty() || sm.indices.empty()) continue;
+        deformed_skinned_meshes.push_back(sw_skin_mesh_lbs(sm));
+    }
+    size_t sm_mesh_idx = 0u;
+    for (const RhiSkinnedMeshOverlay& sm : skinned_meshes_) {
+        if (sm.rest_vertices.empty() || sm.indices.empty()) continue;
+        const assets::MeshData* md = &deformed_skinned_meshes[sm_mesh_idx++];
+        ++total_instances;
+        SwDrawItem item{};
+        item.mesh = md;
+        item.model = Mat4::identity();
+        item.cast_shadows = true;
+        const ecs::Entity e{static_cast<uint32_t>(sm.entity_packed_id & 0xFFFFFFFFULL),
+                            static_cast<uint32_t>(sm.entity_packed_id >> 32u)};
+        if (sm.entity_packed_id != 0ULL && world.is_alive(e)) {
+            if (const auto* tf = world.get<ecs::TransformComponent>(e)) {
+                item.model = tf->dirty
+                    ? Mat4::trs(Vec3(tf->position), tf->rotation, Vec3(tf->scale))
+                    : tf->world_matrix;
+            }
+            if (const auto* mr = world.get<ecs::MeshRendererComponent>(e)) {
+                item.cast_shadows = mr->cast_shadows;
+            }
+            populate_sw_material(item, world.get<ecs::MaterialComponent>(e));
+        }
+        compute_normal_matrix_3x3(item.model, item.normal_mat);
+        const Vec3 diff = item.model.cols[3].xyz() - sc.cam_pos;
+        item.dist_sq = dot(diff, diff);
+        if (item.alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Blend)) {
+            blend_draws.push_back(item);
+        } else {
+            opaque_draws.push_back(item);
+        }
+    }
 
     // Procedural / painted FoliageComponent instances
     world.each<ecs::TransformComponent, ecs::FoliageComponent>(
@@ -589,7 +793,7 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
     stats.total_instances = total_instances;
     stats.active_backend = RhiBackendKind::Software;
 
-    // 2. Shadow map pass (per-vertex transform cache + orthographic light frustum cull)
+    // 2. Shadow map pass
     std::vector<Vec4> shadow_verts;
     if (sc.sun_cast_shadows) {
         const float inv_shadow_xy = 1.0f / std::max(ext, 1e-3f);
@@ -630,10 +834,31 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
     const Vec3 amb_ground = Vec3(sc.ambient_color) * 0.45f;
     const Vec3 amb_sky = Vec3(sc.ambient_color) * 1.45f;
 
+    auto sample_tex_rgba_raw = [](const CachedTexture* t, float u, float v, uint8_t out_rgba[4]) noexcept {
+        if (!t || t->width == 0u || t->height == 0u ||
+            t->rgba8.size() < static_cast<size_t>(t->width) * static_cast<size_t>(t->height) * 4u) {
+            out_rgba[0] = 255u; out_rgba[1] = 255u; out_rgba[2] = 255u; out_rgba[3] = 255u;
+            return;
+        }
+        const float su = std::isfinite(u) ? u : 0.0f;
+        const float sv = std::isfinite(v) ? v : 0.0f;
+        const float fu = std::clamp(su - std::floor(su), 0.0f, 1.0f);
+        const float fv = std::clamp(sv - std::floor(sv), 0.0f, 1.0f);
+        const uint32_t tx = std::min(t->width - 1u, static_cast<uint32_t>(fu * static_cast<float>(t->width)));
+        const uint32_t ty = std::min(t->height - 1u, static_cast<uint32_t>(fv * static_cast<float>(t->height)));
+        const uint8_t* p = t->rgba8.data() + (static_cast<size_t>(ty) * t->width + tx) * 4u;
+        out_rgba[0] = p[0]; out_rgba[1] = p[1]; out_rgba[2] = p[2]; out_rgba[3] = p[3];
+    };
+
     auto rasterize_clipped_tri = [&](const ClipVert& a, const ClipVert& b, const ClipVert& c,
                                      const Float4& base_col, float metallic, float roughness,
-                                     float emissive, uint8_t alpha_mode, float alpha_cutoff,
-                                     const CachedTexture* tex, bool double_sided, bool write_depth) {
+                                     float emissive, const Float3& emissive_color, bool has_emissive_color,
+                                     uint8_t alpha_mode, float alpha_cutoff,
+                                     const CachedTexture* albedo_tex,
+                                     const CachedTexture* normal_tex,
+                                     const CachedTexture* orm_tex,
+                                     const CachedTexture* emissive_tex,
+                                     bool double_sided, bool write_depth) {
         const float iw0 = 1.0f / a.clip.w;
         const float iw1 = 1.0f / b.clip.w;
         const float iw2 = 1.0f / c.clip.w;
@@ -653,7 +878,6 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
         const float y2 = (c.clip.y * iw2 * 0.5f + 0.5f) * hf;
         const float z2 = c.clip.z * iw2;
 
-        // Vulkan Y-down screen space: front-facing CCW triangles have area < 0
         const float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
         if (!double_sided && area >= 0.0f) return;
         if (std::abs(area) < 1e-4f) return;
@@ -672,6 +896,9 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
         const Vec3 wn0 = a.world_normal * iw0;
         const Vec3 wn1 = b.world_normal * iw1;
         const Vec3 wn2 = c.world_normal * iw2;
+        const Vec3 wt0 = a.world_tangent * iw0;
+        const Vec3 wt1 = b.world_tangent * iw1;
+        const Vec3 wt2 = c.world_tangent * iw2;
         const float u0 = a.uv.x * iw0, v0 = a.uv.y * iw0;
         const float u1 = b.uv.x * iw1, v1 = b.uv.y * iw1;
         const float u2 = c.uv.x * iw2, v2 = c.uv.y * iw2;
@@ -679,6 +906,7 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
         const Vec3 vc1 = Vec3(b.vert_color) * iw1;
         const Vec3 vc2 = Vec3(c.vert_color) * iw2;
         const bool use_vert_pbr = (a.roughness_override >= 0.0f);
+        const bool any_tex = (albedo_tex || normal_tex || orm_tex || emissive_tex);
 
         for (int py = min_y; py <= max_y; ++py) {
             const float fy = static_cast<float>(py) + 0.5f;
@@ -707,20 +935,21 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                 if (inv_w_interp <= 1e-8f) continue;
                 const float w_corr = 1.0f / inv_w_interp;
 
+                float uv_u = 0.0f;
+                float uv_v = 0.0f;
+                if (any_tex) {
+                    uv_u = (u0 * b0 + u1 * b1 + u2 * b2) * w_corr;
+                    uv_v = (v0 * b0 + v1 * b1 + v2 * b2) * w_corr;
+                }
+
                 float alpha = base_col.w;
                 Vec3 albedo = Vec3(base_col.x, base_col.y, base_col.z) * ((vc0 * b0 + vc1 * b1 + vc2 * b2) * w_corr);
 
-                if (tex && tex->width > 0u && tex->height > 0u) {
-                    const float u = (u0 * b0 + u1 * b1 + u2 * b2) * w_corr;
-                    const float v = (v0 * b0 + v1 * b1 + v2 * b2) * w_corr;
-                    const float fu = u - std::floor(u);
-                    const float fv = v - std::floor(v);
-                    const uint32_t tx = std::min(tex->width - 1u, static_cast<uint32_t>(fu * static_cast<float>(tex->width)));
-                    const uint32_t ty = std::min(tex->height - 1u, static_cast<uint32_t>(fv * static_cast<float>(tex->height)));
-                    const uint8_t* p = tex->rgba8.data() + (static_cast<size_t>(ty) * tex->width + tx) * 4u;
-                    const float ta = static_cast<float>(p[3]) * (1.0f / 255.0f);
-                    alpha *= ta;
-                    if (tex->srgb) {
+                if (albedo_tex && albedo_tex->width > 0u && albedo_tex->height > 0u) {
+                    uint8_t p[4]{};
+                    sample_tex_rgba_raw(albedo_tex, uv_u, uv_v, p);
+                    alpha *= static_cast<float>(p[3]) * (1.0f / 255.0f);
+                    if (albedo_tex->srgb) {
                         albedo *= Vec3(srgb_to_linear_u8(p[0]), srgb_to_linear_u8(p[1]), srgb_to_linear_u8(p[2]));
                     } else {
                         albedo *= Vec3(static_cast<float>(p[0]) / 255.0f,
@@ -741,8 +970,40 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                     N = -N;
                 }
 
-                const float mat_rough = use_vert_pbr ? a.roughness_override : roughness;
-                const float mat_metal = use_vert_pbr ? a.metallic_override : metallic;
+                if (normal_tex && normal_tex->width > 0u && normal_tex->height > 0u) {
+                    Vec3 T = (wt0 * b0 + wt1 * b1 + wt2 * b2) * w_corr;
+                    T = T - N * dot(N, T);
+                    const float tlen = length(T);
+                    if (tlen > 1e-4f) {
+                        T = T * (1.0f / tlen);
+                    } else {
+                        const Vec3 up_v = (std::abs(N.y) < 0.99f) ? Vec3(0.0f, 1.0f, 0.0f) : Vec3(1.0f, 0.0f, 0.0f);
+                        T = normalize(cross(up_v, N));
+                    }
+                    const Vec3 B = cross(N, T);
+                    uint8_t np[4]{};
+                    sample_tex_rgba_raw(normal_tex, uv_u, uv_v, np);
+                    const float nx = static_cast<float>(np[0]) * (2.0f / 255.0f) - 1.0f;
+                    const float ny = static_cast<float>(np[1]) * (2.0f / 255.0f) - 1.0f;
+                    const float nz_raw = static_cast<float>(np[2]) * (1.0f / 255.0f);
+                    const float nz = (nz_raw <= 0.001f)
+                        ? std::sqrt(std::max(0.0f, 1.0f - (nx * nx + ny * ny)))
+                        : (nz_raw * 2.0f - 1.0f);
+                    N = normalize(T * nx + B * ny + N * nz);
+                }
+
+                float mat_rough = use_vert_pbr ? a.roughness_override : roughness;
+                float mat_metal = use_vert_pbr ? a.metallic_override : metallic;
+                float ao = 1.0f;
+                if (orm_tex && orm_tex->width > 0u && orm_tex->height > 0u) {
+                    uint8_t op[4]{};
+                    sample_tex_rgba_raw(orm_tex, uv_u, uv_v, op);
+                    ao = std::clamp(static_cast<float>(op[0]) * (1.0f / 255.0f), 0.0f, 1.0f);
+                    const float orm_g = static_cast<float>(op[1]) * (1.0f / 255.0f);
+                    const float orm_b = static_cast<float>(op[2]) * (1.0f / 255.0f);
+                    mat_rough = std::clamp(mat_rough * orm_g, 0.045f, 1.0f);
+                    mat_metal = std::clamp(std::max(mat_metal, orm_b), 0.0f, 1.0f);
+                }
 
                 if (debug_view_mode_ != DebugViewMode::Lit) {
                     Vec3 dbg = N * 0.5f + Vec3(0.5f);
@@ -761,7 +1022,9 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                         dbg = Vec3(d);
                     } else if (debug_view_mode_ == DebugViewMode::ShaderComplexity) {
                         const float heat = std::clamp(0.24f + 0.12f * (mat_metal > 0.01f ? 1.0f : 0.0f) +
-                                                      0.10f * (mat_rough < 0.35f ? 1.0f : 0.0f), 0.0f, 1.0f);
+                                                      0.10f * (mat_rough < 0.35f ? 1.0f : 0.0f) +
+                                                      0.06f * (normal_tex ? 1.0f : 0.0f) +
+                                                      0.05f * (orm_tex ? 1.0f : 0.0f), 0.0f, 1.0f);
                         const float shade = 0.85f + 0.15f * std::max(dot(N, sun_l), 0.0f);
                         dbg = Vec3(eval_shader_complexity_heatmap(heat)) * shade;
                     } else if (debug_view_mode_ == DebugViewMode::ReactiveMask) {
@@ -787,7 +1050,6 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
 
                 Vec3 color = shade_pbr_direct(N, V, sun_l, albedo, mat_metal, mat_rough, sun_rad) * shadow;
 
-                // Local point lights
                 for (const RhiPointLight& pl : sc.point_lights) {
                     const Vec3 to_l = Vec3(pl.position) - wpos;
                     const float d2 = dot(to_l, to_l);
@@ -801,7 +1063,6 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                                               Vec3(pl.color) * (pl.intensity * atten));
                 }
 
-                // Local spot lights
                 for (const RhiSpotLight& sl : sc.spot_lights) {
                     const Vec3 to_l = Vec3(sl.position) - wpos;
                     const float d2 = dot(to_l, to_l);
@@ -819,12 +1080,26 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                                               Vec3(sl.color) * (sl.intensity * atten));
                 }
 
-                // Hemisphere ambient + emissive
                 const float hemi = 0.5f * N.y + 0.5f;
-                const Vec3 amb = lerp(amb_ground, amb_sky, hemi) * albedo * (1.0f - mat_metal * 0.5f);
-                color += amb + albedo * emissive;
+                const Vec3 amb = lerp(amb_ground, amb_sky, hemi) * albedo * (1.0f - mat_metal * 0.5f) * ao;
 
-                // Subtle distance/height fog when EnvironmentComponent sets fog_density > 0
+                Vec3 emissive_term = Vec3::zero();
+                if (emissive_tex && emissive_tex->width > 0u && emissive_tex->height > 0u) {
+                    uint8_t ep[4]{};
+                    sample_tex_rgba_raw(emissive_tex, uv_u, uv_v, ep);
+                    const Vec3 e_rgb = emissive_tex->srgb
+                        ? Vec3(srgb_to_linear_u8(ep[0]), srgb_to_linear_u8(ep[1]), srgb_to_linear_u8(ep[2]))
+                        : Vec3(static_cast<float>(ep[0]) / 255.0f,
+                               static_cast<float>(ep[1]) / 255.0f,
+                               static_cast<float>(ep[2]) / 255.0f);
+                    emissive_term = e_rgb * std::max(emissive, 1.0f) + albedo * emissive;
+                } else if (has_emissive_color) {
+                    emissive_term = Vec3(emissive_color) * emissive;
+                } else {
+                    emissive_term = albedo * emissive;
+                }
+                color += amb + emissive_term;
+
                 if (sc.fog_density > 0.0f) {
                     const float cam_dist = length(wpos - sc.cam_pos);
                     const float fdist = std::max(0.0f, cam_dist - sc.fog_start);
@@ -847,7 +1122,6 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
 
     std::vector<ClipVert> xform_verts;
     auto draw_mesh_item = [&](const SwDrawItem& item, bool write_depth) {
-        // Sphere frustum cull
         const Float4& bs = item.mesh->bounding_sphere;
         const Vec3 center = item.model.transform_point(Vec3(bs.x, bs.y, bs.z));
         const float sx = length(item.model.cols[0].xyz());
@@ -862,10 +1136,11 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
         const auto& idxs = item.mesh->indices;
         const bool double_sided = item.double_sided || !write_depth ||
                                   item.alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Mask);
-        const bool need_uv = (item.albedo_tex != nullptr);
+        const bool need_uv = (item.albedo_tex != nullptr || item.normal_tex != nullptr ||
+                              item.orm_tex != nullptr || item.emissive_tex != nullptr);
+        const bool need_tangent = (item.normal_tex != nullptr);
         ++stats.visible_draws;
 
-        // Transform every mesh vertex once per instance (bit-exact with per-triangle transform)
         xform_verts.resize(verts.size());
         for (size_t vi = 0u; vi < verts.size(); ++vi) {
             const assets::PackedVertex& pv = verts[vi];
@@ -875,6 +1150,15 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
             cv.clip = view_proj * Vec4(wp, 1.0f);
             cv.world_pos = wp;
             cv.world_normal = normalize(apply_mat3_rows(item.normal_mat, Vec3(ln)));
+            if (need_tangent) {
+                const Float3 lt = assets::decode_oct_snorm16x2(pv.tangent_oct);
+                const Vec3 wt = item.model.cols[0].xyz() * lt.x
+                              + item.model.cols[1].xyz() * lt.y
+                              + item.model.cols[2].xyz() * lt.z;
+                cv.world_tangent = (length_sq(wt) > 1e-6f) ? normalize(wt) : Vec3(1.0f, 0.0f, 0.0f);
+            } else {
+                cv.world_tangent = Vec3(1.0f, 0.0f, 0.0f);
+            }
             cv.uv = need_uv ? Float2{assets::f16_to_float(pv.uv[0]), assets::f16_to_float(pv.uv[1])}
                             : Float2{0.0f, 0.0f};
             cv.vert_color = Float3{1.0f, 1.0f, 1.0f};
@@ -887,7 +1171,6 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
             const ClipVert& v1 = xform_verts[idxs[i + 1u]];
             const ClipVert& v2 = xform_verts[idxs[i + 2u]];
 
-            // Fast path: all 3 vertices in front of near plane (skip Sutherland-Hodgman copy)
             if (v0.clip.w >= 1e-4f && v1.clip.w >= 1e-4f && v2.clip.w >= 1e-4f &&
                 v0.clip.z >= 0.0f && v1.clip.z >= 0.0f && v2.clip.z >= 0.0f) {
                 if ((v0.clip.x < -v0.clip.w && v1.clip.x < -v1.clip.w && v2.clip.x < -v2.clip.w) ||
@@ -899,8 +1182,10 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                 }
                 rasterize_clipped_tri(v2, v0, v1,
                                       item.base_color, item.metallic, item.roughness,
-                                      item.emissive, item.alpha_mode, item.alpha_cutoff,
-                                      item.albedo_tex, double_sided, write_depth);
+                                      item.emissive, item.emissive_color, item.has_emissive_color,
+                                      item.alpha_mode, item.alpha_cutoff,
+                                      item.albedo_tex, item.normal_tex, item.orm_tex, item.emissive_tex,
+                                      double_sided, write_depth);
                 ++stats.triangles_rendered;
                 continue;
             }
@@ -911,14 +1196,16 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
             for (uint32_t t = 1u; t + 1u < cnt; ++t) {
                 rasterize_clipped_tri(poly[0], poly[t], poly[t + 1u],
                                       item.base_color, item.metallic, item.roughness,
-                                      item.emissive, item.alpha_mode, item.alpha_cutoff,
-                                      item.albedo_tex, double_sided, write_depth);
+                                      item.emissive, item.emissive_color, item.has_emissive_color,
+                                      item.alpha_mode, item.alpha_cutoff,
+                                      item.albedo_tex, item.normal_tex, item.orm_tex, item.emissive_tex,
+                                      double_sided, write_depth);
                 ++stats.triangles_rendered;
             }
         }
     };
 
-    // 3. Render TerrainComponent landscapes (cached CPU mesh with 4-layer splat albedo)
+    // 3. Render TerrainComponent landscapes
     world.each<ecs::TransformComponent, ecs::TerrainComponent>(
         [&](ecs::Entity e, const ecs::TransformComponent& tf, const ecs::TerrainComponent& tc) {
             if (!tc.visible) return;
@@ -931,7 +1218,6 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                 cached.vertices.clear();
                 cached.indices.clear();
 
-                // Subsample large heightfields to <= 33x33 for fast CPU software rasterization
                 const uint32_t tw = td->width();
                 const uint32_t td_d = td->depth();
                 const uint32_t step = std::max<uint32_t>(1u, std::max(tw, td_d) / 33u);
@@ -1002,13 +1288,14 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                 for (uint32_t t = 1u; t + 1u < cnt; ++t) {
                     rasterize_clipped_tri(poly[0], poly[t], poly[t + 1u],
                                           Float4{1.0f, 1.0f, 1.0f, 1.0f}, 0.0f, 0.85f,
-                                          0.0f, 0u, 0.5f, nullptr, false, true);
+                                          0.0f, Float3{0.0f, 0.0f, 0.0f}, false,
+                                          0u, 0.5f, nullptr, nullptr, nullptr, nullptr, false, true);
                     ++stats.triangles_rendered;
                 }
             }
         });
 
-    // 4. Opaque & Alpha-Mask meshes
+    // 4. Opaque & Alpha-Mask meshes (including deformed skinned meshes)
     for (const SwDrawItem& item : opaque_draws) {
         draw_mesh_item(item, true);
     }
@@ -1018,7 +1305,211 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
         draw_mesh_item(item, false);
     }
 
-    // 6. ACES Filmic tonemap + linear->sRGB -> RGBA8 (+ optional Rank 12 Cinematic PostFX: DOF, exposure, fade, letterbox)
+    // 5b. Depth-tested camera-facing billboard particles (submitted via set_particles)
+    std::vector<RhiParticleBillboard> all_particles;
+    if (!particles_.empty()) {
+        all_particles.assign(particles_.begin(), particles_.end());
+    }
+
+    if (!all_particles.empty() && debug_view_mode_ == DebugViewMode::Lit) {
+        std::sort(all_particles.begin(), all_particles.end(),
+                  [&](const RhiParticleBillboard& a, const RhiParticleBillboard& b) {
+                      const Vec3 da = Vec3(a.position) - sc.cam_pos;
+                      const Vec3 db = Vec3(b.position) - sc.cam_pos;
+                      return dot(da, da) > dot(db, db);
+                  });
+
+        const float wf = static_cast<float>(w);
+        const float hf = static_cast<float>(h);
+        for (const RhiParticleBillboard& p : all_particles) {
+            if (!std::isfinite(p.size) || p.size <= 0.0f ||
+                !std::isfinite(p.position.x) || !std::isfinite(p.position.y) || !std::isfinite(p.position.z)) {
+                continue;
+            }
+            const Vec4 cc = view_proj * Vec4(p.position.x, p.position.y, p.position.z, 1.0f);
+            if (!std::isfinite(cc.w) || cc.w <= 1e-3f) continue;
+            const float inv_w = 1.0f / cc.w;
+            const float cz = cc.z * inv_w;
+            if (!std::isfinite(cz) || cz < 0.0f || cz > 1.0f) continue;
+
+            const float cx = (cc.x * inv_w * 0.5f + 0.5f) * wf;
+            const float cy = (cc.y * inv_w * 0.5f + 0.5f) * hf;
+            const Vec3 edge_world = Vec3(p.position) + cam_up_ortho * (p.size * 0.5f);
+            const Vec4 ec = view_proj * Vec4(edge_world, 1.0f);
+            const float half_px = (std::isfinite(ec.w) && ec.w > 1e-3f)
+                ? std::max(1.0f, std::abs(((ec.y / ec.w) * 0.5f + 0.5f) * hf - cy))
+                : std::max(1.0f, (p.size * 0.5f * hf) * inv_w);
+            if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(half_px) || half_px <= 0.5f) continue;
+
+            const float clamped_min_x = std::clamp(std::floor(cx - half_px), 0.0f, wf);
+            const float clamped_max_x = std::clamp(std::ceil(cx + half_px), -1.0f, wf - 1.0f);
+            const float clamped_min_y = std::clamp(std::floor(cy - half_px), 0.0f, hf);
+            const float clamped_max_y = std::clamp(std::ceil(cy + half_px), -1.0f, hf - 1.0f);
+            const int min_x = static_cast<int>(clamped_min_x);
+            const int max_x = static_cast<int>(clamped_max_x);
+            const int min_y = static_cast<int>(clamped_min_y);
+            const int max_y = static_cast<int>(clamped_max_y);
+            if (min_x > max_x || min_y > max_y) continue;
+
+            const CachedTexture* ptex = (p.texture_id != 0ULL) ? resolve_texture(p.texture_id, assets) : nullptr;
+            const float inv_half = 1.0f / half_px;
+            const float cs = std::cos(-p.rotation_rad);
+            const float sn = std::sin(-p.rotation_rad);
+
+            for (int py = min_y; py <= max_y; ++py) {
+                const float dy = (static_cast<float>(py) + 0.5f - cy) * inv_half;
+                const float* drow = depth_buf_ + static_cast<size_t>(py) * w;
+                Float3* hrow = hdr_buf_ + static_cast<size_t>(py) * w;
+                for (int px = min_x; px <= max_x; ++px) {
+                    if (cz > drow[px]) continue;
+                    const float dx = (static_cast<float>(px) + 0.5f - cx) * inv_half;
+                    const float rx = dx * cs - dy * sn;
+                    const float ry = dx * sn + dy * cs;
+                    if (std::abs(rx) > 1.0f || std::abs(ry) > 1.0f) continue;
+
+                    float pr = p.color.x;
+                    float pg = p.color.y;
+                    float pb = p.color.z;
+                    float pa = p.color.w;
+                    if (ptex && ptex->width > 0u && ptex->height > 0u) {
+                        uint8_t tp[4]{};
+                        sample_tex_rgba_raw(ptex, rx * 0.5f + 0.5f, ry * 0.5f + 0.5f, tp);
+                        pa *= static_cast<float>(tp[3]) * (1.0f / 255.0f);
+                        if (ptex->srgb) {
+                            pr *= srgb_to_linear_u8(tp[0]);
+                            pg *= srgb_to_linear_u8(tp[1]);
+                            pb *= srgb_to_linear_u8(tp[2]);
+                        } else {
+                            pr *= static_cast<float>(tp[0]) * (1.0f / 255.0f);
+                            pg *= static_cast<float>(tp[1]) * (1.0f / 255.0f);
+                            pb *= static_cast<float>(tp[2]) * (1.0f / 255.0f);
+                        }
+                    } else {
+                        const float r2 = rx * rx + ry * ry;
+                        if (r2 > 1.0f) continue;
+                        const float radial = (1.0f - r2) * (1.0f - r2);
+                        const float boost = 0.75f + 1.25f * radial;
+                        pr *= boost; pg *= boost; pb *= boost;
+                        pa *= radial;
+                    }
+                    if (pa <= 0.002f) continue;
+                    if (p.additive) {
+                        hrow[px].x += pr * pa;
+                        hrow[px].y += pg * pa;
+                        hrow[px].z += pb * pa;
+                    } else {
+                        const float a = std::clamp(pa, 0.0f, 1.0f);
+                        hrow[px].x = hrow[px].x * (1.0f - a) + pr * a;
+                        hrow[px].y = hrow[px].y * (1.0f - a) + pg * a;
+                        hrow[px].z = hrow[px].z * (1.0f - a) + pb * a;
+                    }
+                }
+            }
+            ++stats.visible_draws;
+            stats.triangles_rendered += 2u;
+        }
+    }
+
+    // 5c. Optional Software Half-Res Bright-Pass Bloom (off by default to preserve Rank 4 goldens)
+    const float eff_bloom = (cinematic_post_.active && cinematic_post_.bloom_intensity >= 0.0f)
+        ? cinematic_post_.bloom_intensity
+        : (config_.enable_bloom ? (config_.bloom_intensity > 0.0f ? config_.bloom_intensity : 0.35f) : 0.0f);
+
+    if (eff_bloom > 1e-4f && debug_view_mode_ == DebugViewMode::Lit) {
+        const uint32_t bw = std::max(1u, w / 2u);
+        const uint32_t bh = std::max(1u, h / 2u);
+        std::vector<Float3> b0(static_cast<size_t>(bw) * bh, Float3{0.0f, 0.0f, 0.0f});
+        std::vector<Float3> b1(static_cast<size_t>(bw) * bh, Float3{0.0f, 0.0f, 0.0f});
+
+        // Bright-pass 2x2 box downsample
+        for (uint32_t by = 0u; by < bh; ++by) {
+            const uint32_t sy0 = std::min(h - 1u, by * 2u);
+            const uint32_t sy1 = std::min(h - 1u, by * 2u + 1u);
+            for (uint32_t bx = 0u; bx < bw; ++bx) {
+                const uint32_t sx0 = std::min(w - 1u, bx * 2u);
+                const uint32_t sx1 = std::min(w - 1u, bx * 2u + 1u);
+                const Float3& c00 = hdr_buf_[static_cast<size_t>(sy0) * w + sx0];
+                const Float3& c10 = hdr_buf_[static_cast<size_t>(sy0) * w + sx1];
+                const Float3& c01 = hdr_buf_[static_cast<size_t>(sy1) * w + sx0];
+                const Float3& c11 = hdr_buf_[static_cast<size_t>(sy1) * w + sx1];
+                Float3 avg{
+                    (c00.x + c10.x + c01.x + c11.x) * 0.25f,
+                    (c00.y + c10.y + c01.y + c11.y) * 0.25f,
+                    (c00.z + c10.z + c01.z + c11.z) * 0.25f
+                };
+                const float lum = std::max({avg.x, avg.y, avg.z});
+                const float knee = 0.5f;
+                float soft = std::clamp(lum - 1.0f + knee, 0.0f, 2.0f * knee);
+                soft = (soft * soft) / (4.0f * knee);
+                const float contrib = std::max(soft, lum - 1.0f) / std::max(lum, 1e-4f);
+                const float s = std::max(contrib, 0.0f);
+                b0[static_cast<size_t>(by) * bw + bx] = Float3{
+                    std::min(avg.x * s, 32.0f),
+                    std::min(avg.y * s, 32.0f),
+                    std::min(avg.z * s, 32.0f)
+                };
+            }
+        }
+
+        // Two separable 5-tap Gaussian blur passes
+        static constexpr float kW[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
+        for (int pass = 0; pass < 2; ++pass) {
+            const int stride_px = (pass == 0) ? 1 : 2;
+            for (uint32_t by = 0u; by < bh; ++by) {
+                for (uint32_t bx = 0u; bx < bw; ++bx) {
+                    Float3 acc{0.0f, 0.0f, 0.0f};
+                    for (int k = -2; k <= 2; ++k) {
+                        const int sx = std::clamp(static_cast<int>(bx) + k * stride_px, 0, static_cast<int>(bw) - 1);
+                        const Float3& c = b0[static_cast<size_t>(by) * bw + static_cast<size_t>(sx)];
+                        const float kw = kW[k + 2];
+                        acc.x += c.x * kw; acc.y += c.y * kw; acc.z += c.z * kw;
+                    }
+                    b1[static_cast<size_t>(by) * bw + bx] = acc;
+                }
+            }
+            for (uint32_t by = 0u; by < bh; ++by) {
+                for (uint32_t bx = 0u; bx < bw; ++bx) {
+                    Float3 acc{0.0f, 0.0f, 0.0f};
+                    for (int k = -2; k <= 2; ++k) {
+                        const int sy = std::clamp(static_cast<int>(by) + k * stride_px, 0, static_cast<int>(bh) - 1);
+                        const Float3& c = b1[static_cast<size_t>(sy) * bw + bx];
+                        const float kw = kW[k + 2];
+                        acc.x += c.x * kw; acc.y += c.y * kw; acc.z += c.z * kw;
+                    }
+                    b0[static_cast<size_t>(by) * bw + bx] = acc;
+                }
+            }
+        }
+
+        // Bilinear additive composite into HDR buffer
+        const float sx_scale = static_cast<float>(bw) / static_cast<float>(w);
+        const float sy_scale = static_cast<float>(bh) / static_cast<float>(h);
+        for (uint32_t py = 0u; py < h; ++py) {
+            const float fy = (static_cast<float>(py) + 0.5f) * sy_scale - 0.5f;
+            const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, static_cast<int>(bh) - 1);
+            const int y1 = std::min(static_cast<int>(bh) - 1, y0 + 1);
+            const float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+            Float3* hrow = hdr_buf_ + static_cast<size_t>(py) * w;
+            for (uint32_t px = 0u; px < w; ++px) {
+                const float fx = (static_cast<float>(px) + 0.5f) * sx_scale - 0.5f;
+                const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, static_cast<int>(bw) - 1);
+                const int x1 = std::min(static_cast<int>(bw) - 1, x0 + 1);
+                const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+                const Float3& c00 = b0[static_cast<size_t>(y0) * bw + static_cast<size_t>(x0)];
+                const Float3& c10 = b0[static_cast<size_t>(y0) * bw + static_cast<size_t>(x1)];
+                const Float3& c01 = b0[static_cast<size_t>(y1) * bw + static_cast<size_t>(x0)];
+                const Float3& c11 = b0[static_cast<size_t>(y1) * bw + static_cast<size_t>(x1)];
+                const float bx_r = (c00.x + (c10.x - c00.x) * tx) * (1.0f - ty) + (c01.x + (c11.x - c01.x) * tx) * ty;
+                const float bx_g = (c00.y + (c10.y - c00.y) * tx) * (1.0f - ty) + (c01.y + (c11.y - c01.y) * tx) * ty;
+                const float bx_b = (c00.z + (c10.z - c00.z) * tx) * (1.0f - ty) + (c01.z + (c11.z - c01.z) * tx) * ty;
+                hrow[px].x += bx_r * eff_bloom;
+                hrow[px].y += bx_g * eff_bloom;
+                hrow[px].z += bx_b * eff_bloom;
+            }
+        }
+    }
+
+    // 6. ACES Filmic tonemap + linear->sRGB -> RGBA8 (+ optional Rank 12 Cinematic PostFX)
     const float exposure = (cinematic_post_.active && cinematic_post_.exposure > 0.0f)
         ? std::max(cinematic_post_.exposure, 0.01f)
         : std::max(config_.exposure, 0.01f);
@@ -1115,17 +1606,31 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
         }
     }
 
-    // 7. Optional CPU UI overlay compositing (subtitles & HUD quads + SDF glyphs for offline Software export)
+    // 7. Full CPU UI overlay compositing (solid, textured, and bilinear derivative-AA SDF glyphs)
     if (ui_overlay_ != nullptr && !ui_overlay_->commands.empty() &&
         !ui_overlay_->vertices.empty() && !ui_overlay_->indices.empty()) {
         const auto& verts = ui_overlay_->vertices;
         const auto& idxs = ui_overlay_->indices;
+        auto unpack_rgba = [](uint32_t c, float out[4]) noexcept {
+            out[0] = static_cast<float>(c & 0xFFu) * (1.0f / 255.0f);
+            out[1] = static_cast<float>((c >> 8u) & 0xFFu) * (1.0f / 255.0f);
+            out[2] = static_cast<float>((c >> 16u) & 0xFFu) * (1.0f / 255.0f);
+            out[3] = static_cast<float>((c >> 24u) & 0xFFu) * (1.0f / 255.0f);
+        };
+        auto is_top_left = [](float x0, float y0, float x1, float y1) noexcept {
+            return (y0 < y1) || (y0 == y1 && x0 > x1);
+        };
+
         for (const RhiUiDrawCmd& cmd : ui_overlay_->commands) {
             const int clip_x0 = std::max(0, static_cast<int>(std::floor(cmd.clip_x)));
             const int clip_y0 = std::max(0, static_cast<int>(std::floor(cmd.clip_y)));
             const int clip_x1 = std::min(static_cast<int>(w), static_cast<int>(std::ceil(cmd.clip_x + cmd.clip_w)));
             const int clip_y1 = std::min(static_cast<int>(h), static_cast<int>(std::ceil(cmd.clip_y + cmd.clip_h)));
             if (clip_x1 <= clip_x0 || clip_y1 <= clip_y0) continue;
+
+            const CachedTexture* ui_tex = (!cmd.is_sdf && cmd.texture_id != 0ULL)
+                ? resolve_texture(cmd.texture_id, assets)
+                : nullptr;
 
             const uint32_t end_idx = std::min<uint32_t>(
                 cmd.index_offset + cmd.index_count,
@@ -1135,9 +1640,18 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                 const uint32_t i1 = idxs[ii + 1u];
                 const uint32_t i2 = idxs[ii + 2u];
                 if (i0 >= verts.size() || i1 >= verts.size() || i2 >= verts.size()) continue;
-                const RhiUiVertex& v0 = verts[i0];
-                const RhiUiVertex& v1 = verts[i1];
-                const RhiUiVertex& v2 = verts[i2];
+                RhiUiVertex v0 = verts[i0];
+                RhiUiVertex v1 = verts[i1];
+                RhiUiVertex v2 = verts[i2];
+
+                float area = (v1.pos[0] - v0.pos[0]) * (v2.pos[1] - v0.pos[1]) -
+                             (v2.pos[0] - v0.pos[0]) * (v1.pos[1] - v0.pos[1]);
+                if (std::abs(area) < 1e-5f) continue;
+                if (area < 0.0f) {
+                    std::swap(v1, v2);
+                    area = -area;
+                }
+                const float inv_area = 1.0f / area;
 
                 const int min_x = std::max(clip_x0, static_cast<int>(std::floor(std::min({v0.pos[0], v1.pos[0], v2.pos[0]}))));
                 const int max_x = std::min(clip_x1 - 1, static_cast<int>(std::ceil(std::max({v0.pos[0], v1.pos[0], v2.pos[0]}))));
@@ -1145,46 +1659,85 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
                 const int max_y = std::min(clip_y1 - 1, static_cast<int>(std::ceil(std::max({v0.pos[1], v1.pos[1], v2.pos[1]}))));
                 if (min_x > max_x || min_y > max_y) continue;
 
-                const float area = (v1.pos[0] - v0.pos[0]) * (v2.pos[1] - v0.pos[1]) -
-                                   (v2.pos[0] - v0.pos[0]) * (v1.pos[1] - v0.pos[1]);
-                if (std::abs(area) < 1e-5f) continue;
-                const float inv_area = 1.0f / area;
+                float c0[4]{}, c1[4]{}, c2[4]{};
+                unpack_rgba(v0.color, c0);
+                unpack_rgba(v1.color, c1);
+                unpack_rgba(v2.color, c2);
 
-                const float c_r = static_cast<float>(v0.color & 0xFFu) / 255.0f;
-                const float c_g = static_cast<float>((v0.color >> 8u) & 0xFFu) / 255.0f;
-                const float c_b = static_cast<float>((v0.color >> 16u) & 0xFFu) / 255.0f;
-                const float c_a = static_cast<float>((v0.color >> 24u) & 0xFFu) / 255.0f;
-                const bool is_sdf = (v0.flags == 2u) && !ui_overlay_->sdf_atlas_r8.empty() &&
-                                    ui_overlay_->sdf_width > 0u && ui_overlay_->sdf_height > 0u;
+                const size_t sdf_needed = static_cast<size_t>(ui_overlay_->sdf_width) * static_cast<size_t>(ui_overlay_->sdf_height);
+                const bool is_sdf = (v0.flags == 2u || cmd.is_sdf) &&
+                                    ui_overlay_->sdf_width > 0u && ui_overlay_->sdf_height > 0u &&
+                                    ui_overlay_->sdf_atlas_r8.size() >= sdf_needed;
+                const bool is_textured = (!is_sdf && v0.flags == 1u && ui_tex != nullptr &&
+                                          ui_tex->width > 0u && ui_tex->height > 0u);
+
+                // Top-left tie-breaker rules to avoid double-blending shared diagonal edges on quads
+                const float bias0 = is_top_left(v1.pos[0], v1.pos[1], v2.pos[0], v2.pos[1]) ? 0.0f : -1e-5f;
+                const float bias1 = is_top_left(v2.pos[0], v2.pos[1], v0.pos[0], v0.pos[1]) ? 0.0f : -1e-5f;
+                const float bias2 = is_top_left(v0.pos[0], v0.pos[1], v1.pos[0], v1.pos[1]) ? 0.0f : -1e-5f;
+
+                // True screen-space UV partial derivatives (du/dx, dv/dy) for SDF derivative-AA
+                const float dw0_dx = (v1.pos[1] - v2.pos[1]) * inv_area;
+                const float dw1_dx = (v2.pos[1] - v0.pos[1]) * inv_area;
+                const float dw2_dx = -(dw0_dx + dw1_dx);
+                const float dw0_dy = (v2.pos[0] - v1.pos[0]) * inv_area;
+                const float dw1_dy = (v0.pos[0] - v2.pos[0]) * inv_area;
+                const float dw2_dy = -(dw0_dy + dw1_dy);
+                const float du_dx = dw0_dx * v0.uv[0] + dw1_dx * v1.uv[0] + dw2_dx * v2.uv[0];
+                const float dv_dy = dw0_dy * v0.uv[1] + dw1_dy * v1.uv[1] + dw2_dy * v2.uv[1];
+                const float sdf_step_u = std::isfinite(du_dx) ? std::abs(du_dx) : 0.0f;
+                const float sdf_step_v = std::isfinite(dv_dy) ? std::abs(dv_dy) : 0.0f;
 
                 for (int y = min_y; y <= max_y; ++y) {
                     const float py = static_cast<float>(y) + 0.5f;
                     for (int x = min_x; x <= max_x; ++x) {
                         const float px = static_cast<float>(x) + 0.5f;
-                        const float w0 = ((v1.pos[0] - px) * (v2.pos[1] - py) - (v2.pos[0] - px) * (v1.pos[1] - py)) * inv_area;
-                        const float w1 = ((v2.pos[0] - px) * (v0.pos[1] - py) - (v0.pos[0] - px) * (v2.pos[1] - py)) * inv_area;
-                        const float w2 = 1.0f - w0 - w1;
-                        if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+                        const float e0 = (v1.pos[0] - px) * (v2.pos[1] - py) - (v2.pos[0] - px) * (v1.pos[1] - py);
+                        const float e1 = (v2.pos[0] - px) * (v0.pos[1] - py) - (v0.pos[0] - px) * (v2.pos[1] - py);
+                        const float e2 = (v0.pos[0] - px) * (v1.pos[1] - py) - (v1.pos[0] - px) * (v0.pos[1] - py);
+                        if (e0 + bias0 < 0.0f || e1 + bias1 < 0.0f || e2 + bias2 < 0.0f) continue;
 
-                        float alpha = c_a;
-                        if (is_sdf) {
+                        const float w0 = e0 * inv_area;
+                        const float w1 = e1 * inv_area;
+                        const float w2 = 1.0f - w0 - w1;
+
+                        float cr = w0 * c0[0] + w1 * c1[0] + w2 * c2[0];
+                        float cg = w0 * c0[1] + w1 * c1[1] + w2 * c2[1];
+                        float cb = w0 * c0[2] + w1 * c1[2] + w2 * c2[2];
+                        float ca = w0 * c0[3] + w1 * c1[3] + w2 * c2[3];
+
+                        if (is_textured) {
+                            const float u = w0 * v0.uv[0] + w1 * v1.uv[0] + w2 * v2.uv[0];
+                            const float v = w0 * v0.uv[1] + w1 * v1.uv[1] + w2 * v2.uv[1];
+                            uint8_t tp[4]{};
+                            sample_tex_rgba_raw(ui_tex, u, v, tp);
+                            cr *= static_cast<float>(tp[0]) * (1.0f / 255.0f);
+                            cg *= static_cast<float>(tp[1]) * (1.0f / 255.0f);
+                            cb *= static_cast<float>(tp[2]) * (1.0f / 255.0f);
+                            ca *= static_cast<float>(tp[3]) * (1.0f / 255.0f);
+                        } else if (is_sdf) {
                             const float u = std::clamp(w0 * v0.uv[0] + w1 * v1.uv[0] + w2 * v2.uv[0], 0.0f, 1.0f);
                             const float v = std::clamp(w0 * v0.uv[1] + w1 * v1.uv[1] + w2 * v2.uv[1], 0.0f, 1.0f);
-                            const uint32_t sx = std::min(ui_overlay_->sdf_width - 1u,
-                                static_cast<uint32_t>(u * static_cast<float>(ui_overlay_->sdf_width)));
-                            const uint32_t sy = std::min(ui_overlay_->sdf_height - 1u,
-                                static_cast<uint32_t>(v * static_cast<float>(ui_overlay_->sdf_height)));
-                            const float dist = static_cast<float>(
-                                ui_overlay_->sdf_atlas_r8[static_cast<size_t>(sy) * ui_overlay_->sdf_width + sx]) / 255.0f;
-                            const float cov = std::clamp((dist - 0.44f) / 0.12f, 0.0f, 1.0f);
-                            alpha *= cov;
+                            const float dist = sample_r8_bilinear(
+                                ui_overlay_->sdf_atlas_r8, ui_overlay_->sdf_width, ui_overlay_->sdf_height, u, v);
+                            const float dist_r = sample_r8_bilinear(
+                                ui_overlay_->sdf_atlas_r8, ui_overlay_->sdf_width, ui_overlay_->sdf_height,
+                                std::min(1.0f, u + std::max(sdf_step_u, 1.0f / static_cast<float>(ui_overlay_->sdf_width))), v);
+                            const float dist_d = sample_r8_bilinear(
+                                ui_overlay_->sdf_atlas_r8, ui_overlay_->sdf_width, ui_overlay_->sdf_height,
+                                u, std::min(1.0f, v + std::max(sdf_step_v, 1.0f / static_cast<float>(ui_overlay_->sdf_height))));
+                            const float fw = std::max(std::abs(dist_r - dist) + std::abs(dist_d - dist), 0.025f);
+                            const float cov = sw_smoothstep(0.5f - fw, 0.5f + fw, dist);
+                            ca *= cov;
                         }
-                        if (alpha <= 0.002f) continue;
+
+                        if (ca <= 0.002f) continue;
                         uint8_t* dst = ldr_rgba8_ + (static_cast<size_t>(y) * w + static_cast<size_t>(x)) * 4u;
-                        const float inv_a = 1.0f - alpha;
-                        dst[0] = static_cast<uint8_t>(std::clamp(c_r * 255.0f * alpha + static_cast<float>(dst[0]) * inv_a, 0.0f, 255.0f));
-                        dst[1] = static_cast<uint8_t>(std::clamp(c_g * 255.0f * alpha + static_cast<float>(dst[1]) * inv_a, 0.0f, 255.0f));
-                        dst[2] = static_cast<uint8_t>(std::clamp(c_b * 255.0f * alpha + static_cast<float>(dst[2]) * inv_a, 0.0f, 255.0f));
+                        const float a = std::clamp(ca, 0.0f, 1.0f);
+                        const float inv_a = 1.0f - a;
+                        dst[0] = static_cast<uint8_t>(std::clamp(cr * 255.0f * a + static_cast<float>(dst[0]) * inv_a, 0.0f, 255.0f));
+                        dst[1] = static_cast<uint8_t>(std::clamp(cg * 255.0f * a + static_cast<float>(dst[1]) * inv_a, 0.0f, 255.0f));
+                        dst[2] = static_cast<uint8_t>(std::clamp(cb * 255.0f * a + static_cast<float>(dst[2]) * inv_a, 0.0f, 255.0f));
                         dst[3] = 255u;
                     }
                 }

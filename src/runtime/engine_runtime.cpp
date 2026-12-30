@@ -477,6 +477,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.enable_cloth_hair = config_.enable_cloth_hair;
         rcfg.enable_atmosphere = config_.enable_atmosphere;
         rcfg.enable_volumetric_clouds = config_.enable_volumetric_clouds;
+        rcfg.enable_pbr_maps = config_.enable_pbr_maps;
         rcfg.pipeline_cache_dir = config_.pipeline_cache_dir;
         rcfg.enable_pipeline_cache = config_.enable_pipeline_cache;
         rcfg.streaming_upload_budget_bytes_per_frame = config_.streaming_upload_budget_bytes_per_frame;

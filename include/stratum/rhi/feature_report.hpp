@@ -187,6 +187,10 @@ struct HardwareFeatureReport {
     bool sparse_probe_verified = false;
     std::string vt_active_mode = "inactive";
 
+    bool webgpu_compiled_in = false;
+    bool webgpu_runtime_available = false;
+    std::string webgpu_detail;
+
     std::string upscaler_requested = "auto";
     std::string upscaler_active = "none";
     std::string upscaler_quality = "quality";

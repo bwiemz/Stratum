@@ -340,4 +340,26 @@ if(NOT STRATUM_NO_VULKAN)
     endif()
 
     add_test(NAME test_upscaler_gpu COMMAND test_upscaler_gpu)
+
+    add_executable(test_backend_maturity_gpu
+        test_backend_maturity_gpu.cpp
+    )
+
+    target_compile_features(test_backend_maturity_gpu PRIVATE cxx_std_23)
+
+    target_link_libraries(test_backend_maturity_gpu
+        PRIVATE
+            stratum_render
+    )
+
+    target_compile_definitions(test_backend_maturity_gpu
+        PRIVATE
+            STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+            STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+            STRATUM_COMPILED_SHADERS_DIR="${CMAKE_BINARY_DIR}/share/stratum/shaders"
+    )
+
+    add_dependencies(test_backend_maturity_gpu stratum_render stratum_ui stratum_animation)
+
+    add_test(NAME test_backend_maturity_gpu COMMAND test_backend_maturity_gpu)
 endif()

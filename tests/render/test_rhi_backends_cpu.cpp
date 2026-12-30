@@ -609,7 +609,8 @@ STRATUM_TEST(PlatformCapsAndRhiBackendRegistry) {
     const PlatformCapabilities wasm = query_platform_capabilities_for(PlatformTarget::WebAssembly);
     STRATUM_EXPECT_TRUE(wasm.is_web);
     STRATUM_EXPECT_FALSE(wasm.supports_dynamic_libraries);
-    STRATUM_EXPECT_EQ(wasm.recommended_backend, std::string("software"));
+    STRATUM_EXPECT_EQ(wasm.recommended_backend, std::string("webgpu"));
+    STRATUM_EXPECT_TRUE(platform_supports_backend(PlatformTarget::WebAssembly, "webgpu"));
     STRATUM_EXPECT_TRUE(platform_supports_backend(PlatformTarget::WebAssembly, "software"));
 
     const PlatformCapabilities android = query_platform_capabilities_for(PlatformTarget::Android);
@@ -627,11 +628,13 @@ STRATUM_TEST(PlatformCapsAndRhiBackendRegistry) {
     STRATUM_EXPECT_TRUE(parse_rhi_backend("opengl", parsed_bk) && parsed_bk == RhiBackendKind::OpenGL);
     STRATUM_EXPECT_TRUE(parse_rhi_backend("d3d12", parsed_bk) && parsed_bk == RhiBackendKind::Direct3D12);
     STRATUM_EXPECT_TRUE(parse_rhi_backend("metal", parsed_bk) && parsed_bk == RhiBackendKind::Metal);
+    STRATUM_EXPECT_TRUE(parse_rhi_backend("webgpu", parsed_bk) && parsed_bk == RhiBackendKind::WebGPU);
+    STRATUM_EXPECT_TRUE(parse_rhi_backend("wgpu", parsed_bk) && parsed_bk == RhiBackendKind::WebGPU);
     STRATUM_EXPECT_TRUE(parse_rhi_backend("software", parsed_bk) && parsed_bk == RhiBackendKind::Software);
     STRATUM_EXPECT_FALSE(parse_rhi_backend("bogus", parsed_bk));
 
     const std::vector<RhiBackendInfo> list = enumerate_rhi_backends();
-    STRATUM_EXPECT_EQ(list.size(), 5u);
+    STRATUM_EXPECT_EQ(list.size(), 6u);
     bool found_sw = false;
     for (const auto& b : list) {
         if (b.kind == RhiBackendKind::Software) {

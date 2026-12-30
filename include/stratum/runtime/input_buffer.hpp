@@ -26,6 +26,8 @@ public:
     static constexpr size_t kAxisCount = platform::InputSystem::kAxisCount;
     static constexpr size_t kMouseButtonCount = platform::InputSystem::kMouseButtonCount;
     static constexpr size_t kMaxScancodes = platform::InputSystem::kMaxScancodes;
+    static constexpr size_t kMaxTouchPoints = platform::InputSystem::kMaxTouchPoints;
+    static constexpr size_t kMaxGamepads = platform::InputSystem::kMaxGamepads;
 
     struct StateSnapshot {
         float buffer_window_sec = 0.0f;
@@ -51,6 +53,13 @@ public:
         uint8_t key_mods = platform::KeyMod_None;
         std::string pending_text_input;
         std::string step_text_input;
+        std::array<platform::TouchPoint, kMaxTouchPoints> touches{};
+        std::array<platform::GamepadState, kMaxGamepads> gamepads{};
+        bool in_background = false;
+        bool pending_low_memory = false;
+        bool step_low_memory = false;
+        std::vector<platform::AppLifecycleEvent> pending_lifecycle_events;
+        std::vector<platform::AppLifecycleEvent> step_lifecycle_events;
     };
 
     explicit FixedStepInputBuffer(float buffer_window_sec = 0.0f) noexcept;
@@ -109,6 +118,22 @@ public:
     [[nodiscard]] uint8_t key_mods() const noexcept { return key_mods_; }
     [[nodiscard]] std::string_view text_input() const noexcept { return step_text_input_; }
 
+    // Multi-touch, gamepad, and mobile lifecycle accessors
+    [[nodiscard]] uint32_t active_touch_count() const noexcept;
+    [[nodiscard]] std::span<const platform::TouchPoint> touch_points() const noexcept { return step_touches_; }
+    [[nodiscard]] const platform::TouchPoint* find_touch(uint64_t finger_id) const noexcept;
+    [[nodiscard]] uint32_t connected_gamepad_count() const noexcept;
+    [[nodiscard]] const platform::GamepadState& gamepad(uint32_t slot = 0u) const noexcept;
+    [[nodiscard]] bool is_gamepad_button_pressed(platform::GamepadButton btn, uint32_t slot = 0u) const noexcept;
+    [[nodiscard]] bool just_gamepad_button_pressed(platform::GamepadButton btn, uint32_t slot = 0u) const noexcept;
+    [[nodiscard]] bool just_gamepad_button_released(platform::GamepadButton btn, uint32_t slot = 0u) const noexcept;
+    [[nodiscard]] float gamepad_axis(platform::GamepadAxis ax, uint32_t slot = 0u) const noexcept;
+    [[nodiscard]] bool is_in_background() const noexcept { return in_background_; }
+    [[nodiscard]] bool received_low_memory() const noexcept { return step_low_memory_; }
+    [[nodiscard]] std::span<const platform::AppLifecycleEvent> lifecycle_events() const noexcept {
+        return step_lifecycle_events_;
+    }
+
     // Lossless snapshot/restore for deterministic save-game & mid-replay resumption.
     [[nodiscard]] StateSnapshot capture_snapshot() const;
     void restore_snapshot(const StateSnapshot& snap);
@@ -152,6 +177,16 @@ private:
     bool ttl_aged_this_step_ = false;
     std::string pending_text_input_;
     std::string step_text_input_;
+
+    std::array<platform::TouchPoint, kMaxTouchPoints> pending_touches_{};
+    std::array<platform::TouchPoint, kMaxTouchPoints> step_touches_{};
+    std::array<platform::GamepadState, kMaxGamepads> pending_gamepads_{};
+    std::array<platform::GamepadState, kMaxGamepads> step_gamepads_{};
+    bool in_background_ = false;
+    bool pending_low_memory_ = false;
+    bool step_low_memory_ = false;
+    std::vector<platform::AppLifecycleEvent> pending_lifecycle_events_;
+    std::vector<platform::AppLifecycleEvent> step_lifecycle_events_;
 
     platform::InputSystem step_input_{};
 };

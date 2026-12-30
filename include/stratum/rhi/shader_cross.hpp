@@ -73,6 +73,12 @@ struct SpirvStructMember {
     uint32_t size_bytes = 0u;
 };
 
+struct SpirvStructDef {
+    std::string name;
+    uint32_t size_bytes = 0u;
+    std::vector<SpirvStructMember> members;
+};
+
 struct SpirvStageIo {
     std::string name;
     uint32_t location = 0u;
@@ -114,6 +120,7 @@ struct SpirvReflection {
     std::vector<uint32_t> capabilities;
     std::vector<SpirvStageIo> inputs;
     std::vector<SpirvStageIo> outputs;
+    std::vector<SpirvStructDef> struct_defs;
     std::vector<SpirvResourceBinding> bindings;
     std::optional<SpirvPushConstantBlock> push_constants;
 };
@@ -141,6 +148,8 @@ struct ShaderCrossResult {
     std::string source;
     SpirvReflection reflection{};
     std::vector<TargetBindingSlot> remapped_bindings;
+    bool decompiled_body = false;
+    uint32_t translated_instruction_count = 0u;
 };
 
 [[nodiscard]] constexpr std::string_view to_string(ShaderStage stage) noexcept {

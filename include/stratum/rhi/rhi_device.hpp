@@ -25,7 +25,8 @@ enum class RhiBackendKind : uint8_t {
     OpenGL = 2,
     Direct3D12 = 3,
     Metal = 4,
-    Software = 5
+    Software = 5,
+    WebGPU = 6
 };
 
 enum class RhiPixelFormat : uint8_t {
@@ -54,6 +55,7 @@ enum class RhiPixelFormat : uint8_t {
         case RhiBackendKind::Direct3D12: return "d3d12";
         case RhiBackendKind::Metal: return "metal";
         case RhiBackendKind::Software: return "software";
+        case RhiBackendKind::WebGPU: return "webgpu";
     }
     return "unknown";
 }
@@ -97,6 +99,11 @@ struct RhiDeviceConfig {
     float shadow_bias = 0.0025f;
     Float3 ambient_color{0.12f, 0.14f, 0.18f};
     bool enable_validation = false;
+    bool enable_bloom = false;
+    float bloom_intensity = 0.0f;
+    bool enable_atmosphere = false;
+    bool enable_pbr_maps = true;
+    bool allow_software_fallback = false;
     VkDeviceSelection device_selection{};
     platform::PlatformWindow* window = nullptr;
 };
@@ -184,6 +191,34 @@ struct RhiUiOverlayData {
     uint32_t sdf_height = 0u;
 };
 
+// Pure-RHI skinned vertex & mesh overlay payload so non-Vulkan backends (OpenGL 4.6,
+// Software, D3D12, Metal, WebGPU) can perform 4-bone linear-blend skinning directly.
+struct RhiSkinnedVertex {
+    float pos[3]{0.0f, 0.0f, 0.0f};
+    float normal[3]{0.0f, 1.0f, 0.0f};
+    float tangent[3]{1.0f, 0.0f, 0.0f};
+    float uv[2]{0.0f, 0.0f};
+    uint16_t joints[4]{0u, 0u, 0u, 0u};
+    float weights[4]{1.0f, 0.0f, 0.0f, 0.0f};
+};
+
+struct RhiSkinnedMeshOverlay {
+    uint64_t entity_packed_id = 0ULL;
+    std::span<const RhiSkinnedVertex> rest_vertices;
+    std::span<const uint32_t> indices;
+    std::span<const Mat4> bone_matrices;
+};
+
+// Pure-RHI camera-facing billboard particle instance for secondary/cross-platform backends.
+struct RhiParticleBillboard {
+    Float3 position{0.0f, 0.0f, 0.0f};
+    float size = 0.25f;
+    Float4 color{1.0f, 1.0f, 1.0f, 1.0f};
+    float rotation_rad = 0.0f;
+    uint64_t texture_id = 0ULL;
+    bool additive = true;
+};
+
 // Rank 12 Cinematic Post-Processing overrides (SequencePlayer -> EngineRuntime -> Renderer/RHI).
 // When `active == false`, all backends execute their exact unmodified fast path (zero overhead,
 // bit-exact visual regression golden parity).
@@ -226,9 +261,12 @@ public:
         uint32_t& out_width,
         uint32_t& out_height) = 0;
     [[nodiscard]] virtual Status dump_ppm(const std::filesystem::path& out_path) = 0;
+    [[nodiscard]] virtual Status dump_png(const std::filesystem::path& out_path);
 
     virtual void set_debug_view_mode(DebugViewMode /*mode*/) noexcept {}
     virtual void set_ui_overlay(const RhiUiOverlayData* /*overlay*/) noexcept {}
+    virtual void set_skinned_meshes(std::span<const RhiSkinnedMeshOverlay> /*skinned*/) noexcept {}
+    virtual void set_particles(std::span<const RhiParticleBillboard> /*particles*/) noexcept {}
     virtual void set_cinematic_post_params(const CinematicPostParams& /*params*/) noexcept {}
 
     [[nodiscard]] virtual uint64_t allocated_bytes() const noexcept { return 0u; }
@@ -242,7 +280,7 @@ void register_rhi_backend(RhiBackendKind kind,
                           RhiDeviceFactoryFn factory,
                           RhiBackendProbeFn probe) noexcept;
 
-// Enumerates all 5 concrete RHI backends (Vulkan, OpenGL, Direct3D12, Metal, Software).
+// Enumerates all 6 concrete RHI backends (Vulkan, OpenGL, Direct3D12, Metal, WebGPU, Software).
 [[nodiscard]] std::vector<RhiBackendInfo> enumerate_rhi_backends();
 
 // Resolves `RhiBackendKind::Auto` using host platform capabilities & runtime availability.

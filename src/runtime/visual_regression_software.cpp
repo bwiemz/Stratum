@@ -510,6 +510,9 @@ Result<PpmImage> render_golden_case_software(const GoldenCaseSpec& spec,
     cfg.height = spec.height;
     cfg.shadow_map_size = 1024u;
     cfg.ambient_color = doc.settings.ambient;
+    cfg.enable_pbr_maps = spec.enable_nextgen;
+    cfg.enable_bloom = spec.enable_bloom;
+    cfg.enable_atmosphere = spec.enable_atmosphere;
     if (auto st = sw.init(cfg); !st) {
         cleanup();
         return std::unexpected(st.error());

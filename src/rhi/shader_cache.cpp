@@ -320,6 +320,12 @@ void write_resource_binding(std::vector<uint8_t>& buf, const SpirvResourceBindin
     for (const SpirvStageIo& io : r.reflection.outputs) {
         total += sizeof(SpirvStageIo) + io.name.size() + io.type.struct_name.size();
     }
+    for (const SpirvStructDef& sd : r.reflection.struct_defs) {
+        total += sizeof(SpirvStructDef) + sd.name.size();
+        for (const SpirvStructMember& m : sd.members) {
+            total += sizeof(SpirvStructMember) + m.name.size() + m.type.struct_name.size();
+        }
+    }
     for (const SpirvResourceBinding& b : r.reflection.bindings) {
         total += sizeof(SpirvResourceBinding) + b.name.size() + b.type_name.size();
         for (const SpirvStructMember& m : b.members) {
@@ -630,6 +636,16 @@ Result<std::vector<uint8_t>> ShaderCache::serialize_cross_blob(
         write_stage_io(payload, io);
     }
 
+    write_u32(payload, static_cast<uint32_t>(r.struct_defs.size()));
+    for (const SpirvStructDef& sd : r.struct_defs) {
+        write_string(payload, sd.name);
+        write_u32(payload, sd.size_bytes);
+        write_u32(payload, static_cast<uint32_t>(sd.members.size()));
+        for (const SpirvStructMember& m : sd.members) {
+            write_struct_member(payload, m);
+        }
+    }
+
     write_u32(payload, static_cast<uint32_t>(r.bindings.size()));
     for (const SpirvResourceBinding& b : r.bindings) {
         write_resource_binding(payload, b);
@@ -655,6 +671,9 @@ Result<std::vector<uint8_t>> ShaderCache::serialize_cross_blob(
         write_u32(payload, s.target_space);
         write_u8(payload, static_cast<uint8_t>(s.hlsl_register_kind));
     }
+
+    write_u8(payload, result.decompiled_body ? 1u : 0u);
+    write_u32(payload, result.translated_instruction_count);
 
     return wrap_stsc_envelope(key, payload);
 }
@@ -728,6 +747,26 @@ Result<ShaderCrossResult> ShaderCache::deserialize_cross_blob(
         }
     }
 
+    uint32_t sd_count = 0u;
+    if (!r.read_u32(sd_count) || sd_count > kMaxVecElements) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Corrupt STSC struct def count"));
+    }
+    refl.struct_defs.resize(sd_count);
+    for (uint32_t i = 0u; i < sd_count; ++i) {
+        SpirvStructDef& sd = refl.struct_defs[i];
+        uint32_t mc = 0u;
+        if (!r.read_string(sd.name) || !r.read_u32(sd.size_bytes) ||
+            !r.read_u32(mc) || mc > kMaxVecElements) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Corrupt STSC struct def header"));
+        }
+        sd.members.resize(mc);
+        for (uint32_t mi = 0u; mi < mc; ++mi) {
+            if (!read_struct_member(r, sd.members[mi])) {
+                return std::unexpected(make_error(ErrorCode::ValidationError, "Corrupt STSC struct def member"));
+            }
+        }
+    }
+
     uint32_t bind_count = 0u;
     if (!r.read_u32(bind_count) || bind_count > kMaxVecElements) {
         return std::unexpected(make_error(ErrorCode::ValidationError, "Corrupt STSC binding count"));
@@ -783,6 +822,12 @@ Result<ShaderCrossResult> ShaderCache::deserialize_cross_blob(
         s.kind = static_cast<SpirvResourceKind>(k_u8);
         s.hlsl_register_kind = static_cast<char>(reg_u8);
     }
+
+    uint8_t decomp_u8 = 0u;
+    if (!r.read_u8(decomp_u8) || !r.read_u32(out.translated_instruction_count)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Corrupt STSC decompile metadata"));
+    }
+    out.decompiled_body = (decomp_u8 != 0u);
 
     if (!r.at_end()) {
         return std::unexpected(make_error(ErrorCode::ValidationError, "Trailing bytes in STSC cross payload"));

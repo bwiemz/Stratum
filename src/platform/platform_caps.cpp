@@ -157,7 +157,7 @@ std::string_view recommended_backend_name(PlatformTarget target) noexcept {
         case PlatformTarget::iOS:
             return "metal";
         case PlatformTarget::WebAssembly:
-            return "software";
+            return "webgpu";
     }
     return "software";
 }
@@ -167,26 +167,30 @@ bool platform_supports_backend(PlatformTarget target, std::string_view backend_n
         eq_icase(backend_name, "sw") || eq_icase(backend_name, "cpu")) {
         return true;
     }
+    const bool is_wgpu = eq_icase(backend_name, "webgpu") || eq_icase(backend_name, "wgpu");
     switch (target) {
         case PlatformTarget::Linux:
             return eq_icase(backend_name, "vulkan") || eq_icase(backend_name, "vk") ||
-                   eq_icase(backend_name, "opengl") || eq_icase(backend_name, "gl");
+                   eq_icase(backend_name, "opengl") || eq_icase(backend_name, "gl") ||
+                   is_wgpu;
         case PlatformTarget::Windows:
             return eq_icase(backend_name, "vulkan") || eq_icase(backend_name, "vk") ||
                    eq_icase(backend_name, "d3d12") || eq_icase(backend_name, "dx12") ||
                    eq_icase(backend_name, "direct3d12") ||
-                   eq_icase(backend_name, "opengl") || eq_icase(backend_name, "gl");
+                   eq_icase(backend_name, "opengl") || eq_icase(backend_name, "gl") ||
+                   is_wgpu;
         case PlatformTarget::MacOS:
             return eq_icase(backend_name, "metal") || eq_icase(backend_name, "mtl") ||
                    eq_icase(backend_name, "vulkan") || eq_icase(backend_name, "vk") ||
-                   eq_icase(backend_name, "opengl") || eq_icase(backend_name, "gl");
+                   eq_icase(backend_name, "opengl") || eq_icase(backend_name, "gl") ||
+                   is_wgpu;
         case PlatformTarget::Android:
             return eq_icase(backend_name, "vulkan") || eq_icase(backend_name, "vk") ||
                    eq_icase(backend_name, "opengl") || eq_icase(backend_name, "gl");
         case PlatformTarget::iOS:
             return eq_icase(backend_name, "metal") || eq_icase(backend_name, "mtl");
         case PlatformTarget::WebAssembly:
-            return false;
+            return is_wgpu;
     }
     return false;
 }

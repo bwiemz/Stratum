@@ -7067,7 +7067,7 @@ STRATUM_TEST(Rank35_MultiBackendRhi_VulkanOpenGLSoftwareParityAndCrossCompile) {
     // 1. Probe live hardware backends (Vulkan 1.3/1.4 + OpenGL 4.6 EGL Blackwell + Software)
     rhi::register_gpu_rhi_backends();
     const std::vector<rhi::RhiBackendInfo> backends = rhi::enumerate_rhi_backends();
-    STRATUM_EXPECT_EQ(backends.size(), 5u);
+    STRATUM_EXPECT_EQ(backends.size(), 6u);
     bool vk_avail = false;
     bool gl_avail = false;
     bool sw_avail = false;

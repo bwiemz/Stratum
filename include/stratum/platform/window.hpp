@@ -16,6 +16,8 @@ struct WindowDesc {
     bool headless = false;
     bool resizable = true;
     bool opengl = false;
+    bool high_dpi = true;
+    float dpi_scale = 1.0f;
 };
 
 // Note: Intentionally excludes <SDL3/SDL_vulkan.h> and any Vk* types from the
@@ -52,6 +54,12 @@ public:
 
     [[nodiscard]] uint32_t width() const noexcept { return width_; }
     [[nodiscard]] uint32_t height() const noexcept { return height_; }
+    [[nodiscard]] uint32_t logical_width() const noexcept { return width_; }
+    [[nodiscard]] uint32_t logical_height() const noexcept { return height_; }
+    [[nodiscard]] uint32_t physical_width() const noexcept { return physical_width_; }
+    [[nodiscard]] uint32_t physical_height() const noexcept { return physical_height_; }
+    [[nodiscard]] float dpi_scale() const noexcept { return dpi_scale_; }
+    void set_headless_dpi_scale(float scale) noexcept;
     [[nodiscard]] bool is_headless() const noexcept { return headless_; }
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] bool was_resized() const noexcept { return resized_; }
@@ -61,12 +69,17 @@ private:
     void* window_ = nullptr;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    uint32_t physical_width_ = 0;
+    uint32_t physical_height_ = 0;
+    float dpi_scale_ = 1.0f;
     bool headless_ = false;
     bool opengl_ = false;
     bool initialized_ = false;
     bool sdl_video_acquired_ = false;
+    bool sdl_gamepad_acquired_ = false;
     bool should_close_ = false;
     bool resized_ = false;
+    std::vector<void*> open_gamepads_;
 };
 
 } // namespace stratum::platform

@@ -102,11 +102,13 @@ public:
         uint32_t& out_width,
         uint32_t& out_height) override;
     [[nodiscard]] Status dump_ppm(const std::filesystem::path& out_path) override;
+    void set_ui_overlay(const RhiUiOverlayData* overlay) noexcept override { ui_overlay_ = overlay; }
 
 private:
     RhiDeviceConfig config_{};
     RhiCapabilities caps_{};
     void* native_state_ = nullptr;
+    const RhiUiOverlayData* ui_overlay_ = nullptr;
     bool initialized_ = false;
 };
 

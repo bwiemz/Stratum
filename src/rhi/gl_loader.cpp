@@ -8,6 +8,16 @@
 #include <mutex>
 #include <string>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace stratum::rhi {
 
 namespace {
@@ -217,6 +227,7 @@ Status GlDispatchTable::load(gl::PFN_eglGetProcAddress egl_gpa,
         req("glActiveTexture", active_texture) &&
         req("glBindTexture", bind_texture) &&
         req("glTexImage2D", tex_image_2d) &&
+        req("glTexImage3D", tex_image_3d) &&
         req("glTexParameteri", tex_parameteri) &&
         req("glTexParameterfv", tex_parameterfv) &&
         req("glGenerateMipmap", generate_mipmap) &&
@@ -224,6 +235,7 @@ Status GlDispatchTable::load(gl::PFN_eglGetProcAddress egl_gpa,
         req("glDeleteFramebuffers", delete_framebuffers) &&
         req("glBindFramebuffer", bind_framebuffer) &&
         req("glFramebufferTexture2D", framebuffer_texture_2d) &&
+        req("glFramebufferTextureLayer", framebuffer_texture_layer) &&
         req("glCheckFramebufferStatus", check_framebuffer_status) &&
         req("glBlitFramebuffer", blit_framebuffer) &&
         req("glCreateShader", create_shader) &&
@@ -240,11 +252,14 @@ Status GlDispatchTable::load(gl::PFN_eglGetProcAddress egl_gpa,
         req("glGetProgramInfoLog", get_program_info_log) &&
         req("glUseProgram", use_program) &&
         req("glGetUniformLocation", get_uniform_location) &&
+        req("glGetUniformBlockIndex", get_uniform_block_index) &&
+        req("glUniformBlockBinding", uniform_block_binding) &&
         req("glUniform1i", uniform_1i) &&
         req("glUniform1f", uniform_1f) &&
         req("glUniform2f", uniform_2f) &&
         req("glUniform3f", uniform_3f) &&
         req("glUniform4f", uniform_4f) &&
+        req("glUniform4i", uniform_4i) &&
         req("glUniformMatrix4fv", uniform_matrix4fv) &&
         req("glUniformMatrix3fv", uniform_matrix3fv);
 
@@ -435,5 +450,276 @@ void HeadlessEglContext::shutdown() noexcept {
     egl_vendor_.clear();
     initialized_ = false;
 }
+
+// ============================================================================
+// HeadlessWglContext (Win32 dynamic opengl32.dll + WGL_ARB_create_context)
+// ============================================================================
+#if defined(_WIN32)
+namespace {
+using PFN_wglCreateContext = HGLRC (WINAPI*)(HDC);
+using PFN_wglDeleteContext = BOOL (WINAPI*)(HGLRC);
+using PFN_wglMakeCurrent = BOOL (WINAPI*)(HDC, HGLRC);
+using PFN_wglGetProcAddress = PROC (WINAPI*)(LPCSTR);
+using PFN_wglCreateContextAttribsARB = HGLRC (WINAPI*)(HDC, HGLRC, const int*);
+
+constexpr int kWglContextMajorVersionArb = 0x2091;
+constexpr int kWglContextMinorVersionArb = 0x2092;
+constexpr int kWglContextProfileMaskArb = 0x9126;
+constexpr int kWglContextCoreProfileBitArb = 0x00000001;
+} // namespace
+
+void* HeadlessWglContext::get_proc_address(const char* name) noexcept {
+    if (!name) return nullptr;
+    void* gl_lib = acquire_gl_library();
+    if (!gl_lib) return nullptr;
+    PFN_wglGetProcAddress gpa = nullptr;
+    if (load_sym_from_lib(gl_lib, "wglGetProcAddress", gpa) && gpa != nullptr) {
+        PROC p = gpa(name);
+        const uintptr_t pv = reinterpret_cast<uintptr_t>(p);
+        if (pv != 0u && pv != 1u && pv != 2u && pv != 3u && pv != static_cast<uintptr_t>(-1)) {
+            return reinterpret_cast<void*>(pv);
+        }
+    }
+    if (auto sym = core::os_get_symbol(gl_lib, name); sym.has_value()) {
+        return *sym;
+    }
+    return nullptr;
+}
+
+Status HeadlessWglContext::init() {
+    shutdown();
+    void* gl_lib = acquire_gl_library();
+    if (!gl_lib) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Failed loading opengl32.dll for HeadlessWglContext"));
+    }
+    PFN_wglCreateContext fn_create = nullptr;
+    PFN_wglDeleteContext fn_delete = nullptr;
+    PFN_wglMakeCurrent fn_make_cur = nullptr;
+    PFN_wglGetProcAddress fn_gpa = nullptr;
+    if (!load_sym_from_lib(gl_lib, "wglCreateContext", fn_create) ||
+        !load_sym_from_lib(gl_lib, "wglDeleteContext", fn_delete) ||
+        !load_sym_from_lib(gl_lib, "wglMakeCurrent", fn_make_cur) ||
+        !load_sym_from_lib(gl_lib, "wglGetProcAddress", fn_gpa)) {
+        return std::unexpected(make_error(ErrorCode::Internal, "opengl32.dll missing WGL bootstrap entry points"));
+    }
+
+    HWND hwnd = ::CreateWindowExW(
+        0u, L"STATIC", L"StratumHeadlessWGL", WS_POPUP,
+        0, 0, 1, 1, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+    if (!hwnd) {
+        return std::unexpected(make_error(ErrorCode::Internal, "CreateWindowExW failed for HeadlessWglContext"));
+    }
+    HDC hdc = ::GetDC(hwnd);
+    if (!hdc) {
+        ::DestroyWindow(hwnd);
+        return std::unexpected(make_error(ErrorCode::Internal, "GetDC failed for HeadlessWglContext"));
+    }
+
+    PIXELFORMATDESCRIPTOR pfd{};
+    pfd.nSize = sizeof(pfd);
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    pfd.cDepthBits = 24;
+    pfd.cStencilBits = 8;
+    pfd.iLayerType = PFD_MAIN_PLANE;
+    const int pf = ::ChoosePixelFormat(hdc, &pfd);
+    if (pf == 0 || !::SetPixelFormat(hdc, pf, &pfd)) {
+        ::ReleaseDC(hwnd, hdc);
+        ::DestroyWindow(hwnd);
+        return std::unexpected(make_error(ErrorCode::Internal, "SetPixelFormat failed for HeadlessWglContext"));
+    }
+
+    HGLRC legacy = fn_create(hdc);
+    if (!legacy || !fn_make_cur(hdc, legacy)) {
+        if (legacy) fn_delete(legacy);
+        ::ReleaseDC(hwnd, hdc);
+        ::DestroyWindow(hwnd);
+        return std::unexpected(make_error(ErrorCode::Internal, "Bootstrap wglCreateContext failed"));
+    }
+
+    HGLRC core_ctx = nullptr;
+    PFN_wglCreateContextAttribsARB fn_create_arb =
+        reinterpret_cast<PFN_wglCreateContextAttribsARB>(fn_gpa("wglCreateContextAttribsARB"));
+    if (fn_create_arb) {
+        static constexpr int kVersions[3][2] = {{4, 6}, {4, 5}, {3, 3}};
+        for (int i = 0; i < 3 && !core_ctx; ++i) {
+            const int attribs[] = {
+                kWglContextMajorVersionArb, kVersions[i][0],
+                kWglContextMinorVersionArb, kVersions[i][1],
+                kWglContextProfileMaskArb, kWglContextCoreProfileBitArb,
+                0
+            };
+            core_ctx = fn_create_arb(hdc, nullptr, attribs);
+        }
+    }
+
+    if (core_ctx && fn_make_cur(hdc, core_ctx)) {
+        fn_delete(legacy);
+        hglrc_ = core_ctx;
+        info_ = "WGL Core Profile";
+    } else {
+        if (core_ctx) fn_delete(core_ctx);
+        hglrc_ = legacy;
+        info_ = "WGL Legacy Bootstrap";
+    }
+    hwnd_ = hwnd;
+    hdc_ = hdc;
+    initialized_ = true;
+    return {};
+}
+
+bool HeadlessWglContext::make_current() noexcept {
+    if (!initialized_ || !hdc_ || !hglrc_) return false;
+    void* gl_lib = acquire_gl_library();
+    PFN_wglMakeCurrent fn_make_cur = nullptr;
+    if (!load_sym_from_lib(gl_lib, "wglMakeCurrent", fn_make_cur)) return false;
+    return fn_make_cur(static_cast<HDC>(hdc_), static_cast<HGLRC>(hglrc_)) != FALSE;
+}
+
+void HeadlessWglContext::shutdown() noexcept {
+    if (hglrc_) {
+        void* gl_lib = acquire_gl_library();
+        PFN_wglMakeCurrent fn_make_cur = nullptr;
+        PFN_wglDeleteContext fn_delete = nullptr;
+        if (load_sym_from_lib(gl_lib, "wglMakeCurrent", fn_make_cur)) {
+            (void)fn_make_cur(nullptr, nullptr);
+        }
+        if (load_sym_from_lib(gl_lib, "wglDeleteContext", fn_delete)) {
+            (void)fn_delete(static_cast<HGLRC>(hglrc_));
+        }
+        hglrc_ = nullptr;
+    }
+    if (hwnd_ && hdc_) {
+        ::ReleaseDC(static_cast<HWND>(hwnd_), static_cast<HDC>(hdc_));
+    }
+    hdc_ = nullptr;
+    if (hwnd_) {
+        ::DestroyWindow(static_cast<HWND>(hwnd_));
+        hwnd_ = nullptr;
+    }
+    info_.clear();
+    initialized_ = false;
+}
+#else
+void* HeadlessWglContext::get_proc_address(const char*) noexcept { return nullptr; }
+Status HeadlessWglContext::init() {
+    return std::unexpected(make_error(ErrorCode::Unsupported, "HeadlessWglContext is Windows-only"));
+}
+bool HeadlessWglContext::make_current() noexcept { return false; }
+void HeadlessWglContext::shutdown() noexcept { initialized_ = false; }
+#endif
+
+// ============================================================================
+// HeadlessCglContext (macOS dynamic OpenGL.framework CGL Core Profile)
+// ============================================================================
+#if defined(__APPLE__)
+namespace {
+using CGLPixelFormatObj = void*;
+using CGLContextObj = void*;
+using CGLError = int32_t;
+using CGLPixelFormatAttribute = uint32_t;
+constexpr CGLPixelFormatAttribute kCglPfaOpenglProfile = 99u;
+constexpr CGLPixelFormatAttribute kCglPfaColorSize = 8u;
+constexpr CGLPixelFormatAttribute kCglPfaDepthSize = 12u;
+constexpr CGLPixelFormatAttribute kCglPfaAllowOfflineRenderers = 96u;
+constexpr uint32_t kCglOgplVersion4_1Core = 0x4100u;
+constexpr uint32_t kCglOgplVersion3_2Core = 0x3200u;
+
+using PFN_CGLChoosePixelFormat = CGLError (*)(const CGLPixelFormatAttribute*, CGLPixelFormatObj*, int32_t*);
+using PFN_CGLDestroyPixelFormat = CGLError (*)(CGLPixelFormatObj);
+using PFN_CGLCreateContext = CGLError (*)(CGLPixelFormatObj, CGLContextObj, CGLContextObj*);
+using PFN_CGLDestroyContext = CGLError (*)(CGLContextObj);
+using PFN_CGLSetCurrentContext = CGLError (*)(CGLContextObj);
+} // namespace
+
+Status HeadlessCglContext::init() {
+    shutdown();
+    void* gl_lib = acquire_gl_library();
+    if (!gl_lib) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Failed loading OpenGL.framework for HeadlessCglContext"));
+    }
+    PFN_CGLChoosePixelFormat fn_choose = nullptr;
+    PFN_CGLDestroyPixelFormat fn_destroy_pix = nullptr;
+    PFN_CGLCreateContext fn_create = nullptr;
+    PFN_CGLSetCurrentContext fn_set_cur = nullptr;
+    if (!load_sym_from_lib(gl_lib, "CGLChoosePixelFormat", fn_choose) ||
+        !load_sym_from_lib(gl_lib, "CGLDestroyPixelFormat", fn_destroy_pix) ||
+        !load_sym_from_lib(gl_lib, "CGLCreateContext", fn_create) ||
+        !load_sym_from_lib(gl_lib, "CGLSetCurrentContext", fn_set_cur)) {
+        return std::unexpected(make_error(ErrorCode::Internal, "OpenGL.framework missing CGL symbols"));
+    }
+
+    const uint32_t profiles[2] = {kCglOgplVersion4_1Core, kCglOgplVersion3_2Core};
+    CGLPixelFormatObj pix = nullptr;
+    int32_t npix = 0;
+    for (uint32_t prof : profiles) {
+        const CGLPixelFormatAttribute attrs[] = {
+            kCglPfaOpenglProfile, prof,
+            kCglPfaColorSize, 24u,
+            kCglPfaDepthSize, 24u,
+            kCglPfaAllowOfflineRenderers,
+            0u
+        };
+        if (fn_choose(attrs, &pix, &npix) == 0 && pix != nullptr && npix > 0) {
+            break;
+        }
+    }
+    if (!pix) {
+        return std::unexpected(make_error(ErrorCode::Internal, "CGLChoosePixelFormat found no Core OpenGL pixel format"));
+    }
+    CGLContextObj ctx = nullptr;
+    if (fn_create(pix, nullptr, &ctx) != 0 || !ctx) {
+        fn_destroy_pix(pix);
+        return std::unexpected(make_error(ErrorCode::Internal, "CGLCreateContext failed"));
+    }
+    if (fn_set_cur(ctx) != 0) {
+        PFN_CGLDestroyContext fn_destroy_ctx = nullptr;
+        if (load_sym_from_lib(gl_lib, "CGLDestroyContext", fn_destroy_ctx)) fn_destroy_ctx(ctx);
+        fn_destroy_pix(pix);
+        return std::unexpected(make_error(ErrorCode::Internal, "CGLSetCurrentContext failed"));
+    }
+    cgl_pix_ = pix;
+    cgl_ctx_ = ctx;
+    info_ = "macOS CGL Core Profile";
+    initialized_ = true;
+    return {};
+}
+
+bool HeadlessCglContext::make_current() noexcept {
+    if (!initialized_ || !cgl_ctx_) return false;
+    void* gl_lib = acquire_gl_library();
+    PFN_CGLSetCurrentContext fn_set_cur = nullptr;
+    if (!load_sym_from_lib(gl_lib, "CGLSetCurrentContext", fn_set_cur)) return false;
+    return fn_set_cur(cgl_ctx_) == 0;
+}
+
+void HeadlessCglContext::shutdown() noexcept {
+    void* gl_lib = acquire_gl_library();
+    if (gl_lib) {
+        if (cgl_ctx_) {
+            PFN_CGLSetCurrentContext fn_set_cur = nullptr;
+            PFN_CGLDestroyContext fn_destroy_ctx = nullptr;
+            if (load_sym_from_lib(gl_lib, "CGLSetCurrentContext", fn_set_cur)) fn_set_cur(nullptr);
+            if (load_sym_from_lib(gl_lib, "CGLDestroyContext", fn_destroy_ctx)) fn_destroy_ctx(cgl_ctx_);
+        }
+        if (cgl_pix_) {
+            PFN_CGLDestroyPixelFormat fn_destroy_pix = nullptr;
+            if (load_sym_from_lib(gl_lib, "CGLDestroyPixelFormat", fn_destroy_pix)) fn_destroy_pix(cgl_pix_);
+        }
+    }
+    cgl_ctx_ = nullptr;
+    cgl_pix_ = nullptr;
+    info_.clear();
+    initialized_ = false;
+}
+#else
+Status HeadlessCglContext::init() {
+    return std::unexpected(make_error(ErrorCode::Unsupported, "HeadlessCglContext is macOS-only"));
+}
+bool HeadlessCglContext::make_current() noexcept { return false; }
+void HeadlessCglContext::shutdown() noexcept { initialized_ = false; }
+#endif
 
 } // namespace stratum::rhi

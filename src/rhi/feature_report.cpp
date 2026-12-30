@@ -1,4 +1,5 @@
 #include "stratum/rhi/feature_report.hpp"
+#include "stratum/rhi/wgpu_rhi_backend.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1201,6 +1202,10 @@ HardwareFeatureReport make_non_vulkan_feature_report(std::string_view backend_na
     rep.vt_active_mode = "inactive";
     rep.upscaler_requested = "none";
     rep.upscaler_active = "none";
+    const RhiBackendInfo wgpu_info = probe_webgpu_backend();
+    rep.webgpu_compiled_in = wgpu_info.compiled_in;
+    rep.webgpu_runtime_available = wgpu_info.runtime_available;
+    rep.webgpu_detail = wgpu_info.detail;
 
     const std::string fallback_reason = reason.empty()
         ? std::format("Vulkan backend inactive (active backend is '{}')", rep.backend)
@@ -1294,6 +1299,9 @@ std::string to_json(const HardwareFeatureReport& report, int indent) {
     kv_bool("sync_validation_available", report.sync_validation_available);
     kv_bool("sparse_probe_verified", report.sparse_probe_verified);
     kv_str("vt_active_mode", report.vt_active_mode);
+    kv_bool("webgpu_compiled_in", report.webgpu_compiled_in);
+    kv_bool("webgpu_runtime_available", report.webgpu_runtime_available);
+    kv_str("webgpu_detail", report.webgpu_detail);
     kv_str("upscaler_requested", report.upscaler_requested);
     kv_str("upscaler_active", report.upscaler_active);
     kv_str("upscaler_quality", report.upscaler_quality);
@@ -1412,6 +1420,15 @@ Result<HardwareFeatureReport> parse_hardware_feature_report_json(std::string_vie
         return std::unexpected(st.error());
     }
     if (auto st = parse_opt_str_field(obj, "vt_active_mode", rep.vt_active_mode); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_bool_field(obj, "webgpu_compiled_in", rep.webgpu_compiled_in); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_bool_field(obj, "webgpu_runtime_available", rep.webgpu_runtime_available); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_str_field(obj, "webgpu_detail", rep.webgpu_detail); !st) {
         return std::unexpected(st.error());
     }
     if (auto st = parse_opt_str_field(obj, "upscaler_requested", rep.upscaler_requested); !st) {

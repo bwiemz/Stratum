@@ -1,10 +1,32 @@
 #include "stratum/platform/stats.hpp"
+#include "stratum/core/memory.hpp"
 
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <string>
 #include <string_view>
+
+#if defined(__APPLE__) && defined(__has_include)
+    #if __has_include(<TargetConditionals.h>)
+        #include <TargetConditionals.h>
+    #endif
+#endif
+
+#if defined(__EMSCRIPTEN__) || defined(__wasm__) || defined(STRATUM_TARGET_WASM)
+    #define STRATUM_STATS_WASM 1
+    #if defined(__EMSCRIPTEN__) && defined(__has_include)
+        #if __has_include(<emscripten/heap.h>)
+            #include <emscripten/heap.h>
+            #define STRATUM_HAVE_EMSCRIPTEN_HEAP 1
+        #endif
+    #endif
+#else
+    #define STRATUM_STATS_WASM 0
+#endif
+#ifndef STRATUM_HAVE_EMSCRIPTEN_HEAP
+    #define STRATUM_HAVE_EMSCRIPTEN_HEAP 0
+#endif
 
 #if defined(_WIN32)
     #ifndef WIN32_LEAN_AND_MEAN
@@ -18,11 +40,13 @@
 #elif defined(__APPLE__)
     #include <mach/mach.h>
     #include <sys/resource.h>
+#elif !STRATUM_STATS_WASM
+    #include <sys/resource.h>
 #endif
 
 namespace stratum::platform {
 
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if !defined(_WIN32) && !defined(__APPLE__) && !STRATUM_STATS_WASM
 namespace {
 
 bool parse_kb_line(std::string_view line, std::string_view prefix, uint64_t& out_bytes) noexcept {
@@ -50,7 +74,20 @@ bool parse_kb_line(std::string_view line, std::string_view prefix, uint64_t& out
 
 ProcessMemoryStats query_process_memory() {
     ProcessMemoryStats stats;
-#if defined(_WIN32)
+#if STRATUM_STATS_WASM
+    const uint64_t tracked = MemoryTracker::total_live_bytes();
+    #if STRATUM_HAVE_EMSCRIPTEN_HEAP
+    const uint64_t heap_sz = static_cast<uint64_t>(emscripten_get_heap_size());
+    stats.virtual_bytes = heap_sz;
+    stats.rss_bytes = tracked > 0u ? tracked : heap_sz;
+    stats.peak_rss_bytes = heap_sz > stats.rss_bytes ? heap_sz : stats.rss_bytes;
+    #else
+    stats.rss_bytes = tracked;
+    stats.peak_rss_bytes = tracked;
+    stats.virtual_bytes = tracked;
+    #endif
+    return stats;
+#elif defined(_WIN32)
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = static_cast<DWORD>(sizeof(pmc));
     if (::GetProcessMemoryInfo(::GetCurrentProcess(),
@@ -81,20 +118,27 @@ ProcessMemoryStats query_process_memory() {
     return stats;
 #else
     std::ifstream file("/proc/self/status");
-    if (!file.is_open()) {
-        return stats;
+    if (file.is_open()) {
+        std::string line;
+        while (std::getline(file, line)) {
+            if (parse_kb_line(line, "VmRSS:", stats.rss_bytes)) {
+                continue;
+            }
+            if (parse_kb_line(line, "VmHWM:", stats.peak_rss_bytes)) {
+                continue;
+            }
+            if (parse_kb_line(line, "VmSize:", stats.virtual_bytes)) {
+                continue;
+            }
+        }
     }
-
-    std::string line;
-    while (std::getline(file, line)) {
-        if (parse_kb_line(line, "VmRSS:", stats.rss_bytes)) {
-            continue;
-        }
-        if (parse_kb_line(line, "VmHWM:", stats.peak_rss_bytes)) {
-            continue;
-        }
-        if (parse_kb_line(line, "VmSize:", stats.virtual_bytes)) {
-            continue;
+    // Android SELinux/container fallback when /proc/self/status is unavailable
+    if (stats.rss_bytes == 0u || stats.peak_rss_bytes == 0u) {
+        struct rusage ru{};
+        if (::getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+            const uint64_t max_bytes = static_cast<uint64_t>(ru.ru_maxrss) * 1024ULL;
+            if (stats.peak_rss_bytes == 0u) stats.peak_rss_bytes = max_bytes;
+            if (stats.rss_bytes == 0u) stats.rss_bytes = max_bytes;
         }
     }
     return stats;

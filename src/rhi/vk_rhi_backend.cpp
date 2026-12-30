@@ -4,6 +4,7 @@
 #endif
 #include "stratum/render/upscaler.hpp"
 #include "stratum/rhi/vk_device.hpp"
+#include "stratum/rhi/wgpu_rhi_backend.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -256,6 +257,12 @@ Result<HardwareFeatureReport> probe_vulkan_hardware_feature_report(
     }
 
     HardwareFeatureReport report = renderer.hardware_feature_report();
+    {
+        const RhiBackendInfo wgpu_info = probe_webgpu_backend();
+        report.webgpu_compiled_in = wgpu_info.compiled_in;
+        report.webgpu_runtime_available = wgpu_info.runtime_available;
+        report.webgpu_detail = wgpu_info.detail;
+    }
 
     // Populate read-only pipeline cache state from existing on-disk cache directory.
     {

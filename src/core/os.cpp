@@ -12,6 +12,30 @@
 #include <thread>
 #include <vector>
 
+#if defined(__APPLE__) && defined(__has_include)
+    #if __has_include(<TargetConditionals.h>)
+        #include <TargetConditionals.h>
+    #endif
+#endif
+
+#if defined(__EMSCRIPTEN__) || defined(__wasm__) || defined(STRATUM_TARGET_WASM)
+    #define STRATUM_OS_WASM 1
+#else
+    #define STRATUM_OS_WASM 0
+#endif
+
+#if defined(STRATUM_TARGET_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+    #define STRATUM_OS_IOS 1
+#else
+    #define STRATUM_OS_IOS 0
+#endif
+
+#if defined(__ANDROID__) || defined(STRATUM_TARGET_ANDROID)
+    #define STRATUM_OS_ANDROID 1
+#else
+    #define STRATUM_OS_ANDROID 0
+#endif
+
 #if defined(_WIN32)
     #ifndef WIN32_LEAN_AND_MEAN
         #define WIN32_LEAN_AND_MEAN
@@ -25,12 +49,16 @@
     #include <windows.h>
 #else
     #include <cerrno>
-    #include <dlfcn.h>
+    #if !STRATUM_OS_WASM && !STRATUM_OS_IOS
+        #include <dlfcn.h>
+    #endif
     #include <fcntl.h>
-    #if defined(__APPLE__)
+    #if defined(__APPLE__) && !STRATUM_OS_WASM
         #include <mach-o/dyld.h>
     #endif
-    #include <sys/wait.h>
+    #if !STRATUM_OS_WASM && !STRATUM_OS_IOS
+        #include <sys/wait.h>
+    #endif
     #include <unistd.h>
 #endif
 
@@ -461,6 +489,15 @@ Result<void*> os_load_library(const std::filesystem::path& path) {
     if (path.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "os_load_library: empty path"));
     }
+#if STRATUM_OS_WASM
+    return std::unexpected(make_error(
+        ErrorCode::Unsupported,
+        "os_load_library is unsupported on WebAssembly target: " + path.string()));
+#elif STRATUM_OS_IOS
+    return std::unexpected(make_error(
+        ErrorCode::Unsupported,
+        "os_load_library is restricted on Apple iOS target: " + path.string()));
+#else
     ::dlerror();
     void* handle = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
@@ -470,12 +507,20 @@ Result<void*> os_load_library(const std::filesystem::path& path) {
             "dlopen failed for '" + path.string() + "': " + (err ? err : "unknown error")));
     }
     return handle;
+#endif
 }
 
 Result<void*> os_get_symbol(void* lib_handle, std::string_view symbol_name) {
     if (!lib_handle || symbol_name.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "os_get_symbol: invalid handle or symbol"));
     }
+#if STRATUM_OS_WASM || STRATUM_OS_IOS
+    (void)lib_handle;
+    (void)symbol_name;
+    return std::unexpected(make_error(
+        ErrorCode::Unsupported,
+        "os_get_symbol is unsupported on WebAssembly/iOS targets"));
+#else
     std::string name(symbol_name);
     ::dlerror();
     void* sym = ::dlsym(lib_handle, name.c_str());
@@ -486,12 +531,17 @@ Result<void*> os_get_symbol(void* lib_handle, std::string_view symbol_name) {
             "dlsym failed for '" + name + "'" + (err ? (std::string(": ") + err) : std::string{})));
     }
     return sym;
+#endif
 }
 
 void os_unload_library(void* lib_handle) noexcept {
+#if STRATUM_OS_WASM || STRATUM_OS_IOS
+    (void)lib_handle;
+#else
     if (lib_handle) {
         ::dlclose(lib_handle);
     }
+#endif
 }
 
 Status os_sync_directory(const std::filesystem::path& dir_path) {
@@ -687,10 +737,17 @@ Status os_write_file_atomic_durable(const std::filesystem::path& dst_path,
 }
 
 uint64_t os_pid() noexcept {
+#if STRATUM_OS_WASM
+    return 1ULL;
+#else
     return static_cast<uint64_t>(::getpid());
+#endif
 }
 
 std::string os_hostname() {
+#if STRATUM_OS_WASM
+    return "wasm";
+#else
     char buf[256]{};
     if (::gethostname(buf, sizeof(buf) - 1u) == 0) {
         buf[sizeof(buf) - 1u] = '\0';
@@ -698,11 +755,20 @@ std::string os_hostname() {
             return std::string(buf);
         }
     }
+#if STRATUM_OS_ANDROID
+    return "android";
+#elif STRATUM_OS_IOS
+    return "ios";
+#else
     return "unknown";
+#endif
+#endif
 }
 
 std::filesystem::path os_executable_path() {
-#if defined(__APPLE__)
+#if STRATUM_OS_WASM
+    return {};
+#elif defined(__APPLE__)
     uint32_t size = 1024u;
     std::vector<char> buf(static_cast<size_t>(size), '\0');
     if (::_NSGetExecutablePath(buf.data(), &size) != 0) {
@@ -724,6 +790,15 @@ std::filesystem::path os_executable_path() {
     ec.clear();
     resolved = std::filesystem::weakly_canonical(raw, ec);
     return (!ec && !resolved.empty()) ? resolved : raw.lexically_normal();
+#elif STRATUM_OS_IOS
+    return {};
+#elif STRATUM_OS_ANDROID
+    std::error_code ec;
+    std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec || exe.empty()) {
+        return {};
+    }
+    return exe;
 #else
     std::error_code ec;
     std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
@@ -774,7 +849,13 @@ Result<int> os_run_process(const std::filesystem::path& executable,
     if (executable.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "os_run_process: empty executable"));
     }
-
+#if STRATUM_OS_WASM || STRATUM_OS_IOS
+    (void)args;
+    (void)working_dir;
+    return std::unexpected(make_error(
+        ErrorCode::Unsupported,
+        "os_run_process (fork/exec) is unsupported on WebAssembly/iOS targets"));
+#else
     int pipe_fds[2]{-1, -1};
     if (::pipe(pipe_fds) != 0) {
         return std::unexpected(make_error(ErrorCode::IoError, "pipe() failed in os_run_process"));
@@ -848,12 +929,16 @@ Result<int> os_run_process(const std::filesystem::path& executable,
         return 128 + WTERMSIG(status);
     }
     return -1;
+#endif
 }
 
 std::filesystem::path os_find_executable(std::string_view name) {
     if (name.empty()) {
         return {};
     }
+#if STRATUM_OS_WASM || STRATUM_OS_IOS
+    return {};
+#else
     std::filesystem::path direct(name);
     std::error_code ec;
     if (direct.has_parent_path()) {
@@ -891,6 +976,7 @@ std::filesystem::path os_find_executable(std::string_view name) {
         return usr_bin;
     }
     return {};
+#endif
 }
 
 #endif

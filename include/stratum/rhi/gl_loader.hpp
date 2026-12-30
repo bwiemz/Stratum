@@ -76,6 +76,7 @@ struct GlDispatchTable {
     gl::PFN_glActiveTexture active_texture = nullptr;
     gl::PFN_glBindTexture bind_texture = nullptr;
     gl::PFN_glTexImage2D tex_image_2d = nullptr;
+    gl::PFN_glTexImage3D tex_image_3d = nullptr;
     gl::PFN_glTexParameteri tex_parameteri = nullptr;
     gl::PFN_glTexParameterfv tex_parameterfv = nullptr;
     gl::PFN_glGenerateMipmap generate_mipmap = nullptr;
@@ -84,6 +85,7 @@ struct GlDispatchTable {
     gl::PFN_glDeleteFramebuffers delete_framebuffers = nullptr;
     gl::PFN_glBindFramebuffer bind_framebuffer = nullptr;
     gl::PFN_glFramebufferTexture2D framebuffer_texture_2d = nullptr;
+    gl::PFN_glFramebufferTextureLayer framebuffer_texture_layer = nullptr;
     gl::PFN_glCheckFramebufferStatus check_framebuffer_status = nullptr;
     gl::PFN_glBlitFramebuffer blit_framebuffer = nullptr;
 
@@ -103,11 +105,14 @@ struct GlDispatchTable {
     gl::PFN_glUseProgram use_program = nullptr;
 
     gl::PFN_glGetUniformLocation get_uniform_location = nullptr;
+    gl::PFN_glGetUniformBlockIndex get_uniform_block_index = nullptr;
+    gl::PFN_glUniformBlockBinding uniform_block_binding = nullptr;
     gl::PFN_glUniform1i uniform_1i = nullptr;
     gl::PFN_glUniform1f uniform_1f = nullptr;
     gl::PFN_glUniform2f uniform_2f = nullptr;
     gl::PFN_glUniform3f uniform_3f = nullptr;
     gl::PFN_glUniform4f uniform_4f = nullptr;
+    gl::PFN_glUniform4i uniform_4i = nullptr;
     gl::PFN_glUniformMatrix4fv uniform_matrix4fv = nullptr;
     gl::PFN_glUniformMatrix3fv uniform_matrix3fv = nullptr;
 
@@ -141,6 +146,56 @@ private:
     gl::EGLSurface surface_ = gl::kEglNoSurface;
     std::string egl_version_;
     std::string egl_vendor_;
+    bool initialized_ = false;
+};
+
+// Headless Win32 WGL OpenGL 4.6 Core context (hidden dummy HWND + wglCreateContextAttribsARB).
+// Zero link-time opengl32.lib dependency; returns ErrorCode::Unsupported on non-Windows hosts.
+class HeadlessWglContext {
+public:
+    HeadlessWglContext() = default;
+    ~HeadlessWglContext() { shutdown(); }
+
+    HeadlessWglContext(const HeadlessWglContext&) = delete;
+    HeadlessWglContext& operator=(const HeadlessWglContext&) = delete;
+
+    [[nodiscard]] Status init();
+    void shutdown() noexcept;
+    [[nodiscard]] bool make_current() noexcept;
+    [[nodiscard]] static void* get_proc_address(const char* name) noexcept;
+
+    [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+    [[nodiscard]] std::string_view context_info() const noexcept { return info_; }
+
+private:
+    [[maybe_unused]] void* hwnd_ = nullptr;
+    [[maybe_unused]] void* hdc_ = nullptr;
+    [[maybe_unused]] void* hglrc_ = nullptr;
+    std::string info_;
+    bool initialized_ = false;
+};
+
+// Headless macOS CGL OpenGL 4.1 Core context (100% dynamic OpenGL.framework dlopen).
+// Zero link-time OpenGL.framework dependency; returns ErrorCode::Unsupported on non-macOS hosts.
+class HeadlessCglContext {
+public:
+    HeadlessCglContext() = default;
+    ~HeadlessCglContext() { shutdown(); }
+
+    HeadlessCglContext(const HeadlessCglContext&) = delete;
+    HeadlessCglContext& operator=(const HeadlessCglContext&) = delete;
+
+    [[nodiscard]] Status init();
+    void shutdown() noexcept;
+    [[nodiscard]] bool make_current() noexcept;
+
+    [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+    [[nodiscard]] std::string_view context_info() const noexcept { return info_; }
+
+private:
+    [[maybe_unused]] void* cgl_ctx_ = nullptr;
+    [[maybe_unused]] void* cgl_pix_ = nullptr;
+    std::string info_;
     bool initialized_ = false;
 };
 

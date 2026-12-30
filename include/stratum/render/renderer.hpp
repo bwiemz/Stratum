@@ -185,6 +185,7 @@ struct RendererConfig {
     bool enable_cloth_hair = false;
     bool enable_atmosphere = false;
     bool enable_volumetric_clouds = false;
+    bool enable_pbr_maps = true;
     std::filesystem::path pipeline_cache_dir;
     bool enable_pipeline_cache = true;
     // Per-frame GPU mesh+texture streaming upload byte budget (0 = unlimited).

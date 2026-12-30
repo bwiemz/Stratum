@@ -1,6 +1,10 @@
 #include "stratum/platform/input.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 #ifndef STRATUM_NO_SDL3
+#include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_scancode.h>
 #else
@@ -58,6 +62,28 @@ void InputSystem::begin_frame() noexcept {
     axes_[static_cast<size_t>(AxisId::Zoom)] = 0.0f;
     axis_overridden_.fill(false);
     text_input_.clear();
+
+    // Advance touch point edges & deltas; retire released fingers after 1 frame
+    for (TouchPoint& tp : touches_) {
+        if (tp.just_released && !tp.active) {
+            tp = TouchPoint{};
+        } else {
+            tp.just_pressed = false;
+            tp.just_released = false;
+            tp.delta = Float2{0.0f, 0.0f};
+        }
+    }
+
+    // Advance gamepad button edges
+    for (GamepadState& gp : gamepads_) {
+        gp.prev_buttons = gp.curr_buttons;
+        gp.step_edge_override.fill(false);
+        gp.step_just_pressed.fill(false);
+        gp.step_just_released.fill(false);
+    }
+
+    low_memory_this_frame_ = false;
+    lifecycle_events_.clear();
 }
 
 void InputSystem::clear_all() noexcept {
@@ -81,6 +107,11 @@ void InputSystem::clear_all() noexcept {
     step_key_just_released_.fill(false);
     key_mods_ = KeyMod_None;
     text_input_.clear();
+    touches_.fill(TouchPoint{});
+    gamepads_.fill(GamepadState{});
+    in_background_ = false;
+    low_memory_this_frame_ = false;
+    lifecycle_events_.clear();
 }
 
 void InputSystem::bind_key(ActionId action, int sdl_scancode) noexcept {
@@ -285,14 +316,278 @@ float InputSystem::axis(AxisId axis_id) const noexcept {
     if (axis_id == AxisId::MoveX) {
         const float pos = is_pressed(ActionId::MoveRight) ? 1.0f : 0.0f;
         const float neg = is_pressed(ActionId::MoveLeft) ? 1.0f : 0.0f;
-        return pos - neg;
+        const float kb = pos - neg;
+        if (kb != 0.0f) return kb;
+        return gamepad_axis(GamepadAxis::LeftX, 0u);
     }
     if (axis_id == AxisId::MoveY) {
         const float pos = is_pressed(ActionId::MoveForward) ? 1.0f : 0.0f;
         const float neg = is_pressed(ActionId::MoveBackward) ? 1.0f : 0.0f;
-        return pos - neg;
+        const float kb = pos - neg;
+        if (kb != 0.0f) return kb;
+        return -gamepad_axis(GamepadAxis::LeftY, 0u);
     }
     return axes_[idx];
+}
+
+void InputSystem::inject_touch_down(uint64_t finger_id, float x, float y, float pressure) noexcept {
+    // Reuse existing slot if finger_id already tracked, otherwise pick first inactive slot.
+    TouchPoint* target = nullptr;
+    for (TouchPoint& tp : touches_) {
+        if ((tp.active || tp.just_released) && tp.finger_id == finger_id) {
+            target = &tp;
+            break;
+        }
+        if (!target && !tp.active && !tp.just_released) {
+            target = &tp;
+        }
+    }
+    if (!target) return;
+    target->finger_id = finger_id;
+    target->position = Float2{x, y};
+    target->delta = Float2{0.0f, 0.0f};
+    target->pressure = std::clamp(pressure, 0.0f, 1.0f);
+    target->active = true;
+    target->just_pressed = true;
+    target->just_released = false;
+}
+
+void InputSystem::inject_touch_motion(uint64_t finger_id, float x, float y, float dx, float dy, float pressure) noexcept {
+    TouchPoint* target = nullptr;
+    for (TouchPoint& tp : touches_) {
+        if (tp.active && tp.finger_id == finger_id) {
+            target = &tp;
+            break;
+        }
+    }
+    if (!target) {
+        inject_touch_down(finger_id, x, y, pressure);
+        return;
+    }
+    target->position = Float2{x, y};
+    target->delta.x += dx;
+    target->delta.y += dy;
+    target->pressure = std::clamp(pressure, 0.0f, 1.0f);
+}
+
+void InputSystem::inject_touch_up(uint64_t finger_id, float x, float y) noexcept {
+    for (TouchPoint& tp : touches_) {
+        if (tp.active && tp.finger_id == finger_id) {
+            tp.position = Float2{x, y};
+            tp.active = false;
+            tp.just_released = true;
+            return;
+        }
+    }
+}
+
+void InputSystem::inject_touch_point(const TouchPoint& tp) noexcept {
+    if (!tp.active && !tp.just_released) return;
+    for (TouchPoint& slot : touches_) {
+        if ((slot.active || slot.just_released) && slot.finger_id == tp.finger_id) {
+            slot = tp;
+            return;
+        }
+    }
+    for (TouchPoint& slot : touches_) {
+        if (!slot.active && !slot.just_released) {
+            slot = tp;
+            return;
+        }
+    }
+}
+
+void InputSystem::inject_gamepad_connected(uint32_t slot, uint32_t instance_id, bool connected) noexcept {
+    if (slot >= kMaxGamepads) return;
+    if (!connected) {
+        gamepads_[slot] = GamepadState{};
+        return;
+    }
+    gamepads_[slot].instance_id = instance_id;
+    gamepads_[slot].connected = true;
+}
+
+void InputSystem::inject_gamepad_button(uint32_t slot, GamepadButton btn, bool pressed) noexcept {
+    const size_t bidx = static_cast<size_t>(btn);
+    if (slot >= kMaxGamepads || bidx >= GamepadState::kButtonCount) return;
+    if (!gamepads_[slot].connected) {
+        gamepads_[slot].connected = true;
+        if (gamepads_[slot].instance_id == 0u) {
+            gamepads_[slot].instance_id = slot + 1u;
+        }
+    }
+    gamepads_[slot].curr_buttons[bidx] = pressed;
+    gamepads_[slot].step_edge_override[bidx] = false;
+    if (slot == 0u) {
+        if (btn == GamepadButton::South) {
+            curr_actions_[static_cast<size_t>(ActionId::Jump)] = pressed;
+            step_action_edge_override_[static_cast<size_t>(ActionId::Jump)] = false;
+        } else if (btn == GamepadButton::RightShoulder) {
+            curr_actions_[static_cast<size_t>(ActionId::Fire)] = pressed;
+            step_action_edge_override_[static_cast<size_t>(ActionId::Fire)] = false;
+        } else if (btn == GamepadButton::East) {
+            curr_actions_[static_cast<size_t>(ActionId::Boost)] = pressed;
+            step_action_edge_override_[static_cast<size_t>(ActionId::Boost)] = false;
+        }
+    }
+}
+
+void InputSystem::inject_gamepad_button_step_state(uint32_t slot, GamepadButton btn,
+                                                   bool held, bool just_pressed, bool just_released) noexcept {
+    const size_t bidx = static_cast<size_t>(btn);
+    if (slot >= kMaxGamepads || bidx >= GamepadState::kButtonCount) return;
+    gamepads_[slot].curr_buttons[bidx] = held;
+    gamepads_[slot].step_edge_override[bidx] = true;
+    gamepads_[slot].step_just_pressed[bidx] = just_pressed;
+    gamepads_[slot].step_just_released[bidx] = just_released;
+}
+
+void InputSystem::inject_gamepad_axis(uint32_t slot, GamepadAxis ax, float value) noexcept {
+    const size_t aidx = static_cast<size_t>(ax);
+    if (slot >= kMaxGamepads || aidx >= GamepadState::kAxisCount) return;
+    if (!gamepads_[slot].connected) {
+        gamepads_[slot].connected = true;
+        if (gamepads_[slot].instance_id == 0u) {
+            gamepads_[slot].instance_id = slot + 1u;
+        }
+    }
+    const float clamped = std::isfinite(value) ? std::clamp(value, -1.0f, 1.0f) : 0.0f;
+    gamepads_[slot].axes[aidx] = clamped;
+}
+
+void InputSystem::inject_gamepad_deadzone(uint32_t slot, float deadzone) noexcept {
+    if (slot >= kMaxGamepads) return;
+    gamepads_[slot].deadzone = std::isfinite(deadzone) ? std::clamp(deadzone, 0.0f, 0.95f) : 0.15f;
+}
+
+void InputSystem::inject_lifecycle_event(AppLifecycleEvent ev) noexcept {
+    if (ev == AppLifecycleEvent::None) return;
+    if (ev == AppLifecycleEvent::Background) {
+        in_background_ = true;
+    } else if (ev == AppLifecycleEvent::Foreground) {
+        in_background_ = false;
+    } else if (ev == AppLifecycleEvent::LowMemory) {
+        low_memory_this_frame_ = true;
+    }
+    try {
+        if (lifecycle_events_.size() < 16u) {
+            lifecycle_events_.push_back(ev);
+        }
+    } catch (...) {
+    }
+}
+
+uint32_t InputSystem::active_touch_count() const noexcept {
+    uint32_t cnt = 0u;
+    for (const TouchPoint& tp : touches_) {
+        if (tp.active) ++cnt;
+    }
+    return cnt;
+}
+
+const TouchPoint* InputSystem::find_touch(uint64_t finger_id) const noexcept {
+    for (const TouchPoint& tp : touches_) {
+        if ((tp.active || tp.just_released) && tp.finger_id == finger_id) {
+            return &tp;
+        }
+    }
+    return nullptr;
+}
+
+uint32_t InputSystem::connected_gamepad_count() const noexcept {
+    uint32_t cnt = 0u;
+    for (const GamepadState& gp : gamepads_) {
+        if (gp.connected) ++cnt;
+    }
+    return cnt;
+}
+
+const GamepadState& InputSystem::gamepad(uint32_t slot) const noexcept {
+    static const GamepadState kEmpty{};
+    return (slot < kMaxGamepads) ? gamepads_[slot] : kEmpty;
+}
+
+bool InputSystem::is_gamepad_button_pressed(GamepadButton btn, uint32_t slot) const noexcept {
+    return (slot < kMaxGamepads) && gamepads_[slot].is_pressed(btn);
+}
+
+bool InputSystem::just_gamepad_button_pressed(GamepadButton btn, uint32_t slot) const noexcept {
+    return (slot < kMaxGamepads) && gamepads_[slot].just_pressed(btn);
+}
+
+bool InputSystem::just_gamepad_button_released(GamepadButton btn, uint32_t slot) const noexcept {
+    return (slot < kMaxGamepads) && gamepads_[slot].just_released(btn);
+}
+
+float InputSystem::gamepad_axis(GamepadAxis ax, uint32_t slot) const noexcept {
+    return (slot < kMaxGamepads) ? gamepads_[slot].axis(ax) : 0.0f;
+}
+
+uint32_t InputSystem::find_gamepad_slot(uint32_t instance_id) const noexcept {
+    for (uint32_t i = 0u; i < kMaxGamepads; ++i) {
+        if (gamepads_[i].connected && gamepads_[i].instance_id == instance_id) {
+            return i;
+        }
+    }
+    return static_cast<uint32_t>(kMaxGamepads);
+}
+
+uint32_t InputSystem::find_or_alloc_gamepad_slot(uint32_t instance_id) noexcept {
+    const uint32_t existing = find_gamepad_slot(instance_id);
+    if (existing < kMaxGamepads) return existing;
+    for (uint32_t i = 0u; i < kMaxGamepads; ++i) {
+        if (!gamepads_[i].connected) {
+            gamepads_[i] = GamepadState{};
+            gamepads_[i].connected = true;
+            gamepads_[i].instance_id = instance_id;
+            return i;
+        }
+    }
+    return static_cast<uint32_t>(kMaxGamepads);
+}
+
+void InputSystem::on_sdl_finger_down(uint64_t finger_id, float x, float y, float pressure) noexcept {
+    inject_touch_down(finger_id, x, y, pressure);
+}
+
+void InputSystem::on_sdl_finger_motion(uint64_t finger_id, float x, float y, float dx, float dy, float pressure) noexcept {
+    inject_touch_motion(finger_id, x, y, dx, dy, pressure);
+}
+
+void InputSystem::on_sdl_finger_up(uint64_t finger_id, float x, float y) noexcept {
+    inject_touch_up(finger_id, x, y);
+}
+
+void InputSystem::on_sdl_gamepad_added(uint32_t instance_id) noexcept {
+    (void)find_or_alloc_gamepad_slot(instance_id);
+}
+
+void InputSystem::on_sdl_gamepad_removed(uint32_t instance_id) noexcept {
+    const uint32_t slot = find_gamepad_slot(instance_id);
+    if (slot < kMaxGamepads) {
+        gamepads_[slot] = GamepadState{};
+    }
+}
+
+void InputSystem::on_sdl_gamepad_button(uint32_t instance_id, uint8_t sdl_button, bool pressed) noexcept {
+    const uint32_t slot = find_or_alloc_gamepad_slot(instance_id);
+    if (slot >= kMaxGamepads) return;
+    if (sdl_button < static_cast<uint8_t>(GamepadButton::Count)) {
+        inject_gamepad_button(slot, static_cast<GamepadButton>(sdl_button), pressed);
+    }
+}
+
+void InputSystem::on_sdl_gamepad_axis(uint32_t instance_id, uint8_t sdl_axis, int16_t raw_value) noexcept {
+    const uint32_t slot = find_or_alloc_gamepad_slot(instance_id);
+    if (slot >= kMaxGamepads || sdl_axis >= static_cast<uint8_t>(GamepadAxis::Count)) return;
+    const float norm = (raw_value < 0)
+        ? (static_cast<float>(raw_value) / 32768.0f)
+        : (static_cast<float>(raw_value) / 32767.0f);
+    inject_gamepad_axis(slot, static_cast<GamepadAxis>(sdl_axis), norm);
+}
+
+void InputSystem::on_sdl_lifecycle(AppLifecycleEvent ev) noexcept {
+    inject_lifecycle_event(ev);
 }
 
 void InputSystem::on_sdl_key(int sdl_scancode, bool pressed, bool repeat, uint8_t mods) noexcept {

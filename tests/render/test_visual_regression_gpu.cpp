@@ -196,6 +196,7 @@ GpuCaseCapture render_case_on_runtime(const GoldenCaseSpec& spec,
         rcfg.enable_ddgi = spec.enable_ddgi;
         rcfg.enable_atmosphere = spec.enable_atmosphere;
         rcfg.enable_volumetric_clouds = spec.enable_volumetric_clouds;
+        rcfg.enable_pbr_maps = spec.enable_nextgen;
         rcfg.enable_cloth_hair = spec.enable_cloth_hair;
         rcfg.shadow_map_size = 1024u;
         rcfg.enable_audio = false;

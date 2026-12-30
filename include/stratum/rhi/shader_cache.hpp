@@ -19,7 +19,7 @@ namespace stratum::rhi {
 // Little-endian magic bytes 'S','T','S','C'
 inline constexpr uint32_t kShaderCacheMagic = 0x43535453u;
 inline constexpr uint32_t kShaderCacheFormatVersion = 1u;
-inline constexpr uint32_t kShaderCacheCompilerAbiVersion = 1u;
+inline constexpr uint32_t kShaderCacheCompilerAbiVersion = 2u;
 inline constexpr size_t kShaderCacheHeaderSize = 64u;
 inline constexpr uint64_t kMaxShaderCachePayloadBytes = 64ULL * 1024ULL * 1024ULL;
 
