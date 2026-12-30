@@ -8,6 +8,7 @@ add_library(stratum_runtime_cpu STATIC
     soak_harness.cpp
     visual_regression_software.cpp
     world_streamer.cpp
+    ../render/hardware_validation_core.cpp
 )
 
 if(STRATUM_NO_VULKAN)
@@ -52,6 +53,7 @@ if(NOT STRATUM_NO_VULKAN)
     add_library(stratum_runtime STATIC
         engine_runtime.cpp
         sequence_exporter.cpp
+        ../render/hardware_validation.cpp
     )
 
     add_library(Stratum::stratum_runtime ALIAS stratum_runtime)

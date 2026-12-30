@@ -22,6 +22,7 @@
 #include "stratum/platform/input.hpp"
 #include "stratum/platform/platform_caps.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
+#include "stratum/render/hardware_validation.hpp"
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/pipeline_cache.hpp"
@@ -116,6 +117,11 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  visual-test --manifest <path> [opts]   Run golden visual regression & GPU sync validation suite\n"
         "      [--case <name>] [--update-golden] [--diff-dir <dir>]\n"
         "      [--backend auto|vulkan|opengl|software] [--gpu <sel>] [--sync-validation] [--json <path|->]\n"
+        "  validate-render [options]              Run comprehensive multi-GPU/multi-backend hardware rendering validation\n"
+        "      [--all-gpus] [--gpu <index|name>] [--backend all|vulkan|opengl|software]\n"
+        "      [--sync-validation] [--best-practices] [--gpu-assisted] [--strict]\n"
+        "      [--width W] [--height H] [--feature <id>] [--json]\n"
+        "      [--output-report <path>] [--save-captures <dir>] [--plugin <path>]\n"
         "  mcp [options]                          Run stdio JSON-RPC 2.0 MCP server (14+ tools)\n"
         "      [--project <dir>] [--scene <path>] [--allow-missing-scene] [--headless] [--plugin <path>]\n"
         "  tool <name> [options]                  Invoke a single structured authoring/debug tool\n"
@@ -4127,6 +4133,270 @@ int cmd_visual_test(int argc, char** argv, const std::vector<std::filesystem::pa
     return report.passed ? 0 : 1;
 }
 
+void print_validate_render_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s validate-render [options]\n"
+        "  --all-gpus                 Validate all eligible Vulkan GPUs and compute cross-GPU PSNR/SSIM parity\n"
+        "  --gpu <index|name>         Select a specific Vulkan GPU (index, discrete|integrated|cpu, vendor, or name)\n"
+        "  --backend <kind>           Target backend(s): all|vulkan|opengl|software (default: all on GPU, software on CPU-only)\n"
+        "  --sync-validation          Require Khronos VVL + Vulkan Synchronization Validation (0 errors/0 hazards)\n"
+        "  --best-practices           Enable Vulkan Best-Practices validation on main passes\n"
+        "  --gpu-assisted             Enable Vulkan GPU-Assisted validation on main passes\n"
+        "  --no-optional-probes       Skip isolated Best-Practices / GPU-Assisted probe reporting\n"
+        "  --strict                   Strict production gate (fail on any VVL error, sync hazard, pixel defect, parity failure, or leak)\n"
+        "  --width <N>                Render width in pixels (64..1920, default 320)\n"
+        "  --height <N>               Render height in pixels (64..1080, default 180)\n"
+        "  --feature <id>             Run a specific feature ID (repeatable; default runs all 9 cases)\n"
+        "  --json                     Emit structured JSON report to stdout\n"
+        "  --output-report <path>     Write structured JSON report to file\n"
+        "  --save-captures <dir>      Save per-device PNG captures & cross-GPU diff heatmaps\n"
+        "  --project-root <dir>       Override project/repo root for demo scene discovery\n"
+        "  --plugin <path>            Load additional Stratum plugin shared library (repeatable)\n"
+        "  --allow-vuid <vuid>        Explicitly allowlist a VUID during validation (repeatable)\n"
+        "  -h, --help                 Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+int cmd_validate_render(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
+    const std::string_view argv0 = (argc > 0 && argv[0]) ? std::string_view(argv[0]) : std::string_view("stratum");
+    stratum::render::HardwareRenderValidationConfig cfg{};
+#if defined(STRATUM_NO_VULKAN)
+    cfg.backend = "software";
+#else
+    cfg.backend = "all";
+#endif
+    cfg.plugin_paths = global_plugins;
+
+    bool json_stdout = false;
+    for (int j = 2; j < argc; ++j) {
+        if (std::string_view(argv[j]) == "--json") {
+            json_stdout = true;
+            break;
+        }
+    }
+    if (json_stdout) {
+        stratum::set_log_stderr_only(true);
+    }
+
+    auto emit_cli_parse_error = [&](const std::string& msg) -> int {
+        if (json_stdout) {
+            stratum::scene::JsonValue err_j = stratum::scene::JsonValue::make_object();
+            err_j.set("passed", false);
+            err_j.set("error_code", std::string(stratum::to_string(stratum::ErrorCode::InvalidArgument)));
+            err_j.set("error", msg);
+            const std::string txt = stratum::scene::dump_json(err_j, 2);
+            std::fprintf(stdout, "%s\n", txt.c_str());
+        } else {
+            std::fprintf(stderr, "%s\n", msg.c_str());
+        }
+        return 2;
+    };
+
+    std::filesystem::path output_report_path;
+
+    auto need_val = [&](int& idx, std::string_view flag, std::string& err_msg) -> const char* {
+        if (idx + 1 >= argc) {
+            err_msg = "Missing value for " + std::string(flag);
+            return nullptr;
+        }
+        return argv[++idx];
+    };
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        std::string parse_err;
+        if (arg == "--help" || arg == "-h") {
+            print_validate_render_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--all-gpus") {
+            cfg.all_gpus = true;
+        } else if (arg == "--gpu") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_parse_error(parse_err);
+            auto parsed = stratum::rhi::parse_vk_device_selection(v);
+            if (!parsed) {
+                return emit_cli_parse_error(
+                    "Invalid --gpu selector '" + std::string(v) + "': " + parsed.error().message);
+            }
+            cfg.gpu_selection = *parsed;
+        } else if (arg == "--backend") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_parse_error(parse_err);
+            cfg.backend = v;
+            if (cfg.backend != "all" && cfg.backend != "vulkan" &&
+                cfg.backend != "opengl" && cfg.backend != "software") {
+                return emit_cli_parse_error(
+                    "Invalid --backend '" + std::string(v) + "' (expected all|vulkan|opengl|software)");
+            }
+        } else if (arg == "--sync-validation") {
+            cfg.sync_validation = true;
+            cfg.require_validation = true;
+        } else if (arg == "--best-practices") {
+            cfg.enable_best_practices = true;
+        } else if (arg == "--gpu-assisted") {
+            cfg.enable_gpu_assisted = true;
+        } else if (arg == "--no-optional-probes") {
+            cfg.probe_optional_validation = false;
+        } else if (arg == "--strict") {
+            cfg.strict = true;
+        } else if (arg == "--json") {
+            json_stdout = true;
+        } else if (arg == "--output-report") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_parse_error(parse_err);
+            output_report_path = v;
+        } else if (arg == "--save-captures") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_parse_error(parse_err);
+            cfg.save_captures_dir = v;
+        } else if (arg == "--project-root") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_parse_error(parse_err);
+            cfg.project_root = v;
+        } else if (arg == "--width") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_parse_error(parse_err);
+            if (!parse_u32(v, cfg.width) || cfg.width < 64u || cfg.width > 1920u) {
+                return emit_cli_parse_error("Invalid --width '" + std::string(v) + "' (expected 64..1920)");
+            }
+        } else if (arg == "--height") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_parse_error(parse_err);
+            if (!parse_u32(v, cfg.height) || cfg.height < 64u || cfg.height > 1080u) {
+                return emit_cli_parse_error("Invalid --height '" + std::string(v) + "' (expected 64..1080)");
+            }
+        } else if (arg == "--feature") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_parse_error(parse_err);
+            cfg.feature_filter.emplace_back(v);
+        } else if (arg == "--plugin") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_parse_error(parse_err);
+            cfg.plugin_paths.emplace_back(v);
+        } else if (arg == "--allow-vuid") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_parse_error(parse_err);
+            cfg.allowed_vuids.emplace_back(v);
+        } else {
+            if (!json_stdout) {
+                print_validate_render_usage(stderr, argv0);
+            }
+            return emit_cli_parse_error("Unknown validate-render option: " + std::string(arg));
+        }
+    }
+
+    auto rep_res = stratum::render::run_hardware_render_validation(cfg);
+    if (!rep_res) {
+        if (json_stdout) {
+            stratum::scene::JsonValue err_j = stratum::scene::JsonValue::make_object();
+            err_j.set("passed", false);
+            err_j.set("error_code", std::string(stratum::to_string(rep_res.error().code)));
+            err_j.set("error", rep_res.error().message);
+            const std::string txt = stratum::scene::dump_json(err_j, 2);
+            std::fprintf(stdout, "%s\n", txt.c_str());
+        } else {
+            std::fprintf(stderr, "validate-render failed: %s\n", rep_res.error().message.c_str());
+        }
+        return 1;
+    }
+
+    stratum::render::HardwareRenderValidationReport report = std::move(*rep_res);
+    const uint64_t final_live = stratum::MemoryTracker::total_live_bytes();
+    if (final_live > 0ULL) {
+        report.leaked_bytes_after_teardown = std::max(report.leaked_bytes_after_teardown, final_live);
+        report.passed = false;
+        report.failure_reasons.push_back(
+            "Process-level MemoryTracker leak detected: " + std::to_string(final_live) + " live bytes");
+    }
+
+    if (!output_report_path.empty()) {
+        if (auto wst = stratum::render::write_hardware_validation_report_json(output_report_path, report); !wst) {
+            if (json_stdout) {
+                stratum::scene::JsonValue err_j = stratum::scene::JsonValue::make_object();
+                err_j.set("passed", false);
+                err_j.set("error_code", std::string(stratum::to_string(wst.error().code)));
+                err_j.set("error", "Failed writing validation report '" + output_report_path.string() + "': " + wst.error().message);
+                const std::string txt = stratum::scene::dump_json(err_j, 2);
+                std::fprintf(stdout, "%s\n", txt.c_str());
+            } else {
+                std::fprintf(stderr, "Failed writing validation report '%s': %s\n",
+                             output_report_path.string().c_str(), wst.error().message.c_str());
+            }
+            return 1;
+        }
+    }
+
+    if (json_stdout) {
+        const std::string txt = stratum::render::to_json(report, 2);
+        std::fprintf(stdout, "%s\n", txt.c_str());
+    } else {
+        std::fprintf(stdout,
+                     "Stratum Hardware Render Validation: %s (devices=%u/%u, features=%u/%u, "
+                     "vvl_errors=%llu, sync_errors=%llu, live_bytes=%llu)\n",
+                     report.passed ? "PASS" : "FAIL",
+                     report.passed_devices, report.total_devices,
+                     report.passed_feature_runs, report.total_feature_runs,
+                     static_cast<unsigned long long>(report.total_vk_validation_errors),
+                     static_cast<unsigned long long>(report.total_vk_sync_errors),
+                     static_cast<unsigned long long>(report.leaked_bytes_after_teardown));
+        for (const auto& d : report.devices) {
+            std::fprintf(stdout,
+                         "  [%s] %s | %s | features=%u/%u | vvl_err=%llu | sync_err=%llu | leaked=%lluB\n",
+                         d.passed ? "PASS" : "FAIL",
+                         d.device_id.c_str(),
+                         d.device_name.c_str(),
+                         d.passed_features,
+                         static_cast<uint32_t>(d.features.size()),
+                         static_cast<unsigned long long>(d.total_vk_validation_errors),
+                         static_cast<unsigned long long>(d.total_vk_sync_errors),
+                         static_cast<unsigned long long>(d.leaked_bytes_after_teardown));
+            if (d.backend == "vulkan") {
+                std::fprintf(stdout,
+                             "         probes: best_practices=%s (%s) | gpu_assisted=%s (%s)\n",
+                             d.validation_probe.best_practices_active ? "active" : "inactive",
+                             d.validation_probe.best_practices_detail.c_str(),
+                             d.validation_probe.gpu_assisted_active ? "active" : "inactive",
+                             d.validation_probe.gpu_assisted_detail.c_str());
+            }
+            for (const auto& f : d.features) {
+                if (!f.passed) {
+                    std::fprintf(stderr, "    [FAIL %s] %s\n",
+                                 f.feature_id.c_str(),
+                                 f.failure_reasons.empty() ? "unknown" : f.failure_reasons.front().c_str());
+                }
+            }
+        }
+        for (const auto& p : report.cross_gpu_parity) {
+            std::fprintf(stdout,
+                         "  [PARITY %s] %s vs %s | avg_psnr=%.2f dB (min=%.2f dB) | avg_ssim=%.4f (min=%.4f) | %u/%u\n",
+                         p.passed ? "PASS" : "FAIL",
+                         p.device_a_id.c_str(),
+                         p.device_b_id.c_str(),
+                         p.avg_psnr_db, p.min_psnr_db,
+                         p.avg_ssim, p.min_ssim,
+                         p.passed_features,
+                         static_cast<uint32_t>(p.features.size()));
+            for (const auto& pf : p.features) {
+                std::fprintf(stdout,
+                             "    [%s] %-28s PSNR=%6.2f dB (min %5.2f) SSIM=%.4f (min %.4f) MAE=%5.2f max=%u%s\n",
+                             pf.passed ? "OK" : "FAIL",
+                             pf.feature_id.c_str(),
+                             pf.metrics.psnr_db, pf.min_psnr_db,
+                             pf.metrics.ssim, pf.min_ssim,
+                             pf.metrics.mae,
+                             static_cast<unsigned>(pf.metrics.max_channel_diff),
+                             pf.is_capability_divergent ? " [divergent-hw]" : "");
+            }
+        }
+    }
+
+    const bool clean_pass = report.passed &&
+                            report.total_vk_validation_errors == 0ULL &&
+                            report.total_vk_sync_errors == 0ULL &&
+                            report.leaked_bytes_after_teardown == 0ULL;
+    return clean_pass ? 0 : 1;
+}
+
 int cmd_info(int argc, char** argv) {
     bool json_out = false;
     bool backends_only = false;
@@ -5360,6 +5630,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "visual-test") {
         return cmd_visual_test(sub_argc, sub_argv, global_plugins);
+    }
+
+    if (cmd == "validate-render") {
+        return cmd_validate_render(sub_argc, sub_argv, global_plugins);
     }
 
     if (cmd == "mcp") {

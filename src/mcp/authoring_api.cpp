@@ -3301,6 +3301,24 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     }
     {
         JsonValue p = JsonValue::make_object();
+        p.set("backend", make_schema_prop("string", "Target backend(s): all|vulkan|opengl|software (default 'all' when GPU attached, 'software' in CPU-only mode)"));
+        p.set("all_gpus", make_schema_prop("boolean", "Validate every eligible Vulkan GPU and compute cross-GPU PSNR/SSIM visual parity (default false)"));
+        p.set("gpu", make_schema_prop("string", "Optional Vulkan GPU selector (index, discrete|integrated|cpu, vendor, or device name substring)"));
+        p.set("sync_validation", make_schema_prop("boolean", "Require Khronos VVL + Vulkan Synchronization Validation (default false)"));
+        p.set("strict", make_schema_prop("boolean", "Fail on any VVL error, sync hazard, pixel integrity failure, parity failure, or memory leak (default true)"));
+        p.set("probe_optional_validation", make_schema_prop("boolean", "Probe Vulkan Best-Practices and GPU-Assisted validation honestly on each Vulkan GPU (default true)"));
+        p.set("run_cross_gpu_parity", make_schema_prop("boolean", "Compute cross-GPU PSNR/SSIM/MAE/max-diff parity when >= 2 Vulkan GPUs are validated (default true)"));
+        p.set("verify_upscaler_recovery", make_schema_prop("boolean", "Exercise live fault-injected upscaler recovery to NativeTSR during Post-FX validation (default true)"));
+        p.set("width", make_schema_prop("integer", "Headless capture width in pixels (64..1920, default 256)"));
+        p.set("height", make_schema_prop("integer", "Headless capture height in pixels (64..1080, default 144)"));
+        p.set("features", make_schema_prop("array", "Optional subset of validation feature IDs to execute (empty runs all 9 cases across all 8 domains)"));
+        p.set("save_captures_dir", make_schema_prop("string", "Optional directory to write rendered PNG captures and cross-GPU diff heatmaps"));
+        p.set("output_report_path", make_schema_prop("string", "Optional file path to persist structured JSON validation report"));
+        p.set("project_root", make_schema_prop("string", "Optional repository/project root override for demo scene discovery"));
+        defs.push_back({"render.validate_hardware", "Execute comprehensive hardware rendering validation across Vulkan GPU0/GPU1, OpenGL 4.6, and Software RHI with Khronos VVL+SyncVal, HDR NaN/Inf & pixel integrity checks, cross-GPU PSNR/SSIM parity, and exact zero-leak teardown (honestly runs Software validation in CPU-only builds)", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
         p.set("include_bodies", make_schema_prop("boolean", "Include rigid body dump with AABBs & sleep state (default true)"));
         p.set("include_joints", make_schema_prop("boolean", "Include active joints dump (default true)"));
         p.set("include_events", make_schema_prop("boolean", "Include contact/trigger events (default true)"));
@@ -3473,11 +3491,11 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 29> kTools = {
+    static constexpr std::array<std::string_view, 30> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "asset.export_gltf", "asset.reimport_diff", "asset.query",
         "runtime.play", "runtime.step", "runtime.inspect",
-        "runtime.assert", "render.capture", "render.capabilities", "physics.debug",
+        "runtime.assert", "render.capture", "render.capabilities", "render.validate_hardware", "physics.debug",
         "profiler.capture", "profiler.frame_capture", "memory.snapshot",
         "editor.undo", "project.package",
         "blueprint.inspect", "blueprint.edit", "blueprint.compile",
@@ -3536,6 +3554,7 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "runtime.assert") return tool_runtime_assert(a);
     if (tool_name == "render.capture") return tool_render_capture(a);
     if (tool_name == "render.capabilities") return tool_render_capabilities(a);
+    if (tool_name == "render.validate_hardware") return tool_render_validate_hardware(a);
     if (tool_name == "physics.debug") return tool_physics_debug(a);
     if (tool_name == "profiler.capture") return tool_profiler_capture(a);
     if (tool_name == "profiler.frame_capture") return tool_profiler_frame_capture(a);
@@ -5951,6 +5970,160 @@ Result<JsonValue> AuthoringSession::tool_render_capabilities(const JsonValue& ar
             out.set("upscaler_telemetry", *ut);
         }
         out.set("hardware_feature_report", std::move(*parsed_rep));
+    }
+    return out;
+}
+
+// ============================================================================
+// Tool 30: render.validate_hardware
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_render_validate_hardware(const JsonValue& args) {
+    render::HardwareRenderValidationConfig cfg{};
+    cfg.backend = gpu_backend_ ? std::string("all") : std::string("software");
+    cfg.strict = true;
+    cfg.width = 256u;
+    cfg.height = 144u;
+    if (!project_dir_.empty()) {
+        cfg.project_root = project_dir_;
+    }
+
+    auto parse_opt_bool = [&](std::string_view key, bool& out_b) -> Status {
+        if (const auto* val = args.find(key)) {
+            if (!try_get_bool(val, out_b)) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidArgument,
+                    "Invalid render.validate_hardware '" + std::string(key) + "' (expected boolean)"));
+            }
+        }
+        return {};
+    };
+    auto parse_opt_u32_range = [&](std::string_view key, uint32_t min_v, uint32_t max_v, uint32_t& out_u) -> Status {
+        if (const auto* val = args.find(key)) {
+            uint32_t parsed_u = 0u;
+            if (!try_get_u32(val, parsed_u) || parsed_u < min_v || parsed_u > max_v) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidArgument,
+                    std::format("Invalid render.validate_hardware '{}' (expected integer in [{}..{}])",
+                                key, min_v, max_v)));
+            }
+            out_u = parsed_u;
+        }
+        return {};
+    };
+    auto parse_opt_str = [&](std::string_view key, std::string& out_s) -> Status {
+        if (const auto* val = args.find(key)) {
+            if (!try_get_str(val, out_s)) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidArgument,
+                    "Invalid render.validate_hardware '" + std::string(key) + "' (expected string)"));
+            }
+        }
+        return {};
+    };
+
+    if (auto st = parse_opt_str("backend", cfg.backend); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_bool("all_gpus", cfg.all_gpus); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_bool("sync_validation", cfg.sync_validation); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_bool("strict", cfg.strict); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_bool("probe_optional_validation", cfg.probe_optional_validation); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_bool("run_cross_gpu_parity", cfg.run_cross_gpu_parity); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_bool("verify_upscaler_recovery", cfg.verify_upscaler_recovery); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_u32_range("width", 64u, 1920u, cfg.width); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_u32_range("height", 64u, 1080u, cfg.height); !st) return std::unexpected(st.error());
+
+    if (const auto* gv = args.find("gpu")) {
+        std::string gpu_str;
+        if (!try_get_str(gv, gpu_str)) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument, "Invalid render.validate_hardware 'gpu'"));
+        }
+        auto parsed = rhi::parse_vk_device_selection(gpu_str);
+        if (!parsed) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                "Invalid render.validate_hardware 'gpu': " + parsed.error().message));
+        }
+        cfg.gpu_selection = *parsed;
+    }
+
+    if (const auto* fv = args.find("features")) {
+        if (!fv->is_array()) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument, "render.validate_hardware 'features' must be an array of strings"));
+        }
+        for (const auto& item : fv->array_val) {
+            if (!item.is_string()) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidArgument, "render.validate_hardware 'features' elements must be strings"));
+            }
+            cfg.feature_filter.push_back(item.string_val);
+        }
+    }
+
+    std::string cap_dir_str;
+    if (auto st = parse_opt_str("save_captures_dir", cap_dir_str); !st) return std::unexpected(st.error());
+    if (!cap_dir_str.empty()) {
+        cfg.save_captures_dir = cap_dir_str;
+    }
+    std::string out_rep_str;
+    if (auto st = parse_opt_str("output_report_path", out_rep_str); !st) return std::unexpected(st.error());
+    std::string root_str;
+    if (auto st = parse_opt_str("project_root", root_str); !st) return std::unexpected(st.error());
+    if (!root_str.empty()) {
+        cfg.project_root = root_str;
+    }
+
+    if (cfg.backend != "all" && cfg.backend != "vulkan" &&
+        cfg.backend != "opengl" && cfg.backend != "software") {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "Unknown render.validate_hardware 'backend': " + cfg.backend));
+    }
+
+    render::HardwareRenderValidationReport report{};
+    bool cpu_only_session = false;
+    if (gpu_backend_) {
+        auto vres = gpu_backend_->validate_hardware(cfg);
+        if (!vres) {
+            return std::unexpected(vres.error());
+        }
+        report = std::move(*vres);
+    } else {
+        cpu_only_session = true;
+        if (!cfg.gpu_selection.is_empty()) {
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                "Vulkan GPU selector '" + cfg.gpu_selection.describe() +
+                    "' requires GPU backend (unavailable in CPU-only session)"));
+        }
+        if (cfg.sync_validation) {
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                "Vulkan synchronization validation requires GPU backend (unavailable in CPU-only session)"));
+        }
+        if (cfg.backend == "vulkan" || cfg.backend == "opengl") {
+            return std::unexpected(make_error(
+                ErrorCode::Unsupported,
+                "Backend '" + cfg.backend + "' requires GPU backend (unavailable in CPU-only session)"));
+        }
+        auto sw_res = render::run_software_hardware_validation(cfg);
+        if (!sw_res) {
+            return std::unexpected(sw_res.error());
+        }
+        report = std::move(*sw_res);
+    }
+
+    if (!out_rep_str.empty()) {
+        if (auto wst = render::write_hardware_validation_report_json(out_rep_str, report); !wst) {
+            return std::unexpected(wst.error());
+        }
+    }
+
+    JsonValue out = render::to_json_value(report);
+    out.set("gpu_backend_attached", !cpu_only_session);
+    if (!out_rep_str.empty()) {
+        out.set("output_report_path", out_rep_str);
     }
     return out;
 }

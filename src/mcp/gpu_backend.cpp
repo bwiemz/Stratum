@@ -765,6 +765,11 @@ public:
         snap.label = std::string(label);
         return snap;
     }
+
+    Result<render::HardwareRenderValidationReport> validate_hardware(
+        const render::HardwareRenderValidationConfig& config) override {
+        return render::run_hardware_render_validation(config);
+    }
 };
 
 } // namespace

@@ -12,6 +12,7 @@
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
+#include "stratum/render/hardware_validation.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/rhi_device.hpp"
 #include "stratum/runtime/fixed_step_clock.hpp"
@@ -265,6 +266,13 @@ public:
         return std::unexpected(make_error(ErrorCode::Unsupported,
                                           "GPU memory snapshot unavailable on this backend"));
     }
+
+    [[nodiscard]] virtual Result<render::HardwareRenderValidationReport> validate_hardware(
+        const render::HardwareRenderValidationConfig& config) {
+        (void)config;
+        return std::unexpected(make_error(ErrorCode::Unsupported,
+                                          "GPU hardware rendering validation unavailable on this backend"));
+    }
 };
 
 // --- AuthoringSession (owns scene state, UndoStack, checkpoints, isolated Play mode, and all 14 tools) ---
@@ -451,6 +459,7 @@ private:
     [[nodiscard]] Result<scene::JsonValue> tool_runtime_assert(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_render_capture(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_render_capabilities(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_render_validate_hardware(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_physics_debug(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_profiler_capture(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_profiler_frame_capture(const scene::JsonValue& args);

@@ -274,6 +274,8 @@ if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/
             test_visual_regression_cpu
             test_visual_regression_gpu
             test_vulkan_hardware_validation
+            test_hardware_validation_cpu
+            test_hardware_validation_gpu
             test_soak_stability
             test_soak_gpu
             test_authoring_api

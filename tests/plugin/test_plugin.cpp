@@ -467,7 +467,7 @@ STRATUM_TEST(rank25_plugin_all_extension_points_hot_reload_and_clean_unload) {
             const auto* tools = list_resp->find("result") ? list_resp->find("result")->find("tools") : nullptr;
             STRATUM_EXPECT_TRUE(tools != nullptr && tools->is_array());
             if (tools) {
-                STRATUM_EXPECT_EQ(tools->array_val.size(), 30u); // 29 built-in + 1 plugin tool!
+                STRATUM_EXPECT_EQ(tools->array_val.size(), 31u); // 30 built-in + 1 plugin tool!
                 for (const auto& t : tools->array_val) {
                     if (t.find("name") && t.find("name")->string_val == "plugin.status") {
                         found_plugin_tool = true;
@@ -528,12 +528,12 @@ STRATUM_TEST(rank25_plugin_all_extension_points_hot_reload_and_clean_unload) {
         STRATUM_EXPECT_FALSE(scene::compile_material_graph(mg).has_value());
         // BT CustomLeaf after unload returns Failure safely
         STRATUM_EXPECT_EQ(bt_inst.tick(1.0f / 60.0f, bt_ctx), ai::BtStatus::Failure);
-        // MCP tools/list returns to exact 29 built-in tools
+        // MCP tools/list returns to exact 30 built-in tools
         auto list_after = server.handle_raw(R"({"jsonrpc":"2.0","id":3,"method":"tools/list"})");
         STRATUM_EXPECT_TRUE(list_after.has_value());
         if (list_after) {
             const auto* tools = list_after->find("result")->find("tools");
-            STRATUM_EXPECT_EQ(tools->array_val.size(), 29u);
+            STRATUM_EXPECT_EQ(tools->array_val.size(), 30u);
         }
 
         // Re-load after unload succeeds cleanly
@@ -811,8 +811,8 @@ STRATUM_TEST(rank25_adversarial_fixes_overflow_escaping_postload_alloc_reload_co
             STRATUM_EXPECT_TRUE(post_rb.has_value());
         }
 
-        // Verify AuthoringSession built-in tool list stays 100% synced (29 built-in tools)
-        STRATUM_EXPECT_EQ(mcp::AuthoringSession::tool_definitions().size(), 29u);
+        // Verify AuthoringSession built-in tool list stays 100% synced (30 built-in tools)
+        STRATUM_EXPECT_EQ(mcp::AuthoringSession::tool_definitions().size(), 30u);
 
         pm.detach_bt_registry(&bt_reg);
         pm.unload_all();

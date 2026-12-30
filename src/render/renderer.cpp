@@ -10104,6 +10104,158 @@ Status Renderer::readback_ldr_rgba8(std::vector<uint8_t>& out_rgba8,
     return {};
 }
 
+Status Renderer::readback_hdr_rgba32f(std::vector<float>& out_rgba32f,
+                                      uint32_t& out_width,
+                                      uint32_t& out_height) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
+    }
+    if (alt_backend_) {
+        return std::unexpected(make_error(ErrorCode::Unsupported,
+                                          "Raw HDR float readback is only supported on the Vulkan backend"));
+    }
+    if (!hdr_img_.is_valid() || hdr_img_.width == 0u || hdr_img_.height == 0u ||
+        hdr_state_.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Renderer HDR image is not valid or has not been rendered"));
+    }
+    if (hdr_img_.format != VK_FORMAT_R16G16B16A16_SFLOAT) {
+        return std::unexpected(make_error(ErrorCode::Unsupported,
+                                          "Renderer HDR image format is not VK_FORMAT_R16G16B16A16_SFLOAT"));
+    }
+
+    const auto& vk = ctx_.vk();
+    vk.device_wait_idle(ctx_.device());
+
+    const uint32_t w = hdr_img_.width;
+    const uint32_t h = hdr_img_.height;
+    const VkDeviceSize byte_size = static_cast<VkDeviceSize>(w) * h * 8ULL; // RGBA16F
+
+    auto staging_res = ctx_.create_buffer(
+        byte_size,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        core::GpuMemoryCategory::Staging);
+    if (!staging_res) return std::unexpected(staging_res.error());
+    rhi::GpuBuffer staging = *staging_res;
+    if (!staging.alloc.mapped) {
+        ctx_.destroy_buffer(staging);
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "Failed mapping staging buffer for HDR float readback"));
+    }
+
+    const VkImageLayout prev_layout = hdr_state_.layout;
+    const VkPipelineStageFlags2 prev_stage = hdr_state_.stage;
+    const VkAccessFlags2 prev_access = hdr_state_.access;
+    const bool restore_layout =
+        (prev_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+         prev_layout != VK_IMAGE_LAYOUT_UNDEFINED);
+
+    Status st = ctx_.immediate_submit([&](VkCommandBuffer cmd) {
+        if (prev_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+            VkImageMemoryBarrier2 imb{};
+            imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            imb.srcStageMask = prev_stage == 0ULL ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : prev_stage;
+            imb.srcAccessMask = prev_stage == 0ULL ? 0ULL : prev_access;
+            imb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            imb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            imb.oldLayout = prev_layout;
+            imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imb.image = hdr_img_.image;
+            imb.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.imageMemoryBarrierCount = 1u;
+            dep.pImageMemoryBarriers = &imb;
+            vk.cmd_pipeline_barrier2(cmd, &dep);
+        }
+
+        VkBufferImageCopy region{};
+        region.imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+        region.imageExtent = VkExtent3D{w, h, 1u};
+        vk.cmd_copy_image_to_buffer(cmd, hdr_img_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    staging.buffer, 1u, &region);
+
+        if (restore_layout) {
+            VkImageMemoryBarrier2 post{};
+            post.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            post.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            post.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            post.dstStageMask = prev_stage == 0ULL ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : prev_stage;
+            post.dstAccessMask = prev_stage == 0ULL ? 0ULL : prev_access;
+            post.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            post.newLayout = prev_layout;
+            post.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            post.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            post.image = hdr_img_.image;
+            post.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.imageMemoryBarrierCount = 1u;
+            dep.pImageMemoryBarriers = &post;
+            vk.cmd_pipeline_barrier2(cmd, &dep);
+        }
+    });
+
+    if (!st) {
+        ctx_.destroy_buffer(staging);
+        return st;
+    }
+
+    if (restore_layout) {
+        hdr_state_ = RenderGraph::RGImageState{
+            prev_layout,
+            prev_stage == 0ULL ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : prev_stage,
+            prev_stage == 0ULL ? 0ULL : prev_access
+        };
+    } else {
+        hdr_state_ = RenderGraph::RGImageState{
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_READ_BIT
+        };
+    }
+    hdr_img_.layout = hdr_state_.layout;
+
+    const auto decode_f16 = [](uint16_t raw) noexcept -> float {
+        const uint32_t sign = static_cast<uint32_t>(raw >> 15u) << 31u;
+        const uint32_t exp = (raw >> 10u) & 0x1Fu;
+        uint32_t mant = raw & 0x3FFu;
+        if (exp == 0u) {
+            if (mant == 0u) {
+                return std::bit_cast<float>(sign);
+            }
+            uint32_t f32_exp = 113u;
+            while ((mant & 0x400u) == 0u) {
+                mant <<= 1u;
+                --f32_exp;
+            }
+            mant &= ~0x400u;
+            return std::bit_cast<float>(sign | (f32_exp << 23u) | (mant << 13u));
+        }
+        if (exp == 31u) {
+            return std::bit_cast<float>(sign | 0x7F800000u | (mant << 13u));
+        }
+        return std::bit_cast<float>(sign | ((exp + 112u) << 23u) | (mant << 13u));
+    };
+
+    const size_t total_samples = static_cast<size_t>(w) * h * 4u;
+    out_rgba32f.resize(total_samples);
+    const auto* hptr = static_cast<const uint16_t*>(staging.alloc.mapped);
+    for (size_t idx = 0u; idx < total_samples; ++idx) {
+        out_rgba32f[idx] = decode_f16(hptr[idx]);
+    }
+    out_width = w;
+    out_height = h;
+    ctx_.destroy_buffer(staging);
+    return {};
+}
+
 Status Renderer::dump_ppm(const std::filesystem::path& out_path) {
     if (alt_backend_) {
         return alt_backend_->dump_ppm(out_path);

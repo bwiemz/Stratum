@@ -338,6 +338,9 @@ public:
     [[nodiscard]] Status readback_ldr_rgba8(std::vector<uint8_t>& out_rgba8,
                                             uint32_t& out_width,
                                             uint32_t& out_height);
+    [[nodiscard]] Status readback_hdr_rgba32f(std::vector<float>& out_rgba32f,
+                                              uint32_t& out_width,
+                                              uint32_t& out_height);
     [[nodiscard]] Status dump_ppm(const std::filesystem::path& out_path);
 
     // Explicitly waits for the last submitted frame and populates GPU timings & draw counts.

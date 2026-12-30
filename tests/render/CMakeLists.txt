@@ -128,6 +128,34 @@ add_dependencies(test_material_shader_debug_cpu stratum_cli)
 
 add_test(NAME test_material_shader_debug_cpu COMMAND test_material_shader_debug_cpu)
 
+add_library(solaris_frame_dbg_plugin SHARED
+    "${CMAKE_SOURCE_DIR}/samples/solaris_vanguard/plugin/solaris_vanguard_plugin.cpp"
+)
+target_compile_features(solaris_frame_dbg_plugin PRIVATE cxx_std_23)
+target_link_libraries(solaris_frame_dbg_plugin PRIVATE StratumPluginAPI)
+
+add_executable(test_hardware_validation_cpu
+    test_hardware_validation_cpu.cpp
+)
+
+target_compile_features(test_hardware_validation_cpu PRIVATE cxx_std_23)
+
+target_link_libraries(test_hardware_validation_cpu
+    PRIVATE
+        stratum_runtime_cpu
+        stratum_mcp_core
+)
+
+target_compile_definitions(test_hardware_validation_cpu
+    PRIVATE
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+)
+
+add_dependencies(test_hardware_validation_cpu solaris_frame_dbg_plugin)
+
+add_test(NAME test_hardware_validation_cpu COMMAND test_hardware_validation_cpu)
+
 if(NOT STRATUM_NO_VULKAN)
     add_executable(test_render
         test_render.cpp
@@ -207,11 +235,29 @@ if(NOT STRATUM_NO_VULKAN)
 
     add_test(NAME test_vulkan_hardware_validation COMMAND test_vulkan_hardware_validation)
 
-    add_library(solaris_frame_dbg_plugin SHARED
-        "${CMAKE_SOURCE_DIR}/samples/solaris_vanguard/plugin/solaris_vanguard_plugin.cpp"
+    add_executable(test_hardware_validation_gpu
+        test_hardware_validation_gpu.cpp
     )
-    target_compile_features(solaris_frame_dbg_plugin PRIVATE cxx_std_23)
-    target_link_libraries(solaris_frame_dbg_plugin PRIVATE StratumPluginAPI)
+
+    target_compile_features(test_hardware_validation_gpu PRIVATE cxx_std_23)
+
+    target_link_libraries(test_hardware_validation_gpu
+        PRIVATE
+            stratum_runtime
+            stratum_mcp
+            stratum_scene
+    )
+
+    target_compile_definitions(test_hardware_validation_gpu
+        PRIVATE
+            STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+            STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+            STRATUM_CLI_PATH="$<TARGET_FILE:stratum_cli>"
+    )
+
+    add_dependencies(test_hardware_validation_gpu stratum_cli solaris_frame_dbg_plugin)
+
+    add_test(NAME test_hardware_validation_gpu COMMAND test_hardware_validation_gpu)
 
     add_executable(test_frame_debugger_gpu
         test_frame_debugger_gpu.cpp
