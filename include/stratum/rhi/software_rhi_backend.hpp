@@ -47,6 +47,8 @@ public:
     void set_exposure(float exposure) noexcept { config_.exposure = exposure; }
     void set_ambient_color(Float3 ambient) noexcept { config_.ambient_color = ambient; }
     void set_debug_view_mode(DebugViewMode mode) noexcept override { debug_view_mode_ = mode; }
+    void set_ui_overlay(const RhiUiOverlayData* overlay) noexcept override { ui_overlay_ = overlay; }
+    void set_cinematic_post_params(const CinematicPostParams& params) noexcept override { cinematic_post_ = params; }
     bool invalidate_texture(uint64_t tex_asset_id) noexcept;
 
 private:
@@ -91,6 +93,8 @@ private:
 
     std::unordered_map<uint64_t, CachedTexture> texture_cache_;
     std::unordered_map<uint64_t, CachedTerrainMesh> terrain_cache_;
+    const RhiUiOverlayData* ui_overlay_ = nullptr;
+    CinematicPostParams cinematic_post_{};
     DebugViewMode debug_view_mode_ = DebugViewMode::Lit;
     bool initialized_ = false;
 };

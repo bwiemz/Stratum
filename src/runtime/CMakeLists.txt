@@ -11,7 +11,10 @@ add_library(stratum_runtime_cpu STATIC
 )
 
 if(STRATUM_NO_VULKAN)
-    target_sources(stratum_runtime_cpu PRIVATE engine_runtime_cpu.cpp)
+    target_sources(stratum_runtime_cpu PRIVATE
+        engine_runtime_cpu.cpp
+        sequence_exporter.cpp
+    )
 endif()
 
 add_library(Stratum::stratum_runtime_cpu ALIAS stratum_runtime_cpu)
@@ -47,6 +50,7 @@ target_link_libraries(stratum_runtime_cpu
 if(NOT STRATUM_NO_VULKAN)
     add_library(stratum_runtime STATIC
         engine_runtime.cpp
+        sequence_exporter.cpp
     )
 
     add_library(Stratum::stratum_runtime ALIAS stratum_runtime)

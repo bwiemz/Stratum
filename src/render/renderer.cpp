@@ -53,6 +53,13 @@ struct BloomUpPush {
     float filter_radius = 1.0f;
 };
 
+struct TonemapPush {
+    Float4 dof_params{10.0f, 0.0f, 50.0f, 0.0f}; // x=focus_dist, y=aperture, z=focal_length, w=letterbox_aspect
+    Float4 fade_rgba{0.0f, 0.0f, 0.0f, 0.0f};    // rgb=color, a=opacity
+    Float4 cine_misc{0.0f, -1.0f, 0.1f, 500.0f}; // x=exposure_override, y=bloom_override, z=near_z, w=far_z
+};
+static_assert(sizeof(TonemapPush) == 48);
+
 struct IblPush {
     uint32_t mode = 0;
     uint32_t face = 0;
@@ -1760,7 +1767,7 @@ Status Renderer::create_pipelines() {
         if (auto st = make_set_layout(b_up, 3, bloom_up_set_layout_); !st) return st;
     }
 
-    // 11. Tonemap Set Layout (bindings 0..4)
+    // 11. Tonemap Set Layout (bindings 0..5: UBO, HDR, LDR, Bloom, SSAO, Depth for opt-in Rank 12 DOF)
     {
         const VkDescriptorSetLayoutBinding b[] = {
             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1768,8 +1775,9 @@ Status Renderer::create_pipelines() {
             {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
-        if (auto st = make_set_layout(b, 5, tonemap_set_layout_); !st) return st;
+        if (auto st = make_set_layout(b, 6, tonemap_set_layout_); !st) return st;
     }
 
     // 12. Rank 11 Light Cluster Set Layout (bindings 0..4) & IBL Prefilter Set Layout (bindings 0..1)
@@ -1835,7 +1843,10 @@ Status Renderer::create_pipelines() {
         const VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(BloomUpPush)};
         if (auto st = make_pipe_layout(&bloom_up_set_layout_, 1, &pcr, 1, bloom_up_pipe_layout_); !st) return st;
     }
-    if (auto st = make_pipe_layout(&tonemap_set_layout_, 1, nullptr, 0, tonemap_pipe_layout_); !st) return st;
+    {
+        const VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(TonemapPush)};
+        if (auto st = make_pipe_layout(&tonemap_set_layout_, 1, &pcr, 1, tonemap_pipe_layout_); !st) return st;
+    }
     {
         const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4)};
         if (auto st = make_pipe_layout(nullptr, 0, &pcr, 1, debug_line_pipe_layout_); !st) return st;
@@ -3124,6 +3135,7 @@ void Renderer::write_frame_descriptors(FrameResources& fr) {
         writes.push_back(make_img_write(fr.tonemap_set, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ldr_img_info));
         writes.push_back(make_img_write(fr.tonemap_set, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &black_img_info));
         writes.push_back(make_img_write(fr.tonemap_set, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &white_img_info));
+        writes.push_back(make_img_write(fr.tonemap_set, 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &white_img_info));
     }
 
     ctx_.vk().update_descriptor_sets(ctx_.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
@@ -3357,6 +3369,11 @@ void Renderer::write_frame_postprocess_descriptors(FrameResources& fr) {
     add_img(fr.tonemap_set, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, linear_sampler_,
             config_.enable_ssao ? fr.graph.get_image_view(fr.rg_ssao_blur) : default_white_img_.view,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    add_img(fr.tonemap_set, 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, depth_sampler_,
+            (cinematic_post_.has_dof() && depth_img_.view != VK_NULL_HANDLE)
+                ? depth_img_.view
+                : default_white_img_.view,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     for (const PendingImgWrite& pw : pending_img_writes) {
         VkWriteDescriptorSet w{};
@@ -3460,7 +3477,8 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
         (ch_ready ? 262144ULL : 0ULL) |
         (atmo_ready ? 524288ULL : 0ULL) |
         ((atmo_ready && config_.enable_atmosphere) ? 1048576ULL : 0ULL) |
-        ((atmo_ready && config_.enable_volumetric_clouds) ? 2097152ULL : 0ULL);
+        ((atmo_ready && config_.enable_volumetric_clouds) ? 2097152ULL : 0ULL) |
+        (cinematic_post_.has_dof() ? 4194304ULL : 0ULL);
     h = hash_combine(h, flags);
     if (config_.enable_ddgi) {
         h = hash_combine(h, config_.ddgi_config.probe_count_x);
@@ -5024,7 +5042,8 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
         }
     }
 
-    // Final Pass: Tonemap -> LDR
+    // Final Pass: Tonemap -> LDR (+ optional Rank 12 Cinematic DOF / Fade / Letterbox)
+    const bool dof_active = cinematic_post_.has_dof();
     fr.graph.add_compute_pass(
         "Tonemap",
         [&](RGPassBuilder& b) {
@@ -5035,6 +5054,9 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             if (config_.enable_ssao) {
                 b.read(fr.rg_ssao_blur, RGUsage::ShaderRead);
             }
+            if (dof_active) {
+                b.read(fr.rg_depth, RGUsage::ShaderRead);
+            }
             b.write(fr.rg_ldr, RGUsage::StorageWrite);
         },
         [&](VkCommandBuffer cmd, const RenderGraph&) {
@@ -5043,6 +5065,26 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tonemap_pipeline_);
             vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                         tonemap_pipe_layout_, 0, 1, &fr.tonemap_set, 0, nullptr);
+            TonemapPush tpc{};
+            if (cinematic_post_.active) {
+                tpc.dof_params = Float4{
+                    cinematic_post_.dof_focus_dist,
+                    cinematic_post_.dof_aperture,
+                    cinematic_post_.dof_focal_length,
+                    cinematic_post_.letterbox_aspect
+                };
+                tpc.fade_rgba = cinematic_post_.fade_rgba;
+                tpc.cine_misc = Float4{
+                    cinematic_post_.exposure,
+                    cinematic_post_.bloom_intensity,
+                    last_cam_near_z_,
+                    last_cam_far_z_
+                };
+            } else {
+                tpc.cine_misc = Float4{0.0f, -1.0f, last_cam_near_z_, last_cam_far_z_};
+            }
+            vk.cmd_push_constants(cmd, tonemap_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                                  0, sizeof(TonemapPush), &tpc);
             vk.cmd_dispatch(cmd, (config_.width + 7u) / 8u, (config_.height + 7u) / 8u, 1);
             write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 7);
         });
@@ -8615,6 +8657,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     ubo.frame_index = static_cast<uint32_t>(frame_index_);
     ubo.jitter_x = jx;
     ubo.jitter_y = jy;
+    last_cam_near_z_ = near_z;
+    last_cam_far_z_ = far_z;
 
     // Populate Rank 11 Lighting UBO + Local Lights SSBO (+ Rank 30 automatic texture mip-LOD bias)
     GpuLightingUniforms lgt_ubo{};

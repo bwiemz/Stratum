@@ -19,6 +19,7 @@
 #include "stratum/editor/gizmo.hpp"
 #include "stratum/editor/node_graph_ui.hpp"
 #include "stratum/editor/scene_sync.hpp"
+#include "stratum/editor/timeline_ui.hpp"
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/render/renderer.hpp"
@@ -72,6 +73,10 @@ struct EditorConfig {
     bool open_material_editor = false;
     bool open_shader_debug = false;
     std::filesystem::path open_material_path;
+    bool open_timeline = false;
+    bool open_curve_editor = false;
+    std::filesystem::path open_sequence_path;
+    float initial_timeline_time_sec = -1.0f;
     std::vector<std::filesystem::path> plugin_paths;
 };
 
@@ -422,9 +427,19 @@ public:
     [[nodiscard]] NodeGraphCanvas& anim_graph_canvas() noexcept { return anim_graph_canvas_; }
     [[nodiscard]] const NodeGraphCanvas& anim_graph_canvas() const noexcept { return anim_graph_canvas_; }
 
-    // Rank 24 Cinematic Timeline Scrubber Panel (toggleable via [Timeline] toolbar button or API)
+    // Rank 24 / Rank 12 Cinematic Timeline & Curve Editor Panel (toggleable via [Timeline] toolbar button or API)
     void set_timeline_editor_visible(bool visible) noexcept;
     [[nodiscard]] bool is_timeline_editor_visible() const noexcept { return timeline_editor_visible_; }
+    void set_timeline_curve_editor_open(bool open) noexcept { timeline_state_.curve_editor_open = open; }
+    [[nodiscard]] bool is_timeline_curve_editor_open() const noexcept { return timeline_state_.curve_editor_open; }
+    void set_timeline_snap_fps(uint32_t fps) noexcept { timeline_state_.snap_fps = sanitize_timeline_fps(fps); }
+    [[nodiscard]] uint32_t timeline_snap_fps() const noexcept { return timeline_state_.snap_fps; }
+    void set_timeline_snap_enabled(bool enabled) noexcept { timeline_state_.snap_enabled = enabled; }
+    [[nodiscard]] bool is_timeline_snap_enabled() const noexcept { return timeline_state_.snap_enabled; }
+    void set_timeline_show_guides(bool show) noexcept { timeline_state_.show_guides = show; }
+    [[nodiscard]] bool timeline_show_guides() const noexcept { return timeline_state_.show_guides; }
+    void select_timeline_key(const TimelineKeySelection& sel) noexcept { timeline_state_.selection = sel; }
+    [[nodiscard]] const TimelineEditorState& timeline_state() const noexcept { return timeline_state_; }
     [[nodiscard]] Status open_sequence(const std::filesystem::path& stseq_path);
     [[nodiscard]] Status open_sequence_from_scene();
     [[nodiscard]] Status apply_sequence_edit(const scene::SequenceDocument& next_seq,
@@ -733,13 +748,14 @@ private:
     NodeGraphCanvas anim_graph_canvas_{};
     uint64_t anim_drag_merge_token_ = 0u;
 
-    // Rank 24 Cinematic Timeline Scrubber Panel state
+    // Rank 24 / Rank 12 Cinematic Timeline & Curve Editor Panel state
     bool timeline_editor_visible_ = false;
     bool timeline_loaded_ = false;
     bool timeline_preview_playing_ = false;
     scene::SequenceDocument timeline_sequence_{};
     std::filesystem::path timeline_path_;
     float timeline_scrub_time_sec_ = 0.0f;
+    TimelineEditorState timeline_state_{};
 
     // Rank 34 Visual Gameplay Blueprint Editor Panel state (reuses NodeGraphCanvas)
     bool blueprint_editor_visible_ = false;

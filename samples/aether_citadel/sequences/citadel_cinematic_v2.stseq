@@ -1,0 +1,185 @@
+sequence "AetherCitadelCinematicV2" {
+  version: 2
+  duration: 2.4
+  loop: false
+
+  camera_rig {
+    key {
+      time: 0.0
+      mode: "crane"
+      crane_pivot: [-1.5, 2.2, 2.0]
+      crane_arm_length: 12.5
+      crane_pitch_deg: 22.0
+      crane_yaw_deg: -38.0
+      crane_roll_deg: 0.0
+      fov: 56.0
+      roll_deg: -3.0
+      look_at_entity: "Player"
+      look_at_offset: [0.0, 0.95, 0.0]
+      shake_amplitude: 0.035
+      shake_frequency: 2.2
+      shake_seed: 2026
+      curve_mode: "hermite"
+      tangent: { mode: "clamped_auto", in_tangent: 0.0, out_tangent: 0.0, in_weight: 0.333333, out_weight: 0.333333 }
+    }
+    key {
+      time: 0.9
+      mode: "crane"
+      crane_pivot: [-1.0, 2.0, 1.5]
+      crane_arm_length: 9.6
+      crane_pitch_deg: 16.0
+      crane_yaw_deg: 12.0
+      crane_roll_deg: 0.0
+      fov: 50.0
+      roll_deg: 2.2
+      look_at_entity: "SanctumBanner"
+      look_at_offset: [0.0, 0.25, 0.0]
+      shake_amplitude: 0.045
+      shake_frequency: 2.8
+      shake_seed: 2026
+      curve_mode: "bezier"
+      tangent: { mode: "auto", in_tangent: 0.0, out_tangent: 0.0, in_weight: 0.38, out_weight: 0.38 }
+    }
+    key {
+      time: 1.8
+      mode: "crane"
+      crane_pivot: [-2.2, 1.9, 2.2]
+      crane_arm_length: 8.2
+      crane_pitch_deg: 13.5
+      crane_yaw_deg: 46.0
+      crane_roll_deg: 0.0
+      fov: 46.0
+      roll_deg: 0.0
+      look_at_entity: "Player"
+      look_at_offset: [0.0, 1.0, 0.0]
+      shake_amplitude: 0.025
+      shake_frequency: 1.9
+      shake_seed: 2026
+      curve_mode: "hermite"
+      tangent: { mode: "clamped_auto" }
+    }
+    key {
+      time: 2.4
+      mode: "crane"
+      crane_pivot: [0.0, 2.6, 2.0]
+      crane_arm_length: 11.4
+      crane_pitch_deg: 18.0
+      crane_yaw_deg: 18.0
+      crane_roll_deg: 0.0
+      fov: 52.0
+      roll_deg: 0.0
+      look_at_entity: "SanctumBanner"
+      look_at_offset: [0.0, 0.1, 0.0]
+      shake_amplitude: 0.0
+      shake_frequency: 1.0
+      shake_seed: 2026
+      curve_mode: "hermite"
+      tangent: { mode: "clamped_auto" }
+    }
+  }
+
+  camera_cuts {
+    cut { time: 1.15, camera: "HeroCam", blend_duration: 0.35, blend_easing: "ease_in_out_cubic" }
+    cut { time: 1.95, camera: "rail", blend_duration: 0.30, blend_easing: "smoothstep" }
+  }
+
+  post_process {
+    key {
+      time: 0.0
+      exposure: 0.85
+      dof_focus_dist: 9.5
+      dof_aperture: 4.0
+      dof_focal_length: 55.0
+      bloom_intensity: 0.40
+      letterbox_aspect: 2.39
+      fade_rgba: [0.0, 0.0, 0.0, 0.92]
+      curve_mode: "bezier"
+      tangent: { mode: "clamped_auto", in_weight: 0.35, out_weight: 0.35 }
+    }
+    key {
+      time: 0.45
+      exposure: 1.18
+      dof_focus_dist: 7.5
+      dof_aperture: 5.0
+      dof_focal_length: 65.0
+      bloom_intensity: 0.62
+      letterbox_aspect: 2.39
+      fade_rgba: [0.0, 0.0, 0.0, 0.0]
+      curve_mode: "hermite"
+      tangent: { mode: "auto" }
+    }
+    key {
+      time: 1.40
+      exposure: 1.32
+      dof_focus_dist: 4.8
+      dof_aperture: 6.5
+      dof_focal_length: 75.0
+      bloom_intensity: 0.78
+      letterbox_aspect: 2.39
+      fade_rgba: [0.0, 0.0, 0.0, 0.0]
+      curve_mode: "hermite"
+      tangent: { mode: "auto" }
+    }
+    key {
+      time: 2.40
+      exposure: 1.05
+      dof_focus_dist: 10.0
+      dof_aperture: 0.0
+      dof_focal_length: 50.0
+      bloom_intensity: 0.45
+      letterbox_aspect: 2.39
+      fade_rgba: [0.0, 0.0, 0.0, 0.0]
+      curve_mode: "hermite"
+      tangent: { mode: "clamped_auto" }
+    }
+  }
+
+  transform_track "SanctumBanner" {
+    key { time: 0.0, pos: [-1.4, 1.5, -3.4], rot: [0.0, 0.0, 0.0], scale: [1.4, 1.4, 1.4], visible: true, curve_mode: "hermite", tangent: { mode: "clamped_auto" } }
+    key { time: 1.2, pos: [-1.4, 2.35, -3.4], rot: [0.0, 120.0, 0.0], scale: [1.7, 1.7, 1.7], visible: true, curve_mode: "bezier", tangent: { mode: "auto", in_weight: 0.4, out_weight: 0.4 } }
+    key { time: 2.4, pos: [-1.4, 1.6, -3.4], rot: [0.0, 240.0, 0.0], scale: [1.45, 1.45, 1.45], visible: true, curve_mode: "hermite", tangent: { mode: "clamped_auto" } }
+  }
+
+  material_track "SanctumBanner" {
+    key { time: 0.0, albedo: [0.24, 0.14, 0.56, 1.0], emissive: 0.2, roughness: 0.78, metallic: 0.1, curve_mode: "hermite" }
+    key { time: 1.2, albedo: [0.95, 0.42, 1.0, 1.0], emissive: 4.2, roughness: 0.22, metallic: 0.35, curve_mode: "hermite" }
+    key { time: 2.4, albedo: [0.20, 0.84, 1.0, 1.0], emissive: 1.8, roughness: 0.34, metallic: 0.25, curve_mode: "hermite" }
+  }
+
+  material_param_track "SanctumBanner" "EmissiveGain" {
+    kind: "scalar"
+    key { time: 0.0, value: 0.25, curve_mode: "hermite", tangent: { mode: "clamped_auto" } }
+    key { time: 1.2, value: 2.40, curve_mode: "bezier", tangent: { mode: "auto", in_weight: 0.4, out_weight: 0.4 } }
+    key { time: 2.4, value: 0.85, curve_mode: "hermite", tangent: { mode: "clamped_auto" } }
+  }
+
+  material_param_track "SanctumBanner" "TintColor" {
+    kind: "vec4"
+    key { time: 0.0, value: [0.16, 0.52, 0.98, 1.0], curve_mode: "hermite" }
+    key { time: 1.2, value: [0.98, 0.28, 0.14, 1.0], curve_mode: "hermite" }
+    key { time: 2.4, value: [0.24, 0.96, 0.78, 1.0], curve_mode: "hermite" }
+  }
+
+  anim_blend_track "Player" {
+    key { time: 0.0, clip: 0, clip_time: 0.0, layer: 0, layer_weight: 1.0, param: "alert", param_value: 0.20, curve_mode: "hermite" }
+    key { time: 1.2, clip: 0, clip_time: 0.6, layer: 0, layer_weight: 1.0, param: "alert", param_value: 0.95, curve_mode: "hermite" }
+    key { time: 2.4, clip: 0, clip_time: 1.2, layer: 0, layer_weight: 1.0, param: "alert", param_value: 0.45, curve_mode: "hermite" }
+  }
+
+  atmosphere_track "AetherSky" {
+    key { time: 0.0, sun_elevation_deg: 9.0, sun_azimuth_deg: 150.0, cloud_coverage: 0.45, cloud_wind: [20.0, 0.0, 10.0], aerial_perspective_strength: 1.15, curve_mode: "hermite" }
+    key { time: 1.2, sun_elevation_deg: 24.0, sun_azimuth_deg: 170.0, cloud_coverage: 0.58, cloud_wind: [28.0, 0.0, 14.0], aerial_perspective_strength: 1.02, curve_mode: "hermite" }
+    key { time: 2.4, sun_elevation_deg: 16.0, sun_azimuth_deg: 185.0, cloud_coverage: 0.50, cloud_wind: [22.0, 0.0, 11.0], aerial_perspective_strength: 1.10, curve_mode: "hermite" }
+  }
+
+  subtitles {
+    entry { start: 0.20, end: 1.25, speaker: "Warden Lyra", text: "The Aether Sanctum awakens - hold the courtyard!", color: [1.0, 0.96, 0.86, 1.0] }
+    entry { start: 1.35, end: 2.30, speaker: "Vanguard", text: "Relic resonance locked. Moving to engage.", color: [0.84, 0.96, 1.0, 1.0] }
+  }
+
+  event_cues {
+    cue { time: 0.0, name: "cinematic_v2_start", payload: "crane_fade_in" }
+    cue { time: 1.15, name: "cinematic_v2_hero_blend", payload: "crossblend_herocam" }
+    cue { time: 2.35, name: "cinematic_v2_complete", payload: "gameplay_handoff" }
+  }
+}

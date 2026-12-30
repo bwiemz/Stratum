@@ -1897,6 +1897,7 @@ Status SimulationSession::rebuild_scheduler() {
                 const uint32_t ui_h = (active_step_.cbs && active_step_.cbs->ui_height > 0u)
                     ? active_step_.cbs->ui_height
                     : std::max(1u, config_.ui_height);
+                sync_sequence_subtitles_to_ui(ui_w, ui_h);
                 ui_->update(input_buffer_.fixed_step_input(), ui_w, ui_h, ctx.dt, ctx.dt);
             }).build()); !st) return st;
 
@@ -1965,6 +1966,7 @@ Status SimulationSession::rebuild_scheduler() {
                     const uint32_t ui_h = (active_step_.cbs && active_step_.cbs->ui_height > 0u)
                         ? active_step_.cbs->ui_height
                         : std::max(1u, config_.ui_height);
+                    sync_sequence_subtitles_to_ui(ui_w, ui_h);
                     ui_->update(input_, ui_w, ui_h, active_step_.vis_dt, ctx.dt);
                 }
             }).build()); !st) return st;
@@ -2484,6 +2486,55 @@ void SimulationSession::wire_sequence_callbacks() {
         }
     };
 
+    cbs.on_anim_blend = [this](const scene::EvaluatedAnimBlend& ev, ecs::Entity target) {
+        if (!anim_ || !target.is_valid() || !world_.is_alive(target)) {
+            return;
+        }
+        bool updated_any = false;
+        if (auto* sm = world_.get<ecs::SkinnedMeshComponent>(target)) {
+            if (ev.has_clip) {
+                sm->active_clip_index = ev.clip_index;
+                updated_any = true;
+            }
+            if (ev.clip_time_sec >= 0.0f) {
+                sm->time_sec = ev.clip_time_sec;
+                updated_any = true;
+            }
+        }
+        if (auto* lyr = anim_->get_layer(target, ev.layer_index)) {
+            lyr->weight = std::clamp(ev.layer_weight, 0.0f, 1.0f);
+            if (ev.has_clip) {
+                lyr->clip_index = ev.clip_index;
+            }
+            if (ev.clip_time_sec >= 0.0f) {
+                lyr->time_sec = ev.clip_time_sec;
+            }
+            updated_any = true;
+        }
+        if (auto* ag = anim_->get_anim_graph(target)) {
+            if (ev.has_param && !ev.param_name.empty()) {
+                (void)ag->set_float(ev.param_name, ev.param_value);
+                updated_any = true;
+            }
+        } else if (auto* asm_ptr = anim_->get_state_machine(target)) {
+            if (ev.has_param && !ev.param_name.empty()) {
+                asm_ptr->set_float(ev.param_name, ev.param_value);
+                updated_any = true;
+            }
+        }
+        if (ev.has_morph) {
+            anim_->set_morph_weight_override(target, ev.morph_index, std::clamp(ev.morph_weight, 0.0f, 1.0f));
+            updated_any = true;
+        }
+        if (updated_any) {
+            if (anim_->has_anim_graph(target)) {
+                (void)anim_->evaluate_anim_graph_pose(target, world_);
+            } else {
+                (void)anim_->evaluate_entity_pose(target, world_);
+            }
+        }
+    };
+
     cbs.on_audio_cue = [this](const scene::AudioCueKey& cue, ecs::Entity /*target*/, Vec3 resolved_pos) {
         if (!audio_ || !audio_->is_initialized() || cue.clip_uri.empty()) {
             return;
@@ -2585,6 +2636,7 @@ Status SimulationSession::play_sequence(bool restart_from_zero) {
     Status st = sequence_player_.play(world_, entity_map_, restart_from_zero);
     if (st) {
         ecs::propagate_transforms(world_);
+        sync_sequence_subtitles_to_ui();
     }
     return st;
 }
@@ -2592,6 +2644,7 @@ Status SimulationSession::play_sequence(bool restart_from_zero) {
 void SimulationSession::stop_sequence() noexcept {
     sequence_player_.stop(world_);
     ecs::propagate_transforms(world_);
+    sync_sequence_subtitles_to_ui();
 }
 
 Status SimulationSession::seek_sequence(float time_sec, bool fire_cues) {
@@ -2602,8 +2655,96 @@ Status SimulationSession::seek_sequence(float time_sec, bool fire_cues) {
     Status st = sequence_player_.seek(time_sec, world_, entity_map_, fire_cues, true);
     if (st) {
         ecs::propagate_transforms(world_);
+        sync_sequence_subtitles_to_ui();
     }
     return st;
+}
+
+void SimulationSession::sync_sequence_subtitles_to_ui(uint32_t screen_w, uint32_t screen_h) {
+    if (!ui_ || !ui_->is_initialized()) {
+        return;
+    }
+    constexpr std::string_view kSubPanelName = "__stratum_cine_sub_panel__";
+    constexpr std::string_view kSubLabelName = "__stratum_cine_sub_label__";
+    ui::UiTree& tree = ui_->tree();
+    ui::UiNodeId panel_id = tree.find_by_name(kSubPanelName);
+
+    const auto& subs = sequence_player_.active_subtitles();
+    if (suppress_sequence_subtitles_ || subs.empty()) {
+        if (panel_id.is_valid()) {
+            tree.destroy_node(panel_id);
+        }
+        return;
+    }
+
+    // Build combined subtitle text from active entries
+    std::string combined;
+    Float4 sub_color{1.0f, 1.0f, 1.0f, 1.0f};
+    for (size_t i = 0u; i < subs.size(); ++i) {
+        if (i > 0u) combined += "\n";
+        if (!subs[i].speaker.empty()) {
+            combined += subs[i].speaker;
+            combined += ": ";
+        }
+        combined += subs[i].text;
+        if (i == 0u) {
+            sub_color = subs[i].color;
+        }
+    }
+
+    ui::UiNodeId label_id = tree.find_by_name(kSubLabelName);
+    if (!panel_id.is_valid()) {
+        panel_id = tree.create_panel(kSubPanelName, tree.root());
+        label_id = tree.create_label(kSubLabelName, combined, 20.0f, panel_id);
+    } else if (!label_id.is_valid()) {
+        label_id = tree.create_label(kSubLabelName, combined, 20.0f, panel_id);
+    }
+
+    const uint32_t sw = (screen_w > 0u) ? screen_w : std::max(1u, config_.ui_width);
+    const uint32_t sh = (screen_h > 0u) ? screen_h : std::max(1u, config_.ui_height);
+    const float aspect = static_cast<float>(sw) / static_cast<float>(sh);
+    float bottom_margin_frac = 0.055f;
+    const auto& pp = sequence_player_.evaluated_post_process();
+    if (pp.active && pp.letterbox_aspect > aspect) {
+        const float bar_frac = 0.5f * (1.0f - aspect / pp.letterbox_aspect);
+        bottom_margin_frac = std::clamp(bar_frac * 0.20f, 0.015f, 0.12f);
+    }
+
+    if (auto* pnode = tree.get(panel_id)) {
+        pnode->visible = true;
+        pnode->enabled = false;
+        pnode->focusable = false;
+        pnode->layout.z_order = 9000;
+        pnode->layout.anchor_min = Float2{0.10f, 1.0f - bottom_margin_frac};
+        pnode->layout.anchor_max = Float2{0.90f, 1.0f - bottom_margin_frac};
+        pnode->layout.pivot = Float2{0.5f, 1.0f};
+        pnode->layout.offset_min = Float2{0.0f, 0.0f};
+        pnode->layout.offset_max = Float2{0.0f, 0.0f};
+        pnode->layout.size = Float2{0.0f, 44.0f};
+        pnode->style.bg_color = ui::UiColor::from_rgba8(10, 12, 18, 218);
+        pnode->style.border_color = ui::UiColor::from_rgba8(215, 185, 110, 225);
+        pnode->style.border_width = 1.5f;
+    }
+    if (auto* lnode = tree.get(label_id)) {
+        lnode->visible = true;
+        lnode->text = std::move(combined);
+        lnode->font_size = 20.0f;
+        lnode->text_align_h = ui::UiTextAlignH::Center;
+        lnode->text_align_v = ui::UiTextAlignV::Center;
+        lnode->layout.z_order = 9001;
+        lnode->layout.anchor_min = Float2{0.0f, 0.0f};
+        lnode->layout.anchor_max = Float2{1.0f, 1.0f};
+        lnode->layout.pivot = Float2{0.0f, 0.0f};
+        lnode->layout.offset_min = Float2{12.0f, 4.0f};
+        lnode->layout.offset_max = Float2{12.0f, 4.0f};
+        lnode->layout.size = Float2{0.0f, 0.0f};
+        lnode->style.text_color = ui::UiColor{
+            std::clamp(sub_color.x, 0.0f, 1.0f),
+            std::clamp(sub_color.y, 0.0f, 1.0f),
+            std::clamp(sub_color.z, 0.0f, 1.0f),
+            std::clamp(sub_color.w, 0.0f, 1.0f)
+        };
+    }
 }
 
 Status SimulationSession::load_world_partition(const std::filesystem::path& manifest_path,

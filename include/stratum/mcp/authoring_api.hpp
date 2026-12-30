@@ -432,6 +432,8 @@ private:
     [[nodiscard]] Result<scene::JsonValue> tool_blueprint_compile(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_material_inspect(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_material_debug(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_sequence_inspect(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_sequence_edit(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_schema_components(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_diagnostic_snapshot(const scene::JsonValue& args);
 
@@ -462,6 +464,8 @@ private:
     std::unique_ptr<IMcpGpuBackend> gpu_backend_;
     const runtime::WorldStreamer* world_streamer_ = nullptr;
     const runtime::SequencePlayer* sequence_player_ = nullptr;
+    scene::SequenceDocument active_sequence_doc_{};
+    std::filesystem::path active_sequence_path_;
     plugin::PluginManager* plugin_manager_ = nullptr;
 };
 

@@ -831,7 +831,11 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
         }
     };
 
-    return sim_.apply_save_data(save, out_custom_bag, &gpu_hooks);
+    auto res = sim_.apply_save_data(save, out_custom_bag, &gpu_hooks);
+    if (res && renderer_.is_initialized()) {
+        renderer_.set_cinematic_post_params(sim_.sequence_player().cinematic_post_params());
+    }
+    return res;
 }
 
 Result<scene::SaveRestoreResult> EngineRuntime::load_from_slot(
@@ -1278,6 +1282,7 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
             }
 
             renderer_.set_shader_time(static_cast<float>(sim_.clock().sim_time()));
+            renderer_.set_cinematic_post_params(sim_.sequence_player().cinematic_post_params());
 
             const bool sw_backend = (renderer_.active_backend() == rhi::RhiBackendKind::Software);
             const uint32_t sw_interval = std::max(1u, config_.software_render_interval);
@@ -1293,7 +1298,8 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
                 std::vector<rhi::RhiUiDrawCmd> alt_ui_cmds;
                 rhi::RhiUiOverlayData alt_ui_data{};
                 const bool use_alt_gpu_ui =
-                    (renderer_.active_backend() == rhi::RhiBackendKind::OpenGL) &&
+                    (renderer_.active_backend() == rhi::RhiBackendKind::OpenGL ||
+                     renderer_.active_backend() == rhi::RhiBackendKind::Software) &&
                     ui_ctx && !ui_ctx->draw_list().empty();
                 if (use_alt_gpu_ui) {
                     const auto& dl = ui_ctx->draw_list();
@@ -1457,7 +1463,37 @@ Status EngineRuntime::ensure_sw_rendered() {
         renderer_.active_backend() == rhi::RhiBackendKind::Software &&
         sw_frame_dirty_) {
         renderer_.set_shader_time(static_cast<float>(sim_.clock().sim_time()));
+        renderer_.set_cinematic_post_params(sim_.sequence_player().cinematic_post_params());
+        std::vector<rhi::RhiUiVertex> alt_ui_verts;
+        std::vector<rhi::RhiUiDrawCmd> alt_ui_cmds;
+        rhi::RhiUiOverlayData alt_ui_data{};
+        auto* ui_ctx = sim_.ui_context();
+        if (ui_ctx && !ui_ctx->draw_list().empty()) {
+            const auto& dl = ui_ctx->draw_list();
+            alt_ui_verts.reserve(dl.vertices().size());
+            for (const ui::UiVertex& v : dl.vertices()) {
+                alt_ui_verts.push_back(rhi::RhiUiVertex{{v.pos[0], v.pos[1]}, {v.uv[0], v.uv[1]}, v.color, v.flags});
+            }
+            alt_ui_cmds.reserve(dl.commands().size());
+            for (const ui::UiDrawCmd& c : dl.commands()) {
+                alt_ui_cmds.push_back(rhi::RhiUiDrawCmd{
+                    c.index_offset, c.index_count,
+                    c.clip_rect.x, c.clip_rect.y, c.clip_rect.w, c.clip_rect.h,
+                    c.texture_id, c.is_sdf
+                });
+            }
+            alt_ui_data.vertices = alt_ui_verts;
+            alt_ui_data.indices = dl.indices();
+            alt_ui_data.commands = alt_ui_cmds;
+            alt_ui_data.sdf_atlas_r8 = ui_ctx->font().sdf_r8();
+            alt_ui_data.sdf_width = ui_ctx->font().width();
+            alt_ui_data.sdf_height = ui_ctx->font().height();
+            renderer_.set_alt_ui_overlay(&alt_ui_data);
+        } else {
+            renderer_.set_alt_ui_overlay(nullptr);
+        }
         auto rres = renderer_.render_world(sim_.world(), sim_.assets());
+        renderer_.set_alt_ui_overlay(nullptr);
         if (!rres) {
             return std::unexpected(rres.error());
         }

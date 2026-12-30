@@ -203,7 +203,37 @@ Status EngineRuntime::ensure_sw_rendered() {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Software RHI not initialized"));
     }
     if (sw_frame_dirty_) {
+        sw_rhi_.set_cinematic_post_params(sim_.sequence_player().cinematic_post_params());
+        std::vector<rhi::RhiUiVertex> ui_verts;
+        std::vector<rhi::RhiUiDrawCmd> ui_cmds;
+        rhi::RhiUiOverlayData ui_data{};
+        auto* ui_ctx = sim_.ui_context();
+        if (ui_ctx && !ui_ctx->draw_list().empty()) {
+            const auto& dl = ui_ctx->draw_list();
+            ui_verts.reserve(dl.vertices().size());
+            for (const ui::UiVertex& v : dl.vertices()) {
+                ui_verts.push_back(rhi::RhiUiVertex{{v.pos[0], v.pos[1]}, {v.uv[0], v.uv[1]}, v.color, v.flags});
+            }
+            ui_cmds.reserve(dl.commands().size());
+            for (const ui::UiDrawCmd& c : dl.commands()) {
+                ui_cmds.push_back(rhi::RhiUiDrawCmd{
+                    c.index_offset, c.index_count,
+                    c.clip_rect.x, c.clip_rect.y, c.clip_rect.w, c.clip_rect.h,
+                    c.texture_id, c.is_sdf
+                });
+            }
+            ui_data.vertices = ui_verts;
+            ui_data.indices = dl.indices();
+            ui_data.commands = ui_cmds;
+            ui_data.sdf_atlas_r8 = ui_ctx->font().sdf_r8();
+            ui_data.sdf_width = ui_ctx->font().width();
+            ui_data.sdf_height = ui_ctx->font().height();
+            sw_rhi_.set_ui_overlay(&ui_data);
+        } else {
+            sw_rhi_.set_ui_overlay(nullptr);
+        }
         auto rres = sw_rhi_.render_world(sim_.world(), sim_.assets());
+        sw_rhi_.set_ui_overlay(nullptr);
         if (!rres) {
             return std::unexpected(rres.error());
         }
@@ -276,19 +306,15 @@ Result<CpuFrameStats> EngineRuntime::step_frame(float raw_dt) {
     if (config_.enable_renderer && sw_rhi_.is_initialized()) {
         const uint32_t interval = std::max(1u, config_.software_render_interval);
         if ((frames_stepped_ % static_cast<uint64_t>(interval)) == 0ULL) {
-            auto rres = sw_rhi_.render_world(sim_.world(), sim_.assets());
-            if (!rres) {
+            if (auto st = ensure_sw_rendered(); !st) {
                 if (config_.defer_input_begin_frame) {
                     sim_.input().begin_frame();
                 }
                 if (profiling_frame) {
                     core::Profiler::end_frame();
                 }
-                return std::unexpected(rres.error());
+                return std::unexpected(st.error());
             }
-            last_stats_.draw_calls = rres->visible_draws;
-            last_stats_.triangles = rres->triangles_rendered;
-            sw_frame_dirty_ = false;
         }
     }
 

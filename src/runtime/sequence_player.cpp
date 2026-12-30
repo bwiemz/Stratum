@@ -28,6 +28,30 @@ constexpr uint32_t kMaxLoopsPerStep = 16u;
 
 } // namespace
 
+void SequencePlayer::clear_v2_runtime_outputs() noexcept {
+    current_post_process_ = scene::EvaluatedPostProcess{};
+    active_subtitles_.clear();
+    active_material_params_.clear();
+    active_anim_blends_.clear();
+    last_evaluated_camera_ = scene::EvaluatedCamera{};
+}
+
+rhi::CinematicPostParams SequencePlayer::cinematic_post_params() const noexcept {
+    rhi::CinematicPostParams out{};
+    if (!loaded_ || !current_post_process_.active) {
+        return out;
+    }
+    out.active = true;
+    out.exposure = current_post_process_.exposure;
+    out.dof_focus_dist = current_post_process_.dof_focus_dist;
+    out.dof_aperture = current_post_process_.dof_aperture;
+    out.dof_focal_length = current_post_process_.dof_focal_length;
+    out.bloom_intensity = current_post_process_.bloom_intensity;
+    out.letterbox_aspect = current_post_process_.letterbox_aspect;
+    out.fade_rgba = current_post_process_.fade_rgba;
+    return out;
+}
+
 Status SequencePlayer::load(scene::SequenceDocument doc,
                             std::string source_uri,
                             ecs::World* world_to_restore) {
@@ -54,14 +78,17 @@ Status SequencePlayer::load(scene::SequenceDocument doc,
     time_sec_ = 0.0f;
     cues_fired_total_ = 0u;
     camera_restored_ = false;
+    clear_v2_runtime_outputs();
     return {};
 }
 
 void SequencePlayer::unload(ecs::World* world) noexcept {
     if (world != nullptr) {
         restore_camera_backup(*world);
+        restore_material_param_backups(*world);
     } else {
         camera_backup_.clear();
+        material_param_backups_.clear();
         rail_camera_entity_ = ecs::Entity::null();
         owned_rail_camera_ = ecs::Entity::null();
         camera_backup_captured_ = false;
@@ -77,6 +104,7 @@ void SequencePlayer::unload(ecs::World* world) noexcept {
     time_sec_ = 0.0f;
     cues_fired_total_ = 0u;
     camera_restored_ = false;
+    clear_v2_runtime_outputs();
 }
 
 void SequencePlayer::set_playback_rate(float rate) noexcept {
@@ -214,24 +242,123 @@ void SequencePlayer::restore_camera_backup(ecs::World& world) noexcept {
     camera_restored_ = true;
 }
 
+void SequencePlayer::backup_material_param_once(ecs::Entity ent,
+                                                std::string_view param_name,
+                                                const ecs::MaterialComponent& mat) {
+    for (const SavedMaterialParamBackup& b : material_param_backups_) {
+        if (b.entity == ent && b.param_name == param_name) {
+            return;
+        }
+    }
+    SavedMaterialParamBackup rec{};
+    rec.entity = ent;
+    rec.param_name = std::string(param_name);
+    for (const auto& [k, v] : mat.param_overrides) {
+        if (k == param_name) {
+            rec.had_prior_value = true;
+            rec.prior_value = v;
+            break;
+        }
+    }
+    material_param_backups_.push_back(std::move(rec));
+}
+
+void SequencePlayer::restore_material_param_backups(ecs::World& world) noexcept {
+    for (auto it = material_param_backups_.rbegin(); it != material_param_backups_.rend(); ++it) {
+        const SavedMaterialParamBackup& b = *it;
+        if (!b.entity.is_valid() || !world.is_alive(b.entity)) {
+            continue;
+        }
+        auto* mat = world.get<ecs::MaterialComponent>(b.entity);
+        if (!mat) {
+            continue;
+        }
+        if (b.had_prior_value) {
+            bool updated = false;
+            for (auto& [k, v] : mat->param_overrides) {
+                if (k == b.param_name) {
+                    v = b.prior_value;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                mat->param_overrides.emplace_back(b.param_name, b.prior_value);
+            }
+        } else {
+            std::erase_if(mat->param_overrides, [&](const auto& kv) {
+                return kv.first == b.param_name;
+            });
+        }
+    }
+    material_param_backups_.clear();
+}
+
 void SequencePlayer::apply_camera_at(ecs::World& world,
                                      const scene::EntityMap& entity_map,
                                      float time_sec) {
-    const scene::EvaluatedCamera cam = scene::evaluate_sequence_camera(doc_, time_sec);
+    capture_camera_backup(world);
+
+    auto entity_pos_lookup = [&](std::string_view name) -> std::optional<Float3> {
+        const ecs::Entity ent = resolve_entity(world, entity_map, name);
+        if (!ent.is_valid() || !world.is_alive(ent)) {
+            return std::nullopt;
+        }
+        if (const auto* tf = world.get<ecs::TransformComponent>(ent)) {
+            if (!tf->dirty) {
+                return Float3{tf->world_matrix.cols[3].x, tf->world_matrix.cols[3].y, tf->world_matrix.cols[3].z};
+            }
+            return tf->position;
+        }
+        return std::nullopt;
+    };
+
+    auto camera_pose_lookup = [&](std::string_view name) -> std::optional<scene::CameraPose> {
+        const ecs::Entity ent = resolve_entity(world, entity_map, name);
+        if (!ent.is_valid() || !world.is_alive(ent)) {
+            return std::nullopt;
+        }
+        // If looking up the rail camera entity itself, use its backed-up pose so cross-blends
+        // remain 100% scrub-invariant and never feed back their own blended output.
+        if (ent == rail_camera_entity_) {
+            for (const SavedCameraState& sc : camera_backup_) {
+                if (sc.entity == ent || (!sc.name.empty() && sc.name == name)) {
+                    return scene::CameraPose{sc.position, sc.rotation, sc.fov_y_deg};
+                }
+            }
+        }
+        const auto* tf = world.get<ecs::TransformComponent>(ent);
+        const auto* cc = world.get<ecs::CameraComponent>(ent);
+        if (!tf || !cc) {
+            return std::nullopt;
+        }
+        return scene::CameraPose{tf->position, tf->rotation, cc->fov_y_deg};
+    };
+
+    const scene::EvaluatedCamera cam = scene::evaluate_sequence_camera_resolved(
+        doc_, time_sec, entity_pos_lookup, camera_pose_lookup);
+    last_evaluated_camera_ = cam;
     if (cam.mode == scene::EvaluatedCameraMode::None) {
         return;
     }
 
-    capture_camera_backup(world);
     camera_overridden_ = true;
 
     if (cam.mode == scene::EvaluatedCameraMode::Cut) {
         const ecs::Entity target = resolve_entity(world, entity_map, cam.cut_camera_entity);
         if (target.is_valid() && world.is_alive(target) &&
             world.get<ecs::CameraComponent>(target) != nullptr) {
-            // Restore backed-up pose of any previously rail-driven camera other than target
+            bool target_driven_by_transform = false;
+            for (const scene::TransformTrack& tr : doc_.transform_tracks) {
+                if (tr.target_entity == cam.cut_camera_entity && !tr.keys.empty()) {
+                    target_driven_by_transform = true;
+                    break;
+                }
+            }
             for (const SavedCameraState& sc : camera_backup_) {
-                if (sc.entity.is_valid() && sc.entity != target && world.is_alive(sc.entity)) {
+                const bool should_restore = (sc.entity != target) ||
+                                            (sc.entity == rail_camera_entity_ && !target_driven_by_transform);
+                if (sc.entity.is_valid() && should_restore && world.is_alive(sc.entity)) {
                     if (auto* tf = world.get<ecs::TransformComponent>(sc.entity)) {
                         tf->position = sc.position;
                         tf->rotation = sc.rotation;
@@ -252,7 +379,7 @@ void SequencePlayer::apply_camera_at(ecs::World& world,
         return;
     }
 
-    // Rail mode: drive rail_camera_entity_ smoothly along centripetal Catmull-Rom spline
+    // Rail, Rig, or BlendedCut mode: drive rail_camera_entity_ smoothly
     if (!rail_camera_entity_.is_valid() || !world.is_alive(rail_camera_entity_)) {
         for (const SavedCameraState& sc : camera_backup_) {
             if (sc.primary && sc.entity.is_valid() && world.is_alive(sc.entity)) {
@@ -290,6 +417,7 @@ void SequencePlayer::apply_tracks_at(ecs::World& world,
                                      const scene::EntityMap& entity_map,
                                      float time_sec,
                                      bool apply_camera) {
+    // 1. Transform tracks (evaluated BEFORE camera so dynamic look_at_entity tracks live animated targets!)
     for (const scene::TransformTrack& tr : doc_.transform_tracks) {
         auto ev = scene::evaluate_transform_track(tr, time_sec);
         if (!ev) continue;
@@ -306,6 +434,7 @@ void SequencePlayer::apply_tracks_at(ecs::World& world,
         }
     }
 
+    // 2. Material tracks (legacy PBR fields)
     for (const scene::MaterialTrack& tr : doc_.material_tracks) {
         auto ev = scene::evaluate_material_track(tr, time_sec);
         if (!ev) continue;
@@ -319,6 +448,43 @@ void SequencePlayer::apply_tracks_at(ecs::World& world,
         }
     }
 
+    // 3. v2 Continuous MaterialParamTrack (drives Rank 11 .stmat named param_overrides without shader recompile!)
+    active_material_params_.clear();
+    for (const scene::MaterialParamTrack& tr : doc_.material_param_tracks) {
+        auto ev = scene::evaluate_material_param_track(tr, time_sec);
+        if (!ev) continue;
+        active_material_params_.push_back(*ev);
+        const ecs::Entity ent = resolve_entity(world, entity_map, tr.target_entity);
+        if (!ent.is_valid() || !world.is_alive(ent)) continue;
+        if (auto* mat = world.get<ecs::MaterialComponent>(ent)) {
+            backup_material_param_once(ent, ev->param_name, *mat);
+            bool updated = false;
+            for (auto& [k, v] : mat->param_overrides) {
+                if (k == ev->param_name) {
+                    v = ev->value;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                mat->param_overrides.emplace_back(ev->param_name, ev->value);
+            }
+        }
+    }
+
+    // 4. v2 Continuous AnimBlendTrack (pure eval(doc, t) for 100% scrub invariance)
+    active_anim_blends_.clear();
+    for (const scene::AnimBlendTrack& tr : doc_.anim_blend_tracks) {
+        auto ev = scene::evaluate_anim_blend_track(tr, time_sec);
+        if (!ev) continue;
+        active_anim_blends_.push_back(*ev);
+        const ecs::Entity ent = resolve_entity(world, entity_map, tr.target_entity);
+        if (ent.is_valid() && world.is_alive(ent) && callbacks_.on_anim_blend) {
+            callbacks_.on_anim_blend(*ev, ent);
+        }
+    }
+
+    // 5. Atmosphere tracks
     for (const scene::AtmosphereTrack& tr : doc_.atmosphere_tracks) {
         auto ev = scene::evaluate_atmosphere_track(tr, time_sec);
         if (!ev) continue;
@@ -334,7 +500,6 @@ void SequencePlayer::apply_tracks_at(ecs::World& world,
             vc->coverage = ev->cloud_coverage;
             vc->wind_velocity = ev->cloud_wind;
         }
-        // Also drive DirectionalLightComponent on target entity (or first directional light in world)
         constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
         const float el = std::clamp(ev->sun_elevation_deg, -89.9f, 89.9f) * kDegToRad;
         const float az = ev->sun_azimuth_deg * kDegToRad;
@@ -353,6 +518,11 @@ void SequencePlayer::apply_tracks_at(ecs::World& world,
         }
     }
 
+    // 6. v2 PostProcessTrack & SubtitleTrack (pure eval(doc, t))
+    current_post_process_ = scene::evaluate_post_process_track(doc_, time_sec);
+    active_subtitles_ = scene::evaluate_sequence_subtitles(doc_, time_sec);
+
+    // 7. Camera cuts (with SE(3) + SLERP cross-blend), CameraRigTrack (Crane/Look-At/Shake), & CameraRail
     if (apply_camera && doc_.has_camera_control()) {
         apply_camera_at(world, entity_map, time_sec);
     }
@@ -430,6 +600,7 @@ Status SequencePlayer::play(ecs::World& world,
         playing_ = false;
         paused_ = false;
         restore_camera_backup(world);
+        clear_v2_runtime_outputs();
     }
     return {};
 }
@@ -452,6 +623,8 @@ void SequencePlayer::stop(ecs::World& world) noexcept {
     time_sec_ = 0.0f;
     start_cues_fired_ = false;
     restore_camera_backup(world);
+    restore_material_param_backups(world);
+    clear_v2_runtime_outputs();
 }
 
 Status SequencePlayer::seek(float time_sec,
@@ -470,6 +643,8 @@ Status SequencePlayer::seek(float time_sec,
     time_sec_ = clamped;
     if (clamped <= 0.0f) {
         start_cues_fired_ = false;
+    } else if (!fire_cues_flag) {
+        start_cues_fired_ = true;
     }
 
     apply_tracks_at(world, entity_map, time_sec_, apply_camera);
@@ -515,6 +690,7 @@ void SequencePlayer::step(float dt,
             playing_ = false;
             paused_ = false;
             restore_camera_backup(world);
+            clear_v2_runtime_outputs();
         }
         return;
     }
@@ -532,12 +708,13 @@ void SequencePlayer::step(float dt,
             const scene::CollectedCues cues = scene::collect_sequence_cues_in_interval(
                 doc_, prev_t, doc_.duration_sec, false);
             fire_cues(world, entity_map, cues);
-            // Apply final keyframe state of transform/material tracks before restoring camera
             apply_tracks_at(world, entity_map, doc_.duration_sec, false);
             time_sec_ = doc_.duration_sec;
             playing_ = false;
             paused_ = false;
             restore_camera_backup(world);
+            current_post_process_ = scene::EvaluatedPostProcess{};
+            active_subtitles_.clear();
             return;
         }
         const scene::CollectedCues cues = scene::collect_sequence_cues_in_interval(
@@ -548,7 +725,6 @@ void SequencePlayer::step(float dt,
         return;
     }
 
-    // Looping playback with bounded loop-wrap handling
     uint32_t wraps = 0u;
     while (next_t >= doc_.duration_sec && wraps < kMaxLoopsPerStep) {
         const scene::CollectedCues tail_cues = scene::collect_sequence_cues_in_interval(
@@ -607,6 +783,44 @@ std::optional<scene::SaveSequenceState> SequencePlayer::capture_save_state() con
         cb.primary = sc.primary;
         out.camera_backups.push_back(std::move(cb));
     }
+
+    const bool has_v2 = doc_.has_v2_tracks() ||
+                        current_post_process_.active ||
+                        !active_subtitles_.empty() ||
+                        !active_material_params_.empty() ||
+                        !active_anim_blends_.empty();
+    if (has_v2) {
+        out.schema_version = 2u;
+        out.has_cinematic_post = current_post_process_.active;
+        out.post_exposure = canonical_f32(current_post_process_.exposure);
+        out.post_dof_focus_dist = canonical_f32(current_post_process_.dof_focus_dist);
+        out.post_dof_aperture = canonical_f32(current_post_process_.dof_aperture);
+        out.post_dof_focal_length = canonical_f32(current_post_process_.dof_focal_length);
+        out.post_bloom_intensity = canonical_f32(current_post_process_.bloom_intensity);
+        out.post_letterbox_aspect = canonical_f32(current_post_process_.letterbox_aspect);
+        out.post_fade_rgba = current_post_process_.fade_rgba;
+
+        out.active_subtitles.reserve(active_subtitles_.size());
+        for (const auto& s : active_subtitles_) {
+            out.active_subtitles.push_back(scene::SaveSequenceSubtitle{
+                s.start_sec, s.end_sec, s.speaker, s.text, s.color
+            });
+        }
+        out.active_material_params.reserve(active_material_params_.size());
+        for (const auto& mp : active_material_params_) {
+            out.active_material_params.push_back(scene::SaveSequenceMaterialParam{
+                mp.target_entity, mp.param_name, mp.value_kind, mp.value
+            });
+        }
+        out.active_anim_blends.reserve(active_anim_blends_.size());
+        for (const auto& ab : active_anim_blends_) {
+            out.active_anim_blends.push_back(scene::SaveSequenceAnimBlend{
+                ab.target_entity, ab.clip_index, ab.has_clip, ab.clip_time_sec,
+                ab.layer_index, ab.layer_weight, ab.param_name, ab.param_value,
+                ab.has_param, ab.morph_index, ab.morph_weight, ab.has_morph
+            });
+        }
+    }
     return out;
 }
 
@@ -649,13 +863,12 @@ Status SequencePlayer::restore_save_state(const scene::SaveSequenceState& state,
         }
     }
 
+    restore_material_param_backups(world);
     if (re_apply_tracks) {
         if (camera_backup_captured_) {
             restore_camera_backup(world);
         }
     } else {
-        // Transactional rollback: ECS camera/transform components are restored directly from
-        // the pre-restore checkpoint. Do NOT overwrite live cameras with camera_backup_!
         const bool keep_owned = state.camera_overridden && state.camera_backups.empty();
         if (!keep_owned && owned_rail_camera_.is_valid() && world.is_alive(owned_rail_camera_)) {
             world.destroy_entity(owned_rail_camera_);
@@ -679,6 +892,39 @@ Status SequencePlayer::restore_save_state(const scene::SaveSequenceState& state,
     cues_fired_total_ = state.cues_fired_total;
     camera_overridden_ = state.camera_overridden;
     camera_restored_ = state.camera_restored;
+
+    clear_v2_runtime_outputs();
+    if (state.has_v2_state()) {
+        current_post_process_.active = state.has_cinematic_post;
+        current_post_process_.exposure = state.post_exposure;
+        current_post_process_.dof_focus_dist = state.post_dof_focus_dist;
+        current_post_process_.dof_aperture = state.post_dof_aperture;
+        current_post_process_.dof_focal_length = state.post_dof_focal_length;
+        current_post_process_.bloom_intensity = state.post_bloom_intensity;
+        current_post_process_.letterbox_aspect = state.post_letterbox_aspect;
+        current_post_process_.fade_rgba = state.post_fade_rgba;
+
+        active_subtitles_.reserve(state.active_subtitles.size());
+        for (const auto& s : state.active_subtitles) {
+            active_subtitles_.push_back(scene::EvaluatedSubtitle{
+                s.start_sec, s.end_sec, s.speaker, s.text, s.color
+            });
+        }
+        active_material_params_.reserve(state.active_material_params.size());
+        for (const auto& mp : state.active_material_params) {
+            active_material_params_.push_back(scene::EvaluatedMaterialParam{
+                mp.target_entity, mp.param_name, mp.value_kind, mp.value
+            });
+        }
+        active_anim_blends_.reserve(state.active_anim_blends.size());
+        for (const auto& ab : state.active_anim_blends) {
+            active_anim_blends_.push_back(scene::EvaluatedAnimBlend{
+                ab.target_entity, ab.clip_index, ab.has_clip, ab.clip_time_sec,
+                ab.layer_index, ab.layer_weight, ab.param_name, ab.param_value,
+                ab.has_param, ab.morph_index, ab.morph_weight, ab.has_morph
+            });
+        }
+    }
 
     camera_backup_.clear();
     rail_camera_entity_ = ecs::Entity::null();
@@ -715,7 +961,6 @@ Status SequencePlayer::restore_save_state(const scene::SaveSequenceState& state,
 
     if (re_apply_tracks) {
         if (camera_overridden_) {
-            // Re-apply camera and tracks deterministically at the saved timestamp (no cue double-fire)
             apply_tracks_at(world, entity_map, time_sec_, true);
         } else if (playing_ || paused_) {
             apply_tracks_at(world, entity_map, time_sec_, false);
@@ -750,6 +995,62 @@ uint64_t SequencePlayer::compute_state_hash() const noexcept {
         h = hash_f32(h, sc.rotation.w);
         h = hash_f32(h, sc.fov_y_deg);
         h = hash_u64(h, sc.primary ? 1ULL : 0ULL);
+    }
+
+    // Fold v2 cinematic state only when active so v1 sequence hashes stay 100% unchanged!
+    const bool has_v2 = current_post_process_.active ||
+                        !active_subtitles_.empty() ||
+                        !active_material_params_.empty() ||
+                        !active_anim_blends_.empty();
+    if (has_v2) {
+        h = hash_u64(h, 0x53455132ULL); // "SEQ2" domain separator
+        h = hash_u64(h, current_post_process_.active ? 1ULL : 0ULL);
+        h = hash_f32(h, current_post_process_.exposure);
+        h = hash_f32(h, current_post_process_.dof_focus_dist);
+        h = hash_f32(h, current_post_process_.dof_aperture);
+        h = hash_f32(h, current_post_process_.dof_focal_length);
+        h = hash_f32(h, current_post_process_.bloom_intensity);
+        h = hash_f32(h, current_post_process_.letterbox_aspect);
+        h = hash_f32(h, current_post_process_.fade_rgba.x);
+        h = hash_f32(h, current_post_process_.fade_rgba.y);
+        h = hash_f32(h, current_post_process_.fade_rgba.z);
+        h = hash_f32(h, current_post_process_.fade_rgba.w);
+        h = hash_u64(h, static_cast<uint64_t>(active_subtitles_.size()));
+        for (const auto& s : active_subtitles_) {
+            h = hash_f32(h, s.start_sec);
+            h = hash_f32(h, s.end_sec);
+            h = hash_u64(h, fnv1a_64(s.speaker));
+            h = hash_u64(h, fnv1a_64(s.text));
+            h = hash_f32(h, s.color.x);
+            h = hash_f32(h, s.color.y);
+            h = hash_f32(h, s.color.z);
+            h = hash_f32(h, s.color.w);
+        }
+        h = hash_u64(h, static_cast<uint64_t>(active_material_params_.size()));
+        for (const auto& mp : active_material_params_) {
+            h = hash_u64(h, fnv1a_64(mp.target_entity));
+            h = hash_u64(h, fnv1a_64(mp.param_name));
+            h = hash_u64(h, static_cast<uint64_t>(mp.value_kind));
+            h = hash_f32(h, mp.value.x);
+            h = hash_f32(h, mp.value.y);
+            h = hash_f32(h, mp.value.z);
+            h = hash_f32(h, mp.value.w);
+        }
+        h = hash_u64(h, static_cast<uint64_t>(active_anim_blends_.size()));
+        for (const auto& ab : active_anim_blends_) {
+            h = hash_u64(h, fnv1a_64(ab.target_entity));
+            h = hash_u64(h, static_cast<uint64_t>(ab.clip_index));
+            h = hash_u64(h, ab.has_clip ? 1ULL : 0ULL);
+            h = hash_f32(h, ab.clip_time_sec);
+            h = hash_u64(h, static_cast<uint64_t>(ab.layer_index));
+            h = hash_f32(h, ab.layer_weight);
+            h = hash_u64(h, fnv1a_64(ab.param_name));
+            h = hash_f32(h, ab.param_value);
+            h = hash_u64(h, ab.has_param ? 1ULL : 0ULL);
+            h = hash_u64(h, static_cast<uint64_t>(ab.morph_index));
+            h = hash_f32(h, ab.morph_weight);
+            h = hash_u64(h, ab.has_morph ? 1ULL : 0ULL);
+        }
     }
     return h;
 }

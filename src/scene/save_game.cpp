@@ -403,11 +403,16 @@ struct ByteReader {
     return mask;
 }
 
+[[nodiscard]] bool has_v2_sequence_extensions(const SaveGameData& data) noexcept {
+    return data.meta.active_sequence.has_value() && data.meta.active_sequence->has_v2_state();
+}
+
 [[nodiscard]] bool has_determinism_extensions(const SaveGameData& data) noexcept {
     if (data.meta.prefab_spawn_seq != 0ULL ||
         data.meta.physics_rng_state != 0ULL ||
         data.meta.ai_rng_state != 0ULL ||
         data.meta.script_rng_state != 0ULL ||
+        has_v2_sequence_extensions(data) ||
         !data.physics_active_pairs.empty() ||
         !data.physics_joints.empty() ||
         data.particles.has_value() ||
@@ -1060,6 +1065,31 @@ void canonicalize_save_copy(SaveGameData& data) {
             cb.near_z = canonical_f32(cb.near_z);
             cb.far_z = canonical_f32(cb.far_z);
         }
+        sq.post_exposure = canonical_f32(sq.post_exposure);
+        sq.post_dof_focus_dist = canonical_f32(sq.post_dof_focus_dist);
+        sq.post_dof_aperture = canonical_f32(sq.post_dof_aperture);
+        sq.post_dof_focal_length = canonical_f32(sq.post_dof_focal_length);
+        sq.post_bloom_intensity = canonical_f32(sq.post_bloom_intensity);
+        sq.post_letterbox_aspect = canonical_f32(sq.post_letterbox_aspect);
+        sq.post_fade_rgba = Float4{
+            canonical_f32(sq.post_fade_rgba.x), canonical_f32(sq.post_fade_rgba.y),
+            canonical_f32(sq.post_fade_rgba.z), canonical_f32(sq.post_fade_rgba.w)};
+        for (auto& s : sq.active_subtitles) {
+            s.start_sec = canonical_f32(s.start_sec);
+            s.end_sec = canonical_f32(s.end_sec);
+            s.color = Float4{canonical_f32(s.color.x), canonical_f32(s.color.y),
+                             canonical_f32(s.color.z), canonical_f32(s.color.w)};
+        }
+        for (auto& p : sq.active_material_params) {
+            p.value = Float4{canonical_f32(p.value.x), canonical_f32(p.value.y),
+                             canonical_f32(p.value.z), canonical_f32(p.value.w)};
+        }
+        for (auto& a : sq.active_anim_blends) {
+            a.clip_time_sec = canonical_f32(a.clip_time_sec);
+            a.layer_weight = canonical_f32(a.layer_weight);
+            a.param_value = canonical_f32(a.param_value);
+            a.morph_weight = canonical_f32(a.morph_weight);
+        }
     }
 
     std::sort(data.entities.begin(), data.entities.end(),
@@ -1613,8 +1643,9 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
 
     // 7. Optional Rank 2 lossless determinism extensions (backward-compatible tagged trailing block)
     if (has_determinism_extensions(data)) {
+        const bool emit_v2_seq = has_v2_sequence_extensions(data);
         write_u32_le(out, kDeterminismExtSectionTag);
-        write_u32_le(out, 1u); // DET2 format version
+        write_u32_le(out, emit_v2_seq ? 2u : 1u); // DET2 format version (1=legacy, 2=+Rank 12 v2 sequence state)
         write_u64_le(out, data.meta.prefab_spawn_seq);
         write_u64_le(out, data.meta.physics_rng_state);
         write_u64_le(out, data.meta.ai_rng_state);
@@ -1970,6 +2001,62 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
             write_u32_le(out, static_cast<uint32_t>(ps.data.size()));
             if (!ps.data.empty()) {
                 out.insert(out.end(), ps.data.begin(), ps.data.end());
+            }
+        }
+
+        // 7j. Rank 12 v2 cinematic sequence state (DET2 format version >= 2)
+        if (emit_v2_seq && data.meta.active_sequence) {
+            const SaveSequenceState& sq = *data.meta.active_sequence;
+            write_u32_le(out, sq.schema_version);
+            write_u8(out, sq.has_cinematic_post ? 1u : 0u);
+            write_f32_le(out, sq.post_exposure);
+            write_f32_le(out, sq.post_dof_focus_dist);
+            write_f32_le(out, sq.post_dof_aperture);
+            write_f32_le(out, sq.post_dof_focal_length);
+            write_f32_le(out, sq.post_bloom_intensity);
+            write_f32_le(out, sq.post_letterbox_aspect);
+            write_f32_le(out, sq.post_fade_rgba.x);
+            write_f32_le(out, sq.post_fade_rgba.y);
+            write_f32_le(out, sq.post_fade_rgba.z);
+            write_f32_le(out, sq.post_fade_rgba.w);
+
+            write_u32_le(out, static_cast<uint32_t>(sq.active_subtitles.size()));
+            for (const auto& sub : sq.active_subtitles) {
+                write_f32_le(out, sub.start_sec);
+                write_f32_le(out, sub.end_sec);
+                write_string_le(out, sub.speaker);
+                write_string_le(out, sub.text);
+                write_f32_le(out, sub.color.x);
+                write_f32_le(out, sub.color.y);
+                write_f32_le(out, sub.color.z);
+                write_f32_le(out, sub.color.w);
+            }
+
+            write_u32_le(out, static_cast<uint32_t>(sq.active_material_params.size()));
+            for (const auto& mp : sq.active_material_params) {
+                write_string_le(out, mp.target_entity);
+                write_string_le(out, mp.param_name);
+                write_u8(out, mp.value_kind);
+                write_f32_le(out, mp.value.x);
+                write_f32_le(out, mp.value.y);
+                write_f32_le(out, mp.value.z);
+                write_f32_le(out, mp.value.w);
+            }
+
+            write_u32_le(out, static_cast<uint32_t>(sq.active_anim_blends.size()));
+            for (const auto& ab : sq.active_anim_blends) {
+                write_string_le(out, ab.target_entity);
+                write_u32_le(out, ab.clip_index);
+                write_u8(out, ab.has_clip ? 1u : 0u);
+                write_f32_le(out, ab.clip_time_sec);
+                write_u32_le(out, ab.layer_index);
+                write_f32_le(out, ab.layer_weight);
+                write_string_le(out, ab.param_name);
+                write_f32_le(out, ab.param_value);
+                write_u8(out, ab.has_param ? 1u : 0u);
+                write_u32_le(out, ab.morph_index);
+                write_f32_le(out, ab.morph_weight);
+                write_u8(out, ab.has_morph ? 1u : 0u);
             }
         }
     }
@@ -2536,7 +2623,7 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
         if (tag == kDeterminismExtSectionTag && !seen_det2) {
             seen_det2 = true;
             uint32_t det2_ver = 0u;
-            if (!r.read_u32_le(det2_ver) || det2_ver != 1u ||
+            if (!r.read_u32_le(det2_ver) || (det2_ver != 1u && det2_ver != 2u) ||
                 !r.read_u64_le(out.meta.prefab_spawn_seq) ||
                 !r.read_u64_le(out.meta.physics_rng_state) ||
                 !r.read_u64_le(out.meta.ai_rng_state) ||
@@ -3138,6 +3225,84 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
                 ps.data.resize(dlen);
                 if (dlen > 0u && !r.read_bytes(ps.data.data(), dlen)) {
                     return fail("Truncated DET2 plugin_state bytes");
+                }
+            }
+
+            // 7j. Rank 12 v2 cinematic sequence state (DET2 format version >= 2)
+            if (det2_ver >= 2u) {
+                if (!out.meta.active_sequence.has_value()) {
+                    return fail("DET2 v2 sequence extension present without active_sequence");
+                }
+                SaveSequenceState& sq = *out.meta.active_sequence;
+                uint32_t sub_cnt = 0u;
+                if (!r.read_u32_le(sq.schema_version) || sq.schema_version == 0u || sq.schema_version > 2u ||
+                    !r.read_bool(sq.has_cinematic_post) ||
+                    !r.read_f32_le(sq.post_exposure) ||
+                    !r.read_f32_le(sq.post_dof_focus_dist) ||
+                    !r.read_f32_le(sq.post_dof_aperture) ||
+                    !r.read_f32_le(sq.post_dof_focal_length) ||
+                    !r.read_f32_le(sq.post_bloom_intensity) ||
+                    !r.read_f32_le(sq.post_letterbox_aspect) ||
+                    !r.read_f32_le(sq.post_fade_rgba.x) ||
+                    !r.read_f32_le(sq.post_fade_rgba.y) ||
+                    !r.read_f32_le(sq.post_fade_rgba.z) ||
+                    !r.read_f32_le(sq.post_fade_rgba.w) ||
+                    !r.read_u32_le(sub_cnt) || sub_cnt > kMaxSaveSequenceSubtitles || !r.has_at_least(sub_cnt, 32u)) {
+                    return fail("Corrupt DET2 v2 sequence post/subtitle header");
+                }
+                sq.active_subtitles.resize(sub_cnt);
+                for (uint32_t i = 0u; i < sub_cnt; ++i) {
+                    auto& sub = sq.active_subtitles[i];
+                    if (!r.read_f32_le(sub.start_sec) ||
+                        !r.read_f32_le(sub.end_sec) ||
+                        !r.read_string_le(sub.speaker) ||
+                        !r.read_string_le(sub.text) ||
+                        !r.read_f32_le(sub.color.x) ||
+                        !r.read_f32_le(sub.color.y) ||
+                        !r.read_f32_le(sub.color.z) ||
+                        !r.read_f32_le(sub.color.w)) {
+                        return fail("Corrupt DET2 v2 sequence subtitle entry");
+                    }
+                }
+                uint32_t mp_cnt = 0u;
+                if (!r.read_u32_le(mp_cnt) || mp_cnt > kMaxSaveSequenceParams || !r.has_at_least(mp_cnt, 25u)) {
+                    return fail("Corrupt DET2 v2 sequence material_params header");
+                }
+                sq.active_material_params.resize(mp_cnt);
+                for (uint32_t i = 0u; i < mp_cnt; ++i) {
+                    auto& mp = sq.active_material_params[i];
+                    if (!r.read_string_le(mp.target_entity) ||
+                        !r.read_string_le(mp.param_name) ||
+                        !r.read_u8(mp.value_kind) ||
+                        (mp.value_kind != 0u && mp.value_kind != 2u && mp.value_kind != 3u) ||
+                        !r.read_f32_le(mp.value.x) ||
+                        !r.read_f32_le(mp.value.y) ||
+                        !r.read_f32_le(mp.value.z) ||
+                        !r.read_f32_le(mp.value.w)) {
+                        return fail("Corrupt DET2 v2 sequence material_param entry");
+                    }
+                }
+                uint32_t ab_cnt = 0u;
+                if (!r.read_u32_le(ab_cnt) || ab_cnt > kMaxSaveSequenceAnimBlends || !r.has_at_least(ab_cnt, 31u)) {
+                    return fail("Corrupt DET2 v2 sequence anim_blends header");
+                }
+                sq.active_anim_blends.resize(ab_cnt);
+                for (uint32_t i = 0u; i < ab_cnt; ++i) {
+                    auto& ab = sq.active_anim_blends[i];
+                    if (!r.read_string_le(ab.target_entity) ||
+                        !r.read_u32_le(ab.clip_index) ||
+                        !r.read_bool(ab.has_clip) ||
+                        !r.read_f32_le(ab.clip_time_sec) ||
+                        !r.read_u32_le(ab.layer_index) ||
+                        !r.read_f32_le(ab.layer_weight) ||
+                        !r.read_string_le(ab.param_name) ||
+                        !r.read_f32_le(ab.param_value) ||
+                        !r.read_bool(ab.has_param) ||
+                        !r.read_u32_le(ab.morph_index) ||
+                        !r.read_f32_le(ab.morph_weight) ||
+                        !r.read_bool(ab.has_morph)) {
+                        return fail("Corrupt DET2 v2 sequence anim_blend entry");
+                    }
                 }
             }
             continue;
@@ -4466,6 +4631,47 @@ Status validate_save_data(const SaveGameData& data) {
         if (sq.camera_backups.size() > kMaxSaveSequenceCameras) {
             return fail("Sequence camera_backups exceeds maximum limit");
         }
+        if (sq.schema_version == 0u || sq.schema_version > 2u) {
+            return fail("Invalid sequence schema_version in save metadata");
+        }
+        if (!is_finite_f(sq.post_exposure) || sq.post_exposure <= 0.0f || sq.post_exposure > 64.0f ||
+            !is_finite_f(sq.post_dof_focus_dist) || sq.post_dof_focus_dist <= 0.0f || sq.post_dof_focus_dist > 1e5f ||
+            !is_finite_f(sq.post_dof_aperture) || sq.post_dof_aperture < 0.0f || sq.post_dof_aperture > 64.0f ||
+            !is_finite_f(sq.post_dof_focal_length) || sq.post_dof_focal_length < 10.0f || sq.post_dof_focal_length > 1000.0f ||
+            !is_finite_f(sq.post_bloom_intensity) || sq.post_bloom_intensity > 32.0f ||
+            !is_finite_f(sq.post_letterbox_aspect) || sq.post_letterbox_aspect < 0.0f || sq.post_letterbox_aspect > 10.0f ||
+            !is_finite_f(sq.post_fade_rgba.x) || !is_finite_f(sq.post_fade_rgba.y) ||
+            !is_finite_f(sq.post_fade_rgba.z) || !is_finite_f(sq.post_fade_rgba.w)) {
+            return fail("Invalid sequence v2 post-process state in save metadata");
+        }
+        if (sq.active_subtitles.size() > kMaxSaveSequenceSubtitles ||
+            sq.active_material_params.size() > kMaxSaveSequenceParams ||
+            sq.active_anim_blends.size() > kMaxSaveSequenceAnimBlends) {
+            return fail("Sequence v2 state arrays exceed limits in save metadata");
+        }
+        for (const auto& sub : sq.active_subtitles) {
+            if (sub.speaker.size() > kMaxSaveStringBytes || sub.text.size() > kMaxSaveStringBytes ||
+                !is_finite_f(sub.start_sec) || !is_finite_f(sub.end_sec) || sub.end_sec < sub.start_sec ||
+                !is_finite_f(sub.color.x) || !is_finite_f(sub.color.y) ||
+                !is_finite_f(sub.color.z) || !is_finite_f(sub.color.w)) {
+                return fail("Invalid sequence active_subtitle in save metadata");
+            }
+        }
+        for (const auto& mp : sq.active_material_params) {
+            if (mp.target_entity.size() > kMaxSaveStringBytes || mp.param_name.size() > kMaxSaveStringBytes ||
+                (mp.value_kind != 0u && mp.value_kind != 2u && mp.value_kind != 3u) ||
+                !is_finite_f(mp.value.x) || !is_finite_f(mp.value.y) ||
+                !is_finite_f(mp.value.z) || !is_finite_f(mp.value.w)) {
+                return fail("Invalid sequence active_material_param in save metadata");
+            }
+        }
+        for (const auto& ab : sq.active_anim_blends) {
+            if (ab.target_entity.size() > kMaxSaveStringBytes || ab.param_name.size() > kMaxSaveStringBytes ||
+                !is_finite_f(ab.clip_time_sec) || !is_finite_f(ab.layer_weight) ||
+                !is_finite_f(ab.param_value) || !is_finite_f(ab.morph_weight)) {
+                return fail("Invalid sequence active_anim_blend in save metadata");
+            }
+        }
         for (const SaveSequenceCameraBackup& cb : sq.camera_backups) {
             if (cb.name.size() > kMaxSaveStringBytes ||
                 !is_finite_f3(cb.position) ||
@@ -5258,6 +5464,74 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
             jcams.push_back(std::move(jc));
         }
         jseq.set("camera_backups", std::move(jcams));
+        if (sq.has_v2_state()) {
+            jseq.set("schema_version", sq.schema_version);
+            jseq.set("has_cinematic_post", sq.has_cinematic_post);
+            jseq.set("post_exposure", static_cast<double>(canonical_f32(sq.post_exposure)));
+            jseq.set("post_dof_focus_dist", static_cast<double>(canonical_f32(sq.post_dof_focus_dist)));
+            jseq.set("post_dof_aperture", static_cast<double>(canonical_f32(sq.post_dof_aperture)));
+            jseq.set("post_dof_focal_length", static_cast<double>(canonical_f32(sq.post_dof_focal_length)));
+            jseq.set("post_bloom_intensity", static_cast<double>(canonical_f32(sq.post_bloom_intensity)));
+            jseq.set("post_letterbox_aspect", static_cast<double>(canonical_f32(sq.post_letterbox_aspect)));
+            JsonValue jfade = JsonValue::make_array();
+            jfade.push_back(static_cast<double>(canonical_f32(sq.post_fade_rgba.x)));
+            jfade.push_back(static_cast<double>(canonical_f32(sq.post_fade_rgba.y)));
+            jfade.push_back(static_cast<double>(canonical_f32(sq.post_fade_rgba.z)));
+            jfade.push_back(static_cast<double>(canonical_f32(sq.post_fade_rgba.w)));
+            jseq.set("post_fade_rgba", std::move(jfade));
+
+            JsonValue jsubs = JsonValue::make_array();
+            for (const auto& sub : sq.active_subtitles) {
+                JsonValue js = JsonValue::make_object();
+                js.set("start_sec", static_cast<double>(canonical_f32(sub.start_sec)));
+                js.set("end_sec", static_cast<double>(canonical_f32(sub.end_sec)));
+                js.set("speaker", sub.speaker);
+                js.set("text", sub.text);
+                JsonValue jc = JsonValue::make_array();
+                jc.push_back(static_cast<double>(canonical_f32(sub.color.x)));
+                jc.push_back(static_cast<double>(canonical_f32(sub.color.y)));
+                jc.push_back(static_cast<double>(canonical_f32(sub.color.z)));
+                jc.push_back(static_cast<double>(canonical_f32(sub.color.w)));
+                js.set("color", std::move(jc));
+                jsubs.push_back(std::move(js));
+            }
+            jseq.set("active_subtitles", std::move(jsubs));
+
+            JsonValue jmps = JsonValue::make_array();
+            for (const auto& mp : sq.active_material_params) {
+                JsonValue jm = JsonValue::make_object();
+                jm.set("target_entity", mp.target_entity);
+                jm.set("param_name", mp.param_name);
+                jm.set("value_kind", static_cast<uint32_t>(mp.value_kind));
+                JsonValue jv = JsonValue::make_array();
+                jv.push_back(static_cast<double>(canonical_f32(mp.value.x)));
+                jv.push_back(static_cast<double>(canonical_f32(mp.value.y)));
+                jv.push_back(static_cast<double>(canonical_f32(mp.value.z)));
+                jv.push_back(static_cast<double>(canonical_f32(mp.value.w)));
+                jm.set("value", std::move(jv));
+                jmps.push_back(std::move(jm));
+            }
+            jseq.set("active_material_params", std::move(jmps));
+
+            JsonValue jabs = JsonValue::make_array();
+            for (const auto& ab : sq.active_anim_blends) {
+                JsonValue ja = JsonValue::make_object();
+                ja.set("target_entity", ab.target_entity);
+                ja.set("clip_index", ab.clip_index);
+                ja.set("has_clip", ab.has_clip);
+                ja.set("clip_time_sec", static_cast<double>(canonical_f32(ab.clip_time_sec)));
+                ja.set("layer_index", ab.layer_index);
+                ja.set("layer_weight", static_cast<double>(canonical_f32(ab.layer_weight)));
+                ja.set("param_name", ab.param_name);
+                ja.set("param_value", static_cast<double>(canonical_f32(ab.param_value)));
+                ja.set("has_param", ab.has_param);
+                ja.set("morph_index", ab.morph_index);
+                ja.set("morph_weight", static_cast<double>(canonical_f32(ab.morph_weight)));
+                ja.set("has_morph", ab.has_morph);
+                jabs.push_back(std::move(ja));
+            }
+            jseq.set("active_anim_blends", std::move(jabs));
+        }
         jmeta.set("active_sequence", std::move(jseq));
     }
     if (data.meta.prefab_spawn_seq != 0ULL) jmeta.set("prefab_spawn_seq", u64_to_json(data.meta.prefab_spawn_seq));
@@ -6163,6 +6437,99 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
                     return fail("Invalid sequence camera backup entry in JSON save");
                 }
                 sq.camera_backups.push_back(std::move(cb));
+            }
+        }
+        if (const JsonValue* sv = jseq->find("schema_version")) {
+            if (!json_to_u32(sv, sq.schema_version)) return fail("Invalid active_sequence schema_version in JSON save");
+        }
+        if (const JsonValue* hp = jseq->find("has_cinematic_post")) {
+            if (!json_to_bool(hp, sq.has_cinematic_post)) return fail("Invalid active_sequence has_cinematic_post in JSON save");
+        }
+        if (const JsonValue* v = jseq->find("post_exposure"); v && !json_to_f32(v, sq.post_exposure)) return fail("Invalid active_sequence post_exposure in JSON save");
+        if (const JsonValue* v = jseq->find("post_dof_focus_dist"); v && !json_to_f32(v, sq.post_dof_focus_dist)) return fail("Invalid active_sequence post_dof_focus_dist in JSON save");
+        if (const JsonValue* v = jseq->find("post_dof_aperture"); v && !json_to_f32(v, sq.post_dof_aperture)) return fail("Invalid active_sequence post_dof_aperture in JSON save");
+        if (const JsonValue* v = jseq->find("post_dof_focal_length"); v && !json_to_f32(v, sq.post_dof_focal_length)) return fail("Invalid active_sequence post_dof_focal_length in JSON save");
+        if (const JsonValue* v = jseq->find("post_bloom_intensity"); v && !json_to_f32(v, sq.post_bloom_intensity)) return fail("Invalid active_sequence post_bloom_intensity in JSON save");
+        if (const JsonValue* v = jseq->find("post_letterbox_aspect"); v && !json_to_f32(v, sq.post_letterbox_aspect)) return fail("Invalid active_sequence post_letterbox_aspect in JSON save");
+        if (const JsonValue* jf = jseq->find("post_fade_rgba")) {
+            if (!jf->is_array() || jf->array_val.size() != 4u ||
+                !json_to_f32(&jf->array_val[0], sq.post_fade_rgba.x) ||
+                !json_to_f32(&jf->array_val[1], sq.post_fade_rgba.y) ||
+                !json_to_f32(&jf->array_val[2], sq.post_fade_rgba.z) ||
+                !json_to_f32(&jf->array_val[3], sq.post_fade_rgba.w)) {
+                return fail("Invalid active_sequence post_fade_rgba in JSON save");
+            }
+        }
+        if (const JsonValue* jsubs = jseq->find("active_subtitles")) {
+            if (!jsubs->is_array() || jsubs->array_val.size() > kMaxSaveSequenceSubtitles) {
+                return fail("Invalid active_sequence active_subtitles in JSON save");
+            }
+            sq.active_subtitles.reserve(jsubs->array_val.size());
+            for (const JsonValue& js : jsubs->array_val) {
+                if (!js.is_object()) return fail("Invalid active_subtitle entry in JSON save");
+                SaveSequenceSubtitle sub{};
+                const JsonValue* jc = js.find("color");
+                if (!json_to_f32(js.find("start_sec"), sub.start_sec) ||
+                    !json_to_f32(js.find("end_sec"), sub.end_sec) ||
+                    !json_to_str(js.find("speaker"), sub.speaker) ||
+                    !json_to_str(js.find("text"), sub.text) ||
+                    !jc || !jc->is_array() || jc->array_val.size() != 4u ||
+                    !json_to_f32(&jc->array_val[0], sub.color.x) ||
+                    !json_to_f32(&jc->array_val[1], sub.color.y) ||
+                    !json_to_f32(&jc->array_val[2], sub.color.z) ||
+                    !json_to_f32(&jc->array_val[3], sub.color.w)) {
+                    return fail("Invalid active_subtitle fields in JSON save");
+                }
+                sq.active_subtitles.push_back(std::move(sub));
+            }
+        }
+        if (const JsonValue* jmps = jseq->find("active_material_params")) {
+            if (!jmps->is_array() || jmps->array_val.size() > kMaxSaveSequenceParams) {
+                return fail("Invalid active_sequence active_material_params in JSON save");
+            }
+            sq.active_material_params.reserve(jmps->array_val.size());
+            for (const JsonValue& jm : jmps->array_val) {
+                if (!jm.is_object()) return fail("Invalid active_material_param entry in JSON save");
+                SaveSequenceMaterialParam mp{};
+                uint32_t vk = 0u;
+                const JsonValue* jv = jm.find("value");
+                if (!json_to_str(jm.find("target_entity"), mp.target_entity) ||
+                    !json_to_str(jm.find("param_name"), mp.param_name) ||
+                    !json_to_u32(jm.find("value_kind"), vk) || (vk != 0u && vk != 2u && vk != 3u) ||
+                    !jv || !jv->is_array() || jv->array_val.size() != 4u ||
+                    !json_to_f32(&jv->array_val[0], mp.value.x) ||
+                    !json_to_f32(&jv->array_val[1], mp.value.y) ||
+                    !json_to_f32(&jv->array_val[2], mp.value.z) ||
+                    !json_to_f32(&jv->array_val[3], mp.value.w)) {
+                    return fail("Invalid active_material_param fields in JSON save");
+                }
+                mp.value_kind = static_cast<uint8_t>(vk);
+                sq.active_material_params.push_back(std::move(mp));
+            }
+        }
+        if (const JsonValue* jabs = jseq->find("active_anim_blends")) {
+            if (!jabs->is_array() || jabs->array_val.size() > kMaxSaveSequenceAnimBlends) {
+                return fail("Invalid active_sequence active_anim_blends in JSON save");
+            }
+            sq.active_anim_blends.reserve(jabs->array_val.size());
+            for (const JsonValue& ja : jabs->array_val) {
+                if (!ja.is_object()) return fail("Invalid active_anim_blend entry in JSON save");
+                SaveSequenceAnimBlend ab{};
+                if (!json_to_str(ja.find("target_entity"), ab.target_entity) ||
+                    !json_to_u32(ja.find("clip_index"), ab.clip_index) ||
+                    !json_to_bool(ja.find("has_clip"), ab.has_clip) ||
+                    !json_to_f32(ja.find("clip_time_sec"), ab.clip_time_sec) ||
+                    !json_to_u32(ja.find("layer_index"), ab.layer_index) ||
+                    !json_to_f32(ja.find("layer_weight"), ab.layer_weight) ||
+                    !json_to_str(ja.find("param_name"), ab.param_name) ||
+                    !json_to_f32(ja.find("param_value"), ab.param_value) ||
+                    !json_to_bool(ja.find("has_param"), ab.has_param) ||
+                    !json_to_u32(ja.find("morph_index"), ab.morph_index) ||
+                    !json_to_f32(ja.find("morph_weight"), ab.morph_weight) ||
+                    !json_to_bool(ja.find("has_morph"), ab.has_morph)) {
+                    return fail("Invalid active_anim_blend fields in JSON save");
+                }
+                sq.active_anim_blends.push_back(std::move(ab));
             }
         }
         out.meta.active_sequence = std::move(sq);

@@ -157,6 +157,36 @@ target_link_libraries(test_sequence
 
 add_test(NAME test_sequence COMMAND test_sequence)
 
+add_executable(test_cinematic_sequencer_cpu
+    test_cinematic_sequencer_cpu.cpp
+)
+
+if(STRATUM_NO_VULKAN)
+    target_link_libraries(test_cinematic_sequencer_cpu
+        PRIVATE
+            stratum_runtime_cpu
+            stratum_scene_cli
+            stratum_editor_core
+            stratum_mcp_core
+    )
+else()
+    target_link_libraries(test_cinematic_sequencer_cpu
+        PRIVATE
+            stratum_runtime
+            stratum_scene_cli
+            stratum_editor_core
+            stratum_mcp_core
+    )
+endif()
+
+target_compile_definitions(test_cinematic_sequencer_cpu
+    PRIVATE
+        STRATUM_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+add_test(NAME test_cinematic_sequencer_cpu COMMAND test_cinematic_sequencer_cpu)
+
 add_executable(test_virtual_geometry_cpu
     test_virtual_geometry_cpu.cpp
 )

@@ -300,6 +300,13 @@ public:
     void stop_sequence() noexcept;
     [[nodiscard]] Status seek_sequence(float time_sec, bool fire_cues = false);
     void wire_sequence_callbacks();
+    void sync_sequence_subtitles_to_ui(uint32_t screen_w = 0u, uint32_t screen_h = 0u);
+    void set_suppress_sequence_subtitles(bool suppress) noexcept {
+        suppress_sequence_subtitles_ = suppress;
+        if (suppress) {
+            sync_sequence_subtitles_to_ui();
+        }
+    }
     void set_sequence_event_callback(std::function<void(const scene::EventCueKey&)> cb) noexcept {
         sequence_event_callback_ = std::move(cb);
     }
@@ -564,6 +571,7 @@ private:
     uint64_t rng_seed_ = 0ULL;
     uint64_t prefab_spawn_seq_ = 0ULL;
     uint32_t active_fixed_substep_index_ = 0u;
+    bool suppress_sequence_subtitles_ = false;
     bool has_scene_ = false;
     bool initialized_ = false;
 };

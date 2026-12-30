@@ -407,8 +407,12 @@ in vec2 v_uv;
 out vec4 out_ldr;
 
 uniform sampler2D u_hdr_tex;
+uniform sampler2D u_depth_tex;
 uniform float u_exposure;
 uniform int u_debug_view_mode;
+uniform vec4 u_dof_params; // x=focus_dist, y=aperture (0=off), z=focal_mm, w=letterbox_aspect (0=off)
+uniform vec4 u_fade_rgba;  // rgb=fade color, a=opacity
+uniform vec4 u_cine_misc;  // x=near_z, y=far_z, z=width, w=height
 
 vec3 aces_filmic(vec3 x) {
     const float a = 2.51;
@@ -425,14 +429,56 @@ vec3 linear_to_srgb(vec3 c) {
     return mix(lo, hi, step(vec3(0.0031308), c));
 }
 
+float linear_depth(float d) {
+    float n = max(u_cine_misc.x, 0.01);
+    float f = max(u_cine_misc.y, n + 1.0);
+    if (d >= 0.99999) return f;
+    float z = d * 2.0 - 1.0;
+    return (2.0 * n * f) / max(f + n - z * (f - n), 1e-4);
+}
+
 void main() {
     vec3 hdr = texture(u_hdr_tex, v_uv).rgb;
     if (u_debug_view_mode != 0) {
         out_ldr = vec4(clamp(hdr, 0.0, 1.0), 1.0);
         return;
     }
+    if (u_dof_params.y > 0.0) {
+        float dist = linear_depth(texture(u_depth_tex, v_uv).r);
+        float focus = max(u_dof_params.x, 0.1);
+        float focal_m = clamp(u_dof_params.z, 10.0, 300.0) * 0.001;
+        float coc = clamp(abs(dist - focus) / max(dist, 0.1) * (focal_m * clamp(u_dof_params.y, 0.0, 32.0)) * 22.0, 0.0, 1.0);
+        if (coc > 0.015) {
+            vec2 texel = 1.0 / max(u_cine_misc.zw, vec2(1.0));
+            float rad_px = 10.0 * coc * (u_cine_misc.w / 720.0);
+            vec3 acc = hdr;
+            float wsum = 1.0;
+            for (int i = 0; i < 12; ++i) {
+                float r = sqrt((float(i) + 0.5) / 12.0) * rad_px;
+                float a = float(i) * 2.39996323;
+                vec2 suv = clamp(v_uv + vec2(cos(a), sin(a)) * r * texel, vec2(0.001), vec2(0.999));
+                acc += texture(u_hdr_tex, suv).rgb;
+                wsum += 1.0;
+            }
+            hdr = mix(hdr, acc / wsum, smoothstep(0.015, 0.22, coc));
+        }
+    }
     vec3 mapped = aces_filmic(hdr * max(u_exposure, 0.01));
-    out_ldr = vec4(linear_to_srgb(mapped), 1.0);
+    vec3 srgb = linear_to_srgb(mapped);
+    if (u_fade_rgba.a > 0.0) {
+        srgb = mix(srgb, clamp(u_fade_rgba.rgb, 0.0, 1.0), clamp(u_fade_rgba.a, 0.0, 1.0));
+    }
+    if (u_dof_params.w > 0.0) {
+        float cur_aspect = u_cine_misc.z / max(u_cine_misc.w, 1.0);
+        if (u_dof_params.w > cur_aspect + 1e-4) {
+            float bar = 0.5 * (1.0 - cur_aspect / u_dof_params.w);
+            if (v_uv.y < bar || v_uv.y > 1.0 - bar) srgb = vec3(0.0);
+        } else if (u_dof_params.w < cur_aspect - 1e-4) {
+            float bar = 0.5 * (1.0 - u_dof_params.w / cur_aspect);
+            if (v_uv.x < bar || v_uv.x > 1.0 - bar) srgb = vec3(0.0);
+        }
+    }
+    out_ldr = vec4(srgb, 1.0);
 }
 )GLSL";
 
@@ -1588,9 +1634,28 @@ Result<RhiFrameStats> GlRhiBackend::render_world(
     gl_.active_texture(gl::kGlTexture0);
     gl_.bind_texture(gl::kGlTexture2D, hdr_color_tex_);
     gl_.uniform_1i(gl_.get_uniform_location(tonemap_prog_, "u_hdr_tex"), 0);
-    gl_.uniform_1f(gl_.get_uniform_location(tonemap_prog_, "u_exposure"), config_.exposure);
+    gl_.active_texture(gl::kGlTexture0 + 1u);
+    gl_.bind_texture(gl::kGlTexture2D, hdr_depth_tex_);
+    gl_.uniform_1i(gl_.get_uniform_location(tonemap_prog_, "u_depth_tex"), 1);
+    const float eff_exposure = (cinematic_post_.active && cinematic_post_.exposure > 0.0f)
+        ? cinematic_post_.exposure
+        : config_.exposure;
+    gl_.uniform_1f(gl_.get_uniform_location(tonemap_prog_, "u_exposure"), eff_exposure);
     gl_.uniform_1i(gl_.get_uniform_location(tonemap_prog_, "u_debug_view_mode"),
                    static_cast<gl::GLint>(debug_view_mode_));
+    if (cinematic_post_.active) {
+        gl_.uniform_4f(gl_.get_uniform_location(tonemap_prog_, "u_dof_params"),
+                       cinematic_post_.dof_focus_dist, cinematic_post_.dof_aperture,
+                       cinematic_post_.dof_focal_length, cinematic_post_.letterbox_aspect);
+        gl_.uniform_4f(gl_.get_uniform_location(tonemap_prog_, "u_fade_rgba"),
+                       cinematic_post_.fade_rgba.x, cinematic_post_.fade_rgba.y,
+                       cinematic_post_.fade_rgba.z, cinematic_post_.fade_rgba.w);
+    } else {
+        gl_.uniform_4f(gl_.get_uniform_location(tonemap_prog_, "u_dof_params"), 10.0f, 0.0f, 50.0f, 0.0f);
+        gl_.uniform_4f(gl_.get_uniform_location(tonemap_prog_, "u_fade_rgba"), 0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    gl_.uniform_4f(gl_.get_uniform_location(tonemap_prog_, "u_cine_misc"),
+                   sc.near_z, sc.far_z, static_cast<float>(w), static_cast<float>(h));
     gl_.bind_vertex_array(empty_vao_);
     gl_.draw_arrays(gl::kGlTriangles, 0, 3);
 

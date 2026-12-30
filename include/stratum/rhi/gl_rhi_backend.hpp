@@ -47,6 +47,7 @@ public:
     void set_ambient_color(Float3 ambient) noexcept { config_.ambient_color = ambient; }
     void set_debug_view_mode(DebugViewMode mode) noexcept override { debug_view_mode_ = mode; }
     void set_ui_overlay(const RhiUiOverlayData* overlay) noexcept override { ui_overlay_ = overlay; }
+    void set_cinematic_post_params(const CinematicPostParams& params) noexcept override { cinematic_post_ = params; }
 
     // Compiles a GLSL 460 Core shader on the live OpenGL driver to validate cross-compiled output.
     [[nodiscard]] Status verify_compile_glsl(ShaderStage stage, std::string_view glsl_source);
@@ -130,6 +131,7 @@ private:
     uint32_t ui_font_h_ = 0u;
     uint64_t ui_font_hash_ = 0ULL;
     const RhiUiOverlayData* ui_overlay_ = nullptr;
+    CinematicPostParams cinematic_post_{};
     DebugViewMode debug_view_mode_ = DebugViewMode::Lit;
 
     std::unordered_map<uint64_t, GlMesh> meshes_;

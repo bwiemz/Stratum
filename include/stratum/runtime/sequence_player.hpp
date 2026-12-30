@@ -4,6 +4,7 @@
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/world.hpp"
+#include "stratum/rhi/rhi_device.hpp"
 #include "stratum/scene/save_game.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/sequence.hpp"
@@ -19,6 +20,7 @@ namespace stratum::runtime {
 
 struct SequenceCueCallbacks {
     std::function<void(const scene::AnimCueKey& cue, ecs::Entity target)> on_anim_cue;
+    std::function<void(const scene::EvaluatedAnimBlend& eval, ecs::Entity target)> on_anim_blend;
     std::function<void(const scene::AudioCueKey& cue, ecs::Entity target, Vec3 resolved_pos)> on_audio_cue;
     std::function<void(const scene::ParticleCueKey& cue, ecs::Entity target)> on_particle_cue;
     std::function<void(const scene::EventCueKey& cue)> on_event_cue;
@@ -39,7 +41,8 @@ struct SavedCameraState {
 // Pure-CPU deterministic cinematic timeline player (ZERO SDL3/Vulkan deps).
 // Supports Play/Pause/Stop/Seek/Loop/playback_rate, fixed-step advancement respecting
 // SimulationClock paused/time_scale, non-destructive camera override & exact primary camera
-// restoration on Stop/completion, cue callbacks, and Rank 19 SaveSequenceState roundtrip.
+// restoration on Stop/completion, v2 continuous tracks evaluated purely as eval(doc, t) for
+// 100% forward/backward scrub invariance, cue callbacks, and Rank 19/Rank 12 DET2 SaveSequenceState roundtrip.
 class SequencePlayer {
 public:
     SequencePlayer() = default;
@@ -78,7 +81,7 @@ public:
     void set_loop(bool loop) noexcept { loop_ = loop; }
     void set_playback_rate(float rate) noexcept;
 
-    // Rank 19 Save-Game integration
+    // Rank 19 / Rank 12 Save-Game integration (DET2 v2 + JSON)
     [[nodiscard]] std::optional<scene::SaveSequenceState> capture_save_state() const;
     [[nodiscard]] Status restore_save_state(const scene::SaveSequenceState& state,
                                             scene::SequenceDocument doc,
@@ -106,10 +109,34 @@ public:
         return camera_backup_;
     }
 
+    // Rank 12 v2 continuous cinematic outputs (pure eval(doc, t) state)
+    [[nodiscard]] const scene::EvaluatedPostProcess& evaluated_post_process() const noexcept {
+        return current_post_process_;
+    }
+    [[nodiscard]] rhi::CinematicPostParams cinematic_post_params() const noexcept;
+    [[nodiscard]] const std::vector<scene::EvaluatedSubtitle>& active_subtitles() const noexcept {
+        return active_subtitles_;
+    }
+    [[nodiscard]] bool has_active_subtitles() const noexcept { return !active_subtitles_.empty(); }
+    [[nodiscard]] const std::vector<scene::EvaluatedMaterialParam>& active_material_params() const noexcept {
+        return active_material_params_;
+    }
+    [[nodiscard]] const std::vector<scene::EvaluatedAnimBlend>& active_anim_blends() const noexcept {
+        return active_anim_blends_;
+    }
+    [[nodiscard]] const scene::EvaluatedCamera& last_evaluated_camera() const noexcept {
+        return last_evaluated_camera_;
+    }
+
 private:
     [[nodiscard]] ecs::Entity resolve_entity(const ecs::World& world,
                                              const scene::EntityMap& entity_map,
                                              std::string_view name) const noexcept;
+    void clear_v2_runtime_outputs() noexcept;
+    void backup_material_param_once(ecs::Entity ent,
+                                    std::string_view param_name,
+                                    const ecs::MaterialComponent& mat);
+    void restore_material_param_backups(ecs::World& world) noexcept;
     void capture_camera_backup(ecs::World& world);
     void restore_camera_backup(ecs::World& world) noexcept;
     void apply_camera_at(ecs::World& world,
@@ -136,12 +163,27 @@ private:
     float playback_rate_ = 1.0f;
     uint32_t cues_fired_total_ = 0u;
 
+    struct SavedMaterialParamBackup {
+        ecs::Entity entity = ecs::Entity::null();
+        std::string param_name;
+        bool had_prior_value = false;
+        Float4 prior_value{0.0f, 0.0f, 0.0f, 0.0f};
+    };
+
     std::vector<SavedCameraState> camera_backup_;
+    std::vector<SavedMaterialParamBackup> material_param_backups_;
     ecs::Entity rail_camera_entity_ = ecs::Entity::null();
     ecs::Entity owned_rail_camera_ = ecs::Entity::null();
     bool camera_backup_captured_ = false;
     bool camera_overridden_ = false;
     bool camera_restored_ = false;
+
+    // Rank 12 v2 continuous evaluated state
+    scene::EvaluatedPostProcess current_post_process_{};
+    std::vector<scene::EvaluatedSubtitle> active_subtitles_;
+    std::vector<scene::EvaluatedMaterialParam> active_material_params_;
+    std::vector<scene::EvaluatedAnimBlend> active_anim_blends_;
+    scene::EvaluatedCamera last_evaluated_camera_{};
 };
 
 } // namespace stratum::runtime

@@ -1013,29 +1013,178 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
         draw_mesh_item(item, false);
     }
 
-    // 6. ACES Filmic tonemap + linear->sRGB -> RGBA8 (direct clamp for DebugViewMode)
-    const float exposure = std::max(config_.exposure, 0.01f);
+    // 6. ACES Filmic tonemap + linear->sRGB -> RGBA8 (+ optional Rank 12 Cinematic PostFX: DOF, exposure, fade, letterbox)
+    const float exposure = (cinematic_post_.active && cinematic_post_.exposure > 0.0f)
+        ? std::max(cinematic_post_.exposure, 0.01f)
+        : std::max(config_.exposure, 0.01f);
     const bool debug_bypass = (debug_view_mode_ != DebugViewMode::Lit);
-    for (size_t i = 0u; i < total_px; ++i) {
-        Float3 out_col{};
-        if (debug_bypass) {
-            out_col = Float3{
-                std::clamp(hdr_buf_[i].x, 0.0f, 1.0f),
-                std::clamp(hdr_buf_[i].y, 0.0f, 1.0f),
-                std::clamp(hdr_buf_[i].z, 0.0f, 1.0f)
-            };
-        } else {
-            const Float3 exposed{
-                hdr_buf_[i].x * exposure,
-                hdr_buf_[i].y * exposure,
-                hdr_buf_[i].z * exposure
-            };
-            out_col = linear_to_srgb(aces_filmic_tonemap(exposed));
+    const bool sw_dof = !debug_bypass && cinematic_post_.has_dof();
+    const float inv_w = 1.0f / static_cast<float>(std::max(1u, w));
+    const float inv_h = 1.0f / static_cast<float>(std::max(1u, h));
+    const float cur_aspect = static_cast<float>(w) / static_cast<float>(std::max(1u, h));
+    const float near_z = std::max(sc.near_z, 0.01f);
+    const float far_z = std::max(sc.far_z, near_z + 1.0f);
+
+    auto linearize_ndc_depth = [&](float d) noexcept -> float {
+        if (d >= 0.99999f) return far_z;
+        const float denom = far_z - d * (far_z - near_z);
+        return (denom > 1e-5f) ? ((near_z * far_z) / denom) : far_z;
+    };
+
+    for (uint32_t py = 0u; py < h; ++py) {
+        const float uv_y = (static_cast<float>(py) + 0.5f) * inv_h;
+        for (uint32_t px = 0u; px < w; ++px) {
+            const size_t i = static_cast<size_t>(py) * static_cast<size_t>(w) + static_cast<size_t>(px);
+            Float3 hdr = hdr_buf_[i];
+            if (sw_dof) {
+                const float dist = linearize_ndc_depth(depth_buf_[i]);
+                const float focus = std::max(cinematic_post_.dof_focus_dist, 0.1f);
+                const float focal_m = std::clamp(cinematic_post_.dof_focal_length, 10.0f, 300.0f) * 0.001f;
+                const float coc = std::clamp(
+                    std::abs(dist - focus) / std::max(dist, 0.1f) *
+                    (focal_m * std::clamp(cinematic_post_.dof_aperture, 0.0f, 32.0f)) * 22.0f,
+                    0.0f, 1.0f);
+                if (coc > 0.02f) {
+                    const int rad = std::max(1, static_cast<int>(std::round(coc * 5.0f * (static_cast<float>(h) / 360.0f))));
+                    Float3 acc = hdr;
+                    float wsum = 1.0f;
+                    static constexpr int kDx[8] = {1, -1, 0, 0, 1, -1, 1, -1};
+                    static constexpr int kDy[8] = {0, 0, 1, -1, 1, 1, -1, -1};
+                    for (int k = 0; k < 8; ++k) {
+                        const int sx = std::clamp(static_cast<int>(px) + kDx[k] * rad, 0, static_cast<int>(w) - 1);
+                        const int sy = std::clamp(static_cast<int>(py) + kDy[k] * rad, 0, static_cast<int>(h) - 1);
+                        const size_t si = static_cast<size_t>(sy) * static_cast<size_t>(w) + static_cast<size_t>(sx);
+                        acc.x += hdr_buf_[si].x;
+                        acc.y += hdr_buf_[si].y;
+                        acc.z += hdr_buf_[si].z;
+                        wsum += 1.0f;
+                    }
+                    const float blend = std::clamp((coc - 0.02f) / 0.25f, 0.0f, 1.0f);
+                    hdr.x = hdr.x + (acc.x / wsum - hdr.x) * blend;
+                    hdr.y = hdr.y + (acc.y / wsum - hdr.y) * blend;
+                    hdr.z = hdr.z + (acc.z / wsum - hdr.z) * blend;
+                }
+            }
+
+            Float3 out_col{};
+            if (debug_bypass) {
+                out_col = Float3{
+                    std::clamp(hdr.x, 0.0f, 1.0f),
+                    std::clamp(hdr.y, 0.0f, 1.0f),
+                    std::clamp(hdr.z, 0.0f, 1.0f)
+                };
+            } else {
+                const Float3 exposed{
+                    hdr.x * exposure,
+                    hdr.y * exposure,
+                    hdr.z * exposure
+                };
+                out_col = linear_to_srgb(aces_filmic_tonemap(exposed));
+                if (cinematic_post_.active) {
+                    if (cinematic_post_.fade_rgba.w > 0.0f) {
+                        const float fa = std::clamp(cinematic_post_.fade_rgba.w, 0.0f, 1.0f);
+                        out_col.x = out_col.x + (std::clamp(cinematic_post_.fade_rgba.x, 0.0f, 1.0f) - out_col.x) * fa;
+                        out_col.y = out_col.y + (std::clamp(cinematic_post_.fade_rgba.y, 0.0f, 1.0f) - out_col.y) * fa;
+                        out_col.z = out_col.z + (std::clamp(cinematic_post_.fade_rgba.z, 0.0f, 1.0f) - out_col.z) * fa;
+                    }
+                    if (cinematic_post_.letterbox_aspect > 0.0f) {
+                        const float uv_x = (static_cast<float>(px) + 0.5f) * inv_w;
+                        if (cinematic_post_.letterbox_aspect > cur_aspect + 1e-4f) {
+                            const float bar = 0.5f * (1.0f - cur_aspect / cinematic_post_.letterbox_aspect);
+                            if (uv_y < bar || uv_y > 1.0f - bar) {
+                                out_col = Float3{0.0f, 0.0f, 0.0f};
+                            }
+                        } else if (cinematic_post_.letterbox_aspect < cur_aspect - 1e-4f) {
+                            const float bar = 0.5f * (1.0f - cinematic_post_.letterbox_aspect / cur_aspect);
+                            if (uv_x < bar || uv_x > 1.0f - bar) {
+                                out_col = Float3{0.0f, 0.0f, 0.0f};
+                            }
+                        }
+                    }
+                }
+            }
+            ldr_rgba8_[i * 4u + 0u] = static_cast<uint8_t>(std::clamp(out_col.x * 255.0f + 0.5f, 0.0f, 255.0f));
+            ldr_rgba8_[i * 4u + 1u] = static_cast<uint8_t>(std::clamp(out_col.y * 255.0f + 0.5f, 0.0f, 255.0f));
+            ldr_rgba8_[i * 4u + 2u] = static_cast<uint8_t>(std::clamp(out_col.z * 255.0f + 0.5f, 0.0f, 255.0f));
+            ldr_rgba8_[i * 4u + 3u] = 255u;
         }
-        ldr_rgba8_[i * 4u + 0u] = static_cast<uint8_t>(std::clamp(out_col.x * 255.0f + 0.5f, 0.0f, 255.0f));
-        ldr_rgba8_[i * 4u + 1u] = static_cast<uint8_t>(std::clamp(out_col.y * 255.0f + 0.5f, 0.0f, 255.0f));
-        ldr_rgba8_[i * 4u + 2u] = static_cast<uint8_t>(std::clamp(out_col.z * 255.0f + 0.5f, 0.0f, 255.0f));
-        ldr_rgba8_[i * 4u + 3u] = 255u;
+    }
+
+    // 7. Optional CPU UI overlay compositing (subtitles & HUD quads + SDF glyphs for offline Software export)
+    if (ui_overlay_ != nullptr && !ui_overlay_->commands.empty() &&
+        !ui_overlay_->vertices.empty() && !ui_overlay_->indices.empty()) {
+        const auto& verts = ui_overlay_->vertices;
+        const auto& idxs = ui_overlay_->indices;
+        for (const RhiUiDrawCmd& cmd : ui_overlay_->commands) {
+            const int clip_x0 = std::max(0, static_cast<int>(std::floor(cmd.clip_x)));
+            const int clip_y0 = std::max(0, static_cast<int>(std::floor(cmd.clip_y)));
+            const int clip_x1 = std::min(static_cast<int>(w), static_cast<int>(std::ceil(cmd.clip_x + cmd.clip_w)));
+            const int clip_y1 = std::min(static_cast<int>(h), static_cast<int>(std::ceil(cmd.clip_y + cmd.clip_h)));
+            if (clip_x1 <= clip_x0 || clip_y1 <= clip_y0) continue;
+
+            const uint32_t end_idx = std::min<uint32_t>(
+                cmd.index_offset + cmd.index_count,
+                static_cast<uint32_t>(idxs.size()));
+            for (uint32_t ii = cmd.index_offset; ii + 2u < end_idx; ii += 3u) {
+                const uint32_t i0 = idxs[ii];
+                const uint32_t i1 = idxs[ii + 1u];
+                const uint32_t i2 = idxs[ii + 2u];
+                if (i0 >= verts.size() || i1 >= verts.size() || i2 >= verts.size()) continue;
+                const RhiUiVertex& v0 = verts[i0];
+                const RhiUiVertex& v1 = verts[i1];
+                const RhiUiVertex& v2 = verts[i2];
+
+                const int min_x = std::max(clip_x0, static_cast<int>(std::floor(std::min({v0.pos[0], v1.pos[0], v2.pos[0]}))));
+                const int max_x = std::min(clip_x1 - 1, static_cast<int>(std::ceil(std::max({v0.pos[0], v1.pos[0], v2.pos[0]}))));
+                const int min_y = std::max(clip_y0, static_cast<int>(std::floor(std::min({v0.pos[1], v1.pos[1], v2.pos[1]}))));
+                const int max_y = std::min(clip_y1 - 1, static_cast<int>(std::ceil(std::max({v0.pos[1], v1.pos[1], v2.pos[1]}))));
+                if (min_x > max_x || min_y > max_y) continue;
+
+                const float area = (v1.pos[0] - v0.pos[0]) * (v2.pos[1] - v0.pos[1]) -
+                                   (v2.pos[0] - v0.pos[0]) * (v1.pos[1] - v0.pos[1]);
+                if (std::abs(area) < 1e-5f) continue;
+                const float inv_area = 1.0f / area;
+
+                const float c_r = static_cast<float>(v0.color & 0xFFu) / 255.0f;
+                const float c_g = static_cast<float>((v0.color >> 8u) & 0xFFu) / 255.0f;
+                const float c_b = static_cast<float>((v0.color >> 16u) & 0xFFu) / 255.0f;
+                const float c_a = static_cast<float>((v0.color >> 24u) & 0xFFu) / 255.0f;
+                const bool is_sdf = (v0.flags == 2u) && !ui_overlay_->sdf_atlas_r8.empty() &&
+                                    ui_overlay_->sdf_width > 0u && ui_overlay_->sdf_height > 0u;
+
+                for (int y = min_y; y <= max_y; ++y) {
+                    const float py = static_cast<float>(y) + 0.5f;
+                    for (int x = min_x; x <= max_x; ++x) {
+                        const float px = static_cast<float>(x) + 0.5f;
+                        const float w0 = ((v1.pos[0] - px) * (v2.pos[1] - py) - (v2.pos[0] - px) * (v1.pos[1] - py)) * inv_area;
+                        const float w1 = ((v2.pos[0] - px) * (v0.pos[1] - py) - (v0.pos[0] - px) * (v2.pos[1] - py)) * inv_area;
+                        const float w2 = 1.0f - w0 - w1;
+                        if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+
+                        float alpha = c_a;
+                        if (is_sdf) {
+                            const float u = std::clamp(w0 * v0.uv[0] + w1 * v1.uv[0] + w2 * v2.uv[0], 0.0f, 1.0f);
+                            const float v = std::clamp(w0 * v0.uv[1] + w1 * v1.uv[1] + w2 * v2.uv[1], 0.0f, 1.0f);
+                            const uint32_t sx = std::min(ui_overlay_->sdf_width - 1u,
+                                static_cast<uint32_t>(u * static_cast<float>(ui_overlay_->sdf_width)));
+                            const uint32_t sy = std::min(ui_overlay_->sdf_height - 1u,
+                                static_cast<uint32_t>(v * static_cast<float>(ui_overlay_->sdf_height)));
+                            const float dist = static_cast<float>(
+                                ui_overlay_->sdf_atlas_r8[static_cast<size_t>(sy) * ui_overlay_->sdf_width + sx]) / 255.0f;
+                            const float cov = std::clamp((dist - 0.44f) / 0.12f, 0.0f, 1.0f);
+                            alpha *= cov;
+                        }
+                        if (alpha <= 0.002f) continue;
+                        uint8_t* dst = ldr_rgba8_ + (static_cast<size_t>(y) * w + static_cast<size_t>(x)) * 4u;
+                        const float inv_a = 1.0f - alpha;
+                        dst[0] = static_cast<uint8_t>(std::clamp(c_r * 255.0f * alpha + static_cast<float>(dst[0]) * inv_a, 0.0f, 255.0f));
+                        dst[1] = static_cast<uint8_t>(std::clamp(c_g * 255.0f * alpha + static_cast<float>(dst[1]) * inv_a, 0.0f, 255.0f));
+                        dst[2] = static_cast<uint8_t>(std::clamp(c_b * 255.0f * alpha + static_cast<float>(dst[2]) * inv_a, 0.0f, 255.0f));
+                        dst[3] = 255u;
+                    }
+                }
+            }
+        }
     }
 
     const auto t1 = std::chrono::steady_clock::now();

@@ -3179,6 +3179,7 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
             sequence_player_.unload(&world_);
         }
         sequence_base_dir_ = ckpt.sequence_base_dir;
+        sync_sequence_subtitles_to_ui();
 
         for (size_t ai_idx = 0u; ai_idx < ckpt.aux_entities.size(); ++ai_idx) {
             const ecs::Entity target = resolved_aux_targets[ai_idx];
@@ -3431,6 +3432,7 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
         sequence_player_.stop(world_);
         ecs::propagate_transforms(world_);
     }
+    sync_sequence_subtitles_to_ui();
 
     // Phase 5b: Restore/reset plugin state blobs BEFORE Atomic Commit so invalid plugin blobs roll back cleanly!
     {

@@ -2692,6 +2692,8 @@ void AuthoringSession::reset_session_state() noexcept {
     doc_ = scene::SceneDocument{};
     base_doc_ = scene::SceneDocument{};
     base_revision_ = scene::SceneRevision{};
+    active_sequence_doc_ = scene::SequenceDocument{};
+    active_sequence_path_.clear();
     has_base_doc_ = false;
     edit_verify_external_deps_ = true;
     initialized_ = false;
@@ -3242,6 +3244,26 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     }
     {
         JsonValue p = JsonValue::make_object();
+        p.set("path", make_schema_prop("string", "Optional .stseq / .stseq.json path (falls back to active scene intro_sequence or active session sequence)"));
+        p.set("source", make_schema_prop("string", "Optional inline .stseq DSL or JSON source text"));
+        p.set("time_sec", make_schema_prop("number", "Evaluation timestamp in seconds for camera/post/subtitles/tracks preview (default 0.0)"));
+        p.set("fps", make_schema_prop("integer", "Timecode FPS for MM:SS:FF formatting (24|30|60; default 24)"));
+        p.set("include_document", make_schema_prop("boolean", "Include full lossless SequenceDocument JSON (default true)"));
+        p.set("include_dsl", make_schema_prop("boolean", "Include formatted .stseq DSL text (default false)"));
+        defs.push_back({"sequence.inspect", "Inspect a .stseq v1/v2 cinematic sequence: schema version, track counts, deterministic hash, dependencies, and pure-CPU evaluated camera/rig/post-process/subtitle/material-param/anim-blend state at time_sec", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("path", make_schema_prop("string", "Target .stseq / .stseq.json path to load, edit, and optionally save"));
+        p.set("source", make_schema_prop("string", "Optional inline .stseq DSL or JSON source text when not loading from disk"));
+        p.set("create_if_missing", make_schema_prop("boolean", "Create a new v2 sequence document if path does not exist (default false)"));
+        p.set("save", make_schema_prop("boolean", "Atomically save validated edits to path via save_stseq (default true when path is set)"));
+        p.set("label", make_schema_prop("string", "Optional UndoStack action label (default 'MCP sequence.edit')"));
+        p.set("ops", make_schema_prop("array", "Atomic edit operations (set_meta, upsert_camera_cut, remove_camera_cut, upsert_camera_rig_key, remove_camera_rig_key, upsert_camera_rail_key, upsert_post_process_key, remove_post_process_key, upsert_material_param_key, upsert_anim_blend_key, upsert_subtitle, remove_subtitle, upsert_event_cue, auto_tangents, replace_document)"));
+        defs.push_back({"sequence.edit", "Atomically edit a .stseq v2 cinematic sequence with strict validation, UndoStack ModifySequenceCommand integration, and atomic disk persistence", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
         p.set("component", make_schema_prop("string", "Optional exact component name or short_name filter"));
         p.set("category", make_schema_prop("string", "Optional component category filter (e.g. Core, Rendering, Physics, Lighting, Plugin)"));
         p.set("plugin_only", make_schema_prop("boolean", "Return only dynamically registered plugin components (default false)"));
@@ -3267,7 +3289,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 27> kTools = {
+    static constexpr std::array<std::string_view, 29> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "asset.export_gltf", "asset.reimport_diff", "asset.query",
         "runtime.play", "runtime.step", "runtime.inspect",
@@ -3276,6 +3298,7 @@ bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
         "editor.undo", "project.package",
         "blueprint.inspect", "blueprint.edit", "blueprint.compile",
         "material.inspect", "material.debug",
+        "sequence.inspect", "sequence.edit",
         "schema.components", "diagnostic.snapshot"
     };
     return std::find(kTools.begin(), kTools.end(), tool_name) != kTools.end();
@@ -3340,6 +3363,8 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "blueprint.compile") return tool_blueprint_compile(a);
     if (tool_name == "material.inspect") return tool_material_inspect(a);
     if (tool_name == "material.debug") return tool_material_debug(a);
+    if (tool_name == "sequence.inspect") return tool_sequence_inspect(a);
+    if (tool_name == "sequence.edit") return tool_sequence_edit(a);
     if (tool_name == "schema.components") return tool_schema_components(a);
     if (tool_name == "diagnostic.snapshot") return tool_diagnostic_snapshot(a);
 
@@ -7946,6 +7971,882 @@ Result<JsonValue> AuthoringSession::tool_material_debug(const JsonValue& args) {
         out.set("cross_compiled", std::move(ctj));
     }
 
+    return out;
+}
+
+// ============================================================================
+// Tool 28 & 29: sequence.inspect & sequence.edit (Rank 12 P2)
+// ============================================================================
+
+namespace {
+
+std::string format_mcp_timecode(float time_sec, uint32_t fps) {
+    const uint32_t safe_fps = std::clamp(fps, 1u, 240u);
+    const double t = (std::isfinite(time_sec) && time_sec > 0.0f) ? static_cast<double>(time_sec) : 0.0;
+    const uint64_t total_frames = static_cast<uint64_t>(std::llround(t * static_cast<double>(safe_fps)));
+    const uint64_t ff = total_frames % static_cast<uint64_t>(safe_fps);
+    const uint64_t total_secs = total_frames / static_cast<uint64_t>(safe_fps);
+    const uint64_t ss = total_secs % 60ULL;
+    const uint64_t mm = total_secs / 60ULL;
+    return std::format("{:02}:{:02}:{:02}", mm, ss, ff);
+}
+
+std::filesystem::path resolve_sequence_path(std::string_view raw, const std::filesystem::path& base_dir) {
+    std::string_view sv = raw;
+    if (sv.starts_with("file://")) sv.remove_prefix(7u);
+    std::filesystem::path p(sv);
+    if (p.is_relative() && !base_dir.empty()) {
+        p = base_dir / p;
+    }
+    return p;
+}
+
+JsonValue make_sequence_track_counts_json(const scene::SequenceDocument& seq) {
+    JsonValue tc = JsonValue::make_object();
+    tc.set("camera_cuts", static_cast<uint64_t>(seq.camera_cuts.size()));
+    tc.set("camera_rail", static_cast<uint64_t>(seq.camera_rail.size()));
+    tc.set("camera_rig", static_cast<uint64_t>(seq.camera_rig.size()));
+    tc.set("post_process_keys", static_cast<uint64_t>(seq.post_process_keys.size()));
+    tc.set("transform_tracks", static_cast<uint64_t>(seq.transform_tracks.size()));
+    tc.set("material_tracks", static_cast<uint64_t>(seq.material_tracks.size()));
+    tc.set("material_param_tracks", static_cast<uint64_t>(seq.material_param_tracks.size()));
+    tc.set("anim_blend_tracks", static_cast<uint64_t>(seq.anim_blend_tracks.size()));
+    tc.set("atmosphere_tracks", static_cast<uint64_t>(seq.atmosphere_tracks.size()));
+    tc.set("subtitles", static_cast<uint64_t>(seq.subtitles.size()));
+    tc.set("anim_cues", static_cast<uint64_t>(seq.anim_cues.size()));
+    tc.set("audio_cues", static_cast<uint64_t>(seq.audio_cues.size()));
+    tc.set("particle_cues", static_cast<uint64_t>(seq.particle_cues.size()));
+    tc.set("event_cues", static_cast<uint64_t>(seq.event_cues.size()));
+    return tc;
+}
+
+bool try_parse_f3(const JsonValue* v, Float3& out) noexcept {
+    if (!v || !v->is_array() || v->array_val.size() != 3u) return false;
+    for (size_t i = 0u; i < 3u; ++i) {
+        if (!v->array_val[i].is_number() || !std::isfinite(v->array_val[i].number_val)) return false;
+    }
+    out = Float3{
+        static_cast<float>(v->array_val[0].number_val),
+        static_cast<float>(v->array_val[1].number_val),
+        static_cast<float>(v->array_val[2].number_val)
+    };
+    return true;
+}
+
+bool try_parse_f4(const JsonValue* v, Float4& out) noexcept {
+    if (!v || !v->is_array() || (v->array_val.size() != 3u && v->array_val.size() != 4u)) return false;
+    for (size_t i = 0u; i < v->array_val.size(); ++i) {
+        if (!v->array_val[i].is_number() || !std::isfinite(v->array_val[i].number_val)) return false;
+    }
+    out = Float4{
+        static_cast<float>(v->array_val[0].number_val),
+        static_cast<float>(v->array_val[1].number_val),
+        static_cast<float>(v->array_val[2].number_val),
+        v->array_val.size() == 4u ? static_cast<float>(v->array_val[3].number_val) : 1.0f
+    };
+    return true;
+}
+
+} // namespace
+
+Result<JsonValue> AuthoringSession::tool_sequence_inspect(const JsonValue& args) {
+    scene::SequenceDocument seq{};
+    std::filesystem::path resolved_path;
+
+    if (const auto* src_j = args.find("source"); src_j && src_j->is_string() && !src_j->string_val.empty()) {
+        std::string_view sv = src_j->string_val;
+        size_t i = 0u;
+        while (i < sv.size() && std::isspace(static_cast<unsigned char>(sv[i]))) ++i;
+        if (i < sv.size() && sv[i] == '{') {
+            auto jv = scene::parse_json(sv);
+            if (!jv) return std::unexpected(jv.error());
+            auto parsed = scene::sequence_from_json(*jv);
+            if (!parsed) return std::unexpected(parsed.error());
+            seq = std::move(*parsed);
+        } else {
+            auto parsed = scene::parse_stseq(sv);
+            if (!parsed) return std::unexpected(parsed.error());
+            seq = std::move(*parsed);
+        }
+    } else if (const auto* path_j = args.find("path"); path_j && path_j->is_string() && !path_j->string_val.empty()) {
+        resolved_path = resolve_sequence_path(path_j->string_val, resolve_base_dir());
+        auto loaded = scene::load_stseq(resolved_path);
+        if (!loaded) return std::unexpected(loaded.error());
+        seq = std::move(*loaded);
+    } else if (!active_sequence_doc_.name.empty() && active_sequence_doc_.name != "UntitledSequence") {
+        seq = active_sequence_doc_;
+        resolved_path = active_sequence_path_;
+    } else if (sequence_player_ && sequence_player_->is_loaded()) {
+        seq = sequence_player_->document();
+    } else if (!doc_.settings.intro_sequence.empty()) {
+        resolved_path = resolve_sequence_path(doc_.settings.intro_sequence, resolve_base_dir());
+        auto loaded = scene::load_stseq(resolved_path);
+        if (!loaded) return std::unexpected(loaded.error());
+        seq = std::move(*loaded);
+    } else {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "sequence.inspect requires 'path', 'source', an active session sequence, or scene intro_sequence"));
+    }
+
+    float time_sec = 0.0f;
+    if (const auto* tj = args.find("time_sec")) {
+        if (!tj->is_number() || !std::isfinite(tj->number_val) || tj->number_val < 0.0) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'time_sec'"));
+        }
+        time_sec = static_cast<float>(tj->number_val);
+    }
+    uint32_t fps = 24u;
+    if (const auto* fj = args.find("fps")) {
+        if (!fj->is_number() || fj->number_val < 1.0 || fj->number_val > 240.0) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'fps' (expected 1..240)"));
+        }
+        fps = static_cast<uint32_t>(std::round(fj->number_val));
+    }
+    bool include_document = true;
+    if (const auto* dj = args.find("include_document"); dj && dj->is_bool()) include_document = dj->bool_val;
+    bool include_dsl = false;
+    if (const auto* dsj = args.find("include_dsl"); dsj && dsj->is_bool()) include_dsl = dsj->bool_val;
+
+    // Resolve live scene entity/camera lookups when evaluating camera at time_sec
+    const ecs::World& w = play_.active ? play_.session.world() : edit_world_;
+    const scene::EntityMap& em = play_.active ? play_.session.entity_map() : edit_entity_map_;
+    auto find_ent = [&](std::string_view name) -> ecs::Entity {
+        const std::string key(name);
+        if (auto it = em.entities.find(key); it != em.entities.end() && w.is_alive(it->second)) return it->second;
+        if (auto it = em.cameras.find(key); it != em.cameras.end() && w.is_alive(it->second)) return it->second;
+        return ecs::Entity::null();
+    };
+    scene::EntityPositionLookup ent_pos = [&](std::string_view name) -> std::optional<Float3> {
+        const ecs::Entity e = find_ent(name);
+        if (e.is_valid()) {
+            if (const auto* tf = w.get<ecs::TransformComponent>(e)) return tf->position;
+        }
+        for (const auto& se : doc_.entities) {
+            if (se.name == name) return se.pos;
+        }
+        return std::nullopt;
+    };
+    scene::CameraPoseLookup cam_pose = [&](std::string_view name) -> std::optional<scene::CameraPose> {
+        const ecs::Entity e = find_ent(name);
+        if (e.is_valid()) {
+            const auto* tf = w.get<ecs::TransformComponent>(e);
+            const auto* cc = w.get<ecs::CameraComponent>(e);
+            if (tf && cc) return scene::CameraPose{tf->position, tf->rotation, cc->fov_y_deg};
+        }
+        for (const auto& sc : doc_.cameras) {
+            if (sc.name == name) {
+                return scene::CameraPose{sc.pos, scene::sequence_look_at_rotation(sc.pos, sc.look_at), sc.fov};
+            }
+        }
+        return std::nullopt;
+    };
+
+    const scene::EvaluatedCamera cam = scene::evaluate_sequence_camera_resolved(seq, time_sec, ent_pos, cam_pose);
+    const scene::EvaluatedPostProcess pp = scene::evaluate_post_process_track(seq, time_sec);
+    const auto subs = scene::evaluate_sequence_subtitles(seq, time_sec);
+
+    JsonValue out = JsonValue::make_object();
+    out.set("name", seq.name);
+    out.set("version", seq.version);
+    out.set("duration_sec", static_cast<double>(seq.duration_sec));
+    out.set("loop", seq.loop);
+    out.set("sequence_hash", std::format("0x{:016x}", scene::compute_sequence_hash(seq)));
+    out.set("time_sec", static_cast<double>(time_sec));
+    out.set("fps", fps);
+    out.set("timecode", format_mcp_timecode(time_sec, fps));
+    if (!resolved_path.empty()) {
+        out.set("path", resolved_path.generic_string());
+    }
+    out.set("tracks", make_sequence_track_counts_json(seq));
+
+    // Evaluated snapshot at time_sec
+    JsonValue ev = JsonValue::make_object();
+    {
+        JsonValue jcam = JsonValue::make_object();
+        const char* mode_s = "none";
+        switch (cam.mode) {
+            case scene::EvaluatedCameraMode::None: mode_s = "none"; break;
+            case scene::EvaluatedCameraMode::Cut: mode_s = "cut"; break;
+            case scene::EvaluatedCameraMode::Rail: mode_s = "rail"; break;
+            case scene::EvaluatedCameraMode::Rig: mode_s = "rig"; break;
+            case scene::EvaluatedCameraMode::BlendedCut: mode_s = "blended_cut"; break;
+        }
+        jcam.set("mode", mode_s);
+        jcam.set("cut_camera_entity", cam.cut_camera_entity);
+        jcam.set("from_camera_entity", cam.from_camera_entity);
+        jcam.set("has_blend", cam.has_blend);
+        jcam.set("blend_alpha", static_cast<double>(cam.blend_alpha));
+        jcam.set("look_at_entity", cam.look_at_entity);
+        jcam.set("fov_deg", static_cast<double>(cam.fov_deg));
+        jcam.set("roll_deg", static_cast<double>(cam.roll_deg));
+        auto arr3 = [](Float3 v) {
+            JsonValue a = JsonValue::make_array();
+            a.push_back(static_cast<double>(v.x));
+            a.push_back(static_cast<double>(v.y));
+            a.push_back(static_cast<double>(v.z));
+            return a;
+        };
+        auto arr4 = [](Float4 v) {
+            JsonValue a = JsonValue::make_array();
+            a.push_back(static_cast<double>(v.x));
+            a.push_back(static_cast<double>(v.y));
+            a.push_back(static_cast<double>(v.z));
+            a.push_back(static_cast<double>(v.w));
+            return a;
+        };
+        jcam.set("pos", arr3(cam.pos));
+        jcam.set("look_at", arr3(cam.look_at));
+        jcam.set("rotation", arr4(Float4{cam.rotation.x, cam.rotation.y, cam.rotation.z, cam.rotation.w}));
+        ev.set("camera", std::move(jcam));
+
+        JsonValue jpp = JsonValue::make_object();
+        jpp.set("active", pp.active);
+        jpp.set("exposure", static_cast<double>(pp.exposure));
+        jpp.set("dof_focus_dist", static_cast<double>(pp.dof_focus_dist));
+        jpp.set("dof_aperture", static_cast<double>(pp.dof_aperture));
+        jpp.set("dof_focal_length", static_cast<double>(pp.dof_focal_length));
+        jpp.set("bloom_intensity", static_cast<double>(pp.bloom_intensity));
+        jpp.set("letterbox_aspect", static_cast<double>(pp.letterbox_aspect));
+        jpp.set("fade_rgba", arr4(pp.fade_rgba));
+        ev.set("post_process", std::move(jpp));
+
+        JsonValue jsubs = JsonValue::make_array();
+        for (const auto& s : subs) {
+            JsonValue js = JsonValue::make_object();
+            js.set("start_sec", static_cast<double>(s.start_sec));
+            js.set("end_sec", static_cast<double>(s.end_sec));
+            js.set("speaker", s.speaker);
+            js.set("text", s.text);
+            js.set("color", arr4(s.color));
+            jsubs.push_back(std::move(js));
+        }
+        ev.set("subtitles", std::move(jsubs));
+
+        JsonValue jmps = JsonValue::make_array();
+        for (const auto& tr : seq.material_param_tracks) {
+            if (auto mpe = scene::evaluate_material_param_track(tr, time_sec)) {
+                JsonValue jm = JsonValue::make_object();
+                jm.set("target_entity", mpe->target_entity);
+                jm.set("param_name", mpe->param_name);
+                jm.set("value", arr4(mpe->value));
+                jmps.push_back(std::move(jm));
+            }
+        }
+        ev.set("material_params", std::move(jmps));
+
+        JsonValue jabs = JsonValue::make_array();
+        for (const auto& tr : seq.anim_blend_tracks) {
+            if (auto abe = scene::evaluate_anim_blend_track(tr, time_sec)) {
+                JsonValue ja = JsonValue::make_object();
+                ja.set("target_entity", abe->target_entity);
+                ja.set("layer_index", abe->layer_index);
+                ja.set("layer_weight", static_cast<double>(abe->layer_weight));
+                if (abe->has_param) {
+                    ja.set("param_name", abe->param_name);
+                    ja.set("param_value", static_cast<double>(abe->param_value));
+                }
+                if (abe->has_morph) {
+                    ja.set("morph_index", abe->morph_index);
+                    ja.set("morph_weight", static_cast<double>(abe->morph_weight));
+                }
+                jabs.push_back(std::move(ja));
+            }
+        }
+        ev.set("anim_blends", std::move(jabs));
+    }
+    out.set("evaluated", std::move(ev));
+
+    JsonValue jdeps = JsonValue::make_array();
+    for (const std::string& dep : scene::extract_sequence_dependencies(seq)) {
+        jdeps.push_back(dep);
+    }
+    out.set("dependencies", std::move(jdeps));
+
+    if (include_document) {
+        out.set("document", scene::sequence_to_json(seq));
+    }
+    if (include_dsl) {
+        out.set("dsl", scene::format_stseq(seq));
+    }
+    return out;
+}
+
+Result<JsonValue> AuthoringSession::tool_sequence_edit(const JsonValue& args) {
+    const auto* ops_j = args.find("ops");
+    if (!ops_j || !ops_j->is_array() || ops_j->array_val.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "sequence.edit requires non-empty 'ops' array"));
+    }
+
+    bool create_if_missing = false;
+    if (const auto* cm = args.find("create_if_missing"); cm && cm->is_bool()) {
+        create_if_missing = cm->bool_val;
+    }
+
+    std::filesystem::path resolved_path;
+    scene::SequenceDocument before{};
+    bool loaded_before = false;
+
+    if (const auto* path_j = args.find("path"); path_j && path_j->is_string() && !path_j->string_val.empty()) {
+        resolved_path = resolve_sequence_path(path_j->string_val, resolve_base_dir());
+        std::error_code ec;
+        if (std::filesystem::exists(resolved_path, ec) && !ec) {
+            auto loaded = scene::load_stseq(resolved_path);
+            if (!loaded) return std::unexpected(loaded.error());
+            before = std::move(*loaded);
+            loaded_before = true;
+        } else if (create_if_missing) {
+            before = scene::SequenceDocument{};
+            before.name = resolved_path.stem().string();
+            if (before.name.empty()) before.name = "NewSequence";
+            before.version = scene::kCurrentSequenceSchemaVersion;
+            before.duration_sec = 4.0f;
+            loaded_before = true;
+        } else {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound, "Sequence file not found: " + resolved_path.string()));
+        }
+    } else if (const auto* src_j = args.find("source"); src_j && src_j->is_string() && !src_j->string_val.empty()) {
+        std::string_view sv = src_j->string_val;
+        size_t i = 0u;
+        while (i < sv.size() && std::isspace(static_cast<unsigned char>(sv[i]))) ++i;
+        if (i < sv.size() && sv[i] == '{') {
+            auto jv = scene::parse_json(sv);
+            if (!jv) return std::unexpected(jv.error());
+            auto parsed = scene::sequence_from_json(*jv);
+            if (!parsed) return std::unexpected(parsed.error());
+            before = std::move(*parsed);
+        } else {
+            auto parsed = scene::parse_stseq(sv);
+            if (!parsed) return std::unexpected(parsed.error());
+            before = std::move(*parsed);
+        }
+        loaded_before = true;
+    } else if (!active_sequence_doc_.name.empty() && active_sequence_doc_.name != "UntitledSequence") {
+        before = active_sequence_doc_;
+        resolved_path = active_sequence_path_;
+        loaded_before = true;
+    }
+
+    if (!loaded_before) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "sequence.edit requires 'path', 'source', or an active session sequence"));
+    }
+
+    bool save_disk = !resolved_path.empty();
+    if (const auto* sj = args.find("save"); sj && sj->is_bool()) {
+        save_disk = sj->bool_val;
+    }
+    std::string action_label = "MCP sequence.edit";
+    if (const auto* lj = args.find("label"); lj && lj->is_string() && !lj->string_val.empty()) {
+        action_label = lj->string_val;
+    }
+
+    scene::SequenceDocument candidate = before;
+    uint32_t ops_applied = 0u;
+
+    auto sort_by_time = [](auto& vec) {
+        std::stable_sort(vec.begin(), vec.end(),
+                         [](const auto& a, const auto& b) noexcept { return a.time_sec < b.time_sec; });
+    };
+
+    auto strict_f32 = [](const JsonValue* v, std::string_view field, float& out) -> Status {
+        if (!v || !v->is_number() || !std::isfinite(v->number_val) ||
+            std::abs(v->number_val) > static_cast<double>(std::numeric_limits<float>::max())) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              std::format("Invalid finite float for '{}'", field)));
+        }
+        out = static_cast<float>(v->number_val);
+        return {};
+    };
+    auto strict_opt_f32 = [&](const JsonValue& op, std::string_view field, float& out) -> Status {
+        const auto* v = op.find(field);
+        if (!v) return {};
+        return strict_f32(v, field, out);
+    };
+    auto strict_opt_u32 = [](const JsonValue& op, std::string_view field, uint32_t& out) -> Status {
+        const auto* v = op.find(field);
+        if (!v) return {};
+        if (!v->is_number() || !std::isfinite(v->number_val) ||
+            v->number_val < 0.0 || v->number_val > static_cast<double>(UINT32_MAX)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              std::format("Invalid non-negative integer for '{}'", field)));
+        }
+        const double rounded = std::round(v->number_val);
+        if (std::abs(rounded - v->number_val) > 1e-6) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              std::format("Expected integer for '{}'", field)));
+        }
+        out = static_cast<uint32_t>(rounded);
+        return {};
+    };
+    auto strict_index = [](const JsonValue& op, size_t max_len, std::string_view op_name, size_t& out) -> Status {
+        const auto* idx_j = op.find("index");
+        if (!idx_j || !idx_j->is_number() || !std::isfinite(idx_j->number_val) || idx_j->number_val < 0.0) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              std::format("{} invalid index", op_name)));
+        }
+        const double rounded = std::round(idx_j->number_val);
+        if (std::abs(rounded - idx_j->number_val) > 1e-6 ||
+            rounded >= static_cast<double>(max_len)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              std::format("{} index out of bounds", op_name)));
+        }
+        out = static_cast<size_t>(rounded);
+        return {};
+    };
+    auto strict_opt_f3 = [](const JsonValue& op, std::string_view field, Float3& out) -> Status {
+        const auto* v = op.find(field);
+        if (!v) return {};
+        if (!try_parse_f3(v, out)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              std::format("Invalid 3-element float array for '{}'", field)));
+        }
+        return {};
+    };
+    auto strict_opt_f4 = [](const JsonValue& op, std::string_view field, Float4& out) -> Status {
+        const auto* v = op.find(field);
+        if (!v) return {};
+        if (!try_parse_f4(v, out)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              std::format("Invalid 3/4-element float array for '{}'", field)));
+        }
+        return {};
+    };
+    auto strict_opt_tangent = [](const JsonValue& op, scene::KeyTangent& out) -> Status {
+        const auto* v = op.find("tangent");
+        if (!v) return {};
+        if (!v->is_object()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'tangent' (expected object)"));
+        }
+        if (const auto* jm = v->find("mode")) {
+            if (!jm->is_string()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid tangent.mode"));
+            }
+            auto m = scene::parse_tangent_mode(jm->string_val);
+            if (!m) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown tangent.mode"));
+            out.mode = *m;
+        }
+        auto read_tf = [&](std::string_view k, float& dst) -> Status {
+            const auto* fv = v->find(k);
+            if (!fv) return {};
+            if (!fv->is_number() || !std::isfinite(fv->number_val) ||
+                std::abs(fv->number_val) > static_cast<double>(std::numeric_limits<float>::max())) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  std::format("Invalid finite float for tangent.{}", k)));
+            }
+            dst = static_cast<float>(fv->number_val);
+            return {};
+        };
+        if (auto st = read_tf("in_tangent", out.in_tangent); !st) return st;
+        if (auto st = read_tf("out_tangent", out.out_tangent); !st) return st;
+        if (auto st = read_tf("in_weight", out.in_weight); !st) return st;
+        if (auto st = read_tf("out_weight", out.out_weight); !st) return st;
+        return {};
+    };
+    auto strict_opt_easing = [](const JsonValue& op, std::string_view field, scene::SequenceEasing& out) -> Status {
+        const auto* v = op.find(field);
+        if (!v) return {};
+        if (!v->is_string()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              std::format("Invalid string for '{}'", field)));
+        }
+        auto e = scene::parse_sequence_easing(v->string_val);
+        if (!e) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              std::format("Unknown {} '{}'", field, v->string_val)));
+        }
+        out = *e;
+        return {};
+    };
+    auto strict_opt_curve_mode = [](const JsonValue& op, scene::CurveInterpMode& out) -> Status {
+        const auto* v = op.find("curve_mode");
+        if (!v) return {};
+        if (!v->is_string()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid string for 'curve_mode'"));
+        }
+        auto cm = scene::parse_curve_interp_mode(v->string_val);
+        if (!cm) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown curve_mode '" + v->string_val + "'"));
+        }
+        out = *cm;
+        return {};
+    };
+
+    for (size_t oi = 0u; oi < ops_j->array_val.size(); ++oi) {
+        const JsonValue& op = ops_j->array_val[oi];
+        if (!op.is_object()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "sequence.edit op must be an object"));
+        }
+        const auto* kind_j = op.find("op");
+        if (!kind_j || !kind_j->is_string()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "sequence.edit op missing string 'op'"));
+        }
+        const std::string& kind = kind_j->string_val;
+
+        if (kind == "set_meta") {
+            if (const auto* v = op.find("name")) {
+                if (!v->is_string()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "set_meta 'name' must be string"));
+                candidate.name = v->string_val;
+            }
+            if (auto st = strict_opt_u32(op, "version", candidate.version); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "duration_sec", candidate.duration_sec); !st) return std::unexpected(st.error());
+            if (const auto* v = op.find("loop")) {
+                if (!v->is_bool()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "set_meta 'loop' must be boolean"));
+                candidate.loop = v->bool_val;
+            }
+        } else if (kind == "replace_document") {
+            const auto* doc_j = op.find("document");
+            if (!doc_j) return std::unexpected(make_error(ErrorCode::InvalidArgument, "replace_document requires 'document'"));
+            auto parsed = scene::sequence_from_json(*doc_j);
+            if (!parsed) return std::unexpected(parsed.error());
+            candidate = std::move(*parsed);
+        } else if (kind == "upsert_camera_cut") {
+            scene::CameraCutKey ck{};
+            if (auto st = strict_f32(op.find("time_sec"), "time_sec", ck.time_sec); !st) return std::unexpected(st.error());
+            if (const auto* v = op.find("camera_entity")) {
+                if (!v->is_string()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "camera_entity must be string"));
+                ck.camera_entity = v->string_val;
+            }
+            if (auto st = strict_opt_f32(op, "blend_duration_sec", ck.blend_duration_sec); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_easing(op, "blend_easing", ck.blend_easing); !st) return std::unexpected(st.error());
+            bool replaced = false;
+            for (auto& existing : candidate.camera_cuts) {
+                if (std::abs(existing.time_sec - ck.time_sec) <= 1e-4f) { existing = ck; replaced = true; break; }
+            }
+            if (!replaced) { candidate.camera_cuts.push_back(std::move(ck)); sort_by_time(candidate.camera_cuts); }
+        } else if (kind == "remove_camera_cut") {
+            size_t idx = 0u;
+            if (auto st = strict_index(op, candidate.camera_cuts.size(), "remove_camera_cut", idx); !st) {
+                return std::unexpected(st.error());
+            }
+            candidate.camera_cuts.erase(candidate.camera_cuts.begin() + static_cast<std::ptrdiff_t>(idx));
+        } else if (kind == "upsert_camera_rail_key") {
+            scene::CameraRailKey rk{};
+            if (auto st = strict_f32(op.find("time_sec"), "time_sec", rk.time_sec); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f3(op, "pos", rk.pos); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f3(op, "look_at", rk.look_at); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "fov_deg", rk.fov_deg); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "roll_deg", rk.roll_deg); !st) return std::unexpected(st.error());
+            if (rk.roll_deg != 0.0f) {
+                candidate.version = std::max(candidate.version, 2u);
+            }
+            bool replaced = false;
+            for (auto& existing : candidate.camera_rail) {
+                if (std::abs(existing.time_sec - rk.time_sec) <= 1e-4f) { existing = rk; replaced = true; break; }
+            }
+            if (!replaced) { candidate.camera_rail.push_back(rk); sort_by_time(candidate.camera_rail); }
+        } else if (kind == "upsert_camera_rig_key") {
+            scene::CameraRigKey rk{};
+            if (auto st = strict_f32(op.find("time_sec"), "time_sec", rk.time_sec); !st) return std::unexpected(st.error());
+            if (const auto* v = op.find("mode")) {
+                if (!v->is_string()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "camera_rig mode must be string"));
+                auto m = scene::parse_camera_rig_mode(v->string_val);
+                if (!m) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown camera_rig mode"));
+                rk.mode = *m;
+            }
+            if (auto st = strict_opt_f3(op, "pos", rk.pos); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f3(op, "look_at", rk.look_at); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f3(op, "crane_pivot", rk.crane_pivot); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "crane_arm_length", rk.crane_arm_length); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "crane_pitch_deg", rk.crane_pitch_deg); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "crane_yaw_deg", rk.crane_yaw_deg); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "crane_roll_deg", rk.crane_roll_deg); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "fov_deg", rk.fov_deg); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "roll_deg", rk.roll_deg); !st) return std::unexpected(st.error());
+            if (const auto* v = op.find("look_at_entity")) {
+                if (!v->is_string()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "look_at_entity must be string"));
+                rk.look_at_entity = v->string_val;
+            }
+            if (auto st = strict_opt_f3(op, "look_at_offset", rk.look_at_offset); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "shake_amplitude", rk.shake_amplitude); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "shake_frequency", rk.shake_frequency); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_u32(op, "shake_seed", rk.shake_seed); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_easing(op, "easing", rk.easing); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_curve_mode(op, rk.curve_mode); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_tangent(op, rk.tangent); !st) return std::unexpected(st.error());
+            candidate.version = std::max(candidate.version, 2u);
+            bool replaced = false;
+            for (auto& existing : candidate.camera_rig) {
+                if (std::abs(existing.time_sec - rk.time_sec) <= 1e-4f) { existing = rk; replaced = true; break; }
+            }
+            if (!replaced) { candidate.camera_rig.push_back(std::move(rk)); sort_by_time(candidate.camera_rig); }
+        } else if (kind == "remove_camera_rig_key") {
+            size_t idx = 0u;
+            if (auto st = strict_index(op, candidate.camera_rig.size(), "remove_camera_rig_key", idx); !st) {
+                return std::unexpected(st.error());
+            }
+            candidate.camera_rig.erase(candidate.camera_rig.begin() + static_cast<std::ptrdiff_t>(idx));
+        } else if (kind == "upsert_post_process_key") {
+            scene::PostProcessKey pk{};
+            if (auto st = strict_f32(op.find("time_sec"), "time_sec", pk.time_sec); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "exposure", pk.exposure); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "dof_focus_dist", pk.dof_focus_dist); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "dof_aperture", pk.dof_aperture); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "dof_focal_length", pk.dof_focal_length); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "bloom_intensity", pk.bloom_intensity); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "letterbox_aspect", pk.letterbox_aspect); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f4(op, "fade_rgba", pk.fade_rgba); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_easing(op, "easing", pk.easing); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_curve_mode(op, pk.curve_mode); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_tangent(op, pk.tangent); !st) return std::unexpected(st.error());
+            candidate.version = std::max(candidate.version, 2u);
+            bool replaced = false;
+            for (auto& existing : candidate.post_process_keys) {
+                if (std::abs(existing.time_sec - pk.time_sec) <= 1e-4f) { existing = pk; replaced = true; break; }
+            }
+            if (!replaced) { candidate.post_process_keys.push_back(pk); sort_by_time(candidate.post_process_keys); }
+        } else if (kind == "remove_post_process_key") {
+            size_t idx = 0u;
+            if (auto st = strict_index(op, candidate.post_process_keys.size(), "remove_post_process_key", idx); !st) {
+                return std::unexpected(st.error());
+            }
+            candidate.post_process_keys.erase(candidate.post_process_keys.begin() + static_cast<std::ptrdiff_t>(idx));
+        } else if (kind == "upsert_material_param_key") {
+            const auto* te = op.find("target_entity");
+            const auto* pn = op.find("param_name");
+            if (!te || !te->is_string() || !pn || !pn->is_string()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "upsert_material_param_key requires target_entity, param_name, time_sec"));
+            }
+            scene::MaterialParamKey mk{};
+            if (auto st = strict_f32(op.find("time_sec"), "time_sec", mk.time_sec); !st) return std::unexpected(st.error());
+            uint32_t vk_u32 = 0u;
+            bool has_vk = false;
+            if (const auto* vk = op.find("value_kind")) {
+                has_vk = true;
+                if (vk->is_string()) {
+                    if (vk->string_val == "scalar" || vk->string_val == "float") vk_u32 = 0u;
+                    else if (vk->string_val == "vec3") vk_u32 = 2u;
+                    else if (vk->string_val == "vec4" || vk->string_val == "color") vk_u32 = 3u;
+                    else return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown material_param value_kind"));
+                } else {
+                    if (auto st = strict_opt_u32(op, "value_kind", vk_u32); !st) return std::unexpected(st.error());
+                    if (vk_u32 != 0u && vk_u32 != 2u && vk_u32 != 3u) {
+                        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid value_kind (expected 0, 2, or 3)"));
+                    }
+                }
+            }
+            if (const auto* val = op.find("value")) {
+                if (val->is_number()) {
+                    float f = 0.0f;
+                    if (auto st = strict_f32(val, "value", f); !st) return std::unexpected(st.error());
+                    mk.value = Float4{f, 0.0f, 0.0f, 1.0f};
+                } else if (!try_parse_f4(val, mk.value)) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'value' for upsert_material_param_key"));
+                }
+            }
+            if (auto st = strict_opt_easing(op, "easing", mk.easing); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_curve_mode(op, mk.curve_mode); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_tangent(op, mk.tangent); !st) return std::unexpected(st.error());
+
+            scene::MaterialParamTrack* target_tr = nullptr;
+            for (auto& tr : candidate.material_param_tracks) {
+                if (tr.target_entity == te->string_val && tr.param_name == pn->string_val) {
+                    target_tr = &tr;
+                    break;
+                }
+            }
+            if (!target_tr) {
+                scene::MaterialParamTrack ntr{};
+                ntr.target_entity = te->string_val;
+                ntr.param_name = pn->string_val;
+                if (has_vk) ntr.value_kind = static_cast<uint8_t>(vk_u32);
+                candidate.material_param_tracks.push_back(std::move(ntr));
+                target_tr = &candidate.material_param_tracks.back();
+            } else if (has_vk) {
+                target_tr->value_kind = static_cast<uint8_t>(vk_u32);
+            }
+            candidate.version = std::max(candidate.version, 2u);
+            bool replaced = false;
+            for (auto& existing : target_tr->keys) {
+                if (std::abs(existing.time_sec - mk.time_sec) <= 1e-4f) { existing = mk; replaced = true; break; }
+            }
+            if (!replaced) { target_tr->keys.push_back(mk); sort_by_time(target_tr->keys); }
+        } else if (kind == "upsert_anim_blend_key") {
+            const auto* te = op.find("target_entity");
+            if (!te || !te->is_string()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "upsert_anim_blend_key requires target_entity and time_sec"));
+            }
+            scene::AnimBlendKey ak{};
+            if (auto st = strict_f32(op.find("time_sec"), "time_sec", ak.time_sec); !st) return std::unexpected(st.error());
+            if (op.find("clip_index") != nullptr) {
+                if (auto st = strict_opt_u32(op, "clip_index", ak.clip_index); !st) return std::unexpected(st.error());
+                ak.has_clip = true;
+            }
+            if (auto st = strict_opt_f32(op, "clip_time_sec", ak.clip_time_sec); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_u32(op, "layer_index", ak.layer_index); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_f32(op, "layer_weight", ak.layer_weight); !st) return std::unexpected(st.error());
+            if (const auto* v = op.find("param_name")) {
+                if (!v->is_string()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "param_name must be string"));
+                ak.param_name = v->string_val;
+                ak.has_param = true;
+            }
+            if (op.find("param_value") != nullptr) {
+                if (auto st = strict_opt_f32(op, "param_value", ak.param_value); !st) return std::unexpected(st.error());
+                ak.has_param = true;
+            }
+            if (op.find("morph_index") != nullptr) {
+                if (auto st = strict_opt_u32(op, "morph_index", ak.morph_index); !st) return std::unexpected(st.error());
+                ak.has_morph = true;
+            }
+            if (op.find("morph_weight") != nullptr) {
+                if (auto st = strict_opt_f32(op, "morph_weight", ak.morph_weight); !st) return std::unexpected(st.error());
+                ak.has_morph = true;
+            }
+            if (auto st = strict_opt_easing(op, "easing", ak.easing); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_curve_mode(op, ak.curve_mode); !st) return std::unexpected(st.error());
+            if (auto st = strict_opt_tangent(op, ak.tangent); !st) return std::unexpected(st.error());
+
+            scene::AnimBlendTrack* target_tr = nullptr;
+            for (auto& tr : candidate.anim_blend_tracks) {
+                if (tr.target_entity == te->string_val) { target_tr = &tr; break; }
+            }
+            if (!target_tr) {
+                candidate.anim_blend_tracks.push_back(scene::AnimBlendTrack{te->string_val, {}});
+                target_tr = &candidate.anim_blend_tracks.back();
+            }
+            candidate.version = std::max(candidate.version, 2u);
+            bool replaced = false;
+            for (auto& existing : target_tr->keys) {
+                if (std::abs(existing.time_sec - ak.time_sec) <= 1e-4f) { existing = ak; replaced = true; break; }
+            }
+            if (!replaced) { target_tr->keys.push_back(std::move(ak)); sort_by_time(target_tr->keys); }
+        } else if (kind == "upsert_subtitle") {
+            scene::SubtitleEntry se{};
+            if (auto st = strict_f32(op.find("start_sec"), "start_sec", se.start_sec); !st) return std::unexpected(st.error());
+            if (auto st = strict_f32(op.find("end_sec"), "end_sec", se.end_sec); !st) return std::unexpected(st.error());
+            const auto* tx = op.find("text");
+            if (!tx || !tx->is_string()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "upsert_subtitle requires start_sec, end_sec, text"));
+            }
+            se.text = tx->string_val;
+            if (const auto* sp = op.find("speaker")) {
+                if (!sp->is_string()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "speaker must be string"));
+                se.speaker = sp->string_val;
+            }
+            if (auto st = strict_opt_f4(op, "color", se.color); !st) return std::unexpected(st.error());
+            candidate.version = std::max(candidate.version, 2u);
+            bool replaced = false;
+            for (auto& existing : candidate.subtitles) {
+                if (std::abs(existing.start_sec - se.start_sec) <= 1e-4f) { existing = se; replaced = true; break; }
+            }
+            if (!replaced) {
+                candidate.subtitles.push_back(std::move(se));
+                std::stable_sort(candidate.subtitles.begin(), candidate.subtitles.end(),
+                                 [](const auto& a, const auto& b) noexcept { return a.start_sec < b.start_sec; });
+            }
+        } else if (kind == "remove_subtitle") {
+            size_t idx = 0u;
+            if (auto st = strict_index(op, candidate.subtitles.size(), "remove_subtitle", idx); !st) {
+                return std::unexpected(st.error());
+            }
+            candidate.subtitles.erase(candidate.subtitles.begin() + static_cast<std::ptrdiff_t>(idx));
+        } else if (kind == "auto_tangents") {
+            scene::TangentMode tmode = scene::TangentMode::ClampedAuto;
+            if (const auto* mj = op.find("mode")) {
+                if (!mj->is_string()) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "auto_tangents 'mode' must be string"));
+                }
+                auto parsed = scene::parse_tangent_mode(mj->string_val);
+                if (!parsed) {
+                    return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown auto_tangents mode '" + mj->string_val + "'"));
+                }
+                tmode = *parsed;
+            }
+            auto apply_to_keys = [&](auto& keys, auto getter) {
+                if (keys.size() < 2u) return;
+                std::vector<float> ts, vs;
+                std::vector<scene::KeyTangent> tans;
+                ts.reserve(keys.size());
+                vs.reserve(keys.size());
+                tans.reserve(keys.size());
+                for (auto& k : keys) {
+                    k.tangent.mode = tmode;
+                    if (k.curve_mode == scene::CurveInterpMode::Easing) {
+                        k.curve_mode = scene::CurveInterpMode::Hermite;
+                    }
+                    ts.push_back(k.time_sec);
+                    vs.push_back(getter(k));
+                    tans.push_back(k.tangent);
+                }
+                scene::compute_auto_tangents(ts, vs, tans);
+                for (size_t i = 0u; i < keys.size(); ++i) {
+                    keys[i].tangent = tans[i];
+                }
+            };
+            apply_to_keys(candidate.camera_rig, [](const scene::CameraRigKey& k) { return k.fov_deg; });
+            apply_to_keys(candidate.post_process_keys, [](const scene::PostProcessKey& k) { return k.exposure; });
+            for (auto& tr : candidate.material_param_tracks) {
+                apply_to_keys(tr.keys, [](const scene::MaterialParamKey& k) { return k.value.x; });
+            }
+            for (auto& tr : candidate.anim_blend_tracks) {
+                apply_to_keys(tr.keys, [](const scene::AnimBlendKey& k) { return k.layer_weight; });
+            }
+            candidate.version = std::max(candidate.version, 2u);
+        } else if (kind == "upsert_event_cue") {
+            scene::EventCueKey ev{};
+            if (auto st = strict_f32(op.find("time_sec"), "time_sec", ev.time_sec); !st) return std::unexpected(st.error());
+            const auto* nj = op.find("event_name");
+            if (!nj || !nj->is_string()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "upsert_event_cue requires time_sec and event_name"));
+            }
+            ev.event_name = nj->string_val;
+            if (const auto* pj = op.find("payload")) {
+                if (!pj->is_string()) return std::unexpected(make_error(ErrorCode::InvalidArgument, "payload must be string"));
+                ev.payload = pj->string_val;
+            }
+            candidate.event_cues.push_back(std::move(ev));
+            sort_by_time(candidate.event_cues);
+        } else {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown sequence.edit op '" + kind + "'"));
+        }
+        ++ops_applied;
+    }
+
+    if (auto vst = scene::validate_sequence(candidate); !vst) {
+        return std::unexpected(vst.error());
+    }
+
+    scene::SequenceDocument prev_doc = active_sequence_doc_;
+    std::filesystem::path prev_path = active_sequence_path_;
+    active_sequence_doc_ = before;
+    active_sequence_path_ = resolved_path;
+
+    auto on_apply = [save_disk, resolved_path](const scene::SequenceDocument& updated) -> Status {
+        if (save_disk && !resolved_path.empty()) {
+            return scene::save_stseq(resolved_path, updated);
+        }
+        return {};
+    };
+
+    auto cmd = std::make_unique<editor::ModifySequenceCommand>(
+        &active_sequence_doc_,
+        before,
+        candidate,
+        action_label,
+        0u,
+        std::move(on_apply));
+    auto ctx = make_command_context();
+    if (auto st = undo_stack_.execute_and_push(std::move(cmd), ctx); !st) {
+        active_sequence_doc_ = std::move(prev_doc);
+        active_sequence_path_ = std::move(prev_path);
+        return std::unexpected(st.error());
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("ops_applied", ops_applied);
+    out.set("saved", save_disk && !resolved_path.empty());
+    if (!resolved_path.empty()) {
+        out.set("path", resolved_path.generic_string());
+    }
+    out.set("name", active_sequence_doc_.name);
+    out.set("version", active_sequence_doc_.version);
+    out.set("duration_sec", static_cast<double>(active_sequence_doc_.duration_sec));
+    out.set("sequence_hash", std::format("0x{:016x}", scene::compute_sequence_hash(active_sequence_doc_)));
+    out.set("tracks", make_sequence_track_counts_json(active_sequence_doc_));
+    out.set("undo_depth", static_cast<uint64_t>(undo_stack_.undo_count()));
     return out;
 }
 

@@ -81,6 +81,7 @@ jobs:
           ctest --test-dir build-cpu -N | grep -q "test_blender_roundtrip"
           ctest --test-dir build-cpu -N | grep -q "test_frame_debugger_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_material_shader_debug_cpu"
+          ctest --test-dir build-cpu -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_motion_matching_and_ik"
           ctest --test-dir build-cpu -N | grep -q "test_plugin"
           ctest --test-dir build-cpu -N | grep -q "test_soak_stability"
@@ -167,6 +168,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_blender_roundtrip"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_frame_debugger_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_material_shader_debug_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_motion_matching_and_ik"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_stability"
@@ -297,8 +299,10 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_blender_roundtrip"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_frame_debugger_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_material_shader_debug_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_frame_debugger_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_material_shader_debug_gpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_cinematic_sequencer_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_motion_matching_and_ik"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_gpu"
@@ -513,6 +517,8 @@ jobs:
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_frame_debugger_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_material_shader_debug_gpu"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_cinematic_sequencer_cpu"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_cinematic_sequencer_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_motion_matching_and_ik"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_runtime"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_editor"
@@ -569,6 +575,7 @@ jobs:
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_blender_roundtrip" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_frame_debugger_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_material_shader_debug_cpu" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_cinematic_sequencer_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_motion_matching_and_ik" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_plugin" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_crash_reporter" || exit /b 1
@@ -641,6 +648,7 @@ jobs:
           ctest --preset macos-release -N | grep -q "test_blender_roundtrip"
           ctest --preset macos-release -N | grep -q "test_frame_debugger_cpu"
           ctest --preset macos-release -N | grep -q "test_material_shader_debug_cpu"
+          ctest --preset macos-release -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset macos-release -N | grep -q "test_motion_matching_and_ik"
           ctest --preset macos-release -N | grep -q "test_crash_reporter"
           ctest --preset macos-release -N | grep -q "test_rhi_backends_cpu"
@@ -654,7 +662,7 @@ jobs:
             ctest --preset macos-release --output-on-failure -j1 --timeout 240
           else
             ctest --preset macos-release --output-on-failure -j1 --timeout 240 \
-              -E '^(test_render|test_animation|test_runtime|test_editor|test_mcp_server|test_integration|test_soak_gpu|test_streaming_stress_gpu|test_visual_regression_gpu|test_frame_debugger_gpu|test_material_shader_debug_gpu|test_sdk_relocation|test_second_sdk_game|aether_citadel_completion)$'
+              -E '^(test_render|test_animation|test_runtime|test_editor|test_mcp_server|test_integration|test_soak_gpu|test_streaming_stress_gpu|test_visual_regression_gpu|test_frame_debugger_gpu|test_material_shader_debug_gpu|test_cinematic_sequencer_gpu|test_sdk_relocation|test_second_sdk_game|aether_citadel_completion)$'
             ./build-macos-release/samples/aether_citadel/aether_citadel \
               --headless --backend software --width 320 --height 180 --sim-ticks 180 \
               --verify-completion --verify-save-reload --verify-pause-menu --multiplayer-test

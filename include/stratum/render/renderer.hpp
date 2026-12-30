@@ -524,6 +524,15 @@ public:
             alt_backend_->set_ui_overlay(overlay);
         }
     }
+    void set_cinematic_post_params(const rhi::CinematicPostParams& params) noexcept {
+        cinematic_post_ = params;
+        if (alt_backend_) {
+            alt_backend_->set_cinematic_post_params(params);
+        }
+    }
+    [[nodiscard]] const rhi::CinematicPostParams& cinematic_post_params() const noexcept {
+        return cinematic_post_;
+    }
     [[nodiscard]] bool has_hardware_wireframe() const noexcept {
         return pbr_wireframe_pipeline_ != VK_NULL_HANDLE;
     }
@@ -1125,6 +1134,9 @@ private:
     core::FrameDebugCaptureOptions frame_debug_opts_{};
     core::FrameDebugCapture pending_frame_debug_capture_{};
     bool pending_capture_had_overlays_ = false;
+    rhi::CinematicPostParams cinematic_post_{};
+    float last_cam_near_z_ = 0.1f;
+    float last_cam_far_z_ = 500.0f;
     bool initialized_ = false;
 };
 

@@ -184,6 +184,26 @@ struct RhiUiOverlayData {
     uint32_t sdf_height = 0u;
 };
 
+// Rank 12 Cinematic Post-Processing overrides (SequencePlayer -> EngineRuntime -> Renderer/RHI).
+// When `active == false`, all backends execute their exact unmodified fast path (zero overhead,
+// bit-exact visual regression golden parity).
+struct CinematicPostParams {
+    bool active = false;
+    float exposure = 1.0f;            // Exposure override (> 0 when active)
+    float dof_focus_dist = 10.0f;     // Focus distance in meters
+    float dof_aperture = 0.0f;        // 0 = DOF disabled; > 0 enables depth-aware bokeh blur
+    float dof_focal_length = 50.0f;   // Lens focal length in mm
+    float bloom_intensity = -1.0f;    // < 0 = keep renderer default; >= 0 = override
+    float letterbox_aspect = 0.0f;    // 0 = disabled; e.g. 2.39f for 2.39:1 scope bars
+    Float4 fade_rgba{0.0f, 0.0f, 0.0f, 0.0f}; // Screen fade overlay (rgb, alpha in [0..1])
+
+    [[nodiscard]] constexpr bool has_dof() const noexcept {
+        return active && dof_aperture > 0.0f;
+    }
+
+    constexpr bool operator==(const CinematicPostParams&) const = default;
+};
+
 // Non-intrusive multi-backend RHI device interface.
 // Vulkan 1.3/1.4 remains the zero-overhead primary path inside render::Renderer.
 class IRhiDevice {
@@ -209,6 +229,7 @@ public:
 
     virtual void set_debug_view_mode(DebugViewMode /*mode*/) noexcept {}
     virtual void set_ui_overlay(const RhiUiOverlayData* /*overlay*/) noexcept {}
+    virtual void set_cinematic_post_params(const CinematicPostParams& /*params*/) noexcept {}
 
     [[nodiscard]] virtual uint64_t allocated_bytes() const noexcept { return 0u; }
 };

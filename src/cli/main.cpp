@@ -29,6 +29,7 @@
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
+#include "stratum/runtime/sequence_exporter.hpp"
 #include "stratum/runtime/simulation_session.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
@@ -89,7 +90,12 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  editor [scene.stscene] [options]       Launch visual Vulkan+SDL3 scene editor\n"
         "      [--headless] [--frames N] [--dump-ppm <path>] [--dump-png <path>] [--width W] [--height H]\n"
         "      [--open-frame-debugger] [--open-memory] [--open-material-editor] [--open-material <file.stmat>]\n"
-        "      [--open-shader-debug] [--nextgen] [--plugin <path>]\n"
+        "      [--open-shader-debug] [--open-timeline] [--open-sequence <file.stseq>] [--open-curve-editor]\n"
+        "      [--timeline-time <sec>] [--nextgen] [--plugin <path>]\n"
+        "  render-sequence <scene.stscene> --sequence <file.stseq> --out-dir <dir> [options]\n"
+        "                                         Deterministic offline frame-accurate cinematic PNG export + hash manifest\n"
+        "      [--fps 24|30|60] [--start S] [--end E] [--width W] [--height H]\n"
+        "      [--backend auto|vulkan|opengl|software] [--gpu <sel>] [--nextgen] [--warmup N] [--manifest] [--json]\n"
         "  material-debug <file.stmat> [options]  Inspect, compile, disassemble, and profile a .stmat material graph\n"
         "      [--solo-node <id|name>] [--solo-pin <pin>] [--false-color] [--dump-glsl <out>]\n"
         "      [--disasm] [--complexity] [--target glsl|hlsl|msl|wgsl|all] [--json] [--plugin <path>]\n"
@@ -159,6 +165,10 @@ void print_editor_usage(FILE* stream, std::string_view argv0) {
         "  --open-material-editor Open the integrated [Material Graph] editor panel on startup\n"
         "  --open-material <path> Open a specific .stmat material graph on startup\n"
         "  --open-shader-debug Open the Shader Debug inspector drawer inside Material Graph Editor\n"
+        "  --open-timeline     Open the integrated [Timeline / Curve Editor] panel on startup\n"
+        "  --open-sequence <p> Open a specific .stseq cinematic sequence in Timeline on startup\n"
+        "  --open-curve-editor Open Timeline directly in Curve Editor mode\n"
+        "  --timeline-time <s> Initial timeline scrub timestamp in seconds\n"
         "  --width <W>         Window/render width in pixels (default 1280)\n"
         "  --height <H>        Window/render height in pixels (default 720)\n"
         "  --nextgen           Enable Next-Gen rendering inside the editor viewport\n"
@@ -1121,6 +1131,10 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
     bool open_material_editor = false;
     bool open_shader_debug = false;
     std::filesystem::path open_material_path;
+    bool open_timeline = false;
+    bool open_curve_editor = false;
+    std::filesystem::path open_sequence_path;
+    float initial_timeline_time_sec = -1.0f;
     uint32_t frames = 0;
     uint32_t width = 1280;
     uint32_t height = 720;
@@ -1161,6 +1175,24 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
             if (!v) return 2;
             open_material_path = v;
             open_material_editor = true;
+        } else if (arg == "--open-timeline") {
+            open_timeline = true;
+        } else if (arg == "--open-curve-editor") {
+            open_curve_editor = true;
+            open_timeline = true;
+        } else if (arg == "--open-sequence") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            open_sequence_path = v;
+            open_timeline = true;
+        } else if (arg == "--timeline-time") {
+            const char* v = need_val(arg);
+            double tv = 0.0;
+            if (!v || !parse_f64(v, tv) || tv < 0.0) {
+                std::fprintf(stderr, "Invalid --timeline-time value\n");
+                return 2;
+            }
+            initial_timeline_time_sec = static_cast<float>(tv);
         } else if (arg == "--frames") {
             const char* v = need_val(arg);
             if (!v || !parse_u32(v, frames)) {
@@ -1247,6 +1279,10 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
         ecfg.open_material_editor = open_material_editor;
         ecfg.open_shader_debug = open_shader_debug;
         ecfg.open_material_path = open_material_path;
+        ecfg.open_timeline = open_timeline;
+        ecfg.open_curve_editor = open_curve_editor;
+        ecfg.open_sequence_path = open_sequence_path;
+        ecfg.initial_timeline_time_sec = initial_timeline_time_sec;
         ecfg.poll_disk = !scene_path.empty();
         if (plugin_paths.empty() && !scene_path.empty()) {
             plugin_paths = discover_soak_project_plugins(scene_path);
@@ -4133,6 +4169,213 @@ int cmd_material_debug(int argc, char** argv, const std::vector<std::filesystem:
     return exit_code;
 }
 
+void print_render_sequence_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s render-sequence <scene.stscene> --sequence <file.stseq> --out-dir <dir> [options]\n"
+        "  --sequence <path>       Cinematic .stseq / .stseq.json sequence file (required)\n"
+        "  --out-dir <dir>         Output directory for frame_000001.png..frame_NNNNNN.png (required)\n"
+        "  --fps <N>               Frame rate (e.g. 24|30|60; default 24)\n"
+        "  --start <S>             Start time in seconds (default 0)\n"
+        "  --end <E>               End time in seconds (default sequence duration)\n"
+        "  --max-frames <N>        Optional cap on exported frame count\n"
+        "  --width <W>             Output width in pixels (default 1280)\n"
+        "  --height <H>            Output height in pixels (default 720)\n"
+        "  --backend <name>        auto|vulkan|opengl|software (default auto)\n"
+        "  --gpu <sel>             Vulkan GPU selector (index, discrete|integrated|cpu, vendor, or name)\n"
+        "  --nextgen               Enable Next-Gen PBR + Bloom + SSAO + TAA rendering\n"
+        "  --warmup <N>            Deterministic warmup frames at start time (default 2)\n"
+        "  --manifest              Write per-frame hash manifest JSON (default enabled)\n"
+        "  --no-manifest           Skip writing manifest.json\n"
+        "  --sync-validation       Enable Vulkan Validation + Synchronization Validation\n"
+        "  --seed <u64>            Deterministic RNG seed (default 0)\n"
+        "  --plugin <path>         Load Stratum plugin shared library (repeatable)\n"
+        "  --no-auto-plugins       Disable automatic sibling bundle plugin discovery\n"
+        "  --json                  Print JSON export report to stdout\n"
+        "  -h, --help              Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+int cmd_render_sequence(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
+    const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
+    stratum::runtime::SequenceExportConfig cfg{};
+    cfg.plugin_paths = global_plugins;
+    bool no_auto_plugins = false;
+    bool json_out = false;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto need_val = [&](std::string_view flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %.*s\n",
+                             static_cast<int>(flag.size()), flag.data());
+                return nullptr;
+            }
+            return argv[++i];
+        };
+
+        if (arg == "--help" || arg == "-h") {
+            print_render_sequence_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--sequence") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            cfg.sequence_path = v;
+        } else if (arg == "--out-dir") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            cfg.out_dir = v;
+        } else if (arg == "--fps") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, cfg.fps) || cfg.fps == 0u || cfg.fps > 240u) {
+                std::fprintf(stderr, "Invalid --fps value (expected 1..240)\n");
+                return 2;
+            }
+        } else if (arg == "--start") {
+            const char* v = need_val(arg);
+            double sv = 0.0;
+            if (!v || !parse_f64(v, sv) || sv < 0.0) {
+                std::fprintf(stderr, "Invalid --start value\n");
+                return 2;
+            }
+            cfg.start_sec = static_cast<float>(sv);
+        } else if (arg == "--end") {
+            const char* v = need_val(arg);
+            double ev = 0.0;
+            if (!v || !parse_f64(v, ev) || ev < 0.0) {
+                std::fprintf(stderr, "Invalid --end value\n");
+                return 2;
+            }
+            cfg.end_sec = static_cast<float>(ev);
+        } else if (arg == "--max-frames") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, cfg.max_frames)) {
+                std::fprintf(stderr, "Invalid --max-frames value\n");
+                return 2;
+            }
+        } else if (arg == "--width") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, cfg.width) || cfg.width == 0u) {
+                std::fprintf(stderr, "Invalid --width value\n");
+                return 2;
+            }
+        } else if (arg == "--height") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, cfg.height) || cfg.height == 0u) {
+                std::fprintf(stderr, "Invalid --height value\n");
+                return 2;
+            }
+        } else if (arg == "--backend") {
+            const char* v = need_val(arg);
+            if (!v || !stratum::rhi::parse_rhi_backend(v, cfg.backend)) {
+                std::fprintf(stderr, "Invalid --backend value (expected auto|vulkan|opengl|software)\n");
+                return 2;
+            }
+        } else if (arg == "--gpu") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            auto parsed = stratum::rhi::parse_vk_device_selection(v);
+            if (!parsed) {
+                std::fprintf(stderr, "Invalid --gpu selector '%s': %s\n", v, parsed.error().message.c_str());
+                return 2;
+            }
+            cfg.device_selection = *parsed;
+        } else if (arg == "--nextgen") {
+            cfg.nextgen = true;
+        } else if (arg == "--warmup") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, cfg.warmup_frames)) {
+                std::fprintf(stderr, "Invalid --warmup value\n");
+                return 2;
+            }
+        } else if (arg == "--manifest") {
+            cfg.write_manifest = true;
+        } else if (arg == "--no-manifest") {
+            cfg.write_manifest = false;
+        } else if (arg == "--sync-validation") {
+            cfg.enable_validation = true;
+            cfg.require_validation = true;
+            cfg.enable_sync_validation = true;
+        } else if (arg == "--seed") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            char* endp = nullptr;
+            const unsigned long long parsed = std::strtoull(v, &endp, 0);
+            if (endp == v || *endp != '\0') {
+                std::fprintf(stderr, "Invalid --seed value\n");
+                return 2;
+            }
+            cfg.rng_seed = static_cast<uint64_t>(parsed);
+        } else if (arg == "--plugin") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            cfg.plugin_paths.emplace_back(v);
+        } else if (arg == "--no-auto-plugins") {
+            no_auto_plugins = true;
+        } else if (arg == "--json") {
+            json_out = true;
+        } else if (!arg.empty() && arg.front() == '-') {
+            std::fprintf(stderr, "Unknown option for render-sequence: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            print_render_sequence_usage(stderr, argv0);
+            return 2;
+        } else if (cfg.scene_path.empty()) {
+            cfg.scene_path = arg;
+        } else {
+            std::fprintf(stderr, "Unexpected positional argument for render-sequence: %.*s\n",
+                         static_cast<int>(arg.size()), arg.data());
+            return 2;
+        }
+    }
+
+    if (cfg.scene_path.empty() || cfg.sequence_path.empty() || cfg.out_dir.empty()) {
+        std::fprintf(stderr, "render-sequence requires <scene.stscene>, --sequence <file.stseq>, and --out-dir <dir>\n");
+        print_render_sequence_usage(stderr, argv0);
+        return 2;
+    }
+
+    if (json_out) {
+        stratum::set_log_stderr_only(true);
+    }
+
+    if (!no_auto_plugins) {
+        cfg.plugin_paths = discover_bundle_plugins(cfg.scene_path, cfg.plugin_paths);
+        if (cfg.plugin_paths.empty()) {
+            cfg.plugin_paths = discover_soak_project_plugins(cfg.scene_path);
+        }
+    }
+
+    auto res = stratum::runtime::export_sequence_frames(cfg);
+    if (!res) {
+        std::fprintf(stderr, "render-sequence failed: %s\n", res.error().message.c_str());
+        return 1;
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+    if (live_bytes != 0ULL) {
+        std::fprintf(stderr, "Memory leak detected after render-sequence: %llu bytes live\n",
+                     static_cast<unsigned long long>(live_bytes));
+        return 1;
+    }
+
+    if (json_out) {
+        const std::string text = stratum::scene::dump_json(
+            stratum::runtime::sequence_export_report_to_json(*res), 2);
+        std::printf("%s\n", text.c_str());
+    } else {
+        std::printf("Rendered sequence '%s' on scene '%s' [%s %ux%u @%ufps]: %zu frames -> %s (combined_hash=0x%016llx)\n",
+                    res->sequence_name.c_str(),
+                    res->scene_name.c_str(),
+                    res->backend_name.c_str(),
+                    res->width,
+                    res->height,
+                    res->fps,
+                    res->frames.size(),
+                    res->out_dir.string().c_str(),
+                    static_cast<unsigned long long>(res->combined_frames_hash));
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4237,6 +4480,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "editor") {
         return cmd_editor(sub_argc, sub_argv, global_plugins);
+    }
+
+    if (cmd == "render-sequence") {
+        return cmd_render_sequence(sub_argc, sub_argv, global_plugins);
     }
 
     if (cmd == "material-debug") {

@@ -57,6 +57,9 @@ inline constexpr uint32_t kMaxSaveBlackboardEntries = 1024u;
 inline constexpr uint32_t kMaxSaveBtMemory = 1024u;
 inline constexpr uint32_t kMaxSaveAiMemories = 256u;
 inline constexpr uint32_t kMaxSaveSequenceCameras = 64u;
+inline constexpr uint32_t kMaxSaveSequenceSubtitles = 64u;
+inline constexpr uint32_t kMaxSaveSequenceParams = 1024u;
+inline constexpr uint32_t kMaxSaveSequenceAnimBlends = 1024u;
 inline constexpr uint32_t kMaxSaveClothVerts = 65536u;
 inline constexpr uint32_t kMaxSaveClothConstraints = 262144u;
 inline constexpr uint32_t kMaxSaveHairPoints = 65536u;
@@ -822,6 +825,42 @@ struct SaveSequenceCameraBackup {
     bool operator==(const SaveSequenceCameraBackup&) const = default;
 };
 
+struct SaveSequenceSubtitle {
+    float start_sec = 0.0f;
+    float end_sec = 0.0f;
+    std::string speaker;
+    std::string text;
+    Float4 color{1.0f, 1.0f, 1.0f, 1.0f};
+
+    bool operator==(const SaveSequenceSubtitle&) const = default;
+};
+
+struct SaveSequenceMaterialParam {
+    std::string target_entity;
+    std::string param_name;
+    uint8_t value_kind = 0u;
+    Float4 value{0.0f, 0.0f, 0.0f, 1.0f};
+
+    bool operator==(const SaveSequenceMaterialParam&) const = default;
+};
+
+struct SaveSequenceAnimBlend {
+    std::string target_entity;
+    uint32_t clip_index = 0u;
+    bool has_clip = false;
+    float clip_time_sec = -1.0f;
+    uint32_t layer_index = 0u;
+    float layer_weight = 1.0f;
+    std::string param_name;
+    float param_value = 0.0f;
+    bool has_param = false;
+    uint32_t morph_index = 0u;
+    float morph_weight = 0.0f;
+    bool has_morph = false;
+
+    bool operator==(const SaveSequenceAnimBlend&) const = default;
+};
+
 struct SaveSequenceState {
     std::string sequence_uri;
     std::string sequence_name;
@@ -835,6 +874,27 @@ struct SaveSequenceState {
     bool camera_restored = false;
     uint32_t cues_fired_total = 0u;
     std::vector<SaveSequenceCameraBackup> camera_backups;
+
+    // Rank 12 v2 cinematic state (persisted in DET2 v2 binary block + JSON, 100% v1 backward compatible)
+    uint32_t schema_version = 1u;
+    bool has_cinematic_post = false;
+    float post_exposure = 1.0f;
+    float post_dof_focus_dist = 10.0f;
+    float post_dof_aperture = 0.0f;
+    float post_dof_focal_length = 50.0f;
+    float post_bloom_intensity = -1.0f;
+    float post_letterbox_aspect = 0.0f;
+    Float4 post_fade_rgba{0.0f, 0.0f, 0.0f, 0.0f};
+    std::vector<SaveSequenceSubtitle> active_subtitles;
+    std::vector<SaveSequenceMaterialParam> active_material_params;
+    std::vector<SaveSequenceAnimBlend> active_anim_blends;
+
+    [[nodiscard]] bool has_v2_state() const noexcept {
+        return schema_version >= 2u || has_cinematic_post ||
+               !active_subtitles.empty() ||
+               !active_material_params.empty() ||
+               !active_anim_blends.empty();
+    }
 
     bool operator==(const SaveSequenceState&) const = default;
 };

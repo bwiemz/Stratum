@@ -294,6 +294,20 @@ Status EditorApp::init(const EditorConfig& config) {
         material_shader_debug_visible_ = config_.open_shader_debug;
         set_material_editor_visible(true);
     }
+    if (!config_.open_sequence_path.empty()) {
+        timeline_editor_visible_ = true;
+        timeline_state_.curve_editor_open = config_.open_curve_editor;
+        (void)open_sequence(config_.open_sequence_path);
+        if (config_.initial_timeline_time_sec >= 0.0f) {
+            (void)scrub_sequence_time(config_.initial_timeline_time_sec);
+        }
+    } else if (config_.open_timeline) {
+        timeline_state_.curve_editor_open = config_.open_curve_editor;
+        set_timeline_editor_visible(true);
+        if (config_.initial_timeline_time_sec >= 0.0f) {
+            (void)scrub_sequence_time(config_.initial_timeline_time_sec);
+        }
+    }
     return {};
 }
 
@@ -5415,6 +5429,7 @@ void EditorApp::shutdown() noexcept {
     timeline_sequence_ = scene::SequenceDocument{};
     timeline_path_.clear();
     timeline_scrub_time_sec_ = 0.0f;
+    timeline_state_ = TimelineEditorState{};
     blueprint_editor_visible_ = false;
     blueprint_graph_loaded_ = false;
     blueprint_graph_ = scripting::BlueprintGraph{};
@@ -7272,6 +7287,7 @@ Status EditorApp::scrub_sequence_time(float time_sec) {
             return st;
         }
     }
+    runtime_.set_suppress_sequence_subtitles(!is_in_play_mode());
     return runtime_.seek_sequence(timeline_scrub_time_sec_, false);
 }
 
@@ -7330,163 +7346,736 @@ void EditorApp::build_timeline_ui() {
     }
 
     const UiRect vp = viewport_rect();
-    const float pw = std::max(340.0f, vp.w - 16.0f);
-    const float ph = std::max(180.0f, std::min(250.0f, vp.h * 0.44f));
-    const float px = vp.x + 8.0f;
-    const float py = vp.y + vp.h - ph - 8.0f;
+    const float pw = std::max(340.0f, vp.w - 12.0f);
+    const float ph = std::clamp(
+        vp.h * (timeline_state_.curve_editor_open ? 0.56f : 0.49f),
+        196.0f,
+        std::min(296.0f, std::max(196.0f, vp.h - 72.0f)));
+    const float px = vp.x + 6.0f;
+    const float py = vp.y + vp.h - ph - 6.0f;
+    const bool compact = (pw < 560.0f);
+    const bool locked = is_in_play_mode();
+    const float dur = std::max(0.05f, timeline_sequence_.duration_sec);
 
     const float cur_t = runtime_.sequence_player().is_loaded()
         ? runtime_.sequence_player().time_sec()
         : timeline_scrub_time_sec_;
-    const std::string title = std::format(
-        "Timeline: {} | {:.2f}s / {:.2f}s ({}R / {}C / {}T / {}M)",
-        timeline_sequence_.name,
-        cur_t,
-        timeline_sequence_.duration_sec,
-        timeline_sequence_.camera_rail.size(),
-        timeline_sequence_.camera_cuts.size(),
-        timeline_sequence_.transform_tracks.size(),
-        timeline_sequence_.material_tracks.size());
-    ui_.begin_panel(title, px, py, pw, ph, pack_rgba(18, 22, 30, 246));
 
-    const float bar_y = py + 26.0f;
-    float bx = px + 8.0f;
-    const bool locked = is_in_play_mode();
-
-    if (ui_.button("tl_play", "Play", bx, bar_y, 48.0f, 20.0f, timeline_preview_playing_)) {
-        (void)play_sequence(false);
-    }
-    bx += 52.0f;
-    if (ui_.button("tl_pause", "Pause", bx, bar_y, 52.0f, 20.0f, runtime_.sequence_player().is_paused())) {
-        pause_sequence();
-    }
-    bx += 56.0f;
-    if (ui_.button("tl_stop", "Stop", bx, bar_y, 48.0f, 20.0f)) {
-        stop_sequence();
-    }
-    bx += 58.0f;
-
-    if (ui_.button("tl_add_rail", "+RailKey", bx, bar_y, 68.0f, 20.0f) && !locked) {
-        scene::SequenceDocument next = timeline_sequence_;
-        const float kt = std::clamp(cur_t, 0.0f, next.duration_sec);
-        const scene::EvaluatedCamera cur_cam = scene::evaluate_sequence_camera(next, kt);
-        scene::CameraRailKey nk{};
-        nk.time_sec = kt;
-        nk.pos = (cur_cam.mode == scene::EvaluatedCameraMode::Rail) ? cur_cam.pos : Float3{0.0f, 4.0f, 10.0f};
-        nk.look_at = (cur_cam.mode == scene::EvaluatedCameraMode::Rail) ? cur_cam.look_at : Float3{0.0f, 1.0f, 0.0f};
-        nk.fov_deg = (cur_cam.mode == scene::EvaluatedCameraMode::Rail) ? cur_cam.fov_deg : 56.0f;
-        auto it = std::upper_bound(next.camera_rail.begin(), next.camera_rail.end(), kt,
-                                   [](float val, const scene::CameraRailKey& k) { return val < k.time_sec; });
-        next.camera_rail.insert(it, nk);
-        (void)apply_sequence_edit(next, "Add Camera Rail Key");
-    }
-    bx += 72.0f;
-
-    if (ui_.button("tl_add_ev", "+Event", bx, bar_y, 58.0f, 20.0f) && !locked) {
-        scene::SequenceDocument next = timeline_sequence_;
-        const float kt = std::clamp(cur_t, 0.0f, next.duration_sec);
-        scene::EventCueKey ev{kt, std::format("marker_{}", next.event_cues.size() + 1u), "editor"};
-        auto it = std::upper_bound(next.event_cues.begin(), next.event_cues.end(), kt,
-                                   [](float val, const scene::EventCueKey& k) { return val < k.time_sec; });
-        next.event_cues.insert(it, std::move(ev));
-        (void)apply_sequence_edit(next, "Add Event Cue");
-    }
-    bx += 62.0f;
-
-    if (ui_.button("tl_del_key", "-Del", bx, bar_y, 46.0f, 20.0f) && !locked) {
-        scene::SequenceDocument next = timeline_sequence_;
-        if (!next.event_cues.empty()) {
-            next.event_cues.pop_back();
-            (void)apply_sequence_edit(next, "Delete Event Cue");
-        } else if (next.camera_rail.size() > 1u) {
-            next.camera_rail.pop_back();
-            (void)apply_sequence_edit(next, "Delete Rail Key");
+    // Validate current selection or auto-select first available keyframe for immediate Curve/Inspector display
+    if (!is_timeline_selection_valid(timeline_sequence_, timeline_state_.selection)) {
+        timeline_state_.selection = TimelineKeySelection{};
+        if (!timeline_sequence_.camera_rig.empty()) {
+            timeline_state_.selection = {TimelineTrackKind::CameraRig, 0u, 0u, true};
+        } else if (!timeline_sequence_.post_process_keys.empty()) {
+            timeline_state_.selection = {TimelineTrackKind::PostProcess, 0u, 0u, true};
+        } else if (!timeline_sequence_.camera_rail.empty()) {
+            timeline_state_.selection = {TimelineTrackKind::CameraRail, 0u, 0u, true};
+        } else if (!timeline_sequence_.camera_cuts.empty()) {
+            timeline_state_.selection = {TimelineTrackKind::CameraCut, 0u, 0u, true};
+        } else if (!timeline_sequence_.subtitles.empty()) {
+            timeline_state_.selection = {TimelineTrackKind::Subtitle, 0u, 0u, true};
         }
     }
 
-    if (!timeline_path_.empty() && ui_.button("tl_save", "Save", px + pw - 114.0f, bar_y, 50.0f, 20.0f) && !locked) {
+    // -------------------------------------------------------------------------
+    // 1. Viewport Letterbox, Safe-Frame Guides & Subtitle Preview Overlay
+    //    (Clipped strictly to visible 3D viewport band ABOVE the Timeline panel!)
+    // -------------------------------------------------------------------------
+    if (timeline_state_.show_guides) {
+        const float vis_x = vp.x;
+        const float vis_y = vp.y;
+        const float vis_w = vp.w;
+        const float vis_h = std::max(48.0f, py - vp.y - 4.0f);
+        if (vis_w > 60.0f && vis_h > 48.0f) {
+            ui_.push_clip_rect(vis_x, vis_y, vis_w, vis_h);
+            const scene::EvaluatedPostProcess pp = scene::evaluate_post_process_track(timeline_sequence_, cur_t);
+            const float cur_aspect = vis_w / std::max(1.0f, vis_h);
+            const float target_aspect = (pp.active && pp.letterbox_aspect > 0.0f) ? pp.letterbox_aspect : 0.0f;
+
+            float frame_x = vis_x;
+            float frame_y = vis_y;
+            float frame_w = vis_w;
+            float frame_h = vis_h;
+            if (target_aspect > cur_aspect + 0.01f) {
+                const float active_h = vis_w / target_aspect;
+                const float bar_h = std::max(4.0f, (vis_h - active_h) * 0.5f);
+                ui_.add_rect_filled(vis_x, vis_y, vis_w, bar_h, pack_rgba(6, 7, 10, 210));
+                ui_.add_rect_filled(vis_x, vis_y + vis_h - bar_h, vis_w, bar_h, pack_rgba(6, 7, 10, 210));
+                frame_y = vis_y + bar_h;
+                frame_h = std::max(24.0f, vis_h - 2.0f * bar_h);
+            } else if (target_aspect > 0.25f && target_aspect < cur_aspect - 0.01f) {
+                const float active_w = vis_h * target_aspect;
+                const float bar_w = std::max(4.0f, (vis_w - active_w) * 0.5f);
+                ui_.add_rect_filled(vis_x, vis_y, bar_w, vis_h, pack_rgba(6, 7, 10, 210));
+                ui_.add_rect_filled(vis_x + vis_w - bar_w, vis_y, bar_w, vis_h, pack_rgba(6, 7, 10, 210));
+                frame_x = vis_x + bar_w;
+                frame_w = std::max(40.0f, vis_w - 2.0f * bar_w);
+            }
+
+            // Action-safe (90%) and Title-safe (80%) framing guides
+            const float ax = frame_x + frame_w * 0.05f;
+            const float ay = frame_y + frame_h * 0.05f;
+            const float aw = frame_w * 0.90f;
+            const float ah = frame_h * 0.90f;
+            ui_.add_rect_border(ax, ay, aw, ah, 1.0f, pack_rgba(88, 200, 245, 115));
+
+            const float tx = frame_x + frame_w * 0.10f;
+            const float ty = frame_y + frame_h * 0.10f;
+            const float tw = frame_w * 0.80f;
+            const float th = frame_h * 0.80f;
+            ui_.add_rect_border(tx, ty, tw, th, 1.0f, pack_rgba(242, 204, 98, 100));
+
+            // Compact framing readout pill in upper-right of viewport (avoids left-side plugin panels)
+            const std::string badge = compact
+                ? ((target_aspect > 0.0f)
+                       ? std::format("{:.2f}:1 @{}f", target_aspect, timeline_state_.snap_fps)
+                       : std::format("SAFE @{}f", timeline_state_.snap_fps))
+                : ((target_aspect > 0.0f)
+                       ? std::format("{:.2f}:1 | {} @{}f", target_aspect, format_timeline_timecode(cur_t, timeline_state_.snap_fps), timeline_state_.snap_fps)
+                       : std::format("SAFE 90/80 | {} @{}f", format_timeline_timecode(cur_t, timeline_state_.snap_fps), timeline_state_.snap_fps));
+            const float badge_w = std::min(vis_w - 16.0f, static_cast<float>(badge.size()) * 8.0f + 16.0f);
+            const float badge_x = vis_x + vis_w - badge_w - 8.0f;
+            ui_.add_rect_filled(badge_x, vis_y + 6.0f, badge_w, 20.0f, pack_rgba(12, 16, 24, 215));
+            ui_.add_rect_border(badge_x, vis_y + 6.0f, badge_w, 20.0f, 1.0f, pack_rgba(88, 200, 245, 175));
+            ui_.add_text(badge_x + 8.0f, vis_y + 12.0f, badge, pack_rgba(215, 236, 255, 255), 1.0f);
+
+            // Live Subtitle Preview Banner centered cleanly above the Timeline panel
+            runtime_.set_suppress_sequence_subtitles(!is_in_play_mode());
+            const auto subs = scene::evaluate_sequence_subtitles(timeline_sequence_, cur_t);
+            if (!subs.empty()) {
+                std::string sub_line = subs[0].speaker.empty()
+                    ? subs[0].text
+                    : (subs[0].speaker + ": " + subs[0].text);
+                const size_t max_chars = static_cast<size_t>(std::max(14.0f, std::floor((vis_w - 40.0f) / 8.0f)));
+                if (sub_line.size() > max_chars && max_chars > 4u) {
+                    sub_line.resize(max_chars - 3u);
+                    sub_line += "...";
+                }
+                const float sub_h = 22.0f;
+                const float sub_w = std::min(vis_w - 16.0f, std::max(120.0f, static_cast<float>(sub_line.size()) * 8.0f + 20.0f));
+                const float sub_x = vis_x + (vis_w - sub_w) * 0.5f;
+                const float sub_y = std::max(vis_y + 28.0f, vis_y + vis_h - sub_h - 6.0f);
+                ui_.add_rect_filled(sub_x, sub_y, sub_w, sub_h, pack_rgba(10, 12, 18, 232));
+                ui_.add_rect_border(sub_x, sub_y, sub_w, sub_h, 1.2f, pack_rgba(226, 192, 108, 235));
+                const uint32_t scol = pack_rgba(
+                    static_cast<uint8_t>(std::clamp(subs[0].color.x * 255.0f, 0.0f, 255.0f)),
+                    static_cast<uint8_t>(std::clamp(subs[0].color.y * 255.0f, 0.0f, 255.0f)),
+                    static_cast<uint8_t>(std::clamp(subs[0].color.z * 255.0f, 0.0f, 255.0f)),
+                    255u);
+                ui_.add_text(sub_x + 10.0f, sub_y + (sub_h - 8.0f) * 0.5f, sub_line, scol, 1.0f);
+            }
+            ui_.pop_clip_rect();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Main Interactive Timeline & Curve Editor Panel
+    // -------------------------------------------------------------------------
+    const std::string cur_tc = format_timeline_timecode(cur_t, timeline_state_.snap_fps);
+    const std::string dur_tc = format_timeline_timecode(timeline_sequence_.duration_sec, timeline_state_.snap_fps);
+    std::string seq_label = timeline_sequence_.name;
+    if (compact && seq_label.size() > 16u) {
+        seq_label.resize(15u);
+        seq_label += "~";
+    }
+    const std::string title = std::format("Timeline: {} | {} / {}", seq_label, cur_tc, dur_tc);
+    ui_.begin_panel(title, px, py, pw, ph, pack_rgba(16, 20, 28, 248));
+
+    // Row 1: Transport, FPS Snap, Curves toggle, Guides toggle, +Key, -Del, Save, Close
+    const float r1_y = py + 24.0f;
+    const float btn_h = 19.0f;
+    float bx = px + 6.0f;
+    const float gap = compact ? 3.0f : 4.0f;
+
+    auto next_btn = [&](std::string_view id, std::string_view lbl_full, std::string_view lbl_cmp,
+                        float w_full, float w_cmp, bool active = false) -> bool {
+        const float bw = compact ? w_cmp : w_full;
+        const bool clicked = ui_.button(id, compact ? lbl_cmp : lbl_full, bx, r1_y, bw, btn_h, active);
+        bx += bw + gap;
+        return clicked;
+    };
+
+    if (next_btn("tl_play", "Play", "Ply", 42.0f, 32.0f, timeline_preview_playing_)) {
+        (void)play_sequence(false);
+    }
+    if (next_btn("tl_pause", "Pause", "Pau", 46.0f, 32.0f, runtime_.sequence_player().is_paused())) {
+        pause_sequence();
+    }
+    if (next_btn("tl_stop", "Stop", "Stp", 40.0f, 32.0f)) {
+        stop_sequence();
+    }
+
+    const std::string fps_lbl_full = std::format("{}fps", timeline_state_.snap_fps);
+    const std::string fps_lbl_cmp = std::format("{}f", timeline_state_.snap_fps);
+    if (next_btn("tl_fps", fps_lbl_full, fps_lbl_cmp, 46.0f, 30.0f, false)) {
+        timeline_state_.snap_fps = next_timeline_snap_fps(timeline_state_.snap_fps);
+    }
+    if (next_btn("tl_snap", "Snap", "Snp", 42.0f, 32.0f, timeline_state_.snap_enabled)) {
+        timeline_state_.snap_enabled = !timeline_state_.snap_enabled;
+    }
+    if (next_btn("tl_curves", "Curves", "Crv", 54.0f, 34.0f, timeline_state_.curve_editor_open)) {
+        timeline_state_.curve_editor_open = !timeline_state_.curve_editor_open;
+    }
+    if (next_btn("tl_guides", "Guides", "Gde", 52.0f, 34.0f, timeline_state_.show_guides)) {
+        timeline_state_.show_guides = !timeline_state_.show_guides;
+    }
+    if (next_btn("tl_add_key", "+Key", "+K", 40.0f, 26.0f) && !locked) {
+        scene::SequenceDocument next = timeline_sequence_;
+        const float kt = snap_timeline_time(cur_t, next.duration_sec, timeline_state_.snap_fps, timeline_state_.snap_enabled);
+        if (!next.camera_rig.empty() || timeline_state_.selection.kind == TimelineTrackKind::CameraRig) {
+            const scene::EvaluatedCamera cur_cam = scene::evaluate_sequence_camera(next, kt);
+            scene::CameraRigKey nk{};
+            nk.time_sec = kt;
+            nk.mode = (!next.camera_rig.empty()) ? next.camera_rig.front().mode : scene::CameraRigMode::Rail;
+            nk.pos = cur_cam.pos;
+            nk.look_at = cur_cam.look_at;
+            nk.fov_deg = std::clamp(cur_cam.fov_deg, 10.0f, 120.0f);
+            nk.roll_deg = cur_cam.roll_deg;
+            nk.tangent.mode = scene::TangentMode::ClampedAuto;
+            nk.curve_mode = scene::CurveInterpMode::Hermite;
+            auto it = std::upper_bound(next.camera_rig.begin(), next.camera_rig.end(), kt,
+                                       [](float val, const scene::CameraRigKey& k) { return val < k.time_sec; });
+            const size_t ins = static_cast<size_t>(std::distance(next.camera_rig.begin(), it));
+            next.camera_rig.insert(it, nk);
+            if (apply_sequence_edit(next, "Add Camera Rig Key")) {
+                timeline_state_.selection = {TimelineTrackKind::CameraRig, 0u, ins, true};
+            }
+        } else {
+            const scene::EvaluatedCamera cur_cam = scene::evaluate_sequence_camera(next, kt);
+            scene::CameraRailKey nk{};
+            nk.time_sec = kt;
+            nk.pos = (cur_cam.mode == scene::EvaluatedCameraMode::Rail) ? cur_cam.pos : Float3{0.0f, 4.0f, 10.0f};
+            nk.look_at = (cur_cam.mode == scene::EvaluatedCameraMode::Rail) ? cur_cam.look_at : Float3{0.0f, 1.0f, 0.0f};
+            nk.fov_deg = (cur_cam.mode == scene::EvaluatedCameraMode::Rail) ? cur_cam.fov_deg : 56.0f;
+            auto it = std::upper_bound(next.camera_rail.begin(), next.camera_rail.end(), kt,
+                                       [](float val, const scene::CameraRailKey& k) { return val < k.time_sec; });
+            const size_t ins = static_cast<size_t>(std::distance(next.camera_rail.begin(), it));
+            next.camera_rail.insert(it, nk);
+            if (apply_sequence_edit(next, "Add Camera Rail Key")) {
+                timeline_state_.selection = {TimelineTrackKind::CameraRail, 0u, ins, true};
+            }
+        }
+    }
+    if (next_btn("tl_del_key", "-Del", "-D", 38.0f, 26.0f) && !locked) {
+        scene::SequenceDocument next = timeline_sequence_;
+        bool changed = false;
+        if (is_timeline_selection_valid(next, timeline_state_.selection)) {
+            changed = delete_timeline_key(next, timeline_state_.selection);
+        } else if (!next.event_cues.empty()) {
+            next.event_cues.pop_back();
+            changed = true;
+        } else if (next.camera_rail.size() > 1u) {
+            next.camera_rail.pop_back();
+            changed = true;
+        }
+        if (changed) {
+            (void)apply_sequence_edit(next, "Delete Timeline Key");
+            timeline_state_.selection.valid = false;
+        }
+    }
+
+    const float close_w = compact ? 22.0f : 44.0f;
+    const float save_w = compact ? 34.0f : 44.0f;
+    if (!timeline_path_.empty() &&
+        ui_.button("tl_save", compact ? "Sav" : "Save", px + pw - close_w - save_w - 10.0f, r1_y, save_w, btn_h) &&
+        !locked) {
         (void)save_sequence();
     }
-    if (ui_.button("tl_close", "Close", px + pw - 58.0f, bar_y, 50.0f, 20.0f)) {
+    if (ui_.button("tl_close", compact ? "X" : "Close", px + pw - close_w - 6.0f, r1_y, close_w, btn_h)) {
         stop_sequence();
         timeline_editor_visible_ = false;
         ui_.end_panel();
         return;
     }
 
-    // Playhead scrubber slider
-    const float scrub_y = bar_y + 24.0f;
+    // Row 2: Timecode readout + Frame-Snapped Scrubber Slider
+    const float r2_y = r1_y + 22.0f;
+    const float r2_h = 20.0f;
+    const std::string tc_readout = std::format("{} {}f", cur_tc, timeline_state_.snap_fps);
+    const float tc_box_w = std::max(compact ? 108.0f : 114.0f, static_cast<float>(tc_readout.size()) * 8.0f + 12.0f);
+    ui_.add_rect_filled(px + 6.0f, r2_y, tc_box_w, r2_h, pack_rgba(10, 14, 22, 240));
+    ui_.add_rect_border(px + 6.0f, r2_y, tc_box_w, r2_h, 1.0f, pack_rgba(70, 95, 130, 210));
+    ui_.add_text(px + 12.0f, r2_y + (r2_h - 8.0f) * 0.5f, tc_readout, pack_rgba(135, 225, 255, 255), 1.0f);
     float scrub_t = cur_t;
-    const float dur = std::max(0.05f, timeline_sequence_.duration_sec);
-    if (ui_.slider_float("tl_scrub", "Time", px + 8.0f, scrub_y, pw - 16.0f, 20.0f, scrub_t, 0.0f, dur)) {
-        (void)scrub_sequence_time(scrub_t);
+    if (ui_.slider_float("tl_scrub", compact ? "t" : "Scrub",
+                         px + 10.0f + tc_box_w, r2_y, pw - tc_box_w - 16.0f, r2_h,
+                         scrub_t, 0.0f, dur)) {
+        const float snapped = snap_timeline_time(scrub_t, dur, timeline_state_.snap_fps, timeline_state_.snap_enabled);
+        (void)scrub_sequence_time(snapped);
     }
 
-    // Track lanes & keyframe markers
-    const float lanes_y = scrub_y + 26.0f;
-    const float label_w = 112.0f;
-    const float track_x = px + 8.0f + label_w;
-    const float track_w = std::max(80.0f, pw - 16.0f - label_w);
-    const float lane_h = 18.0f;
+    // Row 3: Keyframe Inspector Strip (Selection, Time, Tangent Mode, Value)
+    const float r3_y = r2_y + 23.0f;
+    const float r3_h = 22.0f;
+    ui_.add_rect_filled(px + 6.0f, r3_y, pw - 12.0f, r3_h, pack_rgba(22, 27, 38, 235));
+    ui_.add_rect_border(px + 6.0f, r3_y, pw - 12.0f, r3_h, 1.0f, pack_rgba(52, 66, 92, 210));
+    float ix = px + 10.0f;
+    if (is_timeline_selection_valid(timeline_sequence_, timeline_state_.selection)) {
+        const auto& sel = timeline_state_.selection;
+        const std::string sel_txt = std::format("{}#{}", timeline_track_kind_label(sel.kind), sel.key_index);
+        ui_.add_text(ix, r3_y + (r3_h - 8.0f) * 0.5f, sel_txt, pack_rgba(245, 206, 102, 255), 1.0f);
+        ix += std::max(compact ? 72.0f : 86.0f, static_cast<float>(sel_txt.size()) * 8.0f + 8.0f);
 
-    auto draw_lane = [&](float ly, std::string_view lane_name, uint32_t marker_col,
-                         const std::vector<float>& key_times) {
-        if (ly + lane_h > py + ph - 6.0f) return;
-        ui_.add_rect_filled(px + 8.0f, ly, pw - 16.0f, lane_h - 2.0f, pack_rgba(26, 32, 44, 220));
-        ui_.add_text(px + 12.0f, ly + 4.0f, lane_name, pack_rgba(195, 210, 230, 255), 0.9f);
-        for (float kt : key_times) {
-            const float u = std::clamp(kt / dur, 0.0f, 1.0f);
-            const float mx = track_x + u * (track_w - 6.0f);
-            ui_.add_rect_filled(mx, ly + 3.0f, 6.0f, lane_h - 8.0f, marker_col);
+        float key_t = get_selected_key_time(timeline_sequence_, sel);
+        const float t_w = compact ? 86.0f : 122.0f;
+        if (ui_.drag_float("tl_k_time", "t", ix, r3_y + 2.0f, t_w, 18.0f, key_t, 0.01f, 0.0f, dur) && !locked) {
+            scene::SequenceDocument next = timeline_sequence_;
+            if (move_timeline_key_time(next, sel, key_t, timeline_state_.snap_fps, timeline_state_.snap_enabled)) {
+                if (timeline_state_.drag_merge_token == 0u) {
+                    timeline_state_.drag_merge_token = undo_stack_.begin_merge_group();
+                }
+                (void)apply_sequence_edit(next, "Move Keyframe Time", timeline_state_.drag_merge_token);
+            }
         }
-    };
+        ix += t_w + 4.0f;
 
-    float cur_ly = lanes_y;
-    {
-        std::vector<float> times;
-        times.reserve(timeline_sequence_.camera_rail.size());
-        for (const auto& k : timeline_sequence_.camera_rail) times.push_back(k.time_sec);
-        draw_lane(cur_ly, "Cam Rail", pack_rgba(95, 205, 255, 255), times);
-        cur_ly += lane_h;
-    }
-    {
-        std::vector<float> times;
-        times.reserve(timeline_sequence_.camera_cuts.size());
-        for (const auto& k : timeline_sequence_.camera_cuts) times.push_back(k.time_sec);
-        draw_lane(cur_ly, "Cam Cuts", pack_rgba(255, 185, 85, 255), times);
-        cur_ly += lane_h;
-    }
-    {
-        std::vector<float> times;
-        for (const auto& tr : timeline_sequence_.transform_tracks) {
-            for (const auto& k : tr.keys) times.push_back(k.time_sec);
+        scene::SequenceDocument tmp_probe = timeline_sequence_;
+        if (const scene::KeyTangent* kt = get_selected_key_tangent_mut(tmp_probe, sel)) {
+            auto short_tan = [](scene::TangentMode m) noexcept -> std::string_view {
+                switch (m) {
+                    case scene::TangentMode::Auto:        return "auto";
+                    case scene::TangentMode::ClampedAuto: return "clmp";
+                    case scene::TangentMode::Linear:      return "lin";
+                    case scene::TangentMode::Step:        return "step";
+                    case scene::TangentMode::Broken:      return "brk";
+                }
+                return "auto";
+            };
+            const std::string tm_lbl = compact
+                ? std::format("T:{}", short_tan(kt->mode))
+                : std::format("Tan:{}", scene::tangent_mode_name(kt->mode).substr(0, 7u));
+            const float tm_w = compact ? 64.0f : 108.0f;
+            if (ui_.button("tl_k_tan", tm_lbl, ix, r3_y + 2.0f, tm_w, 18.0f, kt->mode != scene::TangentMode::Linear) && !locked) {
+                scene::SequenceDocument next = timeline_sequence_;
+                if (cycle_timeline_key_tangent_mode(next, sel)) {
+                    (void)apply_sequence_edit(next, "Cycle Key Tangent Mode");
+                }
+            }
+            ix += tm_w + 4.0f;
         }
-        draw_lane(cur_ly, "Transforms", pack_rgba(110, 235, 145, 255), times);
-        cur_ly += lane_h;
-    }
-    {
-        std::vector<float> times;
-        for (const auto& tr : timeline_sequence_.material_tracks) {
-            for (const auto& k : tr.keys) times.push_back(k.time_sec);
+
+        // Primary scalar value edit for the selected keyframe
+        const float val_w = std::max(72.0f, std::min(compact ? 114.0f : 156.0f, (px + pw - 10.0f) - ix));
+        if (val_w >= 72.0f && !locked) {
+            if (sel.kind == TimelineTrackKind::CameraRig) {
+                float fov = timeline_sequence_.camera_rig[sel.key_index].fov_deg;
+                if (ui_.drag_float("tl_k_val", "FOV", ix, r3_y + 2.0f, val_w, 18.0f, fov, 0.25f, 15.0f, 120.0f)) {
+                    scene::SequenceDocument next = timeline_sequence_;
+                    next.camera_rig[sel.key_index].fov_deg = fov;
+                    if (timeline_state_.drag_merge_token == 0u) timeline_state_.drag_merge_token = undo_stack_.begin_merge_group();
+                    (void)apply_sequence_edit(next, "Edit Rig FOV", timeline_state_.drag_merge_token);
+                }
+            } else if (sel.kind == TimelineTrackKind::PostProcess) {
+                float exp = timeline_sequence_.post_process_keys[sel.key_index].exposure;
+                if (ui_.drag_float("tl_k_val", "Exp", ix, r3_y + 2.0f, val_w, 18.0f, exp, 0.02f, 0.05f, 8.0f)) {
+                    scene::SequenceDocument next = timeline_sequence_;
+                    next.post_process_keys[sel.key_index].exposure = exp;
+                    if (timeline_state_.drag_merge_token == 0u) timeline_state_.drag_merge_token = undo_stack_.begin_merge_group();
+                    (void)apply_sequence_edit(next, "Edit Post Exposure", timeline_state_.drag_merge_token);
+                }
+            } else if (sel.kind == TimelineTrackKind::CameraCut) {
+                float bd = timeline_sequence_.camera_cuts[sel.key_index].blend_duration_sec;
+                if (ui_.drag_float("tl_k_val", "Bld", ix, r3_y + 2.0f, val_w, 18.0f, bd, 0.02f, 0.0f, dur)) {
+                    scene::SequenceDocument next = timeline_sequence_;
+                    next.camera_cuts[sel.key_index].blend_duration_sec = bd;
+                    if (timeline_state_.drag_merge_token == 0u) timeline_state_.drag_merge_token = undo_stack_.begin_merge_group();
+                    (void)apply_sequence_edit(next, "Edit Cut Blend", timeline_state_.drag_merge_token);
+                }
+            } else if (sel.kind == TimelineTrackKind::MaterialParam) {
+                float vx = timeline_sequence_.material_param_tracks[sel.track_index].keys[sel.key_index].value.x;
+                if (ui_.drag_float("tl_k_val", "Val", ix, r3_y + 2.0f, val_w, 18.0f, vx, 0.02f, -10.0f, 10.0f)) {
+                    scene::SequenceDocument next = timeline_sequence_;
+                    next.material_param_tracks[sel.track_index].keys[sel.key_index].value.x = vx;
+                    if (timeline_state_.drag_merge_token == 0u) timeline_state_.drag_merge_token = undo_stack_.begin_merge_group();
+                    (void)apply_sequence_edit(next, "Edit MatParam Key", timeline_state_.drag_merge_token);
+                }
+            } else if (sel.kind == TimelineTrackKind::AnimBlend) {
+                float lw = timeline_sequence_.anim_blend_tracks[sel.track_index].keys[sel.key_index].layer_weight;
+                if (ui_.drag_float("tl_k_val", "Wgt", ix, r3_y + 2.0f, val_w, 18.0f, lw, 0.01f, 0.0f, 1.0f)) {
+                    scene::SequenceDocument next = timeline_sequence_;
+                    next.anim_blend_tracks[sel.track_index].keys[sel.key_index].layer_weight = lw;
+                    if (timeline_state_.drag_merge_token == 0u) timeline_state_.drag_merge_token = undo_stack_.begin_merge_group();
+                    (void)apply_sequence_edit(next, "Edit AnimBlend Weight", timeline_state_.drag_merge_token);
+                }
+            }
         }
-        draw_lane(cur_ly, "Materials", pack_rgba(215, 130, 255, 255), times);
-        cur_ly += lane_h;
-    }
-    {
-        std::vector<float> times;
-        for (const auto& c : timeline_sequence_.anim_cues) times.push_back(c.time_sec);
-        for (const auto& c : timeline_sequence_.audio_cues) times.push_back(c.time_sec);
-        for (const auto& c : timeline_sequence_.particle_cues) times.push_back(c.time_sec);
-        for (const auto& c : timeline_sequence_.event_cues) times.push_back(c.time_sec);
-        draw_lane(cur_ly, "Cues", pack_rgba(255, 110, 110, 255), times);
-        cur_ly += lane_h;
+    } else {
+        ui_.add_text(ix, r3_y + (r3_h - 8.0f) * 0.5f, "Click any keyframe marker to inspect or drag", pack_rgba(145, 160, 185, 255), 1.0f);
     }
 
-    // Playhead vertical hairline across all lanes
-    const float ph_u = std::clamp(cur_t / dur, 0.0f, 1.0f);
-    const float ph_x = track_x + ph_u * (track_w - 2.0f);
-    ui_.add_rect_filled(ph_x, lanes_y - 2.0f, 2.0f, std::max(10.0f, cur_ly - lanes_y + 2.0f),
-                        pack_rgba(255, 72, 72, 255));
+    // -------------------------------------------------------------------------
+    // 3. Body: Curve Editor OR Expandable Dope-Sheet Lanes (clipped cleanly!)
+    // -------------------------------------------------------------------------
+    const float body_x = px + 6.0f;
+    const float body_y = r3_y + r3_h + 4.0f;
+    const float body_w = pw - 12.0f;
+    const float body_h = std::max(64.0f, (py + ph - 6.0f) - body_y);
+
+    const Float2 mpos = runtime_.input().mouse_position();
+    const bool lmb_down = runtime_.input().is_mouse_button_pressed(1);
+    const bool lmb_clicked = runtime_.input().just_mouse_button_pressed(1);
+    if (!lmb_down) {
+        timeline_state_.dragging_key = false;
+        if (timeline_state_.drag_merge_token != 0u && ui_.active_id() == 0u) {
+            timeline_state_.drag_merge_token = 0u;
+            undo_stack_.end_merge_group();
+        }
+    }
+
+    if (timeline_state_.curve_editor_open) {
+        // ---- CURVE EDITOR VIEW ----
+        const auto channels = collect_timeline_curve_channels(timeline_sequence_);
+        if (!channels.empty()) {
+            timeline_state_.curve_channel = std::min<uint32_t>(
+                timeline_state_.curve_channel, static_cast<uint32_t>(channels.size() - 1u));
+        }
+
+        const float list_w = compact ? 96.0f : 136.0f;
+        const float graph_x = body_x + list_w + 4.0f;
+        const float graph_w = std::max(120.0f, body_w - list_w - 4.0f);
+
+        // Left channel selector strip
+        ui_.push_clip_rect(body_x, body_y, list_w, body_h);
+        ui_.add_rect_filled(body_x, body_y, list_w, body_h, pack_rgba(12, 16, 24, 235));
+        ui_.add_rect_border(body_x, body_y, list_w, body_h, 1.0f, pack_rgba(48, 60, 82, 220));
+        float cy = body_y + 3.0f;
+        const size_t max_c = static_cast<size_t>(std::max(6.0f, std::floor((list_w - 14.0f) / 8.0f)));
+        for (size_t ci = 0u; ci < channels.size() && (cy + 17.0f) <= (body_y + body_h - 2.0f); ++ci) {
+            std::string clbl = channels[ci].label;
+            if (clbl.size() > max_c) {
+                clbl.resize(max_c - 1u);
+                clbl += "~";
+            }
+            const bool active_ch = (ci == timeline_state_.curve_channel);
+            if (ui_.button(std::format("tl_ch_{}", ci), clbl, body_x + 3.0f, cy, list_w - 6.0f, 16.0f, active_ch)) {
+                timeline_state_.curve_channel = static_cast<uint32_t>(ci);
+            }
+            cy += 18.0f;
+        }
+        ui_.pop_clip_rect();
+
+        // Right spline canvas
+        ui_.push_clip_rect(graph_x, body_y, graph_w, body_h);
+        ui_.add_rect_filled(graph_x, body_y, graph_w, body_h, pack_rgba(11, 15, 22, 242));
+        ui_.add_rect_border(graph_x, body_y, graph_w, body_h, 1.0f, pack_rgba(62, 82, 114, 230));
+
+        // Grid lines (4 vertical time divisions, 4 horizontal value divisions)
+        for (int g = 1; g < 4; ++g) {
+            const float gx = graph_x + graph_w * (static_cast<float>(g) / 4.0f);
+            const float gy = body_y + body_h * (static_cast<float>(g) / 4.0f);
+            ui_.add_line(gx, body_y, gx, body_y + body_h, 1.0f, pack_rgba(34, 44, 62, 180));
+            ui_.add_line(graph_x, gy, graph_x + graph_w, gy, 1.0f, pack_rgba(34, 44, 62, 180));
+        }
+
+        if (!channels.empty()) {
+            const CurveChannelDescriptor& ch = channels[timeline_state_.curve_channel];
+            const auto samples = sample_timeline_curve_channel(timeline_sequence_, ch, 64u);
+            float vmin = ch.default_min;
+            float vmax = ch.default_max;
+            for (const auto& s : samples) {
+                vmin = std::min(vmin, s.value);
+                vmax = std::max(vmax, s.value);
+            }
+            if (vmax - vmin < 0.05f) {
+                vmin -= 0.5f;
+                vmax += 0.5f;
+            }
+            const float pad_v = (vmax - vmin) * 0.12f;
+            vmin -= pad_v;
+            vmax += pad_v;
+
+            auto to_sx = [&](float t_sec) noexcept -> float {
+                return graph_x + 8.0f + std::clamp(t_sec / dur, 0.0f, 1.0f) * (graph_w - 16.0f);
+            };
+            auto to_sy = [&](float val) noexcept -> float {
+                const float u = std::clamp((val - vmin) / std::max(1e-4f, vmax - vmin), 0.0f, 1.0f);
+                return (body_y + body_h - 10.0f) - u * (body_h - 20.0f);
+            };
+
+            // Draw smooth Hermite/Bezier/Catmull-Rom/Easing curve polyline
+            const uint32_t curve_col = pack_rgba(90, 215, 255, 255);
+            for (size_t i = 0u; i + 1u < samples.size(); ++i) {
+                ui_.add_line(to_sx(samples[i].time_sec), to_sy(samples[i].value),
+                             to_sx(samples[i + 1u].time_sec), to_sy(samples[i + 1u].value),
+                             2.0f, curve_col);
+            }
+
+            // Draw channel keyframe points + tangent handles
+            struct CurvePt { float t; float v; size_t kidx; scene::KeyTangent tan; };
+            std::vector<CurvePt> pts;
+            if (ch.kind == TimelineTrackKind::CameraRig) {
+                for (size_t i = 0u; i < timeline_sequence_.camera_rig.size(); ++i) {
+                    const auto& k = timeline_sequence_.camera_rig[i];
+                    const float v = (ch.sub_channel == 0u) ? k.fov_deg :
+                                    (ch.sub_channel == 1u) ? k.crane_yaw_deg :
+                                    (ch.sub_channel == 2u) ? k.crane_arm_length : k.roll_deg;
+                    pts.push_back({k.time_sec, v, i, k.tangent});
+                }
+            } else if (ch.kind == TimelineTrackKind::CameraRail) {
+                for (size_t i = 0u; i < timeline_sequence_.camera_rail.size(); ++i) {
+                    const auto& k = timeline_sequence_.camera_rail[i];
+                    pts.push_back({k.time_sec, (ch.sub_channel == 0u) ? k.fov_deg : k.pos.y, i, {}});
+                }
+            } else if (ch.kind == TimelineTrackKind::PostProcess) {
+                for (size_t i = 0u; i < timeline_sequence_.post_process_keys.size(); ++i) {
+                    const auto& k = timeline_sequence_.post_process_keys[i];
+                    const float v = (ch.sub_channel == 0u) ? k.exposure :
+                                    (ch.sub_channel == 1u) ? k.dof_focus_dist : k.fade_rgba.w;
+                    pts.push_back({k.time_sec, v, i, k.tangent});
+                }
+            } else if (ch.kind == TimelineTrackKind::MaterialParam &&
+                       ch.track_index < timeline_sequence_.material_param_tracks.size()) {
+                const auto& tr = timeline_sequence_.material_param_tracks[ch.track_index];
+                for (size_t i = 0u; i < tr.keys.size(); ++i) {
+                    pts.push_back({tr.keys[i].time_sec, tr.keys[i].value.x, i, tr.keys[i].tangent});
+                }
+            } else if (ch.kind == TimelineTrackKind::AnimBlend &&
+                       ch.track_index < timeline_sequence_.anim_blend_tracks.size()) {
+                const auto& tr = timeline_sequence_.anim_blend_tracks[ch.track_index];
+                for (size_t i = 0u; i < tr.keys.size(); ++i) {
+                    pts.push_back({tr.keys[i].time_sec, tr.keys[i].layer_weight, i, tr.keys[i].tangent});
+                }
+            } else if (ch.kind == TimelineTrackKind::Transform &&
+                       ch.track_index < timeline_sequence_.transform_tracks.size()) {
+                const auto& tr = timeline_sequence_.transform_tracks[ch.track_index];
+                for (size_t i = 0u; i < tr.keys.size(); ++i) {
+                    pts.push_back({tr.keys[i].time_sec, tr.keys[i].pos.y, i, tr.keys[i].tangent});
+                }
+            } else if (ch.kind == TimelineTrackKind::Material &&
+                       ch.track_index < timeline_sequence_.material_tracks.size()) {
+                const auto& tr = timeline_sequence_.material_tracks[ch.track_index];
+                for (size_t i = 0u; i < tr.keys.size(); ++i) {
+                    pts.push_back({tr.keys[i].time_sec, tr.keys[i].emissive, i, tr.keys[i].tangent});
+                }
+            }
+
+            for (const CurvePt& pt : pts) {
+                const float kx = to_sx(pt.t);
+                const float ky = to_sy(pt.v);
+                const TimelineKeySelection this_sel{ch.kind, ch.track_index, pt.kidx, true};
+                const bool is_sel = (timeline_state_.selection == this_sel);
+
+                // Click-select keyframe node inside curve canvas
+                if (lmb_clicked && std::abs(mpos.x - kx) <= 7.0f && std::abs(mpos.y - ky) <= 7.0f) {
+                    timeline_state_.selection = this_sel;
+                    timeline_state_.dragging_key = !locked;
+                }
+
+                // Draw Bezier/Hermite tangent handles for selected keyframe
+                if (is_sel) {
+                    const float hdx = std::max(14.0f, (graph_w - 16.0f) * 0.08f);
+                    const float dt_h = hdx / std::max(1.0f, graph_w - 16.0f) * dur;
+                    const float out_y = to_sy(pt.v + pt.tan.out_tangent * dt_h);
+                    const float in_y = to_sy(pt.v - pt.tan.in_tangent * dt_h);
+                    ui_.add_line(kx, ky, kx + hdx, out_y, 1.5f, pack_rgba(255, 196, 68, 220));
+                    ui_.add_rect_filled(kx + hdx - 2.5f, out_y - 2.5f, 5.0f, 5.0f, pack_rgba(255, 196, 68, 255));
+                    ui_.add_line(kx, ky, kx - hdx, in_y, 1.5f, pack_rgba(255, 150, 88, 220));
+                    ui_.add_rect_filled(kx - hdx - 2.5f, in_y - 2.5f, 5.0f, 5.0f, pack_rgba(255, 150, 88, 255));
+                }
+
+                const uint32_t kcol = is_sel ? pack_rgba(255, 220, 72, 255) : pack_rgba(235, 244, 255, 240);
+                ui_.add_rect_filled(kx - 3.5f, ky - 3.5f, 7.0f, 7.0f, kcol);
+                ui_.add_rect_border(kx - 3.5f, ky - 3.5f, 7.0f, 7.0f, 1.0f, pack_rgba(12, 16, 24, 255));
+            }
+
+            // Horizontal drag of selected keyframe time inside curve canvas
+            if (timeline_state_.dragging_key && lmb_down && !locked &&
+                mpos.x >= graph_x && mpos.x <= graph_x + graph_w &&
+                mpos.y >= body_y && mpos.y <= body_y + body_h) {
+                const float u = std::clamp((mpos.x - (graph_x + 8.0f)) / std::max(1.0f, graph_w - 16.0f), 0.0f, 1.0f);
+                scene::SequenceDocument next = timeline_sequence_;
+                if (move_timeline_key_time(next, timeline_state_.selection, u * dur,
+                                           timeline_state_.snap_fps, timeline_state_.snap_enabled)) {
+                    if (timeline_state_.drag_merge_token == 0u) {
+                        timeline_state_.drag_merge_token = undo_stack_.begin_merge_group();
+                    }
+                    (void)apply_sequence_edit(next, "Drag Curve Keyframe", timeline_state_.drag_merge_token);
+                }
+            }
+
+            // Value bounds pill label (native 1.0 bitmap scale for zero clipping)
+            const std::string hdr = std::format("{} [{:.1f}..{:.1f}]", ch.label, vmin, vmax);
+            const float hdr_w = std::min(graph_w - 12.0f, static_cast<float>(hdr.size()) * 8.0f + 10.0f);
+            ui_.add_rect_filled(graph_x + 4.0f, body_y + 3.0f, hdr_w, 14.0f, pack_rgba(11, 15, 22, 215));
+            ui_.add_text(graph_x + 8.0f, body_y + 6.0f, hdr, pack_rgba(186, 210, 238, 245), 1.0f);
+        }
+
+        // Playhead hairline inside curve canvas
+        const float ph_x = graph_x + 8.0f + std::clamp(cur_t / dur, 0.0f, 1.0f) * (graph_w - 16.0f);
+        ui_.add_line(ph_x, body_y, ph_x, body_y + body_h, 1.5f, pack_rgba(255, 76, 76, 240));
+        ui_.pop_clip_rect();
+    } else {
+        // ---- EXPANDABLE TRACK LANES / DOPE-SHEET VIEW ----
+        const float label_w = compact ? 104.0f : 138.0f;
+        const float track_x = body_x + label_w + 6.0f;
+        const float track_w = std::max(80.0f, body_w - label_w - 8.0f);
+        const float lane_h = 19.0f;
+
+        struct LaneSpec {
+            std::string label;
+            uint32_t color = 0xFFFFFFFFu;
+            TimelineTrackKind kind = TimelineTrackKind::CameraRig;
+            size_t track_index = 0u;
+            int expand_bit = -1; // >= 0: expandable parent lane
+            bool is_sublane = false;
+            bool is_subtitle = false;
+            std::vector<float> key_times;
+            std::vector<float> span_ends; // For camera cut blends or subtitles
+        };
+
+        std::vector<LaneSpec> lanes;
+        {
+            LaneSpec l{"Cam Cuts", pack_rgba(255, 185, 85, 255), TimelineTrackKind::CameraCut, 0u, -1, false, false, {}, {}};
+            for (const auto& c : timeline_sequence_.camera_cuts) {
+                l.key_times.push_back(c.time_sec);
+                l.span_ends.push_back(std::min(dur, c.time_sec + c.blend_duration_sec));
+            }
+            lanes.push_back(std::move(l));
+        }
+        if (!timeline_sequence_.camera_rig.empty()) {
+            LaneSpec l{"Cam Rig", pack_rgba(92, 212, 255, 255), TimelineTrackKind::CameraRig, 0u, 0, false, false, {}, {}};
+            for (const auto& k : timeline_sequence_.camera_rig) l.key_times.push_back(k.time_sec);
+            const auto times_copy = l.key_times;
+            lanes.push_back(std::move(l));
+            if ((timeline_state_.expanded_mask & (1u << 0)) != 0u) {
+                lanes.push_back({"  Crane/FOV", pack_rgba(128, 224, 255, 220), TimelineTrackKind::CameraRig, 0u, -1, true, false, times_copy, {}});
+                lanes.push_back({"  Roll/Shake", pack_rgba(78, 178, 232, 220), TimelineTrackKind::CameraRig, 0u, -1, true, false, times_copy, {}});
+            }
+        } else {
+            LaneSpec l{"Cam Rail", pack_rgba(95, 205, 255, 255), TimelineTrackKind::CameraRail, 0u, -1, false, false, {}, {}};
+            for (const auto& k : timeline_sequence_.camera_rail) l.key_times.push_back(k.time_sec);
+            lanes.push_back(std::move(l));
+        }
+        {
+            LaneSpec l{"PostFX/Fade", pack_rgba(198, 136, 255, 255), TimelineTrackKind::PostProcess, 0u, 1, false, false, {}, {}};
+            for (const auto& k : timeline_sequence_.post_process_keys) l.key_times.push_back(k.time_sec);
+            const auto times_copy = l.key_times;
+            lanes.push_back(std::move(l));
+            if (!times_copy.empty() && (timeline_state_.expanded_mask & (1u << 1)) != 0u) {
+                lanes.push_back({"  Exp/DOF", pack_rgba(176, 152, 255, 220), TimelineTrackKind::PostProcess, 0u, -1, true, false, times_copy, {}});
+                lanes.push_back({"  Box/Fade", pack_rgba(224, 128, 238, 220), TimelineTrackKind::PostProcess, 0u, -1, true, false, times_copy, {}});
+            }
+        }
+        if (!timeline_sequence_.anim_blend_tracks.empty()) {
+            for (size_t i = 0u; i < timeline_sequence_.anim_blend_tracks.size(); ++i) {
+                const auto& tr = timeline_sequence_.anim_blend_tracks[i];
+                LaneSpec l{"Anim:" + tr.target_entity, pack_rgba(105, 240, 175, 255), TimelineTrackKind::AnimBlend, i, -1, false, false, {}, {}};
+                for (const auto& k : tr.keys) l.key_times.push_back(k.time_sec);
+                lanes.push_back(std::move(l));
+            }
+        }
+        if (!timeline_sequence_.material_param_tracks.empty()) {
+            for (size_t i = 0u; i < timeline_sequence_.material_param_tracks.size(); ++i) {
+                const auto& tr = timeline_sequence_.material_param_tracks[i];
+                LaneSpec l{"Prm:" + tr.param_name, pack_rgba(246, 122, 212, 255), TimelineTrackKind::MaterialParam, i, -1, false, false, {}, {}};
+                for (const auto& k : tr.keys) l.key_times.push_back(k.time_sec);
+                lanes.push_back(std::move(l));
+            }
+        }
+        {
+            LaneSpec l{"Subtitles", pack_rgba(246, 206, 92, 255), TimelineTrackKind::Subtitle, 0u, -1, false, true, {}, {}};
+            for (const auto& s : timeline_sequence_.subtitles) {
+                l.key_times.push_back(s.start_sec);
+                l.span_ends.push_back(s.end_sec);
+            }
+            lanes.push_back(std::move(l));
+        }
+        if (!timeline_sequence_.transform_tracks.empty()) {
+            LaneSpec l{"Transforms", pack_rgba(110, 235, 145, 255), TimelineTrackKind::Transform, 0u, -1, false, false, {}, {}};
+            for (const auto& k : timeline_sequence_.transform_tracks[0].keys) l.key_times.push_back(k.time_sec);
+            lanes.push_back(std::move(l));
+        }
+        {
+            LaneSpec l{"Events/Cues", pack_rgba(255, 110, 110, 255), TimelineTrackKind::Event, 0u, -1, false, false, {}, {}};
+            for (const auto& c : timeline_sequence_.event_cues) l.key_times.push_back(c.time_sec);
+            lanes.push_back(std::move(l));
+        }
+
+        const float total_content_h = static_cast<float>(lanes.size()) * lane_h + 6.0f;
+        ui_.begin_scroll_region("tl_lanes_scroll", body_x, body_y, body_w, body_h,
+                                timeline_state_.lanes_scroll_y, total_content_h);
+
+        float cur_ly = body_y - timeline_state_.lanes_scroll_y;
+        for (size_t li = 0u; li < lanes.size(); ++li) {
+            const LaneSpec& ln = lanes[li];
+            if (cur_ly + lane_h >= body_y && cur_ly <= body_y + body_h) {
+                const uint32_t row_bg = ln.is_sublane ? pack_rgba(20, 25, 36, 220) : pack_rgba(26, 32, 44, 232);
+                ui_.add_rect_filled(body_x, cur_ly, body_w, lane_h - 2.0f, row_bg);
+
+                float txt_x = body_x + 4.0f;
+                if (ln.expand_bit >= 0) {
+                    const bool exp = (timeline_state_.expanded_mask & (1u << ln.expand_bit)) != 0u;
+                    if (ui_.button(std::format("tl_exp_{}", li), exp ? "-" : "+", body_x + 2.0f, cur_ly + 1.0f, 14.0f, lane_h - 4.0f)) {
+                        timeline_state_.expanded_mask ^= (1u << ln.expand_bit);
+                    }
+                    txt_x += 16.0f;
+                }
+                std::string lbl = ln.label;
+                const float avail_lbl_w = (body_x + label_w) - txt_x - 2.0f;
+                const size_t max_lbl = static_cast<size_t>(std::max(5.0f, std::floor(avail_lbl_w / 8.0f)));
+                if (lbl.size() > max_lbl) {
+                    lbl.resize(max_lbl - 1u);
+                    lbl += "~";
+                }
+                ui_.add_text(txt_x, cur_ly + (lane_h - 10.0f) * 0.5f, lbl,
+                             ln.is_sublane ? pack_rgba(162, 182, 208, 255) : pack_rgba(204, 218, 238, 255), 1.0f);
+
+                // Draw spans (camera cut blends or subtitle bars) + interactive keyframe markers
+                for (size_t ki = 0u; ki < ln.key_times.size(); ++ki) {
+                    const float u0 = std::clamp(ln.key_times[ki] / dur, 0.0f, 1.0f);
+                    const float mx = track_x + u0 * (track_w - 8.0f);
+                    const TimelineKeySelection ksel{ln.kind, ln.track_index, ki, true};
+                    const bool is_sel = (timeline_state_.selection == ksel);
+
+                    if (ki < ln.span_ends.size() && ln.span_ends[ki] > ln.key_times[ki] + 1e-4f) {
+                        const float u1 = std::clamp(ln.span_ends[ki] / dur, 0.0f, 1.0f);
+                        const float ex = track_x + u1 * (track_w - 8.0f);
+                        const float sw = std::max(6.0f, ex - mx);
+                        ui_.add_rect_filled(mx, cur_ly + 3.0f, sw, lane_h - 8.0f,
+                                            ln.is_subtitle ? pack_rgba(218, 174, 62, 165) : pack_rgba(255, 185, 85, 110));
+                        ui_.add_rect_border(mx, cur_ly + 3.0f, sw, lane_h - 8.0f, 1.0f,
+                                            is_sel ? pack_rgba(255, 240, 140, 255) : ln.color);
+                    }
+
+                    const uint32_t mcol = is_sel ? pack_rgba(255, 235, 95, 255) : ln.color;
+                    ui_.add_rect_filled(mx, cur_ly + 3.0f, 7.0f, lane_h - 8.0f, mcol);
+                    if (is_sel) {
+                        ui_.add_rect_border(mx - 1.0f, cur_ly + 2.0f, 9.0f, lane_h - 6.0f, 1.0f, pack_rgba(255, 255, 255, 255));
+                    }
+
+                    if (!ln.is_sublane && lmb_clicked &&
+                        mpos.x >= mx - 3.0f && mpos.x <= mx + 10.0f &&
+                        mpos.y >= cur_ly && mpos.y <= cur_ly + lane_h) {
+                        timeline_state_.selection = ksel;
+                        timeline_state_.dragging_key = !locked;
+                    }
+                }
+            }
+            cur_ly += lane_h;
+        }
+
+        // Handle horizontal keyframe dragging across the track strip with FPS snapping & UndoStack merge token
+        if (timeline_state_.dragging_key && lmb_down && !locked &&
+            mpos.x >= track_x && mpos.x <= track_x + track_w &&
+            mpos.y >= body_y && mpos.y <= body_y + body_h) {
+            const float u = std::clamp((mpos.x - track_x) / std::max(1.0f, track_w - 8.0f), 0.0f, 1.0f);
+            scene::SequenceDocument next = timeline_sequence_;
+            if (move_timeline_key_time(next, timeline_state_.selection, u * dur,
+                                       timeline_state_.snap_fps, timeline_state_.snap_enabled)) {
+                if (timeline_state_.drag_merge_token == 0u) {
+                    timeline_state_.drag_merge_token = undo_stack_.begin_merge_group();
+                }
+                (void)apply_sequence_edit(next, "Drag Keyframe", timeline_state_.drag_merge_token);
+            }
+        }
+
+        // Playhead hairline across all visible lanes
+        const float ph_u = std::clamp(cur_t / dur, 0.0f, 1.0f);
+        const float ph_x = track_x + ph_u * (track_w - 2.0f);
+        ui_.add_rect_filled(ph_x, body_y, 2.0f, body_h, pack_rgba(255, 72, 72, 245));
+
+        ui_.end_scroll_region();
+    }
 
     ui_.end_panel();
 }

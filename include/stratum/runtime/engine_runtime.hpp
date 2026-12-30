@@ -210,7 +210,11 @@ public:
     [[nodiscard]] Result<scene::SaveRestoreResult> apply_save_data(
         const scene::SaveGameData& save,
         scene::SaveCustomBag* out_custom_bag = nullptr) {
-        return sim_.apply_save_data(save, out_custom_bag);
+        auto res = sim_.apply_save_data(save, out_custom_bag);
+        if (res && sw_rhi_.is_initialized()) {
+            sw_rhi_.set_cinematic_post_params(sim_.sequence_player().cinematic_post_params());
+        }
+        return res;
     }
     [[nodiscard]] Result<scene::SaveWriteResult> save_to_slot(
         const std::filesystem::path& path,
@@ -224,14 +228,22 @@ public:
         scene::SaveCustomBag* out_custom_bag = nullptr,
         const scene::SaveMigrationRegistry* migrators = nullptr,
         std::optional<scene::SaveFormat> format_hint = std::nullopt) {
-        return sim_.load_from_slot(path, out_custom_bag, migrators, format_hint);
+        auto res = sim_.load_from_slot(path, out_custom_bag, migrators, format_hint);
+        if (res && sw_rhi_.is_initialized()) {
+            sw_rhi_.set_cinematic_post_params(sim_.sequence_player().cinematic_post_params());
+        }
+        return res;
     }
     [[nodiscard]] Result<scene::SaveFallbackLoadResult> load_from_slot_with_fallback(
         const std::filesystem::path& path,
         scene::SaveCustomBag* out_custom_bag = nullptr,
         const scene::SaveMigrationRegistry* migrators = nullptr,
         std::optional<scene::SaveFormat> format_hint = std::nullopt) {
-        return sim_.load_from_slot_with_fallback(path, out_custom_bag, migrators, format_hint);
+        auto res = sim_.load_from_slot_with_fallback(path, out_custom_bag, migrators, format_hint);
+        if (res && sw_rhi_.is_initialized()) {
+            sw_rhi_.set_cinematic_post_params(sim_.sequence_player().cinematic_post_params());
+        }
+        return res;
     }
 
     void request_scene_transition(std::filesystem::path next_scene_path,
@@ -314,6 +326,9 @@ public:
     void stop_sequence() noexcept { sim_.stop_sequence(); }
     [[nodiscard]] Status seek_sequence(float time_sec, bool fire_cues = false) {
         return sim_.seek_sequence(time_sec, fire_cues);
+    }
+    void set_suppress_sequence_subtitles(bool suppress) noexcept {
+        sim_.set_suppress_sequence_subtitles(suppress);
     }
     void set_sequence_event_callback(std::function<void(const scene::EventCueKey&)> cb) noexcept {
         sim_.set_sequence_event_callback(std::move(cb));
@@ -724,6 +739,9 @@ public:
     void resume_sequence() noexcept { sim_.resume_sequence(); }
     void stop_sequence() noexcept { sim_.stop_sequence(); }
     [[nodiscard]] Status seek_sequence(float time_sec, bool fire_cues = false);
+    void set_suppress_sequence_subtitles(bool suppress) noexcept {
+        sim_.set_suppress_sequence_subtitles(suppress);
+    }
     void set_sequence_event_callback(std::function<void(const scene::EventCueKey&)> cb) noexcept {
         sim_.set_sequence_event_callback(std::move(cb));
     }
