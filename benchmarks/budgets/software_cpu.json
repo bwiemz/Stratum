@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "profile_id": "software_cpu",
+  "display_name": "Software / CPU Rasterizer (Pure-CPU & Lavapipe CI)",
+  "description": "Performance and memory regression budgets for pure-CPU headless runs, Software PBR Rasterizer, and Mesa Lavapipe / SwiftShader software Vulkan CI runners.",
+  "debug_time_scale": 4.0,
+  "matchers": [
+    {
+      "backends": ["software", "cpu"]
+    },
+    {
+      "device_name_substrings": ["llvmpipe", "lavapipe", "swiftshader", "microsoft basic render"],
+      "backends": ["vulkan", "opengl", "d3d12"]
+    }
+  ],
+  "scenes": [
+    {
+      "scene": "empty",
+      "max_avg_frame_ms": 75.00,
+      "max_p50_frame_ms": 75.00,
+      "max_p95_frame_ms": 120.00,
+      "max_p99_frame_ms": 180.00,
+      "max_cpu_frame_ms": 75.00,
+      "max_peak_ram_mib": 700.0,
+      "max_peak_vram_mib": 192.0,
+      "max_draw_calls": 16,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "dense",
+      "max_avg_frame_ms": 180.00,
+      "max_p50_frame_ms": 180.00,
+      "max_p95_frame_ms": 280.00,
+      "max_p99_frame_ms": 360.00,
+      "max_cpu_frame_ms": 180.00,
+      "max_peak_ram_mib": 1024.0,
+      "max_peak_vram_mib": 320.0,
+      "max_draw_calls": 12000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "physics",
+      "max_avg_frame_ms": 180.00,
+      "max_p50_frame_ms": 180.00,
+      "max_p95_frame_ms": 280.00,
+      "max_p99_frame_ms": 360.00,
+      "max_cpu_frame_ms": 180.00,
+      "max_peak_ram_mib": 1024.0,
+      "max_peak_vram_mib": 320.0,
+      "max_draw_calls": 5000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "nextgen",
+      "max_avg_frame_ms": 360.00,
+      "max_p50_frame_ms": 360.00,
+      "max_p95_frame_ms": 540.00,
+      "max_p99_frame_ms": 720.00,
+      "max_cpu_frame_ms": 360.00,
+      "max_peak_ram_mib": 1280.0,
+      "max_peak_vram_mib": 512.0,
+      "max_draw_calls": 8000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "aether_citadel",
+      "max_avg_frame_ms": 95.00,
+      "max_p50_frame_ms": 110.00,
+      "max_p95_frame_ms": 145.00,
+      "max_p99_frame_ms": 165.00,
+      "max_cpu_frame_ms": 95.00,
+      "max_peak_ram_mib": 512.0,
+      "max_peak_vram_mib": 64.0,
+      "max_draw_calls": 4000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "solaris_vanguard",
+      "max_avg_frame_ms": 80.00,
+      "max_p50_frame_ms": 80.00,
+      "max_p95_frame_ms": 120.00,
+      "max_p99_frame_ms": 160.00,
+      "max_cpu_frame_ms": 80.00,
+      "max_peak_ram_mib": 512.0,
+      "max_peak_vram_mib": 64.0,
+      "max_draw_calls": 4000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "*",
+      "max_avg_frame_ms": 200.00,
+      "max_p50_frame_ms": 200.00,
+      "max_p95_frame_ms": 320.00,
+      "max_p99_frame_ms": 450.00,
+      "max_cpu_frame_ms": 200.00,
+      "max_peak_ram_mib": 1024.0,
+      "max_peak_vram_mib": 512.0,
+      "require_zero_live_bytes": true
+    }
+  ]
+}

@@ -12574,6 +12574,239 @@ scene "All15Det2Scene" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank7_hardware_perf_budget_and_honest_bench_separation) {
+    TempDir tmp("stratum_rank7_budget");
+    const fs::path budgets_dir = fs::path(STRATUM_SOURCE_DIR) / "benchmarks" / "budgets";
+    const fs::path bench_json = tmp.path / "bench_out.json";
+    const fs::path budget_report_json = tmp.path / "budget_report.json";
+    const fs::path impossible_budget = tmp.path / "impossible_budget.json";
+    const fs::path malformed_budget = tmp.path / "malformed_budget.json";
+
+    // 1. stratum_bench --check-budget MUST PASS on active hardware profile & separate predefined vs measured UE 5.9
+    {
+        std::string out;
+        const int rc = run_process({
+            STRATUM_BENCH_BIN,
+            "--scene", "empty",
+            "--frames", "120",
+            "--warmup", "40",
+            "--width", "640",
+            "--height", "480",
+            "--check-budget",
+            "--budget-dir", budgets_dir.string(),
+            "--json", bench_json.string(),
+            "--write-report", budget_report_json.string()
+        }, {}, &out);
+        if (rc != 0) {
+            std::fprintf(stderr, "[rank7 diag] stratum_bench rc=%d output:\n%s\n", rc, out.c_str());
+        }
+        STRATUM_EXPECT_EQ(rc, 0);
+        STRATUM_EXPECT_TRUE(fs::exists(bench_json));
+        STRATUM_EXPECT_TRUE(fs::exists(budget_report_json));
+        STRATUM_EXPECT_TRUE(out.find("Hardware Performance Regression Budget Gate: PASS") != std::string::npos);
+
+        auto parsed = stratum::scene::parse_json(read_file_text(bench_json));
+        STRATUM_EXPECT_TRUE(parsed.has_value());
+        if (parsed) {
+            const auto* clean = parsed->find("all_teardowns_clean");
+            STRATUM_EXPECT_TRUE(clean && clean->is_bool() && clean->bool_val);
+            const auto* hb = parsed->find("hardware_budget");
+            STRATUM_EXPECT_TRUE(hb && hb->is_object());
+            if (hb && hb->is_object()) {
+                const auto* passed = hb->find("passed");
+                STRATUM_EXPECT_TRUE(passed && passed->is_bool() && passed->bool_val);
+            }
+            const auto* scenes = parsed->find("scenes");
+            STRATUM_EXPECT_TRUE(scenes && scenes->is_array() && scenes->array_val.size() == 1u);
+            if (scenes && scenes->is_array() && !scenes->array_val.empty()) {
+                const auto& sc = scenes->array_val[0];
+                const auto* ptb = sc.find("predefined_target_budget");
+                const auto* ue59 = sc.find("measured_same_host_ue59");
+                STRATUM_EXPECT_TRUE(ptb && ptb->is_object());
+                STRATUM_EXPECT_TRUE(ue59 && ue59->is_object());
+                if (ptb && ptb->is_object()) {
+                    const auto* is_m = ptb->find("is_measured");
+                    STRATUM_EXPECT_TRUE(is_m && is_m->is_bool() && !is_m->bool_val);
+                }
+                if (ue59 && ue59->is_object()) {
+                    const auto* is_m = ue59->find("is_measured");
+                    STRATUM_EXPECT_TRUE(is_m && is_m->is_bool() && is_m->bool_val);
+                    // Non-720p run (640x480) MUST NOT claim same-host hardware/resolution parity with 1280x720 UE 5.9
+                    const auto* sh = ue59->find("same_host_hardware_match");
+                    STRATUM_EXPECT_TRUE(sh && sh->is_bool() && !sh->bool_val);
+                    STRATUM_EXPECT_TRUE(ue59->find("measured_speedup_vs_ue59") == nullptr);
+                }
+            }
+        }
+
+        auto rep_parsed = stratum::scene::parse_json(read_file_text(budget_report_json));
+        STRATUM_EXPECT_TRUE(rep_parsed.has_value());
+        if (rep_parsed) {
+            const auto* passed = rep_parsed->find("passed");
+            STRATUM_EXPECT_TRUE(passed && passed->is_bool() && passed->bool_val);
+        }
+    }
+
+    // 2. CLI `stratum bench --check-budget` MUST PASS cleanly (text + clean --json stdout with zero log leaks)
+    {
+        std::string out;
+        const int rc = run_process({
+            STRATUM_CLI_BIN, "bench",
+            "--scene", "empty",
+            "--frames", "120",
+            "--warmup", "40",
+            "--width", "320",
+            "--height", "240",
+            "--check-budget",
+            "--budget-dir", budgets_dir.string()
+        }, {}, &out);
+        if (rc != 0) {
+            std::fprintf(stderr, "[rank7 diag] stratum cli bench rc=%d output:\n%s\n", rc, out.c_str());
+        }
+        STRATUM_EXPECT_EQ(rc, 0);
+        STRATUM_EXPECT_TRUE(out.find("Hardware Performance Regression Budget Gate: PASS") != std::string::npos);
+
+        // Verify `--json` stdout on BOTH `stratum bench` and `stratum_bench` parses strictly with zero [INFO] log contamination!
+        std::string cli_json_out;
+        const int rc_cli_json = run_process({
+            STRATUM_CLI_BIN, "bench",
+            "--scene", "empty",
+            "--frames", "120",
+            "--warmup", "40",
+            "--width", "1280",
+            "--height", "720",
+            "--check-budget",
+            "--budget-dir", budgets_dir.string(),
+            "--json"
+        }, {}, &cli_json_out);
+        if (rc_cli_json != 0) {
+            std::fprintf(stderr, "[rank7 diag] stratum cli bench --json rc=%d output:\n%s\n",
+                         rc_cli_json, cli_json_out.c_str());
+        }
+        STRATUM_EXPECT_EQ(rc_cli_json, 0);
+        auto cli_j = stratum::scene::parse_json(cli_json_out);
+        STRATUM_EXPECT_TRUE(cli_j.has_value());
+        if (cli_j) {
+            const auto* hb = cli_j->find("hardware_budget");
+            STRATUM_EXPECT_TRUE(hb && hb->is_object());
+            if (hb && hb->is_object()) {
+                const auto* p = hb->find("passed");
+                STRATUM_EXPECT_TRUE(p && p->is_bool() && p->bool_val);
+            }
+        }
+
+        std::string bin_json_out;
+        const int rc_bin_json = run_process({
+            STRATUM_BENCH_BIN,
+            "--scene", "empty",
+            "--frames", "120",
+            "--warmup", "40",
+            "--width", "640",
+            "--height", "480",
+            "--check-budget",
+            "--budget-dir", budgets_dir.string(),
+            "--json"
+        }, {}, &bin_json_out);
+        STRATUM_EXPECT_EQ(rc_bin_json, 0);
+        auto bin_j = stratum::scene::parse_json(bin_json_out);
+        STRATUM_EXPECT_TRUE(bin_j.has_value());
+    }
+
+    // 3. Strict negative: intentionally impossible tight budget MUST return non-zero on BOTH binaries!
+    {
+        write_file_text(impossible_budget, R"({
+  "schema_version": 1,
+  "profile_id": "impossible_tight_gpu",
+  "match": { "is_generic_fallback": true },
+  "scenes": {
+    "empty": {
+      "max_avg_frame_ms": 0.0001,
+      "max_p50_frame_ms": 0.0001,
+      "max_p95_frame_ms": 0.0001,
+      "max_p99_frame_ms": 0.0001,
+      "max_peak_ram_mib": 0.1,
+      "max_peak_vram_mib": 0.01,
+      "require_zero_live_bytes": true
+    }
+  }
+})");
+        std::string fail_out;
+        const int rc1 = run_process({
+            STRATUM_BENCH_BIN,
+            "--scene", "empty",
+            "--frames", "10",
+            "--warmup", "2",
+            "--width", "320",
+            "--height", "240",
+            "--check-budget",
+            "--budget-file", impossible_budget.string()
+        }, {}, &fail_out);
+        STRATUM_EXPECT_NE(rc1, 0);
+        STRATUM_EXPECT_TRUE(fail_out.find("Hardware Performance Regression Budget Gate: FAIL") != std::string::npos);
+        STRATUM_EXPECT_TRUE(fail_out.find("[VIOLATION]") != std::string::npos);
+
+        std::string fail_cli_out;
+        const int rc2 = run_process({
+            STRATUM_CLI_BIN, "bench",
+            "--scene", "empty",
+            "--frames", "10",
+            "--warmup", "2",
+            "--width", "320",
+            "--height", "240",
+            "--check-budget",
+            "--budget-file", impossible_budget.string()
+        }, {}, &fail_cli_out);
+        STRATUM_EXPECT_NE(rc2, 0);
+        STRATUM_EXPECT_TRUE(fail_cli_out.find("Hardware Performance Regression Budget Gate: FAIL") != std::string::npos);
+    }
+
+    // 4. Strict negative: malformed & missing budget JSON MUST fail fast with non-zero exit + structured JSON in --json mode!
+    {
+        write_file_text(malformed_budget, "{ malformed json");
+        std::string err_json_1;
+        const int rc = run_process({
+            STRATUM_BENCH_BIN,
+            "--scene", "empty",
+            "--frames", "5",
+            "--warmup", "1",
+            "--check-budget",
+            "--budget-file", malformed_budget.string(),
+            "--json"
+        }, {}, &err_json_1);
+        STRATUM_EXPECT_NE(rc, 0);
+        auto ej1 = stratum::scene::parse_json(err_json_1);
+        STRATUM_EXPECT_TRUE(ej1.has_value());
+        if (ej1) {
+            const auto* passed = ej1->find("passed");
+            const auto* err = ej1->find("error");
+            STRATUM_EXPECT_TRUE(passed && passed->is_bool() && !passed->bool_val);
+            STRATUM_EXPECT_TRUE(err && err->is_string() && !err->string_val.empty());
+        }
+
+        std::string err_json_2;
+        const int rc2 = run_process({
+            STRATUM_CLI_BIN, "bench",
+            "--scene", "empty",
+            "--frames", "5",
+            "--warmup", "1",
+            "--check-budget",
+            "--budget-file", (tmp.path / "does_not_exist.json").string(),
+            "--json"
+        }, {}, &err_json_2);
+        STRATUM_EXPECT_NE(rc2, 0);
+        auto ej2 = stratum::scene::parse_json(err_json_2);
+        STRATUM_EXPECT_TRUE(ej2.has_value());
+        if (ej2) {
+            const auto* passed = ej2->find("passed");
+            const auto* err = ej2->find("error");
+            STRATUM_EXPECT_TRUE(passed && passed->is_bool() && !passed->bool_val);
+            STRATUM_EXPECT_TRUE(err && err->is_string() && !err->string_val.empty());
+        }
+    }
+
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

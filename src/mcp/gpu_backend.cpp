@@ -414,10 +414,27 @@ public:
             }
         }
 
+        auto pct_sorted = [](const std::vector<double>& sorted, double p) noexcept -> double {
+            if (sorted.empty()) return 0.0;
+            if (sorted.size() == 1u) return sorted[0];
+            const double idx = p * static_cast<double>(sorted.size() - 1u);
+            const size_t lo = static_cast<size_t>(std::floor(idx));
+            const size_t hi = std::min(lo + 1u, sorted.size() - 1u);
+            const double frac = idx - static_cast<double>(lo);
+            return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+        };
+
+        std::vector<double> frame_times_ms;
+        frame_times_ms.reserve(n);
+        std::vector<double> gpu_times_ms;
+        gpu_times_ms.reserve(n);
+        double sum_cpu_ms = 0.0;
+
         const auto t0 = std::chrono::steady_clock::now();
         render::FrameStats last_stats{};
         const bool prof_on = core::Profiler::is_enabled();
         for (uint32_t i = 0; i < n; ++i) {
+            const auto f0 = std::chrono::steady_clock::now();
             if (prof_on) core::Profiler::begin_frame();
             {
                 STRATUM_PROFILE_CAT("McpProfileFrame", "mcp");
@@ -432,10 +449,25 @@ public:
                 last_stats = *rres;
             }
             if (prof_on) core::Profiler::end_frame();
+            const auto f1 = std::chrono::steady_clock::now();
+            const double fms = std::chrono::duration<double, std::milli>(f1 - f0).count();
+            frame_times_ms.push_back(fms);
+            sum_cpu_ms += std::min(fms, static_cast<double>(last_stats.cpu_record_ms));
+            if (last_stats.total_gpu_ms > 0.0f) {
+                gpu_times_ms.push_back(static_cast<double>(last_stats.total_gpu_ms));
+            }
         }
         (void)renderer.flush_and_readback_stats(last_stats);
+        if (gpu_times_ms.empty() && last_stats.total_gpu_ms > 0.0f) {
+            gpu_times_ms.push_back(static_cast<double>(last_stats.total_gpu_ms));
+        }
         renderer.sync_residency_gpu_usage(assets);
         const auto t1 = std::chrono::steady_clock::now();
+
+        const auto& dev_props = renderer.context().device_properties();
+        const uint32_t dev_vendor_id = dev_props.vendorID;
+        const uint32_t dev_device_id = dev_props.deviceID;
+        const std::string dev_name = dev_props.deviceName;
 
         const rhi::VramStats vram = renderer.vram_stats();
         const rhi::PipelineCacheStats pc_stats = renderer.pipeline_cache_stats();
@@ -445,15 +477,31 @@ public:
         ui_ren.shutdown();
         renderer.shutdown();
 
+        std::sort(frame_times_ms.begin(), frame_times_ms.end());
+        std::sort(gpu_times_ms.begin(), gpu_times_ms.end());
+
         const double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         GpuProfileSample sample{};
         sample.gpu_active = true;
         sample.frames = n;
         sample.avg_frame_ms = total_ms / static_cast<double>(n);
+        sample.p50_frame_ms = pct_sorted(frame_times_ms, 0.50);
+        sample.p95_frame_ms = pct_sorted(frame_times_ms, 0.95);
+        sample.p99_frame_ms = pct_sorted(frame_times_ms, 0.99);
+        sample.avg_cpu_ms = sum_cpu_ms / static_cast<double>(n);
         sample.avg_gpu_ms = static_cast<double>(last_stats.total_gpu_ms);
+        if (!gpu_times_ms.empty()) {
+            double gsum = 0.0;
+            for (double g : gpu_times_ms) gsum += g;
+            sample.avg_gpu_ms = gsum / static_cast<double>(gpu_times_ms.size());
+            sample.p50_gpu_ms = pct_sorted(gpu_times_ms, 0.50);
+            sample.p95_gpu_ms = pct_sorted(gpu_times_ms, 0.95);
+            sample.p99_gpu_ms = pct_sorted(gpu_times_ms, 0.99);
+        }
         sample.main_draws = last_stats.main_visible_draws;
         sample.shadow_draws = last_stats.shadow_visible_draws;
         sample.vram_used_bytes = vram.tracked_used_bytes;
+        sample.peak_vram_bytes = vram.tracked_peak_bytes;
         sample.vram_budget_bytes = vram.driver_budget_bytes;
         sample.pipeline_cache_warm = pc_stats.warm_loaded;
         sample.pipeline_cache_bytes = std::max(
@@ -461,6 +509,10 @@ public:
             std::max(pc_stats.loaded_bytes, pc_stats.live_bytes));
         sample.pipeline_cache_warm_load_ms = pc_stats.warm_load_ms;
         sample.pipeline_cache_rebuilt = pc_stats.corrupt_or_mismatched_rebuilt;
+        sample.vendor_id = dev_vendor_id;
+        sample.device_id = dev_device_id;
+        sample.device_name = dev_name;
+        sample.backend = "vulkan";
         return sample;
     }
 

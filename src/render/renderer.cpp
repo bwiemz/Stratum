@@ -839,7 +839,7 @@ Status Renderer::ensure_nextgen_targets(uint32_t width, uint32_t height) {
     auto vel_res = ctx_.create_image(
         width, height,
         VK_FORMAT_R16G16_SFLOAT,
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
         VK_IMAGE_ASPECT_COLOR_BIT);
     if (!vel_res) return std::unexpected(vel_res.error());
     velocity_img_ = *vel_res;
@@ -2916,7 +2916,9 @@ void Renderer::destroy_frame_resources() noexcept {
         fr.submitted_shadow_draws.clear();
         fr.submitted_transparent_draws.clear();
         fr.instance_capacity = 0;
+        fr.prev_instance_capacity = 0;
         fr.material_capacity = 0;
+        fr.material_param_capacity = 0;
         fr.draw_cmd_capacity = 0;
         fr.skinned_desc_capacity = 0;
         fr.graph_signature = 0;
@@ -2940,16 +2942,19 @@ void Renderer::destroy_frame_resources() noexcept {
 Status Renderer::ensure_frame_capacity(FrameResources& fr,
                                        uint32_t min_instances,
                                        uint32_t min_materials,
-                                       uint32_t min_draw_cmds) {
+                                       uint32_t min_draw_cmds,
+                                       uint32_t min_prev_instances,
+                                       uint32_t min_material_param_slots) {
     const uint32_t req_inst = std::max<uint32_t>(min_instances, 64u);
+    const uint32_t req_prev = std::max<uint32_t>(min_prev_instances, 64u);
     const uint32_t req_mat = std::max<uint32_t>(min_materials, 64u);
+    const uint32_t req_mat_params = std::max<uint32_t>(min_material_param_slots, 64u);
     const uint32_t req_draws = std::max<uint32_t>(min_draw_cmds, req_inst);
     bool changed = false;
 
     if (req_inst > fr.instance_capacity) {
         const uint32_t new_cap = std::max<uint32_t>(req_inst, fr.instance_capacity * 2u);
         ctx_.destroy_buffer(fr.instance_buf);
-        ctx_.destroy_buffer(fr.prev_instance_buf);
 
         auto inst_res = ctx_.create_buffer(
             static_cast<VkDeviceSize>(new_cap) * sizeof(GpuInstanceData),
@@ -2958,6 +2963,13 @@ Status Renderer::ensure_frame_capacity(FrameResources& fr,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if (!inst_res) return std::unexpected(inst_res.error());
         fr.instance_buf = *inst_res;
+        fr.instance_capacity = new_cap;
+        changed = true;
+    }
+
+    if (req_prev > fr.prev_instance_capacity) {
+        const uint32_t new_cap = std::max<uint32_t>(req_prev, fr.prev_instance_capacity * 2u);
+        ctx_.destroy_buffer(fr.prev_instance_buf);
 
         auto prev_res = ctx_.create_buffer(
             static_cast<VkDeviceSize>(new_cap) * sizeof(GpuPrevTransform),
@@ -2966,8 +2978,7 @@ Status Renderer::ensure_frame_capacity(FrameResources& fr,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if (!prev_res) return std::unexpected(prev_res.error());
         fr.prev_instance_buf = *prev_res;
-
-        fr.instance_capacity = new_cap;
+        fr.prev_instance_capacity = new_cap;
         changed = true;
     }
 
@@ -3017,7 +3028,6 @@ Status Renderer::ensure_frame_capacity(FrameResources& fr,
     if (req_mat > fr.material_capacity) {
         const uint32_t new_cap = std::max<uint32_t>(req_mat, fr.material_capacity * 2u);
         ctx_.destroy_buffer(fr.material_buf);
-        ctx_.destroy_buffer(fr.material_param_buf);
         auto mat_res = ctx_.create_buffer(
             static_cast<VkDeviceSize>(new_cap) * sizeof(GpuMaterialData),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -3025,18 +3035,23 @@ Status Renderer::ensure_frame_capacity(FrameResources& fr,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if (!mat_res) return std::unexpected(mat_res.error());
         fr.material_buf = *mat_res;
+        fr.material_capacity = new_cap;
+        changed = true;
+    }
 
+    if (req_mat_params > fr.material_param_capacity) {
+        const uint32_t new_cap = std::max<uint32_t>(req_mat_params, fr.material_param_capacity * 2u);
+        ctx_.destroy_buffer(fr.material_param_buf);
         auto mparam_res = ctx_.create_buffer(
             static_cast<VkDeviceSize>(new_cap) * kRendererMaterialParamStride * sizeof(Float4),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if (!mparam_res) {
-            ctx_.destroy_buffer(fr.material_buf);
             return std::unexpected(mparam_res.error());
         }
         fr.material_param_buf = *mparam_res;
-        fr.material_capacity = new_cap;
+        fr.material_param_capacity = new_cap;
         changed = true;
     }
 
@@ -5416,6 +5431,22 @@ Status Renderer::ensure_mesh_buffers(size_t vertex_count,
 }
 
 Status Renderer::sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t min_skinned_verts) {
+    const uint64_t cur_reg_id = assets.registry_id();
+    const uint64_t cur_mesh_rev = assets.mesh_revision();
+    const bool want_vgeo = config_.enable_virtual_geometry && vgeo_renderer_.is_initialized();
+    const bool skin_needs_cap =
+        (skinning_cb_ != nullptr || (config_.enable_cloth_hair && cloth_hair_renderer_.is_initialized())) &&
+        (min_skinned_verts > skinned_slot_vertex_cap_ || skinned_slot_vertex_cap_ == 0u);
+    if (cur_reg_id != 0u &&
+        synced_mesh_registry_id_ == cur_reg_id &&
+        synced_mesh_revision_ == cur_mesh_rev &&
+        synced_meshlets_enabled_ == config_.enable_meshlets &&
+        synced_vgeo_enabled_ == want_vgeo &&
+        !skin_needs_cap &&
+        frame_streaming_pending_uploads_ == 0u) {
+        return {};
+    }
+
     const std::vector<uint64_t> ids = assets.all_mesh_ids();
     bool has_new = false;
     size_t min_dirty_lod = uploaded_mesh_lods_;
@@ -5552,6 +5583,12 @@ Status Renderer::sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t mi
     const size_t m_delta = cpu_meshlets_.size() - uploaded_meshlets_;
 
     if (!has_new && v_delta == 0 && i_delta == 0 && d_delta == 0 && l_delta == 0 && m_delta == 0) {
+        if (frame_streaming_pending_uploads_ == 0u) {
+            synced_mesh_registry_id_ = cur_reg_id;
+            synced_mesh_revision_ = cur_mesh_rev;
+            synced_meshlets_enabled_ = config_.enable_meshlets;
+            synced_vgeo_enabled_ = want_vgeo;
+        }
         return {};
     }
 
@@ -5644,11 +5681,25 @@ Status Renderer::sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t mi
             return rst;
         }
     }
+    if (frame_streaming_pending_uploads_ == 0u) {
+        synced_mesh_registry_id_ = cur_reg_id;
+        synced_mesh_revision_ = cur_mesh_rev;
+        synced_meshlets_enabled_ = config_.enable_meshlets;
+        synced_vgeo_enabled_ = want_vgeo;
+    }
     return {};
 }
 
 Status Renderer::sync_texture_pool(const assets::AssetRegistry& assets) {
     if (!config_.enable_bindless_textures && !uses_nextgen_pbr()) {
+        return {};
+    }
+    const uint64_t cur_reg_id = assets.registry_id();
+    const uint64_t cur_tex_rev = assets.texture_revision();
+    if (cur_reg_id != 0u &&
+        synced_tex_registry_id_ == cur_reg_id &&
+        synced_tex_revision_ == cur_tex_rev &&
+        frame_streaming_pending_uploads_ == 0u) {
         return {};
     }
     const std::vector<uint64_t> ids = assets.all_texture_ids();
@@ -6099,10 +6150,18 @@ Status Renderer::sync_texture_pool(const assets::AssetRegistry& assets) {
         pending.push_back(std::move(item));
     }
 
-    return flush_tex_batch();
+    if (auto fst = flush_tex_batch(); !fst) {
+        return fst;
+    }
+    if (frame_streaming_pending_uploads_ == 0u) {
+        synced_tex_registry_id_ = cur_reg_id;
+        synced_tex_revision_ = cur_tex_rev;
+    }
+    return {};
 }
 
 uint32_t Renderer::evict_unused_textures(const assets::AssetRegistry& assets) {
+    synced_tex_registry_id_ = 0u;
     if (!initialized_) {
         return 0u;
     }
@@ -6177,6 +6236,7 @@ uint32_t Renderer::evict_unused_textures(const assets::AssetRegistry& assets) {
 }
 
 uint32_t Renderer::evict_unused_meshes(const assets::AssetRegistry& assets) {
+    synced_mesh_registry_id_ = 0u;
     if (!initialized_) {
         return 0u;
     }
@@ -6293,6 +6353,7 @@ uint32_t Renderer::evict_unused_meshes(const assets::AssetRegistry& assets) {
 }
 
 bool Renderer::defer_evict_texture(uint64_t texture_asset_id) {
+    synced_tex_registry_id_ = 0u;
     if (!initialized_ || texture_asset_id == 0ULL) {
         return false;
     }
@@ -6347,6 +6408,7 @@ bool Renderer::defer_evict_texture(uint64_t texture_asset_id) {
 }
 
 bool Renderer::defer_evict_mesh(uint64_t mesh_asset_id) {
+    synced_mesh_registry_id_ = 0u;
     if (!initialized_ || mesh_asset_id == 0ULL) {
         return false;
     }
@@ -6424,6 +6486,7 @@ uint32_t Renderer::defer_evict_unused_meshes(const assets::AssetRegistry& assets
 }
 
 void Renderer::compact_and_shrink_mesh_pool(bool wait_all) {
+    synced_mesh_registry_id_ = 0u;
     if (!initialized_ || alt_backend_ || !ctx_.is_initialized()) {
         deferred_mesh_evictions_.clear();
         uncompacted_dead_mesh_count_ = 0u;
@@ -6873,6 +6936,7 @@ void Renderer::sync_residency_gpu_usage(assets::AssetRegistry& assets) const {
 }
 
 bool Renderer::invalidate_mesh(uint64_t mesh_asset_id) {
+    synced_mesh_registry_id_ = 0u;
     if (!initialized_) {
         return false;
     }
@@ -6951,6 +7015,7 @@ Status Renderer::update_dynamic_mesh_vertices(uint64_t mesh_asset_id,
 }
 
 bool Renderer::invalidate_texture(uint64_t texture_asset_id) {
+    synced_tex_registry_id_ = 0u;
     if (!initialized_) {
         return false;
     }
@@ -8392,8 +8457,21 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             }
         });
 
+    const bool nextgen_pbr = uses_nextgen_pbr() && pbr_nextgen_pipeline_ != VK_NULL_HANDLE;
+    const bool adv_lighting = nextgen_pbr && config_.enable_advanced_lighting &&
+                              light_cluster_pipeline_ != VK_NULL_HANDLE &&
+                              shadow_matrix_pipeline_ != VK_NULL_HANDLE &&
+                              pbr_transparent_pipeline_ != VK_NULL_HANDLE;
+
     // Extract Rank 11 local lights (point/spot/area), local shadow atlas slots, and environment settings
-    extract_world_lighting(world, lighting_extract_);
+    // only when advanced lighting is active (unused in baseline PBR).
+    if (adv_lighting) {
+        extract_world_lighting(world, lighting_extract_);
+    } else {
+        lighting_extract_.lights.clear();
+        lighting_extract_.local_shadows.clear();
+        lighting_extract_.has_environment = false;
+    }
     Float3 effective_ambient = config_.ambient_color;
     const Float3 base_sun_color = sun_color;
 
@@ -8438,12 +8516,6 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
             }
         }
     }
-
-    const bool nextgen_pbr = uses_nextgen_pbr() && pbr_nextgen_pipeline_ != VK_NULL_HANDLE;
-    const bool adv_lighting = nextgen_pbr && config_.enable_advanced_lighting &&
-                              light_cluster_pipeline_ != VK_NULL_HANDLE &&
-                              shadow_matrix_pipeline_ != VK_NULL_HANDLE &&
-                              pbr_transparent_pipeline_ != VK_NULL_HANDLE;
 
     // One-shot / lazy procedural sky + split-sum IBL generation (never per-frame in steady state)
     if (adv_lighting && nextgen_targets_ready_) {
@@ -8493,7 +8565,6 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     cpu_materials_.clear();
     cpu_materials_.push_back(GpuMaterialData{});
     cpu_material_params_.clear();
-    cpu_material_params_.resize(kRendererMaterialParamStride, Float4{0.0f, 0.0f, 0.0f, 1.0f});
     fr.submitted_shadow_draws.clear();
     fr.submitted_prepass_draws.clear();
     fr.submitted_vgeo_shadow_draws.clear();
@@ -8506,6 +8577,35 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     const bool rt_active = nextgen_pbr && config_.enable_ray_tracing && rt_renderer_.is_initialized();
     const bool rt_shadows_active = rt_active && config_.rt_shadows && rt_renderer_.has_ray_query();
     const bool rt_refl_active = rt_active && config_.rt_reflections && rt_renderer_.has_ray_tracing_pipeline();
+    const bool track_prev_models = nextgen_pbr;
+    const bool has_custom_pipelines = nextgen_pbr && !custom_material_pipelines_.empty();
+    const bool has_skinning_overrides = !skinned_entity_mesh_override_.empty();
+    const bool has_meshlets_enabled = config_.enable_meshlets;
+
+    uint64_t cur_prev_tag = 0u;
+    uint64_t prev_prev_tag = 0u;
+    if (track_prev_models) {
+        if (prev_model_tracking_frame_ == 0u) {
+            prev_model_tracking_frame_ = 1u;
+        }
+        cur_prev_tag = ++prev_model_tracking_frame_;
+        prev_prev_tag = cur_prev_tag - 1u;
+        const uint32_t slot_cap = world.slot_capacity();
+        if (prev_entity_model_slots_.size() < slot_cap) {
+            prev_entity_model_slots_.resize(slot_cap);
+        }
+    } else if (prev_model_tracking_frame_ > 1u) {
+        // Advance tag so a future switch to nextgen starts cleanly without stale previous transforms.
+        ++prev_model_tracking_frame_;
+    }
+
+    // Small direct-mapped L1 cache in front of asset_to_gpu_mesh_ to eliminate per-entity hash lookups.
+    struct MeshIdCacheSlot {
+        uint64_t asset_id = 0u;
+        uint32_t gpu_id = UINT32_MAX;
+    };
+    constexpr size_t kMeshCacheSize = 64u;
+    std::array<MeshIdCacheSlot, kMeshCacheSize> mesh_id_cache{};
 
     struct PendingDirectDraw {
         GpuInstanceData inst{};
@@ -8520,226 +8620,256 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     std::vector<PendingDirectDraw> pending_transparent;
 
     uint32_t max_draw_cmds = 0;
-    next_entity_models_.clear();
 
-    world.each<ecs::TransformComponent, ecs::MeshRendererComponent>(
-        [&](ecs::Entity e, const ecs::TransformComponent& tf, const ecs::MeshRendererComponent& mr) {
-            if (!mr.visible) {
-                return;
-            }
-
-            uint32_t gpu_mesh_id = UINT32_MAX;
-            bool is_skinned_override = false;
-            if (auto oit = skinned_entity_mesh_override_.find(e.packed());
-                oit != skinned_entity_mesh_override_.end()) {
-                gpu_mesh_id = oit->second;
-                is_skinned_override = true;
-            } else {
-                auto it = asset_to_gpu_mesh_.find(mr.mesh_asset_id);
-                if (it == asset_to_gpu_mesh_.end()) {
-                    return;
+    world.each_chunk_opt<ecs::MaterialComponent, ecs::TransformComponent, ecs::MeshRendererComponent>(
+        [&](std::span<const ecs::Entity> entities,
+            std::span<const ecs::TransformComponent> tfs,
+            std::span<const ecs::MeshRendererComponent> mrs,
+            const ecs::MaterialComponent* mats) {
+            const size_t n = entities.size();
+            for (size_t i = 0; i < n; ++i) {
+                const ecs::MeshRendererComponent& mr = mrs[i];
+                if (!mr.visible) {
+                    continue;
                 }
-                gpu_mesh_id = it->second;
-            }
+                const ecs::Entity e = entities[i];
 
-            const Mat4 wm = tf.dirty
-                ? Mat4::trs(Vec3(tf.position), tf.rotation, Vec3(tf.scale))
-                : tf.world_matrix;
-
-            uint32_t mat_id = 0;
-            bool is_blend = false;
-            uint64_t active_custom_mat_id = 0u;
-            bool custom_mat_blend = false;
-            if (const auto* mc = world.get<ecs::MaterialComponent>(e)) {
-                mat_id = static_cast<uint32_t>(cpu_materials_.size());
-                GpuMaterialData gm{};
-                gm.base_color[0] = mc->base_color.x;
-                gm.base_color[1] = mc->base_color.y;
-                gm.base_color[2] = mc->base_color.z;
-                gm.base_color[3] = mc->base_color.w;
-                gm.metallic = mc->metallic;
-                gm.roughness = mc->roughness;
-                gm.emissive = mc->emissive;
-                gm.flags = mc->flags & 0x0000FFFFu;
-                if (vt_active && mc->virtual_tex_id != 0u) {
-                    const uint32_t vt_slot = vt_renderer_.lookup_vt_slot(mc->virtual_tex_id);
-                    gm.flags |= ((vt_slot & 0xFFu) << 16u);
+                uint32_t gpu_mesh_id = UINT32_MAX;
+                bool is_skinned_override = false;
+                if (has_skinning_overrides) {
+                    if (auto oit = skinned_entity_mesh_override_.find(e.packed());
+                        oit != skinned_entity_mesh_override_.end()) {
+                        gpu_mesh_id = oit->second;
+                        is_skinned_override = true;
+                    }
                 }
-                gm.albedo_tex_idx = resolve_tex_slot(mc->albedo_tex_id, 0u);
-                gm.normal_tex_idx = resolve_tex_slot(mc->normal_tex_id, 1u);
-                gm.orm_tex_idx = resolve_tex_slot(mc->orm_tex_id, 2u);
-                gm.emissive_tex_idx = resolve_tex_slot(mc->emissive_tex_id, 3u);
-                gm.clearcoat = std::clamp(mc->clearcoat, 0.0f, 1.0f);
-                gm.clearcoat_roughness = std::clamp(mc->clearcoat_roughness, 0.04f, 1.0f);
-                gm.sheen = std::clamp(mc->sheen, 0.0f, 1.0f);
-                gm.subsurface = std::clamp(mc->subsurface, 0.0f, 1.0f);
-                gm.sheen_color_cutoff[0] = mc->sheen_color.x;
-                gm.sheen_color_cutoff[1] = mc->sheen_color.y;
-                gm.sheen_color_cutoff[2] = mc->sheen_color.z;
-                gm.sheen_color_cutoff[3] = std::clamp(mc->alpha_cutoff, 0.0f, 1.0f);
-                gm.subsurface_color_mode[0] = mc->subsurface_color.x;
-                gm.subsurface_color_mode[1] = mc->subsurface_color.y;
-                gm.subsurface_color_mode[2] = mc->subsurface_color.z;
-                gm.subsurface_color_mode[3] = static_cast<float>(mc->alpha_mode);
-                is_blend = adv_lighting && (mc->alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Blend));
-
-                float mat_heat = baseline_pbr_complexity_heat_;
-                if (gm.clearcoat > 0.001f) mat_heat += 0.05f;
-                if (gm.sheen > 0.001f) mat_heat += 0.04f;
-                if (gm.subsurface > 0.001f) mat_heat += 0.05f;
-                if (gm.albedo_tex_idx != 0u) mat_heat += 0.02f;
-                if (gm.normal_tex_idx != 1u) mat_heat += 0.02f;
-
-                const size_t param_base = cpu_material_params_.size();
-                cpu_material_params_.resize(param_base + kRendererMaterialParamStride, Float4{0.0f, 0.0f, 0.0f, 1.0f});
-
-                if (nextgen_pbr && mc->custom_material_id != 0u) {
-                    auto cit = custom_material_pipelines_.find(mc->custom_material_id);
-                    if (cit != custom_material_pipelines_.end() && cit->second.pipeline != VK_NULL_HANDLE) {
-                        active_custom_mat_id = mc->custom_material_id;
-                        // Match the pipeline's compiled attachment layout (3-MRT opaque vs 1-att alpha-blend)
-                        custom_mat_blend = cit->second.alpha_blend;
-                        mat_heat = cit->second.complexity.normalized_heat;
-                        for (const CustomMaterialParamSlot& ps : cit->second.parameter_slots) {
-                            if (ps.slot_index < kRendererMaterialParamStride) {
-                                cpu_material_params_[param_base + ps.slot_index] = ps.default_value;
-                            }
+                if (!is_skinned_override) {
+                    const uint64_t maid = mr.mesh_asset_id;
+                    const size_t cidx = static_cast<size_t>((maid ^ (maid >> 6u)) & (kMeshCacheSize - 1u));
+                    if (mesh_id_cache[cidx].asset_id == maid && mesh_id_cache[cidx].gpu_id != UINT32_MAX) {
+                        gpu_mesh_id = mesh_id_cache[cidx].gpu_id;
+                    } else {
+                        auto it = asset_to_gpu_mesh_.find(maid);
+                        if (it == asset_to_gpu_mesh_.end()) {
+                            continue;
                         }
-                        for (const auto& [pname, pval] : mc->param_overrides) {
+                        gpu_mesh_id = it->second;
+                        mesh_id_cache[cidx] = MeshIdCacheSlot{maid, gpu_mesh_id};
+                    }
+                }
+
+                const ecs::TransformComponent& tf = tfs[i];
+                const Mat4 wm = tf.dirty
+                    ? Mat4::trs(Vec3(tf.position), tf.rotation, Vec3(tf.scale))
+                    : tf.world_matrix;
+
+                uint32_t mat_id = 0;
+                bool is_blend = false;
+                uint64_t active_custom_mat_id = 0u;
+                bool custom_mat_blend = false;
+                if (mats != nullptr) {
+                    const ecs::MaterialComponent* mc = &mats[i];
+                    mat_id = static_cast<uint32_t>(cpu_materials_.size());
+                    GpuMaterialData gm{};
+                    gm.base_color[0] = mc->base_color.x;
+                    gm.base_color[1] = mc->base_color.y;
+                    gm.base_color[2] = mc->base_color.z;
+                    gm.base_color[3] = mc->base_color.w;
+                    gm.metallic = mc->metallic;
+                    gm.roughness = mc->roughness;
+                    gm.emissive = mc->emissive;
+                    gm.flags = mc->flags & 0x0000FFFFu;
+                    if (vt_active && mc->virtual_tex_id != 0u) {
+                        const uint32_t vt_slot = vt_renderer_.lookup_vt_slot(mc->virtual_tex_id);
+                        gm.flags |= ((vt_slot & 0xFFu) << 16u);
+                    }
+                    gm.albedo_tex_idx = resolve_tex_slot(mc->albedo_tex_id, 0u);
+                    gm.normal_tex_idx = resolve_tex_slot(mc->normal_tex_id, 1u);
+                    gm.orm_tex_idx = resolve_tex_slot(mc->orm_tex_id, 2u);
+                    gm.emissive_tex_idx = resolve_tex_slot(mc->emissive_tex_id, 3u);
+                    gm.clearcoat = std::clamp(mc->clearcoat, 0.0f, 1.0f);
+                    gm.clearcoat_roughness = std::clamp(mc->clearcoat_roughness, 0.04f, 1.0f);
+                    gm.sheen = std::clamp(mc->sheen, 0.0f, 1.0f);
+                    gm.subsurface = std::clamp(mc->subsurface, 0.0f, 1.0f);
+                    gm.sheen_color_cutoff[0] = mc->sheen_color.x;
+                    gm.sheen_color_cutoff[1] = mc->sheen_color.y;
+                    gm.sheen_color_cutoff[2] = mc->sheen_color.z;
+                    gm.sheen_color_cutoff[3] = std::clamp(mc->alpha_cutoff, 0.0f, 1.0f);
+                    gm.subsurface_color_mode[0] = mc->subsurface_color.x;
+                    gm.subsurface_color_mode[1] = mc->subsurface_color.y;
+                    gm.subsurface_color_mode[2] = mc->subsurface_color.z;
+                    gm.subsurface_color_mode[3] = static_cast<float>(mc->alpha_mode);
+                    is_blend = adv_lighting && (mc->alpha_mode == static_cast<uint8_t>(ecs::AlphaMode::Blend));
+
+                    float mat_heat = baseline_pbr_complexity_heat_;
+                    if (gm.clearcoat > 0.001f) mat_heat += 0.05f;
+                    if (gm.sheen > 0.001f) mat_heat += 0.04f;
+                    if (gm.subsurface > 0.001f) mat_heat += 0.05f;
+                    if (gm.albedo_tex_idx != 0u) mat_heat += 0.02f;
+                    if (gm.normal_tex_idx != 1u) mat_heat += 0.02f;
+
+                    if (has_custom_pipelines && mc->custom_material_id != 0u) {
+                        auto cit = custom_material_pipelines_.find(mc->custom_material_id);
+                        if (cit != custom_material_pipelines_.end() && cit->second.pipeline != VK_NULL_HANDLE) {
+                            active_custom_mat_id = mc->custom_material_id;
+                            // Match the pipeline's compiled attachment layout (3-MRT opaque vs 1-att alpha-blend)
+                            custom_mat_blend = cit->second.alpha_blend;
+                            mat_heat = cit->second.complexity.normalized_heat;
+                            const size_t param_base = static_cast<size_t>(mat_id) * kRendererMaterialParamStride;
+                            const size_t needed = param_base + kRendererMaterialParamStride;
+                            if (cpu_material_params_.size() < needed) {
+                                cpu_material_params_.resize(needed, Float4{0.0f, 0.0f, 0.0f, 1.0f});
+                            }
                             for (const CustomMaterialParamSlot& ps : cit->second.parameter_slots) {
-                                if (ps.name == pname && ps.slot_index < kRendererMaterialParamStride) {
-                                    if (ps.value_kind == 0u) {
-                                        cpu_material_params_[param_base + ps.slot_index] = Float4{pval.x, pval.x, pval.x, 1.0f};
-                                    } else if (ps.value_kind == 2u) {
-                                        cpu_material_params_[param_base + ps.slot_index] = Float4{pval.x, pval.y, pval.z, 1.0f};
-                                    } else {
-                                        cpu_material_params_[param_base + ps.slot_index] = pval;
+                                if (ps.slot_index < kRendererMaterialParamStride) {
+                                    cpu_material_params_[param_base + ps.slot_index] = ps.default_value;
+                                }
+                            }
+                            for (const auto& [pname, pval] : mc->param_overrides) {
+                                for (const CustomMaterialParamSlot& ps : cit->second.parameter_slots) {
+                                    if (ps.name == pname && ps.slot_index < kRendererMaterialParamStride) {
+                                        if (ps.value_kind == 0u) {
+                                            cpu_material_params_[param_base + ps.slot_index] = Float4{pval.x, pval.x, pval.x, 1.0f};
+                                        } else if (ps.value_kind == 2u) {
+                                            cpu_material_params_[param_base + ps.slot_index] = Float4{pval.x, pval.y, pval.z, 1.0f};
+                                        } else {
+                                            cpu_material_params_[param_base + ps.slot_index] = pval;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    const uint32_t heat_u8 = static_cast<uint32_t>(
+                        std::clamp(mat_heat, 0.0f, 1.0f) * 255.0f + 0.5f);
+                    gm.flags |= ((heat_u8 & 0xFFu) << 24u);
+                    cpu_materials_.push_back(gm);
                 }
-                const uint32_t heat_u8 = static_cast<uint32_t>(
-                    std::clamp(mat_heat, 0.0f, 1.0f) * 255.0f + 0.5f);
-                gm.flags |= ((heat_u8 & 0xFFu) << 24u);
-                cpu_materials_.push_back(gm);
-            }
 
-            GpuInstanceData inst{};
-            pack_mat4_3x4(wm, inst.model_rows);
-            inst.mesh_id = gpu_mesh_id;
-            inst.material_id = mat_id;
-            inst.color_rgba8 = 0xFFFFFFFFu;
-            inst.flags = 1u | (mr.cast_shadows ? 2u : 0u) | ((mr.lod_bias & 3u) << 8u);
+                GpuInstanceData inst{};
+                pack_mat4_3x4(wm, inst.model_rows);
+                inst.mesh_id = gpu_mesh_id;
+                inst.material_id = mat_id;
+                inst.color_rgba8 = 0xFFFFFFFFu;
+                inst.flags = 1u | (mr.cast_shadows ? 2u : 0u) | ((mr.lod_bias & 3u) << 8u);
 
-            GpuPrevTransform prev_t{};
-            auto pit = prev_entity_models_.find(e.packed());
-            if (pit != prev_entity_models_.end()) {
-                std::memcpy(prev_t.model_rows, pit->second.data(), sizeof(prev_t.model_rows));
-            } else {
-                std::memcpy(prev_t.model_rows, inst.model_rows, sizeof(prev_t.model_rows));
-            }
-
-            std::array<float, 12> cur_arr{};
-            std::memcpy(cur_arr.data(), inst.model_rows, sizeof(inst.model_rows));
-            next_entity_models_[e.packed()] = cur_arr;
-
-            const GpuMeshDesc* mdesc = lookup_mesh_desc(gpu_mesh_id);
-
-            if (active_custom_mat_id != 0u) {
-                if (mdesc && mdesc->index_count > 0) {
-                    PendingDirectDraw pd{};
-                    pd.inst = inst;
-                    pd.prev_t = prev_t;
-                    pd.draw.index_count = mdesc->index_count;
-                    pd.draw.first_index = mdesc->index_offset;
-                    pd.draw.vertex_offset = mdesc->vertex_offset;
-                    pd.draw.custom_material_id = active_custom_mat_id;
-                    pd.draw.cast_shadows = mr.cast_shadows;
-                    pd.draw.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
-                    const Vec3 c(pd.draw.world_sphere.x, pd.draw.world_sphere.y, pd.draw.world_sphere.z);
-                    pd.dist_sq = length_sq(c - cam_pos);
-                    pd.cast_shadows = mr.cast_shadows;
-                    if (custom_mat_blend) {
-                        pending_transparent.push_back(pd);
+                GpuPrevTransform prev_t{};
+                if (track_prev_models) {
+                    if (e.index < prev_entity_model_slots_.size()) {
+                        PrevEntityModelSlot& pslot = prev_entity_model_slots_[e.index];
+                        if (prev_prev_tag != 0u &&
+                            pslot.last_seen_frame == prev_prev_tag &&
+                            pslot.generation == e.generation) {
+                            std::memcpy(prev_t.model_rows, pslot.model_rows, sizeof(prev_t.model_rows));
+                        } else {
+                            std::memcpy(prev_t.model_rows, inst.model_rows, sizeof(prev_t.model_rows));
+                        }
+                        pslot.last_seen_frame = cur_prev_tag;
+                        pslot.generation = e.generation;
+                        std::memcpy(pslot.model_rows, inst.model_rows, sizeof(inst.model_rows));
                     } else {
-                        pending_custom_opaque.push_back(pd);
+                        std::memcpy(prev_t.model_rows, inst.model_rows, sizeof(prev_t.model_rows));
                     }
                 }
-                return;
-            }
 
-            if (is_blend) {
-                if (mdesc && mdesc->index_count > 0) {
-                    PendingDirectDraw pt{};
-                    pt.inst = inst;
-                    pt.prev_t = prev_t;
-                    pt.draw.index_count = mdesc->index_count;
-                    pt.draw.first_index = mdesc->index_offset;
-                    pt.draw.vertex_offset = mdesc->vertex_offset;
-                    pt.draw.custom_material_id = 0u;
-                    pt.draw.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
-                    const Vec3 c(pt.draw.world_sphere.x, pt.draw.world_sphere.y, pt.draw.world_sphere.z);
-                    pt.dist_sq = length_sq(c - cam_pos);
-                    pending_transparent.push_back(pt);
+                const bool need_mdesc =
+                    (active_custom_mat_id != 0u) || is_blend || vgeo_active || adv_lighting || rt_shadows_active;
+                const GpuMeshDesc* mdesc = need_mdesc ? lookup_mesh_desc(gpu_mesh_id) : nullptr;
+
+                if (active_custom_mat_id != 0u) {
+                    if (mdesc && mdesc->index_count > 0) {
+                        PendingDirectDraw pd{};
+                        pd.inst = inst;
+                        pd.prev_t = prev_t;
+                        pd.draw.index_count = mdesc->index_count;
+                        pd.draw.first_index = mdesc->index_offset;
+                        pd.draw.vertex_offset = mdesc->vertex_offset;
+                        pd.draw.custom_material_id = active_custom_mat_id;
+                        pd.draw.cast_shadows = mr.cast_shadows;
+                        pd.draw.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
+                        const Vec3 c(pd.draw.world_sphere.x, pd.draw.world_sphere.y, pd.draw.world_sphere.z);
+                        pd.dist_sq = length_sq(c - cam_pos);
+                        pd.cast_shadows = mr.cast_shadows;
+                        if (custom_mat_blend) {
+                            pending_transparent.push_back(pd);
+                        } else {
+                            pending_custom_opaque.push_back(pd);
+                        }
+                    }
+                    continue;
                 }
-                return;
-            }
 
-            if (vgeo_active && !is_skinned_override && vgeo_renderer_.has_mesh(mr.mesh_asset_id)) {
-                PendingDirectDraw pv{};
-                pv.inst = inst;
-                pv.prev_t = prev_t;
-                pv.mesh_asset_id = mr.mesh_asset_id;
-                pv.cast_shadows = mr.cast_shadows;
-                if (mdesc && mdesc->index_count > 0) {
-                    pv.draw.index_count = mdesc->index_count;
-                    pv.draw.first_index = mdesc->index_offset;
-                    pv.draw.vertex_offset = mdesc->vertex_offset;
-                    pv.draw.cast_shadows = mr.cast_shadows;
-                    pv.draw.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
+                if (is_blend) {
+                    if (mdesc && mdesc->index_count > 0) {
+                        PendingDirectDraw pt{};
+                        pt.inst = inst;
+                        pt.prev_t = prev_t;
+                        pt.draw.index_count = mdesc->index_count;
+                        pt.draw.first_index = mdesc->index_offset;
+                        pt.draw.vertex_offset = mdesc->vertex_offset;
+                        pt.draw.custom_material_id = 0u;
+                        pt.draw.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
+                        const Vec3 c(pt.draw.world_sphere.x, pt.draw.world_sphere.y, pt.draw.world_sphere.z);
+                        pt.dist_sq = length_sq(c - cam_pos);
+                        pending_transparent.push_back(pt);
+                    }
+                    continue;
                 }
-                pending_vgeo.push_back(pv);
-                return;
-            }
 
-            const uint32_t inst_idx = static_cast<uint32_t>(cpu_instances_.size());
-            cpu_instances_.push_back(inst);
-            cpu_prev_instances_.push_back(prev_t);
-
-            if (adv_lighting && mr.cast_shadows && mdesc && mdesc->index_count > 0) {
-                DirectDrawItem sitem{};
-                sitem.inst_idx = inst_idx;
-                sitem.index_count = mdesc->index_count;
-                sitem.first_index = mdesc->index_offset;
-                sitem.vertex_offset = mdesc->vertex_offset;
-                sitem.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
-                fr.submitted_shadow_draws.push_back(sitem);
-            }
-            if (rt_shadows_active && mdesc && mdesc->index_count > 0) {
-                DirectDrawItem pitem{};
-                pitem.inst_idx = inst_idx;
-                pitem.index_count = mdesc->index_count;
-                pitem.first_index = mdesc->index_offset;
-                pitem.vertex_offset = mdesc->vertex_offset;
-                pitem.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
-                fr.submitted_prepass_draws.push_back(pitem);
-            }
-
-            if (config_.enable_meshlets && !is_skinned_override && gpu_mesh_id < cpu_mesh_lod_descs_.size()) {
-                const GpuMeshLodDesc& ldesc = cpu_mesh_lod_descs_[gpu_mesh_id];
-                uint32_t m_max = 1;
-                for (uint32_t l = 0; l < ldesc.lod_count; ++l) {
-                    m_max = std::max(m_max, ldesc.lods[l].meshlet_count);
+                if (vgeo_active && !is_skinned_override && vgeo_renderer_.has_mesh(mr.mesh_asset_id)) {
+                    PendingDirectDraw pv{};
+                    pv.inst = inst;
+                    pv.prev_t = prev_t;
+                    pv.mesh_asset_id = mr.mesh_asset_id;
+                    pv.cast_shadows = mr.cast_shadows;
+                    if (mdesc && mdesc->index_count > 0) {
+                        pv.draw.index_count = mdesc->index_count;
+                        pv.draw.first_index = mdesc->index_offset;
+                        pv.draw.vertex_offset = mdesc->vertex_offset;
+                        pv.draw.cast_shadows = mr.cast_shadows;
+                        pv.draw.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
+                    }
+                    pending_vgeo.push_back(pv);
+                    continue;
                 }
-                max_draw_cmds += m_max;
-            } else {
-                max_draw_cmds += 1u;
+
+                const uint32_t inst_idx = static_cast<uint32_t>(cpu_instances_.size());
+                cpu_instances_.push_back(inst);
+                if (track_prev_models) {
+                    cpu_prev_instances_.push_back(prev_t);
+                }
+
+                if (adv_lighting && mr.cast_shadows && mdesc && mdesc->index_count > 0) {
+                    DirectDrawItem sitem{};
+                    sitem.inst_idx = inst_idx;
+                    sitem.index_count = mdesc->index_count;
+                    sitem.first_index = mdesc->index_offset;
+                    sitem.vertex_offset = mdesc->vertex_offset;
+                    sitem.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
+                    fr.submitted_shadow_draws.push_back(sitem);
+                }
+                if (rt_shadows_active && mdesc && mdesc->index_count > 0) {
+                    DirectDrawItem pitem{};
+                    pitem.inst_idx = inst_idx;
+                    pitem.index_count = mdesc->index_count;
+                    pitem.first_index = mdesc->index_offset;
+                    pitem.vertex_offset = mdesc->vertex_offset;
+                    pitem.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
+                    fr.submitted_prepass_draws.push_back(pitem);
+                }
+
+                if (has_meshlets_enabled && !is_skinned_override && gpu_mesh_id < cpu_mesh_lod_descs_.size()) {
+                    const GpuMeshLodDesc& ldesc = cpu_mesh_lod_descs_[gpu_mesh_id];
+                    uint32_t m_max = 1;
+                    for (uint32_t l = 0; l < ldesc.lod_count; ++l) {
+                        m_max = std::max(m_max, ldesc.lods[l].meshlet_count);
+                    }
+                    max_draw_cmds += m_max;
+                } else {
+                    max_draw_cmds += 1u;
+                }
             }
         });
-
-    prev_entity_models_.swap(next_entity_models_);
 
     const uint32_t opaque_count = static_cast<uint32_t>(cpu_instances_.size());
     uint32_t custom_draw_count = 0u;
@@ -8753,7 +8883,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         for (PendingDirectDraw& pd : pending_custom_opaque) {
             const uint32_t idx = static_cast<uint32_t>(cpu_instances_.size());
             cpu_instances_.push_back(pd.inst);
-            cpu_prev_instances_.push_back(pd.prev_t);
+            if (track_prev_models) {
+                cpu_prev_instances_.push_back(pd.prev_t);
+            }
             pd.draw.inst_idx = idx;
             fr.submitted_custom_opaque_draws.push_back(pd.draw);
             ++custom_draw_count;
@@ -8776,7 +8908,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         for (PendingDirectDraw& pv : pending_vgeo) {
             const uint32_t idx = static_cast<uint32_t>(cpu_instances_.size());
             cpu_instances_.push_back(pv.inst);
-            cpu_prev_instances_.push_back(pv.prev_t);
+            if (track_prev_models) {
+                cpu_prev_instances_.push_back(pv.prev_t);
+            }
             cpu_vgeo_submitted_.push_back(VGeoSubmittedInstance{idx, pv.mesh_asset_id});
             if (rt_shadows_active && pv.draw.index_count > 0u) {
                 DirectDrawItem pitem = pv.draw;
@@ -8803,7 +8937,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         for (PendingDirectDraw& pt : pending_transparent) {
             const uint32_t idx = static_cast<uint32_t>(cpu_instances_.size());
             cpu_instances_.push_back(pt.inst);
-            cpu_prev_instances_.push_back(pt.prev_t);
+            if (track_prev_models) {
+                cpu_prev_instances_.push_back(pt.prev_t);
+            }
             pt.draw.inst_idx = idx;
             if (pt.draw.custom_material_id != 0u) {
                 ++custom_draw_count;
@@ -8815,8 +8951,13 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
     const uint32_t inst_count = static_cast<uint32_t>(cpu_instances_.size());
     const uint32_t mat_count = static_cast<uint32_t>(cpu_materials_.size());
+    const uint32_t prev_inst_req = track_prev_models ? inst_count : 64u;
+    const uint32_t mat_param_slots_req = cpu_material_params_.empty()
+        ? 64u
+        : static_cast<uint32_t>(cpu_material_params_.size() / kRendererMaterialParamStride);
 
-    if (auto st = ensure_frame_capacity(fr, inst_count, mat_count, std::max(max_draw_cmds, 1u)); !st) {
+    if (auto st = ensure_frame_capacity(fr, inst_count, mat_count, std::max(max_draw_cmds, 1u),
+                                        prev_inst_req, mat_param_slots_req); !st) {
         return std::unexpected(st.error());
     }
 
@@ -8966,13 +9107,16 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     std::memcpy(fr.ubo_buf.alloc.mapped, &ubo, sizeof(ubo));
     if (inst_count > 0) {
         std::memcpy(fr.instance_buf.alloc.mapped, cpu_instances_.data(), inst_count * sizeof(GpuInstanceData));
-        std::memcpy(fr.prev_instance_buf.alloc.mapped, cpu_prev_instances_.data(), inst_count * sizeof(GpuPrevTransform));
+        if (track_prev_models && !cpu_prev_instances_.empty()) {
+            std::memcpy(fr.prev_instance_buf.alloc.mapped, cpu_prev_instances_.data(),
+                        cpu_prev_instances_.size() * sizeof(GpuPrevTransform));
+        }
     }
     if (mat_count > 0) {
         std::memcpy(fr.material_buf.alloc.mapped, cpu_materials_.data(), mat_count * sizeof(GpuMaterialData));
         if (fr.material_param_buf.alloc.mapped != nullptr && !cpu_material_params_.empty()) {
-            const size_t expected_vec4s = static_cast<size_t>(mat_count) * kRendererMaterialParamStride;
-            const size_t copy_vec4s = std::min(cpu_material_params_.size(), expected_vec4s);
+            const size_t max_vec4s = static_cast<size_t>(fr.material_param_capacity) * kRendererMaterialParamStride;
+            const size_t copy_vec4s = std::min(cpu_material_params_.size(), max_vec4s);
             std::memcpy(fr.material_param_buf.alloc.mapped, cpu_material_params_.data(),
                         copy_vec4s * sizeof(Float4));
         }
@@ -10994,8 +11138,14 @@ void Renderer::shutdown() noexcept {
     lighting_extract_.lights.clear();
     lighting_extract_.local_shadows.clear();
     lighting_extract_.has_environment = false;
-    prev_entity_models_.clear();
-    next_entity_models_.clear();
+    prev_entity_model_slots_.clear();
+    prev_model_tracking_frame_ = 1u;
+    synced_mesh_registry_id_ = 0u;
+    synced_mesh_revision_ = 0u;
+    synced_meshlets_enabled_ = false;
+    synced_vgeo_enabled_ = false;
+    synced_tex_registry_id_ = 0u;
+    synced_tex_revision_ = 0u;
     skinned_entity_mesh_override_.clear();
     gpu_vertex_capacity_ = 0;
     gpu_index_capacity_ = 0;
@@ -12073,7 +12223,7 @@ Status Renderer::readback_attachment_preview_rgba8(std::string_view attachment_n
         return {};
     }
 
-    enum class TargetKind : uint8_t { Ldr, Hdr, Depth, Shadow, NormalRoughness, ReactiveMask, TransparencyMask };
+    enum class TargetKind : uint8_t { Ldr, Hdr, Depth, Shadow, NormalRoughness, Velocity, ReactiveMask, TransparencyMask };
     TargetKind kind = TargetKind::Ldr;
     rhi::GpuImage* img = &ldr_img_;
     RenderGraph::RGImageState* state = &ldr_state_;
@@ -12098,6 +12248,10 @@ Status Renderer::readback_attachment_preview_rgba8(std::string_view attachment_n
         kind = TargetKind::NormalRoughness;
         img = &normal_roughness_img_;
         state = &normal_roughness_state_;
+    } else if (attachment_name == "Velocity") {
+        kind = TargetKind::Velocity;
+        img = &velocity_img_;
+        state = &velocity_state_;
     } else if (attachment_name == "ReactiveMask") {
         kind = TargetKind::ReactiveMask;
         img = &reactive_mask_img_;
@@ -12133,7 +12287,8 @@ Status Renderer::readback_attachment_preview_rgba8(std::string_view attachment_n
     const uint32_t h = img->height;
     const bool is_depth = (kind == TargetKind::Depth || kind == TargetKind::Shadow);
     const bool is_r8_mask = (kind == TargetKind::ReactiveMask || kind == TargetKind::TransparencyMask);
-    const VkDeviceSize bpp = is_r8_mask ? 1ULL : (is_depth ? 4ULL : 8ULL); // R8=1B, D32F=4B, RGBA16F=8B
+    const bool is_rg16f = (kind == TargetKind::Velocity);
+    const VkDeviceSize bpp = is_r8_mask ? 1ULL : ((is_depth || is_rg16f) ? 4ULL : 8ULL); // R8=1B, D32F/RG16F=4B, RGBA16F=8B
     const VkDeviceSize byte_size = static_cast<VkDeviceSize>(w) * h * bpp;
 
     auto staging_res = ctx_.create_buffer(
@@ -12240,6 +12395,22 @@ Status Renderer::readback_attachment_preview_rgba8(std::string_view attachment_n
                 raw_rgba[o + 1u] = static_cast<uint8_t>(std::clamp(std::lround((0.04f + 0.22f * v) * 255.0f), 0L, 255L));
                 raw_rgba[o + 2u] = static_cast<uint8_t>(std::clamp(std::lround((0.08f + 0.85f * v) * 255.0f), 0L, 255L));
             }
+            raw_rgba[o + 3u] = 255u;
+        }
+    } else if (is_rg16f) {
+        const uint16_t* vptr = static_cast<const uint16_t*>(staging.alloc.mapped);
+        auto vel_to_u8 = [](float v) noexcept -> uint8_t {
+            if (!std::isfinite(v)) return 128u;
+            return static_cast<uint8_t>(std::clamp(std::lround(128.0f + std::clamp(v, -1.0f, 1.0f) * 127.0f), 0L, 255L));
+        };
+        for (size_t i = 0u; i < pixel_count; ++i) {
+            const float vx = half_to_float(vptr[i * 2u + 0u]);
+            const float vy = half_to_float(vptr[i * 2u + 1u]);
+            const float mag = std::isfinite(vx) && std::isfinite(vy) ? std::sqrt(vx * vx + vy * vy) : 0.0f;
+            const size_t o = i * 4u;
+            raw_rgba[o + 0u] = vel_to_u8(vx);
+            raw_rgba[o + 1u] = vel_to_u8(vy);
+            raw_rgba[o + 2u] = static_cast<uint8_t>(std::clamp(std::lround(std::clamp(mag, 0.0f, 1.0f) * 255.0f), 0L, 255L));
             raw_rgba[o + 3u] = 255u;
         }
     } else if (is_depth) {

@@ -5,6 +5,7 @@ add_library(stratum_core STATIC
     memory.cpp
     job_system.cpp
     os.cpp
+    perf_budget.cpp
     profiler.cpp
 )
 

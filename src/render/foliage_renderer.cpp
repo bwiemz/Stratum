@@ -771,6 +771,18 @@ Status FoliageRenderer::prepare_frame(
     sb.submitted_time_sec = cur_t;
     sb.submitted_prev_time_sec = prev_t;
 
+    if (!world.has_any<ecs::FoliageComponent>()) {
+        sb.submitted_instances = 0u;
+        sb.submitted_layers = 0u;
+        sb.has_submitted = false;
+        gpu_stats_.entity_count = 0u;
+        gpu_stats_.layer_count = 0u;
+        gpu_stats_.total_instances = 0u;
+        gpu_stats_.visible_instances = 0u;
+        gpu_stats_.shadow_visible_instances = 0u;
+        return {};
+    }
+
     // Hash all active FoliageComponents + revisions + mesh/texture slots to avoid steady-state rebuilds
     uint64_t vh = 14695981039346656037ULL;
     auto mix_u64 = [&](uint64_t v) noexcept {

@@ -10,6 +10,7 @@
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
+#include "stratum/core/perf_budget.hpp"
 #include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/physics/queries.hpp"
@@ -3337,7 +3338,10 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("include_gpu", make_schema_prop("boolean", "Capture Vulkan FrameStats & VramStats when GPU backend available (default true)"));
         p.set("include_scheduler_dot", make_schema_prop("boolean", "Include Graphviz DOT string for the compiled ECS SystemScheduler DAG (default false)"));
         p.set("export_chrome_trace_path", make_schema_prop("string", "Optional path to export Perfetto/Chrome Trace JSON (.json)"));
-        defs.push_back({"profiler.capture", "Capture N-frame hierarchical CPU zones, ECS SystemScheduler DAG report, asset residency budgets/stats, pipeline & shader cache telemetry, Vulkan per-pass GPU timestamps, MemoryTracker per-tag breakdown, VRAM, RSS, and optional Chrome Trace JSON", make_tool_schema(std::move(p))});
+        p.set("budget_scene", make_schema_prop("string", "Optional scene budget key to evaluate against matched hardware profile (defaults to active scene name or '*' wildcard)"));
+        p.set("budget_dir", make_schema_prop("string", "Optional directory containing hardware performance budget JSON profiles"));
+        p.set("budget_file", make_schema_prop("string", "Optional explicit hardware performance budget JSON profile file"));
+        defs.push_back({"profiler.capture", "Capture N-frame hierarchical CPU zones, ECS SystemScheduler DAG report, asset residency budgets/stats, pipeline & shader cache telemetry, Vulkan per-pass GPU timestamps, MemoryTracker per-tag breakdown, VRAM, RSS, matched hardware performance regression budget pass/fail + headroom, and optional Chrome Trace JSON", make_tool_schema(std::move(p))});
     }
     {
         JsonValue p = JsonValue::make_object();
@@ -6347,6 +6351,9 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
     bool include_gpu = true;
     bool include_scheduler_dot = false;
     std::string export_trace_path_str;
+    std::string budget_scene_str;
+    std::string budget_dir_str;
+    std::string budget_file_str;
     (void)try_get_u32(args.find("frames"), frames);
     (void)try_get_u32(args.find("width"), width);
     (void)try_get_u32(args.find("height"), height);
@@ -6358,6 +6365,28 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
             return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                               "Invalid profiler.capture 'export_chrome_trace_path'"));
         }
+    }
+    if (const auto* bs = args.find("budget_scene")) {
+        if (!try_get_str(bs, budget_scene_str) || budget_scene_str.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid profiler.capture 'budget_scene'"));
+        }
+    }
+    if (const auto* bd = args.find("budget_dir")) {
+        if (!try_get_str(bd, budget_dir_str) || budget_dir_str.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid profiler.capture 'budget_dir'"));
+        }
+    }
+    if (const auto* bf = args.find("budget_file")) {
+        if (!try_get_str(bf, budget_file_str) || budget_file_str.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid profiler.capture 'budget_file'"));
+        }
+    }
+    if (!budget_dir_str.empty() && !budget_file_str.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "profiler.capture accepts either 'budget_dir' or 'budget_file', not both"));
     }
     frames = std::clamp(frames, 1u, 300u);
 
@@ -6384,6 +6413,14 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
     double pipeline_cache_warm_load_ms = 0.0;
     bool pipeline_cache_rebuilt = false;
 
+    core::HardwareFingerprint hw_fp =
+        core::make_host_hardware_fingerprint("software", 0u, 0u, "Stratum CPU Profiler");
+    core::PerfBudgetSample budget_sample{};
+    budget_sample.scene = budget_scene_str.empty()
+        ? (doc_.name.empty() ? std::string("*") : doc_.name)
+        : budget_scene_str;
+    budget_sample.measured_frames = frames;
+
     if (gpu_backend_ && include_gpu) {
         ecs::World& w = play_.active ? play_.session.world() : edit_world_;
         assets::AssetRegistry& reg = play_.active ? play_.session.assets() : edit_assets_;
@@ -6396,6 +6433,24 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         pipeline_cache_bytes = gres->pipeline_cache_bytes;
         pipeline_cache_warm_load_ms = gres->pipeline_cache_warm_load_ms;
         pipeline_cache_rebuilt = gres->pipeline_cache_rebuilt;
+
+        hw_fp = core::make_host_hardware_fingerprint(
+            gres->backend.empty() ? std::string_view("vulkan") : std::string_view(gres->backend),
+            gres->vendor_id,
+            gres->device_id,
+            gres->device_name);
+        budget_sample.avg_frame_ms = gres->avg_frame_ms;
+        budget_sample.p50_frame_ms = (gres->p50_frame_ms > 0.0) ? gres->p50_frame_ms : gres->avg_frame_ms;
+        budget_sample.p95_frame_ms = (gres->p95_frame_ms > 0.0) ? gres->p95_frame_ms : gres->avg_frame_ms;
+        budget_sample.p99_frame_ms = (gres->p99_frame_ms > 0.0) ? gres->p99_frame_ms : budget_sample.p95_frame_ms;
+        budget_sample.avg_cpu_ms = (gres->avg_cpu_ms > 0.0) ? gres->avg_cpu_ms : gres->avg_frame_ms;
+        budget_sample.avg_gpu_ms = gres->avg_gpu_ms;
+        budget_sample.p50_gpu_ms = gres->p50_gpu_ms;
+        budget_sample.p95_gpu_ms = gres->p95_gpu_ms;
+        budget_sample.p99_gpu_ms = gres->p99_gpu_ms;
+        budget_sample.draw_calls = gres->main_draws + gres->shadow_draws;
+        const uint64_t peak_vram_b = std::max(gres->vram_used_bytes, gres->peak_vram_bytes);
+        budget_sample.peak_vram_mib = static_cast<double>(peak_vram_b) / (1024.0 * 1024.0);
 
         JsonValue gj = JsonValue::make_object();
         gj.set("gpu_active", gres->gpu_active);
@@ -6410,11 +6465,14 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         out.set("gpu", std::move(gj));
     } else {
         // Pure-CPU profile over N UI/transform ticks without mutating play simulation state
+        std::vector<double> cpu_frame_ms;
+        cpu_frame_ms.reserve(frames);
         const auto t0 = std::chrono::steady_clock::now();
         ecs::World& w = play_.active ? play_.session.world() : edit_world_;
         ui::UiContext& uictx = (play_.active && play_.session.ui_context() != nullptr)
             ? *play_.session.ui_context() : edit_ui_;
         for (uint32_t i = 0; i < frames; ++i) {
+            const auto f0 = std::chrono::steady_clock::now();
             core::Profiler::begin_frame();
             {
                 STRATUM_PROFILE_CAT("McpProfileFrame", "mcp");
@@ -6429,9 +6487,30 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
             }
             core::Profiler::record_counter("entity_count", static_cast<double>(w.alive_count()));
             core::Profiler::end_frame();
+            const auto f1 = std::chrono::steady_clock::now();
+            cpu_frame_ms.push_back(std::chrono::duration<double, std::milli>(f1 - f0).count());
         }
         const auto t1 = std::chrono::steady_clock::now();
         const double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::sort(cpu_frame_ms.begin(), cpu_frame_ms.end());
+        auto pct_cpu = [&](double p) noexcept -> double {
+            if (cpu_frame_ms.empty()) return 0.0;
+            if (cpu_frame_ms.size() == 1u) return cpu_frame_ms[0];
+            const double idx = p * static_cast<double>(cpu_frame_ms.size() - 1u);
+            const size_t lo = static_cast<size_t>(std::floor(idx));
+            const size_t hi = std::min(lo + 1u, cpu_frame_ms.size() - 1u);
+            const double frac = idx - static_cast<double>(lo);
+            return cpu_frame_ms[lo] * (1.0 - frac) + cpu_frame_ms[hi] * frac;
+        };
+
+        budget_sample.avg_frame_ms = total_ms / static_cast<double>(frames);
+        budget_sample.p50_frame_ms = pct_cpu(0.50);
+        budget_sample.p95_frame_ms = pct_cpu(0.95);
+        budget_sample.p99_frame_ms = pct_cpu(0.99);
+        budget_sample.avg_cpu_ms = budget_sample.avg_frame_ms;
+        budget_sample.p50_cpu_ms = budget_sample.p50_frame_ms;
+        budget_sample.p95_cpu_ms = budget_sample.p95_frame_ms;
+        budget_sample.p99_cpu_ms = budget_sample.p99_frame_ms;
 
         const rhi::CacheDirectorySummary disk_cache = rhi::inspect_cache_directory();
         pipeline_cache_warm = disk_cache.pipeline_cache_warm;
@@ -6637,6 +6716,77 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
                 sj.set("dot", srep.to_dot());
             }
             out.set("scheduler", std::move(sj));
+        }
+    }
+
+    // Attach matched hardware performance regression budget pass/fail + headroom metrics
+    {
+        budget_sample.peak_ram_mib =
+            static_cast<double>(std::max(pm.rss_bytes, pm.peak_rss_bytes)) / (1024.0 * 1024.0);
+        // Active MCP session holds live scene/asset allocations mid-session; teardown leak check
+        // applies only at full process/workload teardown, so record session_live_bytes separately.
+        const uint64_t session_live_bytes = MemoryTracker::total_live_bytes();
+        budget_sample.live_bytes_after_teardown = 0ULL;
+
+        auto resolve_opt_path = [&](const std::string& raw) -> std::filesystem::path {
+            std::filesystem::path p(raw);
+            if (p.is_relative() && !project_dir_.empty()) {
+                std::error_code ec;
+                if (std::filesystem::exists(project_dir_ / p, ec)) {
+                    return project_dir_ / p;
+                }
+            }
+            return p;
+        };
+
+        std::optional<core::PerfBudgetReport> brep;
+        if (!budget_file_str.empty()) {
+            const std::filesystem::path bf_path = resolve_opt_path(budget_file_str);
+            auto pres = core::load_perf_budget_profile(bf_path);
+            if (!pres) {
+                return std::unexpected(pres.error());
+            }
+            const std::array<core::PerfBudgetSample, 1> samples{budget_sample};
+            brep = core::evaluate_perf_budget(hw_fp, *pres, samples);
+        } else {
+            std::filesystem::path bdir;
+            if (!budget_dir_str.empty()) {
+                bdir = resolve_opt_path(budget_dir_str);
+                auto dres = core::load_perf_budget_profiles_dir(bdir);
+                if (!dres) {
+                    return std::unexpected(dres.error());
+                }
+                const std::array<core::PerfBudgetSample, 1> samples{budget_sample};
+                brep = core::evaluate_perf_budgets(hw_fp, *dres, samples);
+            } else {
+                const std::filesystem::path hint =
+                    project_dir_.empty() ? std::filesystem::path{} : (project_dir_ / "benchmarks" / "budgets");
+                bdir = core::resolve_default_budget_dir(hint);
+                if (!bdir.empty()) {
+                    if (auto dres = core::load_perf_budget_profiles_dir(bdir)) {
+                        const std::array<core::PerfBudgetSample, 1> samples{budget_sample};
+                        brep = core::evaluate_perf_budgets(hw_fp, *dres, samples);
+                    }
+                }
+            }
+        }
+
+        if (brep) {
+            if (auto parsed_br = scene::parse_json(core::format_perf_budget_report_json(*brep))) {
+                JsonValue bj = std::move(*parsed_br);
+                bj.set("available", true);
+                bj.set("teardown_leak_checked", false);
+                bj.set("session_live_bytes", session_live_bytes);
+                out.set("hardware_budget", std::move(bj));
+            }
+        } else {
+            JsonValue bj = JsonValue::make_object();
+            bj.set("available", false);
+            bj.set("passed", false);
+            bj.set("teardown_leak_checked", false);
+            bj.set("session_live_bytes", session_live_bytes);
+            bj.set("reason", "No default benchmarks/budgets directory found; pass budget_dir or budget_file");
+            out.set("hardware_budget", std::move(bj));
         }
     }
 

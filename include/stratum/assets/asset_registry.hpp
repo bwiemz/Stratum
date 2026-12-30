@@ -87,6 +87,8 @@ public:
     [[nodiscard]] std::vector<uint64_t> all_mesh_ids() const;
 
     [[nodiscard]] size_t mesh_count() const noexcept;
+    [[nodiscard]] uint64_t registry_id() const noexcept;
+    [[nodiscard]] uint64_t mesh_revision() const noexcept;
     [[nodiscard]] uint64_t tracked_bytes() const noexcept;
     [[nodiscard]] std::unordered_set<std::string> resident_mesh_uris() const;
 
@@ -112,6 +114,7 @@ public:
         bool srgb = true) const noexcept;
     [[nodiscard]] std::vector<uint64_t> all_texture_ids() const;
     [[nodiscard]] size_t texture_count() const noexcept;
+    [[nodiscard]] uint64_t texture_revision() const noexcept;
     [[nodiscard]] std::unordered_set<std::string> resident_texture_keys() const;
 
     bool unload_texture(uint64_t id) noexcept;
@@ -210,13 +213,18 @@ private:
     void dispatch_queued_async_loads(core::JobSystem* fallback_jobs = nullptr);
     void drain_async_state() noexcept;
 
+    static uint64_t next_registry_id() noexcept;
+
     mutable std::mutex registry_mutex_;
+    uint64_t registry_id_ = 0u;
     const AssetDatabase* asset_db_ = nullptr;
     std::unordered_map<uint64_t, AssetEntry> entries_;
     std::unordered_map<std::string, uint64_t> uri_to_id_;
     std::unordered_map<uint64_t, TextureEntry> tex_entries_;
     std::unordered_map<std::string, uint64_t> tex_uri_to_id_;
     uint64_t total_tracked_bytes_ = 0;
+    uint64_t mesh_revision_ = 1u;
+    uint64_t texture_revision_ = 1u;
 
     std::shared_ptr<AssetResidencyManager> residency_;
     std::shared_ptr<AsyncState> async_;

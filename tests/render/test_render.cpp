@@ -43,6 +43,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -8283,6 +8284,142 @@ STRATUM_TEST(rank16_debug_view_modes_and_gpu_debug_line_overlays) {
             STRATUM_EXPECT_EQ(renderer.context().validation_sync_error_count(), 0ULL);
         }
         renderer.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank7_nextgen_frame1_velocity_and_asset_registry_aba_reuse) {
+    {
+        ecs::World world;
+        const ecs::Entity cam = world.create_entity();
+        world.add_component(cam, ecs::TransformComponent{
+            .position = {0.0f, 1.0f, 4.0f},
+            .rotation = make_look_at_quat({0.0f, 1.0f, 4.0f}, {0.0f, 0.8f, 0.0f})
+        });
+        world.add_component(cam, ecs::CameraComponent{
+            .fov_y_deg = 55.0f, .near_z = 0.1f, .far_z = 50.0f, .primary = true
+        });
+
+        const ecs::Entity sun = world.create_entity();
+        world.add_component(sun, ecs::DirectionalLightComponent{
+            .direction = {-0.4f, -1.0f, -0.3f},
+            .color = {1.0f, 0.96f, 0.92f},
+            .intensity = 2.5f,
+            .cast_shadows = true
+        });
+
+        const ecs::Entity box = world.create_entity();
+        world.add_component(box, ecs::TransformComponent{
+            .position = {1.1f, 0.8f, -0.6f},
+            .scale = {1.2f, 1.2f, 1.2f}
+        });
+        world.add_component(box, ecs::MeshRendererComponent{.mesh_asset_id = 0ULL});
+        world.add_component(box, ecs::MaterialComponent{
+            .base_color = {0.85f, 0.35f, 0.25f, 1.0f},
+            .metallic = 0.1f,
+            .roughness = 0.45f
+        });
+
+        // Placement-new ABA AssetRegistry storage to verify renderer never hits stale address+rev cache
+        alignas(assets::AssetRegistry) unsigned char reg_storage[sizeof(assets::AssetRegistry)];
+        auto* assets_a = ::new (static_cast<void*>(reg_storage)) assets::AssetRegistry();
+        auto cube_id = assets_a->load_mesh("proc://cube");
+        STRATUM_EXPECT_TRUE(cube_id.has_value());
+        world.get<ecs::MeshRendererComponent>(box)->mesh_asset_id = *cube_id;
+        ecs::propagate_transforms(world);
+
+        Renderer renderer;
+        RendererConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 160u;
+        cfg.height = 90u;
+        cfg.enable_validation = true;
+        cfg.enable_advanced_lighting = true;
+        cfg.enable_taa = false;
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+
+        auto measure_max_velocity_delta = [&]() -> int {
+            std::vector<uint8_t> vel_rgba;
+            uint32_t vw = 0u, vh = 0u;
+            auto st = renderer.readback_attachment_preview_rgba8("Velocity", 160u, vel_rgba, vw, vh);
+            STRATUM_EXPECT_TRUE(st.has_value());
+            if (!st) return 999;
+            int max_dev = 0;
+            for (size_t i = 0u; i + 3u < vel_rgba.size(); i += 4u) {
+                const int dr = std::abs(static_cast<int>(vel_rgba[i + 0u]) - 128);
+                const int dg = std::abs(static_cast<int>(vel_rgba[i + 1u]) - 128);
+                const int db = static_cast<int>(vel_rgba[i + 2u]);
+                max_dev = std::max({max_dev, dr, dg, db});
+            }
+            return max_dev;
+        };
+
+        // Frame 1: static entity MUST have zero screen-space velocity (no zero-matrix prev_t collapse!)
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, *assets_a).has_value());
+        const int frame1_dev = measure_max_velocity_delta();
+        STRATUM_EXPECT_TRUE(frame1_dev <= 2);
+
+        // Frame 2: translate entity significantly -> MUST emit real non-zero velocity
+        world.get<ecs::TransformComponent>(box)->position.x = -0.9f;
+        world.get<ecs::TransformComponent>(box)->dirty = true;
+        ecs::propagate_transforms(world);
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, *assets_a).has_value());
+        const int frame2_dev = measure_max_velocity_delta();
+        STRATUM_EXPECT_TRUE(frame2_dev >= 16);
+
+        // Frame 3: static again -> velocity returns to zero
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, *assets_a).has_value());
+        const int frame3_dev = measure_max_velocity_delta();
+        STRATUM_EXPECT_TRUE(frame3_dev <= 2);
+
+        // ABA AssetRegistry reuse at the EXACT same address with identical mesh_revision (1 load)
+        const size_t uploaded_before = renderer.uploaded_mesh_count();
+        std::vector<uint8_t> frame_cube;
+        uint32_t rw = 0u, rh = 0u;
+        STRATUM_EXPECT_TRUE(renderer.readback_ldr_rgba8(frame_cube, rw, rh).has_value());
+
+        assets_a->~AssetRegistry();
+        auto* assets_b = ::new (static_cast<void*>(reg_storage)) assets::AssetRegistry();
+        auto sphere_id = assets_b->load_mesh("proc://sphere");
+        STRATUM_EXPECT_TRUE(sphere_id.has_value());
+        STRATUM_EXPECT_NE(*sphere_id, *cube_id);
+        world.get<ecs::MeshRendererComponent>(box)->mesh_asset_id = *sphere_id;
+        world.get<ecs::TransformComponent>(box)->position = {0.0f, 0.8f, 0.0f};
+        world.get<ecs::TransformComponent>(box)->dirty = true;
+        ecs::propagate_transforms(world);
+
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, *assets_b).has_value());
+        STRATUM_EXPECT_TRUE(renderer.uploaded_mesh_count() > uploaded_before);
+        std::vector<uint8_t> frame_sphere;
+        STRATUM_EXPECT_TRUE(renderer.readback_ldr_rgba8(frame_sphere, rw, rh).has_value());
+        STRATUM_EXPECT_EQ(frame_cube.size(), frame_sphere.size());
+        double diff_sum = 0.0;
+        for (size_t i = 0u; i < frame_cube.size(); i += 4u) {
+            diff_sum += std::abs(static_cast<double>(frame_cube[i + 0u]) - static_cast<double>(frame_sphere[i + 0u]));
+            diff_sum += std::abs(static_cast<double>(frame_cube[i + 1u]) - static_cast<double>(frame_sphere[i + 1u]));
+            diff_sum += std::abs(static_cast<double>(frame_cube[i + 2u]) - static_cast<double>(frame_sphere[i + 2u]));
+        }
+        const double mae = frame_cube.empty() ? 0.0 : (diff_sum / static_cast<double>((frame_cube.size() / 4u) * 3u));
+        STRATUM_EXPECT_TRUE(mae > 2.0);
+
+        if (renderer.context().validation_enabled()) {
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            STRATUM_EXPECT_EQ(renderer.context().validation_sync_error_count(), 0ULL);
+        }
+        renderer.shutdown();
+
+        // Post-shutdown re-init Frame 1 MUST ALSO have zero velocity!
+        STRATUM_EXPECT_TRUE(renderer.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(renderer.render_world(world, *assets_b).has_value());
+        const int reinit_frame1_dev = measure_max_velocity_delta();
+        STRATUM_EXPECT_TRUE(reinit_frame1_dev <= 2);
+        if (renderer.context().validation_enabled()) {
+            STRATUM_EXPECT_EQ(renderer.context().validation_error_count(), 0ULL);
+            STRATUM_EXPECT_EQ(renderer.context().validation_sync_error_count(), 0ULL);
+        }
+        renderer.shutdown();
+        assets_b->~AssetRegistry();
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

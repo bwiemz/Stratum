@@ -712,7 +712,9 @@ private:
         rhi::GpuBuffer debug_line_vtx_buf{};
 
         uint32_t instance_capacity = 0;
+        uint32_t prev_instance_capacity = 0;
         uint32_t material_capacity = 0;
+        uint32_t material_param_capacity = 0;
         uint32_t draw_cmd_capacity = 0;
         uint32_t skinned_desc_capacity = 0;
         size_t debug_line_vtx_capacity = 0u;
@@ -831,7 +833,9 @@ private:
     [[nodiscard]] Status ensure_frame_capacity(FrameResources& fr,
                                                uint32_t min_instances,
                                                uint32_t min_materials,
-                                               uint32_t min_draw_cmds);
+                                               uint32_t min_draw_cmds,
+                                               uint32_t min_prev_instances = 64u,
+                                               uint32_t min_material_param_slots = 64u);
     void write_frame_descriptors(FrameResources& fr);
     void write_frame_postprocess_descriptors(FrameResources& fr);
     void write_timestamp(VkCommandBuffer cmd,
@@ -1073,14 +1077,26 @@ private:
 
     std::array<FrameResources, kMaxFramesInFlight> frames_{};
 
+    struct PrevEntityModelSlot {
+        uint64_t last_seen_frame = 0u;
+        uint32_t generation = 0u;
+        float model_rows[12]{};
+    };
+
     // Reusable per-frame CPU staging vectors (avoid heap churn in steady state)
     std::vector<GpuInstanceData> cpu_instances_;
     std::vector<GpuPrevTransform> cpu_prev_instances_;
     std::vector<GpuMaterialData> cpu_materials_;
     std::vector<Float4> cpu_material_params_;
     FrameLightingExtract lighting_extract_{};
-    std::unordered_map<uint64_t, std::array<float, 12>> prev_entity_models_;
-    std::unordered_map<uint64_t, std::array<float, 12>> next_entity_models_;
+    std::vector<PrevEntityModelSlot> prev_entity_model_slots_;
+    uint64_t prev_model_tracking_frame_ = 1u;
+    uint64_t synced_mesh_registry_id_ = 0u;
+    uint64_t synced_mesh_revision_ = 0u;
+    bool synced_meshlets_enabled_ = false;
+    bool synced_vgeo_enabled_ = false;
+    uint64_t synced_tex_registry_id_ = 0u;
+    uint64_t synced_tex_revision_ = 0u;
     Mat4 prev_view_proj_{Mat4::identity()};
     bool has_prev_frame_ = false;
 

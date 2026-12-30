@@ -668,6 +668,11 @@ Status TerrainRenderer::prepare_frame(
     ++frame_counter_;
     flush_deferred_destroys(false);
 
+    if (terrains_.empty() && !world.has_any<ecs::TerrainComponent>()) {
+        gpu_stats_ = TerrainGpuStats{};
+        return {};
+    }
+
     for (auto& [_, entry] : terrains_) {
         entry.alive_this_frame = false;
     }

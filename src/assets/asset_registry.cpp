@@ -313,8 +313,14 @@ struct AssetRegistry::AsyncState {
     std::deque<CompletedJob> completed_queue;
 };
 
+uint64_t AssetRegistry::next_registry_id() noexcept {
+    static std::atomic<uint64_t> counter{1u};
+    return counter.fetch_add(1u, std::memory_order_relaxed);
+}
+
 AssetRegistry::AssetRegistry()
-    : residency_(std::make_shared<AssetResidencyManager>()),
+    : registry_id_(next_registry_id()),
+      residency_(std::make_shared<AssetResidencyManager>()),
       async_(std::make_shared<AsyncState>()) {}
 
 AssetRegistry::~AssetRegistry() {
@@ -323,12 +329,16 @@ AssetRegistry::~AssetRegistry() {
 
 AssetRegistry::AssetRegistry(AssetRegistry&& other) noexcept {
     std::lock_guard lock(other.registry_mutex_);
+    registry_id_ = next_registry_id();
+    other.registry_id_ = next_registry_id();
     asset_db_ = std::exchange(other.asset_db_, nullptr);
     entries_ = std::move(other.entries_);
     uri_to_id_ = std::move(other.uri_to_id_);
     tex_entries_ = std::move(other.tex_entries_);
     tex_uri_to_id_ = std::move(other.tex_uri_to_id_);
     total_tracked_bytes_ = std::exchange(other.total_tracked_bytes_, 0ULL);
+    mesh_revision_ = std::exchange(other.mesh_revision_, other.mesh_revision_ + 1u);
+    texture_revision_ = std::exchange(other.texture_revision_, other.texture_revision_ + 1u);
     residency_ = std::move(other.residency_);
     async_ = std::move(other.async_);
     other.residency_ = std::make_shared<AssetResidencyManager>();
@@ -339,12 +349,18 @@ AssetRegistry& AssetRegistry::operator=(AssetRegistry&& other) noexcept {
     if (this != &other) {
         clear();
         std::scoped_lock lock(registry_mutex_, other.registry_mutex_);
+        registry_id_ = next_registry_id();
+        other.registry_id_ = next_registry_id();
         asset_db_ = std::exchange(other.asset_db_, nullptr);
         entries_ = std::move(other.entries_);
         uri_to_id_ = std::move(other.uri_to_id_);
         tex_entries_ = std::move(other.tex_entries_);
         tex_uri_to_id_ = std::move(other.tex_uri_to_id_);
         total_tracked_bytes_ = std::exchange(other.total_tracked_bytes_, 0ULL);
+        mesh_revision_ = mesh_revision_ + other.mesh_revision_ + 1u;
+        texture_revision_ = texture_revision_ + other.texture_revision_ + 1u;
+        ++other.mesh_revision_;
+        ++other.texture_revision_;
         residency_ = std::move(other.residency_);
         async_ = std::move(other.async_);
         other.residency_ = std::make_shared<AssetResidencyManager>();
@@ -521,6 +537,7 @@ uint64_t AssetRegistry::register_mesh_internal(std::string_view uri,
         total_tracked_bytes_ += bytes;
         uri_to_id_[uri_str] = id;
         entries_.emplace(id, AssetEntry{uri_str, std::move(mesh), bytes, prev_refs});
+        ++mesh_revision_;
     }
 
     if (residency_) {
@@ -587,6 +604,16 @@ size_t AssetRegistry::mesh_count() const noexcept {
     return entries_.size();
 }
 
+uint64_t AssetRegistry::registry_id() const noexcept {
+    std::lock_guard lock(registry_mutex_);
+    return registry_id_;
+}
+
+uint64_t AssetRegistry::mesh_revision() const noexcept {
+    std::lock_guard lock(registry_mutex_);
+    return mesh_revision_;
+}
+
 uint64_t AssetRegistry::tracked_bytes() const noexcept {
     std::lock_guard lock(registry_mutex_);
     return total_tracked_bytes_;
@@ -614,6 +641,7 @@ bool AssetRegistry::unload_mesh(uint64_t id) noexcept {
         total_tracked_bytes_ -= it->second.tracked_bytes;
         uri_to_id_.erase(it->second.uri);
         entries_.erase(it);
+        ++mesh_revision_;
     }
     if (residency_) {
         residency_->on_unloaded(id, AssetKind::Mesh);
@@ -840,6 +868,7 @@ uint64_t AssetRegistry::register_texture_internal(std::string_view uri,
         tex_entries_.emplace(
             id,
             TextureEntry{uri_str, std::move(cache_key), std::move(texture), bytes, prev_refs});
+        ++texture_revision_;
     }
 
     if (residency_) {
@@ -910,6 +939,11 @@ size_t AssetRegistry::texture_count() const noexcept {
     return tex_entries_.size();
 }
 
+uint64_t AssetRegistry::texture_revision() const noexcept {
+    std::lock_guard lock(registry_mutex_);
+    return texture_revision_;
+}
+
 std::unordered_set<std::string> AssetRegistry::resident_texture_keys() const {
     std::lock_guard lock(registry_mutex_);
     std::unordered_set<std::string> out;
@@ -947,6 +981,7 @@ bool AssetRegistry::unload_texture(uint64_t id) noexcept {
             }
         }
         tex_entries_.erase(it);
+        ++texture_revision_;
     }
     if (residency_) {
         residency_->on_unloaded(id, AssetKind::Texture);
@@ -1584,6 +1619,7 @@ uint32_t AssetRegistry::pump_async_loads(uint32_t max_commits, core::JobSystem* 
                 total_tracked_bytes_ += bytes;
                 uri_to_id_[job.canonical_uri] = id;
                 entries_.emplace(id, AssetEntry{job.canonical_uri, std::move(job.mesh), bytes, prev_refs});
+                ++mesh_revision_;
             }
             if (residency_) {
                 AssetSourceDesc src{};
@@ -1619,6 +1655,7 @@ uint32_t AssetRegistry::pump_async_loads(uint32_t max_commits, core::JobSystem* 
                 tex_entries_.emplace(
                     id,
                     TextureEntry{job.canonical_uri, std::move(cache_key), std::move(job.texture), bytes, prev_refs});
+                ++texture_revision_;
             }
             if (residency_) {
                 if (job.planned_asset_id != id) {
@@ -1822,6 +1859,7 @@ EvictionReport AssetRegistry::evict_unused(
                 total_tracked_bytes_ -= freed;
                 uri_to_id_.erase(it->second.uri);
                 entries_.erase(it);
+                ++mesh_revision_;
                 erased = true;
             }
         }
@@ -1853,6 +1891,7 @@ EvictionReport AssetRegistry::evict_unused(
                     }
                 }
                 tex_entries_.erase(it);
+                ++texture_revision_;
                 erased = true;
             }
         }
@@ -1976,6 +2015,7 @@ ResidencyEnforceResult AssetRegistry::enforce_residency_budget(
                     total_tracked_bytes_ -= freed_cpu;
                     uri_to_id_.erase(it->second.uri);
                     entries_.erase(it);
+                    ++mesh_revision_;
                     evicted = true;
                     still_present = false;
                 }
@@ -2016,6 +2056,7 @@ ResidencyEnforceResult AssetRegistry::enforce_residency_budget(
                         }
                     }
                     tex_entries_.erase(it);
+                    ++texture_revision_;
                     evicted = true;
                     still_present = false;
                 }
@@ -2113,6 +2154,8 @@ void AssetRegistry::clear() noexcept {
         uri_to_id_.clear();
         tex_entries_.clear();
         tex_uri_to_id_.clear();
+        ++mesh_revision_;
+        ++texture_revision_;
     }
     if (residency_) {
         residency_->clear();

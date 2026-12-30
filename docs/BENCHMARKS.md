@@ -1,6 +1,6 @@
 # Stratum Performance & Memory Benchmarks
 
-This document details Stratum's reproducible benchmark methodology, exact recorded measurements from `stratum_bench` (post P0–P2 completion), **measured same-host head-to-head Vulkan comparisons against base Unreal Engine 5.9 (`5.9.0-preview-2`)**, and comparisons against **cited UE 5.9 baselines** and **projected Unreal Engine 6 targets** across four standardized 3D workloads.
+This document details Stratum's reproducible benchmark methodology, **fresh dual-GPU Stratum measurements** (post Rank 7 CPU hot-path optimization & hardware-specific regression budgets), **measured same-host head-to-head Vulkan comparisons against base Unreal Engine 5.9 (`5.9.0-preview-2`)**, and strictly separated **predefined synthetic reference target budgets** across four standardized 3D workloads plus both live demo games.
 
 ---
 
@@ -9,120 +9,115 @@ This document details Stratum's reproducible benchmark methodology, exact record
 ### Hardware & Build Configuration
 
 - **CPU**: AMD Ryzen 7 9800X3D (8C/16T Zen 5, AVX2 + FMA)
-- **GPU**: NVIDIA RTX PRO 4500 Blackwell (`Vulkan 1.4.370`, driver `620.85.02`, `32,623 MiB` VRAM, `timestampPeriod = 1.0 ns`, `VK_EXT_memory_budget` supported)
+- **GPU0 (Discrete)**: NVIDIA RTX PRO 4500 Blackwell (`0x10DE:0x2C31`, Vulkan `1.4.357`, driver `620.85.02`, `32,623 MiB` VRAM, `timestampPeriod = 1.0 ns`, `VK_EXT_memory_budget` supported)
+- **GPU1 (Integrated)**: AMD Ryzen 7 9800X3D Integrated 2-CU RDNA2 iGPU (`0x1002:0x13C0`, `RADV RAPHAEL_MENDOCINO`, Mesa `26.3.3`, Vulkan `1.4.363`, `timestampPeriod = 10.0 ns`, compute+indirect fallback for GFX10.3 mesh-shader errata)
 - **System Memory**: 60 GiB RAM
-- **OS**: Linux (`x86_64`, CachyOS `7.4.0-4-cachyos`)
+- **OS**: Linux (`x86_64`, CachyOS)
 - **Stratum Build**: C++23 Release (`-O3 -DNDEBUG -mavx2 -mfma -mf16c`, Ninja, standalone `stratum_bench`)
-- **Unreal Engine 5.9 Build**: Base UE `5.9.0-preview-2` (`/home/brandon/UE5.9-src`), `UnrealEditor -game -vulkan -RenderOffScreen` (`Development` config, warm shader cache, no Editor Slate UI)
+- **Base Unreal Engine 5.9 Reference**: Base UE `5.9.0-preview-2` (`/home/brandon/UE5.9-src`), `UnrealEditor -game -vulkan -RenderOffScreen` (`Development` config, warm shader cache, no Editor Slate UI; recorded on this identical workstation `2026-12-27`, commit `01c7157`)
 - **Resolution**: `1280x720` headless offscreen Vulkan rendering (`r.ScreenPercentage 100`, VSync OFF, FPS uncapped)
 
 ### Measurement Rules (`benchmarks/src/benchmark_suite.cpp`)
 
 - **Warmup + Timed Window**: `60` warmup frames followed by `300` timed frames per workload on both engines.
-- **Zero Artificial Stalls**: No screenshot readbacks and no per-frame queue/device idle stalls occur inside the timed loop. Stratum reads GPU pass timings non-stalling via a 2-frames-in-flight `VK_QUERY_TYPE_TIMESTAMP` ring; UE 5.9 records `GGameThreadTime`, `GRenderThreadTime`, and `RHIGetGPUFrameCycles(0)` alongside wall-clock `FPlatformTime::Seconds()`.
-- **System RAM**: Sampled identically from `/proc/self/status` (`VmRSS` steady-state average, `VmHWM` peak RSS) every 15 frames in isolated per-workload processes.
-- **VRAM**: Measured identically on both engines via external per-PID `nvidia-smi -q -d PIDS` (`Used GPU Memory`, capturing Vulkan graphics + compute framebuffer allocations), alongside Stratum's internal `rhi::GpuAllocator` (`tracked_used_bytes`) and `VK_EXT_memory_budget` (`driver_usage_bytes`).
-- **Visual Verification & Teardown Leak Gate**: Every Stratum workload verifies `MemoryTracker::total_live_bytes() == 0` after teardown; every UE 5.9 workload captures a post-window `1280x720` verification PNG outside the timed loop to confirm valid 3D geometry, lighting, shadows, and physics rendering.
+- **Zero Artificial Stalls**: No screenshot readbacks and no per-frame queue/device idle stalls occur inside the timed loop. Stratum reads GPU pass timings non-stalling via a 2-frames-in-flight `VK_QUERY_TYPE_TIMESTAMP` ring and computes exact P50/P95/P99 percentiles for total wall-clock, CPU, and GPU frame times.
+- **System RAM**: Sampled identically from `/proc/self/status` (`VmRSS` steady-state average, `VmHWM` peak RSS).
+- **VRAM**: Reported via `rhi::GpuAllocator` (`tracked_used_bytes` / `tracked_peak_bytes`) and `VK_EXT_memory_budget` (`driver_usage_bytes`), and cross-checked on the UE 5.9 same-host comparison with per-PID `nvidia-smi -q -d PIDS`.
+- **Zero-Leak Teardown Gate**: Every workload verifies `MemoryTracker::total_live_bytes() == 0` after teardown.
 
-### Reproduce Locally (Stratum)
+### Reproduce Locally & Enforce Hardware Regression Budgets
 
 ```bash
-git clone https://github.com/bwiemz/Stratum.git
-cd Stratum
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATUM_WERROR=ON
-cmake --build build -j
+cmake --build build -j4
 
-./build/benchmarks/stratum_bench --frames 300 --json build/bench_results.json
+# Enforce hardware-specific regression budgets on GPU0 and GPU1 (non-zero exit on any violation)
+./build/benchmarks/stratum_bench --scene all --frames 300 --gpu 0 --check-budget --budget-dir benchmarks/budgets --write-report build/budget_gpu0.json
+./build/benchmarks/stratum_bench --scene all --frames 300 --gpu 1 --check-budget --budget-dir benchmarks/budgets --write-report build/budget_gpu1.json
+
 # Or via unified CLI:
-./build/src/cli/stratum bench --scene all --frames 300 --json build/bench_results.json
+./build/src/cli/stratum bench --scene all --frames 300 --gpu 0 --check-budget --budget-dir benchmarks/budgets
 ```
 
 ---
 
-## 2. Recorded Stratum Measurements (`stratum_bench`, Post P0–P2)
+## 2. Fresh Dual-GPU Stratum Measurements & Hardware Budgets (`benchmarks/budgets/`)
 
-### Isolated Per-Scene Metrics (60 Warmup + 300 Timed Frames, `1280x720`)
+### Dense Scene CPU Optimization (Rank 7)
 
-| Workload | Avg Frame | P50 | P95 | P99 | FPS | CPU Time | GPU Time | Steady RSS | Peak RSS | Tracked VRAM | Driver VRAM (`VK_EXT`) | External VRAM (`nvidia-smi`) | Teardown Leaks |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`empty`** (1 floor plane, sun, camera) | **0.043 ms** | 0.042 ms | 0.052 ms | 0.088 ms | **23,359.2** | 0.043 ms | **0.033 ms** | **156.82 MB** | 156.82 MB | **34.17 MB** | **36.62 MB** | **55.3 MiB** (pk 60.0) | 0 B |
-| **`dense`** (10,081 PBR instances, dynamic transforms) | **0.687 ms** | 0.677 ms | 0.725 ms | 0.758 ms | **1,456.0** | 0.687 ms | **0.266 ms** | **196.97 MB** | 196.97 MB | **39.40 MB** | **36.62 MB** | **56.3 MiB** (pk 60.0) | 0 B |
-| **`physics`** (2,048 dynamic rigid bodies + 5 static colliders + PBR) | **2.784 ms** | 2.774 ms | 3.820 ms | 3.911 ms | **359.2** | 2.784 ms | **0.121 ms** | **165.19 MB** | 165.19 MB | **35.25 MB** | **36.62 MB** | **56.7 MiB** (pk 60.0) | 0 B |
-| **`nextgen`** (1,201 meshlet/textured/skinned instances + GI/SSR + SSAO + bloom + TAA + 3D audio + scripting) | **0.404 ms** | 0.388 ms | 0.517 ms | 0.611 ms | **2,478.0** | 0.403 ms | **0.379 ms** | **161.21 MB** | 161.21 MB | **96.76 MB** | **131.62 MB** | **144.2 MiB** (pk 155.0) | 0 B |
+Prior to Rank 7, `dense` (10,081 dynamic PBR instances) had regressed from `0.687 ms -> 1.075 ms` (`+56.5%`) on CPU while GPU time remained flat (`0.262 ms`). Profiling pinpointed five CPU hot spots inside `Renderer::render_world()` and `ecs::propagate_transforms()`:
+1. Unconditional per-entity `cpu_material_params_` fill (`2.58 MB/frame`) + PCIe write-combined `memcpy` into `material_param_buf` even when zero custom `.stmat` v2 shaders were active (`-6.11 MiB` VRAM + huge CPU/bandwidth savings).
+2. Per-frame heap churn in `std::unordered_map prev_entity_models_ / next_entity_models_` (`10,081` heap allocs + frees/frame), replaced by a zero-allocation flat generation-tagged `PrevEntityModelSlot` table skipped entirely in baseline PBR (`!nextgen_pbr`).
+3. Per-entity `world.get<MaterialComponent>(e)` lookups replaced by archetype-level `World::each_chunk_opt<>()` + 64-slot direct-mapped mesh ID cache.
+4. Flat-world zero-allocation fast path in `ecs::propagate_transforms()` when `!world.has_any<HierarchyComponent>()`.
+5. Steady-state `AssetRegistry` revision caching in `sync_mesh_pool()` / `sync_texture_pool()`, `!adv_lighting` guard on `extract_world_lighting()`, and zero-entity early-outs in `ParticleRenderer`/`TerrainRenderer`/`FoliageRenderer`.
 
-### CPU, Physics & GPU Pass Breakdown (`--scene all`, `build/bench_results.json`)
+Result on GPU0 (`NVIDIA RTX PRO 4500 Blackwell`): **`dense` dropped from `1.075 ms` (`930.6 FPS`) to `0.410 ms` (`2,439.0 FPS`) — `-61.9%` (`2.62x` faster)**, surpassing even the original P0–P2 baseline (`0.687 ms`) by **`-40.3%`**, with identical draw counts (`6,003` main / `5,198` shadow) and zero visual regression (`test_visual_regression_gpu` 100% PASS with Khronos VVL + SyncVal).
 
-| Workload | Avg Frame | `cpu_record_ms` | `physics_ms` | `gpu_cull_ms` | `gpu_shadow_ms` | `gpu_pbr_ms` | `gpu_ssao_ms` | `gpu_gi_ms` | `gpu_bloom_ms` | `gpu_taa_ms` | `gpu_tonemap_ms` | Avg Main / Meshlet Draws | Avg Shadow Draws |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`empty`** | 0.043 ms | 0.043 ms | 0.000 ms | 0.001 ms | 0.005 ms | 0.012 ms | 0.000 ms | 0.000 ms | 0.000 ms | 0.000 ms | 0.008 ms | 1 / 0 | 1 |
-| **`dense`** | 0.687 ms | 0.292 ms | 0.000 ms | 0.001 ms | 0.111 ms | 0.133 ms | 0.000 ms | 0.000 ms | 0.000 ms | 0.000 ms | 0.009 ms | 6,003 / 0 | 5,198 |
-| **`physics`** | 2.836 ms | 0.090 ms | 2.745 ms | 0.001 ms | 0.044 ms | 0.058 ms | 0.000 ms | 0.000 ms | 0.000 ms | 0.000 ms | 0.009 ms | 2,046 / 0 | 1,805 |
-| **`nextgen`** | 0.398 ms | 0.347 ms | 0.000 ms | 0.001 ms | 0.026 ms | 0.080 ms | 0.021 ms | 0.001 ms | 0.025 ms | 0.023 ms | 0.009 ms | 2,449 / 2,449 | 2,454 |
+### GPU0: NVIDIA RTX PRO 4500 Blackwell (`0x10DE:0x2C31`, `nvidia_rtx_pro_4500_blackwell.json`)
+
+| Workload (`1280x720` Vulkan) | Avg Frame | P50 / P95 / P99 | FPS | CPU / GPU | Peak RSS | Tracked VRAM (Driver) | Budget Limit (Avg / P95 / RAM / VRAM) | Teardown | Gate |
+|---|---:|---:|---:|---:|---:|---:|---|---:|---|
+| **`empty`** | **0.052 ms** | 0.051 / 0.058 / 0.158 ms | **19,180.0** | 0.052 / 0.042 ms | 283.2 MB | 36.1 MB (56.1 MB) | `0.35 / 0.65 ms`, `420 / 64 MiB` | 0 B | **PASS** |
+| **`dense`** | **0.410 ms** | 0.405 / 0.435 / 0.494 ms | **2,439.0** | 0.410 / 0.260 ms | 295.8 MB | 40.1 MB (56.1 MB) | `0.75 / 0.95 ms`, `450 / 64 MiB` | 0 B | **PASS** |
+| **`physics`** | **2.950 ms** | 2.892 / 3.971 / 4.118 ms | **339.0** | 2.950 / 0.137 ms | 300.9 MB | 36.9 MB (56.1 MB) | `4.50 / 6.50 ms`, `460 / 64 MiB` | 0 B | **PASS** |
+| **`nextgen`** | **0.428 ms** | 0.411 / 0.531 / 0.625 ms | **2,335.2** | 0.428 / 0.405 ms | 305.8 MB | 129.6 MB (167.1 MB) | `1.50 / 3.50 ms`, `480 / 192 MiB` | 0 B | **PASS** |
+
+### GPU1: AMD RADV RAPHAEL_MENDOCINO (`0x1002:0x13C0`, `amd_radv_raphael_mendocino.json`)
+
+| Workload (`1280x720` Vulkan) | Avg Frame | P50 / P95 / P99 | FPS | CPU / GPU | Peak RSS | Tracked VRAM (Driver) | Budget Limit (Avg / P95 / RAM / VRAM) | Teardown | Gate |
+|---|---:|---:|---:|---:|---:|---:|---|---:|---|
+| **`empty`** | **0.935 ms** | 0.934 / 0.973 / 1.001 ms | **1,069.6** | 0.935 / 0.931 ms | 112.1 MB | 36.5 MB (40.7 MB) | `2.00 / 2.50 ms`, `384 / 64 MiB` | 0 B | **PASS** |
+| **`dense`** | **5.683 ms** | 5.686 / 5.767 / 5.855 ms | **175.9** | 5.683 / 5.680 ms | 119.0 MB | 40.5 MB (40.7 MB) | `8.50 / 10.00 ms`, `420 / 64 MiB` | 0 B | **PASS** |
+| **`physics`** | **3.015 ms** | 2.869 / 4.026 / 4.237 ms | **331.7** | 3.014 / 2.587 ms | 121.2 MB | 37.3 MB (40.7 MB) | `5.50 / 7.50 ms`, `420 / 64 MiB` | 0 B | **PASS** |
+| **`nextgen`** | **12.474 ms** | 12.468 / 12.558 / 12.761 ms | **80.2** | 12.474 / 12.457 ms | 121.5 MB | 130.7 MB (152.2 MB) | `16.67 / 19.00 ms`, `448 / 192 MiB` | 0 B | **PASS** |
+
+### Live Demo Games (`--p3-all --verify-completion --check-budget`)
+
+| Game | Hardware / Profile | Avg / P95 Frame | Avg GPU | Peak RSS / VRAM | Teardown | Gate |
+|---|---|---:|---:|---:|---:|---|
+| **Aether Citadel** (full P3 campaign, 160 ticks) | GPU0 (`nvidia_rtx_pro_4500_blackwell`) | 9.98 / 18.46 ms | 1.16 ms | 380.1 / 196.9 MiB | 0 B | **PASS** (10/10) |
+| **Aether Citadel** (full P3 campaign, 160 ticks) | GPU1 (`amd_radv_raphael_mendocino`) | 38.34 / 59.18 ms | 36.10 ms | 147.9 / 209.0 MiB | 0 B | **PASS** (10/10) |
+| **Solaris Vanguard** (relocated pure-SDK, 180 ticks) | GPU0 (`nvidia_rtx_pro_4500_blackwell`) | 2.87 / 3.00 ms | 0.80 ms | 374.4 / 188.7 MiB | 0 B | **PASS** (10/10) |
+| **Solaris Vanguard** (relocated pure-SDK, 180 ticks) | GPU1 (`amd_radv_raphael_mendocino`) | 34.29 / 35.05 ms | 33.21 ms | 146.2 / 200.2 MiB | 0 B | **PASS** (10/10) |
 
 ---
 
 ## 3. Measured Same-Host Head-to-Head vs. Base Unreal Engine 5.9
 
-All measurements below were captured on the **same machine** (Ryzen 7 9800X3D + NVIDIA RTX PRO 4500 Blackwell, driver `620.85.02`, Linux Vulkan SM6, `1280x720`, 60 warmup + 300 timed frames) against the base Unreal Engine `5.9.0-preview-2` installation (`/home/brandon/UE5.9-src`) using a dedicated C++ benchmark harness loaded on `/Engine/Maps/Entry` with identical entity counts, deterministic `Xoroshiro128Plus` transforms, camera frustum (`60°` vertical / `91.49°` horizontal FOV), and lighting:
+All comparisons below use **fresh Stratum GPU0 measurements** paired strictly against **same-host measurements of base Unreal Engine `5.9.0-preview-2`** (`/home/brandon/UE5.9-src`, recorded `2026-12-27`, commit `01c7157` on the identical AMD Ryzen 7 9800X3D + NVIDIA RTX PRO 4500 Blackwell workstation, Linux Vulkan SM6, `1280x720`, 60 warmup + 300 timed frames). Cross-GPU comparisons are explicitly omitted when `stratum_bench` runs on non-matching hardware (`same_host_hardware_match == false`).
 
 ### Fairness & Methodology Notes
 
-- **Baseline PBR Parity (`empty`, `dense`, `physics`)**: Lumen GI (`r.DynamicGlobalIlluminationMethod=0`), Lumen Reflections (`r.ReflectionMethod=0`), Virtual Shadow Maps (`r.Shadow.Virtual.Enable=0`, 2048 CSM), TSR (`r.AntiAliasingMethod=0`), Bloom (`r.BloomQuality=0`), and SSAO (`r.AmbientOcclusionLevels=0`) were explicitly disabled in UE 5.9 so UE 5.9 ran its leanest deferred PBR path against Stratum's baseline PBR pipeline.
-- **UE 5.9 Out-of-the-Box Defaults (`empty_lumen`, `nextgen`)**: Run with UE 5.9's default Next-Gen stack enabled (`Lumen GI=1`, `Lumen Reflections=1`, `VSM=1`, `TSR=4`, `Bloom=5`, `SSAO=2`). Note that UE 5.9's Lumen software ray-traced GI/reflections and Virtual Shadow Maps are heavier, higher-order techniques than Stratum's lightweight `32x8x32` probe GI + SSR + 2048 shadow map + TAA.
-- **Two `dense` Variants in UE 5.9**: Measured both **`dense_actors`** (`10,081` individual `UStaticMeshComponent`s updated per frame — exact 1:1 per-entity parity with Stratum's `10,081` ECS entities) and **`dense_ism`** (`3` `UInstancedStaticMeshComponent`s using `BatchUpdateInstancesTransforms` — UE 5.9's best-case GPU-instanced C++ fast path).
-- **Fixed-Step Physics Parity (`physics`)**: UE 5.9 ran with `-UseFixedTimeStep -FPS=60` (uncapped wall clock, `sim_delta_ms = 16.667 ms` per frame) across `2,048` Chaos dynamic bodies (`1,024` boxes, `512` spheres, `512` `UCapsuleComponent` capsules) + `5` static arena walls/floor + identical 64-body `+5.5 m/s` vertical impulse every 90 frames.
-- **Build Configuration Caveat**: Stratum ran as a standalone C++23 `Release` binary (`-O3 -DNDEBUG`). Because `/home/brandon/UE5.9-src` has `UnrealEditor` precompiled in `Development` (and no prebuilt `UnrealGame` Shipping binary), UE 5.9 ran via `UnrealEditor -game -vulkan -RenderOffScreen` on a warm DDC shader cache (Editor Slate UI suppressed, but still carrying Development module/reflection/check overhead — a cooked `UnrealGame` Shipping build typically trims ~10–20% CPU time and ~30–40% RAM, while GPU shader execution and GPU VRAM pools remain comparable).
+- **Baseline PBR Parity (`empty`, `dense`, `physics`)**: Lumen GI (`r.DynamicGlobalIlluminationMethod=0`), Lumen Reflections (`r.ReflectionMethod=0`), Virtual Shadow Maps (`r.Shadow.Virtual.Enable=0`, 2048 CSM), TSR (`r.AntiAliasingMethod=0`), Bloom (`r.BloomQuality=0`), and SSAO (`r.AmbientOcclusionLevels=0`) were disabled in UE 5.9 for lean deferred PBR parity.
+- **UE 5.9 Out-of-the-Box Defaults (`empty_lumen`, `nextgen`)**: Run with UE 5.9's default Next-Gen stack enabled (`Lumen GI=1`, `Lumen Reflections=1`, `VSM=1`, `TSR=4`, `Bloom=5`, `SSAO=2`). Note that UE 5.9's Lumen software ray-traced GI/reflections and Virtual Shadow Maps are heavier, higher-order techniques than Stratum's `nextgen` workload (`32x8x32` probe GI + SSR + 2048 shadow map + TAA).
+- **Two `dense` Variants in UE 5.9**: Measured both **`dense_actors`** (`10,081` individual `UStaticMeshComponent`s updated per frame — exact 1:1 per-entity parity) and **`dense_ism`** (`3` `UInstancedStaticMeshComponent`s using `BatchUpdateInstancesTransforms` — UE 5.9's best-case GPU-instanced C++ fast path).
+- **Build Configuration Caveat**: Stratum ran as a standalone C++23 `Release` binary (`-O3 -DNDEBUG`). Because `/home/brandon/UE5.9-src` ships `UnrealEditor` precompiled in `Development` (and no prebuilt `UnrealGame` Shipping binary), UE 5.9 ran via `UnrealEditor -game -vulkan -RenderOffScreen` on a warm DDC shader cache (a cooked `UnrealGame` Shipping build typically trims ~10–20% CPU time and ~30–40% RAM, while GPU shader execution and GPU VRAM pools remain comparable).
 
-### Frame Time, FPS & GPU Head-to-Head (`1280x720`, Vulkan)
+### Frame Time, FPS & GPU Head-to-Head (`1280x720`, Vulkan, GPU0 RTX PRO 4500 Blackwell)
 
-| Workload Comparison | Stratum Avg (P50 / P95 / P99) | Stratum FPS | Stratum GPU | UE 5.9 Avg (P50 / P95 / P99) | UE 5.9 FPS | UE 5.9 GT / RT / GPU | Overall Speedup | GPU Speedup |
+| Workload Comparison | Stratum Avg (P50 / P95 / P99) | Stratum FPS | Stratum GPU | UE 5.9 Avg (P50 / P95 / P99) | UE 5.9 FPS | UE 5.9 GT / RT / GPU | Measured Speedup | GPU Speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`empty`** vs. UE 5.9 Matched Baseline PBR | **0.043 ms** (0.042 / 0.052 / 0.088) | **23,359.2** | **0.033 ms** | 0.870 ms (0.854 / 1.018 / 1.171) | 1,149.1 | 0.459 / 0.866 / 0.344 ms | **20.33x** | **10.38x** |
-| **`empty`** vs. UE 5.9 Default (Lumen+VSM+TSR) | **0.043 ms** (0.042 / 0.052 / 0.088) | **23,359.2** | **0.033 ms** | 1.206 ms (1.174 / 1.480 / 1.954) | 829.1 | 0.477 / 1.205 / 1.329 ms | **28.17x** | **40.10x** |
-| **`dense`** vs. UE 5.9 Individual Components (`10,081` 1:1) | **0.687 ms** (0.677 / 0.725 / 0.758) | **1,456.0** | **0.266 ms** | 13.497 ms (13.404 / 15.770 / 16.707) | 74.1 | 12.129 / 13.430 / 1.501 ms | **19.65x** | **5.65x** |
-| **`dense`** vs. UE 5.9 Batched ISM (Best-Case 3 ISMs) | **0.687 ms** (0.677 / 0.725 / 0.758) | **1,456.0** | **0.266 ms** | 1.273 ms (1.263 / 1.434 / 1.572) | 785.7 | 1.266 / 1.098 / 1.134 ms | **1.85x** | **4.27x** |
-| **`physics`** vs. UE 5.9 Chaos Physics (`2,048` bodies, 60 Hz) | **2.784 ms** (2.774 / 3.820 / 3.911) | **359.2** | **0.121 ms** | 9.333 ms (9.338 / 11.025 / 11.920) | 107.1 | 9.334 / 3.424 / 0.803 ms | **3.35x** | **6.63x** |
-| **`nextgen`** vs. UE 5.9 Full Stack (Lumen+VSM+TSR+Skin+Audio) | **0.404 ms** (0.388 / 0.517 / 0.611) | **2,478.0** | **0.379 ms** | 1.701 ms (1.619 / 2.220 / 3.114) | 588.0 | 0.582 / 1.284 / 1.539 ms | **4.21x** | **4.06x** |
+| **`empty`** vs. UE 5.9 Matched Baseline PBR | **0.052 ms** (0.051 / 0.058 / 0.158) | **19,180.0** | **0.042 ms** | 0.870 ms (0.854 / 1.018 / 1.171) | 1,149.1 | 0.459 / 0.866 / 0.344 ms | **16.69x** | **8.19x** |
+| **`empty`** vs. UE 5.9 Default (Lumen+VSM+TSR) | **0.052 ms** (0.051 / 0.058 / 0.158) | **19,180.0** | **0.042 ms** | 1.206 ms (1.174 / 1.480 / 1.954) | 829.1 | 0.477 / 1.205 / 1.329 ms | **23.13x** | **31.64x** |
+| **`dense`** vs. UE 5.9 Individual Components (`10,081` 1:1) | **0.410 ms** (0.405 / 0.435 / 0.494) | **2,439.0** | **0.260 ms** | 13.497 ms (13.404 / 15.770 / 16.707) | 74.1 | 12.129 / 13.430 / 1.501 ms | **32.92x** | **5.77x** |
+| **`dense`** vs. UE 5.9 Batched ISM (Best-Case 3 ISMs) | **0.410 ms** (0.405 / 0.435 / 0.494) | **2,439.0** | **0.260 ms** | 1.273 ms (1.263 / 1.434 / 1.572) | 785.7 | 1.266 / 1.098 / 1.134 ms | **3.10x** | **4.36x** |
+| **`physics`** vs. UE 5.9 Chaos Physics (`2,048` bodies, 60 Hz) | **2.950 ms** (2.892 / 3.971 / 4.118) | **339.0** | **0.137 ms** | 9.333 ms (9.338 / 11.025 / 11.920) | 107.1 | 9.334 / 3.424 / 0.803 ms | **3.16x** | **5.86x** |
+| **`nextgen`** vs. UE 5.9 Full Stack (Lumen+VSM+TSR+Skin+Audio) | **0.428 ms** (0.411 / 0.531 / 0.625) | **2,335.2** | **0.405 ms** | 1.701 ms (1.619 / 2.220 / 3.114) | 588.0 | 0.582 / 1.284 / 1.539 ms | **3.97x** | **3.80x** |
 
-### System RAM & External Driver VRAM Head-to-Head (`/proc/self/status` + `nvidia-smi -q -d PIDS`)
+### System RAM & Driver VRAM Head-to-Head (`1280x720`, Vulkan, GPU0)
 
-| Workload Comparison | Stratum RSS (Peak) | UE 5.9 RSS (Peak) | RAM Ratio (Reduction) | Stratum `nvidia-smi` VRAM (Peak / Tracked) | UE 5.9 `nvidia-smi` VRAM (Peak) | VRAM Ratio (Reduction) |
+| Workload Comparison | Stratum Steady RSS | UE 5.9 RSS | RAM Ratio (Reduction) | Stratum Driver VRAM (Tracked) | UE 5.9 VRAM (`nvidia-smi`) | VRAM Ratio (Reduction) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`empty`** vs. UE 5.9 Matched Baseline PBR | **156.82 MB** (156.82) | 3,319.3 MB (3,363.2) | **0.047x** (**21.2x** less) | **55.3 MiB** (60.0 / 34.17 MB) | 678.0 MiB (678.0) | **0.082x** (**12.3x** less) |
-| **`empty`** vs. UE 5.9 Default (Lumen+VSM+TSR) | **156.82 MB** (156.82) | 3,532.4 MB (3,612.4) | **0.044x** (**22.5x** less) | **55.3 MiB** (60.0 / 34.17 MB) | 1,278.3 MiB (1,281.0) | **0.043x** (**23.1x** less) |
-| **`dense`** vs. UE 5.9 Individual Components (`10,081` 1:1) | **196.97 MB** (196.97) | 3,608.5 MB (3,651.0) | **0.055x** (**18.3x** less) | **56.3 MiB** (60.0 / 39.40 MB) | 750.0 MiB (750.0) | **0.075x** (**13.3x** less) |
-| **`dense`** vs. UE 5.9 Batched ISM (Best-Case 3 ISMs) | **196.97 MB** (196.97) | 3,312.8 MB (3,360.0) | **0.059x** (**16.8x** less) | **56.3 MiB** (60.0 / 39.40 MB) | 742.0 MiB (742.0) | **0.076x** (**13.2x** less) |
-| **`physics`** vs. UE 5.9 Chaos Physics (`2,048` bodies, 60 Hz) | **165.19 MB** (165.19) | 3,460.5 MB (3,472.9) | **0.048x** (**20.9x** less) | **56.7 MiB** (60.0 / 35.25 MB) | 742.7 MiB (743.0) | **0.076x** (**13.1x** less) |
-| **`nextgen`** vs. UE 5.9 Full Stack (Lumen+VSM+TSR+Skin+Audio) | **161.21 MB** (161.21) | 3,387.7 MB (3,431.4) | **0.048x** (**21.0x** less) | **144.2 MiB** (155.0 / 96.76 MB) | 1,273.0 MiB (1,273.0) | **0.113x** (**8.8x** less) |
-
-### Key Takeaways from Same-Host Testing
-
-1. **Per-Entity ECS vs. UObject Components (`dense`)**: Moving 10,081 individual `UStaticMeshComponent`s every frame bottlenecks UE 5.9's Game Thread (`12.13 ms`) and Render Thread (`13.43 ms`) for **`13.497 ms`** total (`74.1 FPS`). Stratum's 16 KiB SoA Archetype ECS + GPU compute culling updates and renders all `10,081` independent entities in **`0.687 ms`** (`1,456.0 FPS`) — **`19.65x` faster**. Even when UE 5.9 collapses all 10,080 objects into 3 `UInstancedStaticMeshComponent`s (`1.273 ms`), Stratum's independent entities still beat UE 5.9 by **`1.85x` overall** and **`4.27x` on GPU**.
-2. **Rigid-Body Physics (`physics`)**: With identical 60 Hz fixed stepping across 2,048 active boxes/spheres/capsules and periodic wake impulses, Stratum completes physics + rendering in **`2.784 ms`** (`359.2 FPS`) vs. UE 5.9 Chaos at **`9.333 ms`** (`107.1 FPS`) — **`3.35x` faster overall** and **`6.63x` faster on GPU**.
-3. **Full Next-Gen Stack (`nextgen`)**: Stratum runs textured PBR + meshlet LODs + probe GI/SSR + SSAO + bloom + TAA + 16 GPU-skinned rigs + 32 scripted entities + 16 spatial 3D audio sources in **`0.404 ms`** (`2,478.0 FPS`) vs. UE 5.9's Lumen/VSM/TSR full stack at **`1.701 ms`** (`588.0 FPS`) — **`4.21x` faster overall** and **`4.06x` faster on GPU**.
-4. **Memory Footprint**: Across every measured workload, Stratum uses **`16.8x–22.5x` less system RAM** (`157–197 MB` vs. `3,313–3,609 MB` RSS) and **`8.8x–23.1x` less external driver VRAM** (`55–144 MiB` vs. `678–1,278 MiB` via `nvidia-smi`), with **0 bytes** leaked at engine teardown. Even discounting UE 5.9 `Development` RAM overhead by 40% to approximate a cooked `Shipping` build (~`2,000–2,200 MB`), Stratum still maintains a **`~10x–13x` RAM advantage**.
+| **`empty`** vs. UE 5.9 Matched Baseline PBR | **283.2 MB** | 3,319.3 MB | **0.085x** (**11.7x** less) | **56.1 MiB** (36.1 MB) | 678.0 MiB | **0.083x** (**12.1x** less) |
+| **`empty`** vs. UE 5.9 Default (Lumen+VSM+TSR) | **283.2 MB** | 3,532.4 MB | **0.080x** (**12.5x** less) | **56.1 MiB** (36.1 MB) | 1,278.3 MiB | **0.044x** (**22.8x** less) |
+| **`dense`** vs. UE 5.9 Individual Components (`10,081` 1:1) | **295.8 MB** | 3,608.5 MB | **0.082x** (**12.2x** less) | **56.1 MiB** (40.1 MB) | 750.0 MiB | **0.075x** (**13.4x** less) |
+| **`dense`** vs. UE 5.9 Batched ISM (Best-Case 3 ISMs) | **295.8 MB** | 3,312.8 MB | **0.089x** (**11.2x** less) | **56.1 MiB** (40.1 MB) | 742.0 MiB | **0.076x** (**13.2x** less) |
+| **`physics`** vs. UE 5.9 Chaos Physics (`2,048` bodies, 60 Hz) | **300.9 MB** | 3,460.5 MB | **0.087x** (**11.5x** less) | **56.1 MiB** (36.9 MB) | 742.7 MiB | **0.076x** (**13.2x** less) |
+| **`nextgen`** vs. UE 5.9 Full Stack (Lumen+VSM+TSR+Skin+Audio) | **296.2 MB** | 3,387.7 MB | **0.087x** (**11.4x** less) | **167.1 MiB** (129.6 MB) | 1,273.0 MiB | **0.131x** (**7.6x** less) |
 
 ---
 
-## 4. Documented UE 5.9 Literature Baselines & Projected UE 6 Targets (`stratum_bench` Gates)
+## 4. Predefined Synthetic Reference Target Budgets (Non-Measured)
 
-In addition to the same-host UE 5.9 measurements in Section 3, `stratum_bench` validates automated regression gates (`>= 2.0x` speedup, `<= 0.50x` RAM & VRAM) against **literature-cited packaged UE 5.9 baselines** and **projected Unreal Engine 6 targets** (assuming UE6's Scene Graph + Verse multi-core architecture achieves 28–36% lower frame time and 18–24% lower RAM/VRAM than packaged UE 5.9).
-
-### Public Epic Games & Industry Citations
-
-1. **Epic Games — Hardware and Software Specifications for Unreal Engine 5**: Recommends 32 GB RAM and 8–16 GB+ VRAM for UE5 development ([Epic Docs](https://dev.epicgames.com/documentation/en-us/unreal-engine/hardware-and-software-specifications-for-unreal-engine)).
-2. **Epic Games — Frame-Time Budgets & Synchronization**: Defines 16.66 ms (60 FPS) and 8.33 ms (120 FPS) frame budgets across Game Thread, Render Thread, and GPU ([Epic Docs](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-frame-timing-and-synchronization-in-unreal-engine)).
-3. **Epic Games — Lumen Performance Guide**: Targets 4 ms (High / 60 FPS) to 8 ms (Epic / 30 FPS) for Lumen alone at 1080p before VSM, Nanite, base pass, and post-processing ([Epic Docs](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine)).
-4. **Epic Games — City Sample & Lyra Reference Baselines**: City Sample targets 22–33 ms (30–45 FPS) with 16 GB VRAM headroom; Lyra targets 10–25 ms ([City Sample](https://dev.epicgames.com/documentation/en-us/unreal-engine/city-sample-project-in-unreal-engine), [Lyra](https://dev.epicgames.com/documentation/en-us/unreal-engine/lyra-sample-game-in-unreal-engine)).
-5. **Unreal Engine 6 Architectural Roadmap**: Multi-core Scene Graph + Verse concurrency replacing UE5's single-threaded `AActor`/`UObject` Game Thread ([GamesBeat](https://venturebeat.com/games/tim-sweeney-talks-about-unreal-engine-6-verse-and-the-metaverse-interview/), [UEFN Scene Graph](https://dev.epicgames.com/documentation/en-us/uefn/scene-graph-in-unreal-editor-for-fortnite)).
-
-### `stratum_bench` Automated Gate Table (`build/bench_results.json`)
-
-| Scene | Stratum Avg | Literature UE 5.9 / Proj. UE6 | Speedup (UE5.9 / UE6) | Stratum RSS | UE 5.9 / UE6 RAM | RAM Ratio (UE5.9 / UE6) | Stratum Tracked VRAM | UE 5.9 / UE6 VRAM | VRAM Ratio (UE5.9 / UE6) | Gate |
-|---|---:|---:|---|---:|---:|---|---:|---:|---|---|
-| **`empty`** | **0.043 ms** | 4.20 / 3.00 ms | **97.17x** / **69.40x** | **156.75 MB** | 1,650 / 1,350 MB | **0.095x** / **0.116x** | **34.17 MB** | 820 / 680 MB | **0.042x** / **0.050x** | **PASS** |
-| **`dense`** | **0.687 ms** | 18.50 / 12.00 ms | **26.93x** / **17.47x** | **200.19 MB** | 2,850 / 2,200 MB | **0.070x** / **0.091x** | **39.40 MB** | 1,550 / 1,200 MB | **0.025x** / **0.033x** | **PASS** |
-| **`physics`** | **2.836 ms** | 24.00 / 16.00 ms | **8.46x** / **5.64x** | **170.94 MB** | 2,550 / 2,000 MB | **0.067x** / **0.085x** | **35.25 MB** | 1,280 / 1,020 MB | **0.028x** / **0.035x** | **PASS** |
-| **`nextgen`** | **0.398 ms** | 28.00 / 18.00 ms | **70.39x** / **45.25x** | **167.53 MB** | 3,400 / 2,600 MB | **0.049x** / **0.064x** | **96.76 MB** | 2,100 / 1,650 MB | **0.046x** / **0.059x** | **PASS** |
-
-All four workloads pass every performance, memory, and zero-leak teardown gate (`MemoryTracker::total_live_bytes() == 0`).
+In addition to the measured same-host UE 5.9 numbers (Section 3) and hardware-specific regression profiles (`benchmarks/budgets/*.json`, Section 2), `stratum_bench` emits a separate **`predefined_target_budget`** JSON block (`"is_measured": false`) containing static literature-derived design thresholds (`empty: 4.20/3.00 ms`, `dense: 18.50/12.00 ms`, `physics: 24.00/16.00 ms`, `nextgen: 28.00/18.00 ms`). These are **non-measured synthetic design ceilings** and are strictly separated from `measured_same_host_ue59` (`"is_measured": true`) so literature targets can never be confused with same-host measurements.

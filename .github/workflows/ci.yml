@@ -80,6 +80,7 @@ jobs:
           ctest --test-dir build-cpu -N | grep -q "aether_citadel_completion"
           ctest --test-dir build-cpu -N | grep -q "test_blender_roundtrip"
           ctest --test-dir build-cpu -N | grep -q "test_frame_debugger_cpu"
+          ctest --test-dir build-cpu -N | grep -q "test_perf_budget_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_material_shader_debug_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_upscaler_cpu"
@@ -172,6 +173,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "aether_citadel_completion"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_blender_roundtrip"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_frame_debugger_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_perf_budget_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_upscaler_cpu"
@@ -309,6 +311,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "aether_citadel_completion"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_blender_roundtrip"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_frame_debugger_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_perf_budget_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_frame_debugger_gpu"
@@ -417,6 +420,8 @@ jobs:
             --warmup 5 \
             --width 640 \
             --height 480 \
+            --check-budget \
+            --budget-dir benchmarks/budgets \
             --baseline benchmarks/baselines/default_baseline.json \
             --max-frame-ratio 3.0 \
             --max-mem-ratio 2.0
@@ -534,6 +539,7 @@ jobs:
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_render"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_blender_roundtrip"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_frame_debugger_cpu"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_perf_budget_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_frame_debugger_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_material_shader_debug_gpu"
@@ -602,6 +608,7 @@ jobs:
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"aether_citadel_completion" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_blender_roundtrip" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_frame_debugger_cpu" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_perf_budget_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_material_shader_debug_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_cinematic_sequencer_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_upscaler_cpu" || exit /b 1
@@ -682,6 +689,7 @@ jobs:
           ctest --preset macos-release -N | grep -q "test_core"
           ctest --preset macos-release -N | grep -q "test_blender_roundtrip"
           ctest --preset macos-release -N | grep -q "test_frame_debugger_cpu"
+          ctest --preset macos-release -N | grep -q "test_perf_budget_cpu"
           ctest --preset macos-release -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset macos-release -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset macos-release -N | grep -q "test_upscaler_cpu"

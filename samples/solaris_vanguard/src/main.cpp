@@ -4,6 +4,7 @@
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
+#include "stratum/core/perf_budget.hpp"
 #include "stratum/ecs/reflection.hpp"
 #include "stratum/ecs/scheduler.hpp"
 #include "stratum/nav/crowd.hpp"
@@ -15,6 +16,7 @@
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/joints.hpp"
 #include "stratum/platform/input.hpp"
+#include "stratum/platform/stats.hpp"
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
@@ -27,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -137,6 +140,9 @@ struct GameOptions {
     std::filesystem::path replay_in_path;
     std::filesystem::path save_slot_path;
     std::filesystem::path json_report_path;
+    bool check_budget = false;
+    std::filesystem::path budget_dir;
+    std::filesystem::path budget_file;
 };
 
 struct CompletionCheck {
@@ -207,6 +213,9 @@ void print_usage(const char* argv0) {
         "  --verify-save-reload    Mid-wave save + corrupt rejection + .bak fallback + bit-exact reload\n"
         "  --verify-pause-menu     Exercise paused clock + unscaled tween + controller Resume\n"
         "  --verify-completion     Enforce strict exit-0 completion gate across all milestones\n"
+        "  --check-budget          Enforce hardware-specific performance regression budget (non-zero on violation)\n"
+        "  --budget-dir <dir>      Directory of hardware budget JSON profiles (implies --check-budget)\n"
+        "  --budget-file <path>    Explicit hardware budget JSON profile file (implies --check-budget)\n"
         "  --json-report <path>    Write structured JSON completion & HardwareFeatureReport telemetry\n"
         "  --no-plugin             Disable dynamic solaris_vanguard_plugin loading\n"
         "  --upscaler <mode>       Temporal upscaler: off|auto|native_tsr|dlss|fsr|xess\n"
@@ -305,6 +314,14 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             opts.save_slot_path = argv[++i];
         } else if (arg == "--json-report" && i + 1 < argc) {
             opts.json_report_path = argv[++i];
+        } else if (arg == "--check-budget") {
+            opts.check_budget = true;
+        } else if (arg == "--budget-dir" && i + 1 < argc) {
+            opts.budget_dir = argv[++i];
+            opts.check_budget = true;
+        } else if (arg == "--budget-file" && i + 1 < argc) {
+            opts.budget_file = argv[++i];
+            opts.check_budget = true;
         } else {
             std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return false;
@@ -490,6 +507,13 @@ int main(int argc, char** argv) {
     std::string shader_dir_source = "none";
     uint32_t external_shaders_loaded = 0u;
     std::string gpu_device_name = "Software Rasterizer";
+    uint32_t gpu_vendor_id = 0u;
+    uint32_t gpu_device_id = 0u;
+    std::vector<double> perf_frame_times_ms;
+    std::vector<double> perf_gpu_times_ms;
+    double perf_peak_ram_mib = 0.0;
+    double perf_peak_vram_mib = 0.0;
+    uint32_t perf_max_draw_calls = 0u;
     std::string gpu_driver_str = "Stratum CPU Software RHI";
     uint64_t gpu_dedicated_vram_bytes = 0ULL;
     bool vk_validation_enabled = false;
@@ -2089,13 +2113,31 @@ int main(int argc, char** argv) {
         if (runtime_ready && opts.headless) {
             rt.set_target_tick(target_ticks);
             uint32_t frames_run = 0u;
+            perf_frame_times_ms.reserve(std::min<uint32_t>(max_frame_cap, 2048u));
+            perf_gpu_times_ms.reserve(std::min<uint32_t>(max_frame_cap, 2048u));
             while (!rt.target_tick_reached() && frames_run < max_frame_cap) {
+                const auto f_t0 = std::chrono::steady_clock::now();
                 if (auto st = rt.step_frame(frame_dt); !st) {
                     runtime_error_msg = "Frame " + std::to_string(frames_run) + " failed: " + st.error().message;
                     core::log_error("SolarisVanguard", "{}", runtime_error_msg);
                     if (is_replaying) replay_ok = false;
                     break;
                 }
+                const auto f_t1 = std::chrono::steady_clock::now();
+                const double f_ms = std::chrono::duration<double, std::milli>(f_t1 - f_t0).count();
+                if (frames_run >= 4u) {
+                    perf_frame_times_ms.push_back(f_ms);
+                }
+#if !defined(STRATUM_NO_VULKAN)
+                if (rt.renderer().is_initialized()) {
+                    const auto& lfs = rt.renderer().last_frame_stats();
+                    if (frames_run >= 4u && lfs.total_gpu_ms > 0.0f) {
+                        perf_gpu_times_ms.push_back(static_cast<double>(lfs.total_gpu_ms));
+                    }
+                    perf_max_draw_calls = std::max(
+                        perf_max_draw_calls, lfs.main_visible_draws + lfs.shadow_visible_draws);
+                }
+#endif
                 ++frames_run;
 
                 // Mid-run Save/Reload + Corrupt Rejection + .bak Fallback (after Wave 1 cleared)
@@ -2235,12 +2277,18 @@ int main(int argc, char** argv) {
             if (rt.renderer().is_initialized()) {
                 render::FrameStats fs{};
                 (void)rt.flush_and_readback_stats(fs);
+                const rhi::VramStats vs = rt.renderer().vram_stats();
+                perf_peak_vram_mib = static_cast<double>(
+                    std::max(vs.tracked_used_bytes, vs.tracked_peak_bytes)) / (1024.0 * 1024.0);
                 shader_dir_str = rt.renderer().resolved_shader_dir().string();
                 shader_dir_source = std::string(rhi::to_string(rt.renderer().resolved_shader_source()));
                 external_shaders_loaded = rt.renderer().external_shaders_loaded();
                 custom_mats = std::max(custom_mats, rt.renderer().custom_material_count());
                 if (rt.renderer().active_backend() == rhi::RhiBackendKind::Vulkan &&
                     rt.renderer().context().is_initialized()) {
+                    const auto& dprops = rt.renderer().context().device_properties();
+                    gpu_vendor_id = dprops.vendorID;
+                    gpu_device_id = dprops.deviceID;
                     const auto vrep = rt.renderer().context().validation_report();
                     vk_validation_enabled = vrep.validation_enabled;
                     vk_sync_validation_enabled = vrep.sync_validation_enabled;
@@ -2289,6 +2337,12 @@ int main(int argc, char** argv) {
             mp_impair_telem = mp_server.impairment_telemetry();
             mp_dropped_ticks = mp_server.shards().total_dropped_tick_errors();
             mp_server.shutdown();
+        }
+
+        {
+            const platform::ProcessMemoryStats pm = platform::query_process_memory();
+            perf_peak_ram_mib = static_cast<double>(
+                std::max(pm.rss_bytes, pm.peak_rss_bytes)) / (1024.0 * 1024.0);
         }
 
         rt.set_crowd_manager(nullptr);
@@ -2453,6 +2507,89 @@ int main(int argc, char** argv) {
         "live_bytes=" + std::to_string(live_bytes) + " (expected 0)"
     });
 
+    // Hardware performance regression budget evaluation via public SDK PerfBudget API
+    auto calc_pct = [](std::vector<double> vals, double p) -> double {
+        if (vals.empty()) return 0.0;
+        std::sort(vals.begin(), vals.end());
+        if (vals.size() == 1u) return vals[0];
+        const double idx = p * static_cast<double>(vals.size() - 1u);
+        const size_t lo = static_cast<size_t>(std::floor(idx));
+        const size_t hi = std::min(lo + 1u, vals.size() - 1u);
+        const double frac = idx - static_cast<double>(lo);
+        return vals[lo] * (1.0 - frac) + vals[hi] * frac;
+    };
+    core::PerfBudgetSample perf_sample{};
+    perf_sample.scene = "solaris_vanguard";
+    perf_sample.measured_frames = static_cast<uint32_t>(perf_frame_times_ms.size());
+    if (!perf_frame_times_ms.empty()) {
+        double sum = 0.0;
+        for (double v : perf_frame_times_ms) sum += v;
+        perf_sample.avg_frame_ms = sum / static_cast<double>(perf_frame_times_ms.size());
+        perf_sample.p50_frame_ms = calc_pct(perf_frame_times_ms, 0.50);
+        perf_sample.p95_frame_ms = calc_pct(perf_frame_times_ms, 0.95);
+        perf_sample.p99_frame_ms = calc_pct(perf_frame_times_ms, 0.99);
+        perf_sample.avg_cpu_ms = perf_sample.avg_frame_ms;
+    }
+    if (!perf_gpu_times_ms.empty()) {
+        double gsum = 0.0;
+        for (double v : perf_gpu_times_ms) gsum += v;
+        perf_sample.avg_gpu_ms = gsum / static_cast<double>(perf_gpu_times_ms.size());
+        perf_sample.p50_gpu_ms = calc_pct(perf_gpu_times_ms, 0.50);
+        perf_sample.p95_gpu_ms = calc_pct(perf_gpu_times_ms, 0.95);
+        perf_sample.p99_gpu_ms = calc_pct(perf_gpu_times_ms, 0.99);
+    }
+    perf_sample.peak_ram_mib = perf_peak_ram_mib;
+    perf_sample.peak_vram_mib = perf_peak_vram_mib;
+    perf_sample.draw_calls = perf_max_draw_calls;
+    perf_sample.live_bytes_after_teardown = live_bytes;
+
+    std::optional<core::PerfBudgetReport> budget_report;
+    bool budget_passed = true;
+    std::string budget_detail = "not requested";
+    if (opts.check_budget) {
+        const core::HardwareFingerprint hw_fp = core::make_host_hardware_fingerprint(
+            active_backend_name, gpu_vendor_id, gpu_device_id, gpu_device_name);
+        const std::array<core::PerfBudgetSample, 1> samples{perf_sample};
+        if (!opts.budget_file.empty()) {
+            auto pres = core::load_perf_budget_profile(opts.budget_file);
+            if (!pres) {
+                budget_passed = false;
+                budget_detail = "load failed: " + pres.error().message;
+            } else {
+                budget_report = core::evaluate_perf_budget(hw_fp, *pres, samples);
+                budget_passed = budget_report->passed;
+                budget_detail = "profile=" + budget_report->match.profile_id +
+                                " violations=" + std::to_string(budget_report->violations.size());
+            }
+        } else {
+            const std::filesystem::path bdir =
+                opts.budget_dir.empty() ? core::resolve_default_budget_dir() : opts.budget_dir;
+            if (bdir.empty()) {
+                budget_passed = false;
+                budget_detail = "default budget directory not found";
+            } else {
+                auto dres = core::load_perf_budget_profiles_dir(bdir);
+                if (!dres) {
+                    budget_passed = false;
+                    budget_detail = "load dir failed: " + dres.error().message;
+                } else {
+                    budget_report = core::evaluate_perf_budgets(hw_fp, *dres, samples);
+                    budget_passed = budget_report->passed;
+                    budget_detail = "profile=" + budget_report->match.profile_id +
+                                    " tier=" + std::string(core::to_string(budget_report->match.tier)) +
+                                    " violations=" + std::to_string(budget_report->violations.size());
+                }
+            }
+        }
+        if (budget_report) {
+            const std::string bsum = core::format_perf_budget_report_summary(*budget_report);
+            std::fwrite(bsum.data(), 1, bsum.size(), stdout);
+        }
+        checks.push_back(CompletionCheck{
+            "hardware_perf_budget", true, budget_passed, budget_detail
+        });
+    }
+
     size_t failed_check_count = 0u;
     for (const CompletionCheck& c : checks) {
         if (c.enabled && !c.passed) ++failed_check_count;
@@ -2467,7 +2604,8 @@ int main(int argc, char** argv) {
         replay_ok &&
         !mp_failed &&
         (!opts.verify_save_reload || (save_ok && bak_fallback_ok)) &&
-        (!opts.verify_pause_menu || pause_menu_ok);
+        (!opts.verify_pause_menu || pause_menu_ok) &&
+        (!opts.check_budget || budget_passed);
     const bool overall_passed = opts.verify_completion ? all_completion_passed : base_passed;
 
     std::printf(
@@ -2549,6 +2687,26 @@ int main(int argc, char** argv) {
         root.set("score", total_score);
         root.set("backend", active_backend_name);
         root.set("gpu_device", gpu_device_name);
+        root.set("gpu_vendor_id", gpu_vendor_id);
+        root.set("gpu_device_id", gpu_device_id);
+        {
+            scene::JsonValue pmj = scene::JsonValue::make_object();
+            pmj.set("measured_frames", perf_sample.measured_frames);
+            pmj.set("avg_frame_ms", perf_sample.avg_frame_ms);
+            pmj.set("p50_frame_ms", perf_sample.p50_frame_ms);
+            pmj.set("p95_frame_ms", perf_sample.p95_frame_ms);
+            pmj.set("p99_frame_ms", perf_sample.p99_frame_ms);
+            pmj.set("avg_gpu_ms", perf_sample.avg_gpu_ms);
+            pmj.set("peak_ram_mib", perf_sample.peak_ram_mib);
+            pmj.set("peak_vram_mib", perf_sample.peak_vram_mib);
+            pmj.set("max_draw_calls", perf_sample.draw_calls);
+            root.set("perf_metrics", std::move(pmj));
+        }
+        if (budget_report) {
+            if (auto parsed_br = scene::parse_json(core::format_perf_budget_report_json(*budget_report))) {
+                root.set("hardware_budget", std::move(*parsed_br));
+            }
+        }
         root.set("gpu_driver", gpu_driver_str);
         root.set("dedicated_vram_bytes", gpu_dedicated_vram_bytes);
         root.set("vk_validation_enabled", vk_validation_enabled);

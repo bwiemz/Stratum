@@ -138,6 +138,21 @@ void propagate_transforms(World& world) {
         return;
     }
 
+    // Fast path for flat worlds (zero HierarchyComponent entities): direct SoA chunk scan
+    // with zero heap allocations and zero per-entity slot/archetype lookups.
+    if (!world.has_any<HierarchyComponent>()) {
+        world.each_chunk<TransformComponent>(
+            [](std::span<Entity>, std::span<TransformComponent> tfs) {
+                for (TransformComponent& tf : tfs) {
+                    if (tf.dirty) {
+                        tf.world_matrix = Mat4::trs(Vec3(tf.position), tf.rotation, Vec3(tf.scale));
+                        tf.dirty = false;
+                    }
+                }
+            });
+        return;
+    }
+
     // state: 0 = unvisited, 1 = visiting (cycle guard), 2 = resolved
     std::vector<uint8_t> state(cap, 0);
     std::vector<uint8_t> updated(cap, 0);

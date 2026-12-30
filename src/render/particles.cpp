@@ -667,6 +667,14 @@ Status ParticleRenderer::prepare_frame(
         return {};
     }
 
+    if (emitters_.empty() && external_cpu_particles == nullptr &&
+        !world.has_any<ecs::ParticleEmitterComponent>()) {
+        if (!queued_bursts_.empty()) {
+            queued_bursts_.clear();
+        }
+        return {};
+    }
+
     const Vec3 safe_gravity = particles::ParticleSystemCpu::sanitize_gravity(world_gravity);
     const float safe_dt = (fixed_dt > 0.0f && std::isfinite(fixed_dt)) ? fixed_dt : (1.0f / 60.0f);
 

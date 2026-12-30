@@ -38,14 +38,39 @@ struct BenchOrbitTag {
     float orbit_amp = 0.4f;
 };
 
-struct BaselineSpec {
-    double ue59_frame_ms = 0.0;
-    double ue59_ram_mb = 0.0;
-    double ue59_vram_mb = 0.0;
-    double ue6_frame_ms = 0.0;
-    double ue6_ram_mb = 0.0;
-    double ue6_vram_mb = 0.0;
+struct PredefinedTargetBudgetSpec {
+    double target_frame_ms = 0.0;
+    double target_ram_mb = 0.0;
+    double target_vram_mb = 0.0;
+    double projected_nextgen_frame_ms = 0.0;
+    double projected_nextgen_ram_mb = 0.0;
+    double projected_nextgen_vram_mb = 0.0;
 };
+
+struct MeasuredSameHostUe59Spec {
+    const char* variant_label = "";
+    double ue59_avg_frame_ms = 0.0;
+    double ue59_gpu_ms = 0.0;
+    double ue59_rss_mb = 0.0;
+    double ue59_vram_mib = 0.0;
+    const char* alt_variant_label = "";
+    double ue59_alt_avg_frame_ms = 0.0;
+};
+
+struct GpuDeviceMeta {
+    std::string gpu_name;
+    uint32_t vendor_id = 0u;
+    uint32_t device_id = 0u;
+    uint32_t device_index = 0u;
+    uint32_t api_version = 0u;
+    float timestamp_period_ns = 0.0f;
+};
+
+constexpr uint32_t kMeasuredUe59HostVendorId = 0x10DEu;
+constexpr uint32_t kMeasuredUe59HostDeviceId = 0x2C31u;
+constexpr const char* kMeasuredUe59EngineVersion = "Unreal Engine 5.9.0-preview-2 (base /home/brandon/UE5.9-src)";
+constexpr const char* kMeasuredUe59ReferenceHost = "AMD Ryzen 7 9800X3D + NVIDIA RTX PRO 4500 Blackwell (1280x720 Vulkan)";
+constexpr const char* kMeasuredUe59RecordedDate = "2026-12-27 (commit 01c7157)";
 
 Quat look_at_rotation(Float3 pos, Float3 target) noexcept {
     Vec3 fwd = Vec3(target) - Vec3(pos);
@@ -173,36 +198,78 @@ double percentile_sorted(const std::vector<double>& sorted, double p) noexcept {
     return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
 }
 
-void populate_baselines(SceneBenchResult& res, const BaselineSpec& base) noexcept {
-    res.ue59_baseline_frame_ms = base.ue59_frame_ms;
-    res.ue59_baseline_ram_mb = base.ue59_ram_mb;
-    res.ue59_baseline_vram_mb = base.ue59_vram_mb;
-    res.ue6_target_frame_ms = base.ue6_frame_ms;
-    res.ue6_target_ram_mb = base.ue6_ram_mb;
-    res.ue6_target_vram_mb = base.ue6_vram_mb;
+void populate_reference_comparisons(SceneBenchResult& res,
+                                    const PredefinedTargetBudgetSpec& target,
+                                    const MeasuredSameHostUe59Spec& ue59,
+                                    uint32_t vendor_id,
+                                    uint32_t device_id,
+                                    uint32_t width,
+                                    uint32_t height) {
+    PredefinedTargetBudget& pb = res.predefined_target_budget;
+    pb.target_frame_ms = target.target_frame_ms;
+    pb.target_ram_mb = target.target_ram_mb;
+    pb.target_vram_mb = target.target_vram_mb;
+    pb.projected_nextgen_frame_ms = target.projected_nextgen_frame_ms;
+    pb.projected_nextgen_ram_mb = target.projected_nextgen_ram_mb;
+    pb.projected_nextgen_vram_mb = target.projected_nextgen_vram_mb;
 
     if (res.avg_frame_ms > 0.0) {
-        res.speedup_vs_ue59 = res.ue59_baseline_frame_ms / res.avg_frame_ms;
-        res.speedup_vs_ue6 = res.ue6_target_frame_ms / res.avg_frame_ms;
+        pb.ratio_vs_target_frame = pb.target_frame_ms / res.avg_frame_ms;
+        pb.ratio_vs_projected_frame = pb.projected_nextgen_frame_ms / res.avg_frame_ms;
     }
-    if (res.ue59_baseline_ram_mb > 0.0) {
-        res.ram_ratio_vs_ue59 = res.steady_rss_mb / res.ue59_baseline_ram_mb;
+    if (pb.target_ram_mb > 0.0) {
+        pb.ram_ratio_vs_target = res.steady_rss_mb / pb.target_ram_mb;
     }
-    if (res.ue59_baseline_vram_mb > 0.0) {
-        res.vram_ratio_vs_ue59 = res.steady_vram_mb / res.ue59_baseline_vram_mb;
-        res.vram_driver_ratio_vs_ue59 = res.steady_vram_driver_mb / res.ue59_baseline_vram_mb;
+    if (pb.target_vram_mb > 0.0) {
+        pb.vram_ratio_vs_target = res.steady_vram_mb / pb.target_vram_mb;
+        pb.vram_driver_ratio_vs_target = res.steady_vram_driver_mb / pb.target_vram_mb;
     }
-    if (res.ue6_target_ram_mb > 0.0) {
-        res.ram_ratio_vs_ue6 = res.steady_rss_mb / res.ue6_target_ram_mb;
+    if (pb.projected_nextgen_ram_mb > 0.0) {
+        pb.ram_ratio_vs_projected = res.steady_rss_mb / pb.projected_nextgen_ram_mb;
     }
-    if (res.ue6_target_vram_mb > 0.0) {
-        res.vram_ratio_vs_ue6 = res.steady_vram_mb / res.ue6_target_vram_mb;
+    if (pb.projected_nextgen_vram_mb > 0.0) {
+        pb.vram_ratio_vs_projected = res.steady_vram_mb / pb.projected_nextgen_vram_mb;
     }
 
-    res.passes_speed_target = (res.speedup_vs_ue59 >= 2.0) && (res.speedup_vs_ue6 >= 2.0);
-    res.passes_memory_target =
-        (res.ram_ratio_vs_ue59 <= 0.5) && (res.ram_ratio_vs_ue6 <= 0.5) &&
-        (res.vram_ratio_vs_ue59 <= 0.5) && (res.vram_ratio_vs_ue6 <= 0.5);
+    pb.passes_speed_target = (pb.ratio_vs_target_frame >= 2.0) && (pb.ratio_vs_projected_frame >= 2.0);
+    pb.passes_memory_target =
+        (pb.ram_ratio_vs_target <= 0.5) && (pb.ram_ratio_vs_projected <= 0.5) &&
+        (pb.vram_ratio_vs_target <= 0.5) && (pb.vram_ratio_vs_projected <= 0.5);
+
+    res.passes_speed_target = pb.passes_speed_target;
+    res.passes_memory_target = pb.passes_memory_target;
+
+    MeasuredSameHostUe59& m = res.measured_same_host_ue59;
+    m.same_host_hardware_match =
+        (vendor_id == kMeasuredUe59HostVendorId && device_id == kMeasuredUe59HostDeviceId &&
+         width == 1280u && height == 720u);
+    m.engine_version = kMeasuredUe59EngineVersion;
+    m.reference_host = kMeasuredUe59ReferenceHost;
+    m.recorded_date = kMeasuredUe59RecordedDate;
+    m.variant_label = ue59.variant_label ? ue59.variant_label : "";
+    m.ue59_avg_frame_ms = ue59.ue59_avg_frame_ms;
+    m.ue59_gpu_ms = ue59.ue59_gpu_ms;
+    m.ue59_rss_mb = ue59.ue59_rss_mb;
+    m.ue59_vram_mib = ue59.ue59_vram_mib;
+    m.alt_variant_label = ue59.alt_variant_label ? ue59.alt_variant_label : "";
+    m.ue59_alt_avg_frame_ms = ue59.ue59_alt_avg_frame_ms;
+
+    if (m.same_host_hardware_match) {
+        if (res.avg_frame_ms > 0.0 && m.ue59_avg_frame_ms > 0.0) {
+            m.measured_speedup_vs_ue59 = m.ue59_avg_frame_ms / res.avg_frame_ms;
+        }
+        if (res.avg_frame_ms > 0.0 && m.ue59_alt_avg_frame_ms > 0.0) {
+            m.measured_speedup_vs_ue59_alt = m.ue59_alt_avg_frame_ms / res.avg_frame_ms;
+        }
+        if (m.ue59_rss_mb > 0.0) {
+            m.measured_ram_ratio_vs_ue59 = res.steady_rss_mb / m.ue59_rss_mb;
+        }
+        if (m.ue59_vram_mib > 0.0) {
+            const double vram_for_ratio =
+                (res.steady_vram_driver_mb > 0.0) ? res.steady_vram_driver_mb : res.steady_vram_mb;
+            m.measured_vram_ratio_vs_ue59 = vram_for_ratio / m.ue59_vram_mib;
+        }
+    }
 }
 
 template <typename UpdateFn>
@@ -213,7 +280,9 @@ Result<SceneBenchResult> execute_workload(const BenchConfig& cfg,
                                           assets::AssetRegistry& assets,
                                           uint32_t mesh_instance_count,
                                           uint32_t physics_body_count,
-                                          const BaselineSpec& baseline,
+                                          const PredefinedTargetBudgetSpec& target_budget,
+                                          const MeasuredSameHostUe59Spec& measured_ue59,
+                                          const GpuDeviceMeta& gpu_meta,
                                           render::Renderer& renderer,
                                           UpdateFn&& update_fn) {
     SceneBenchResult res{};
@@ -239,6 +308,10 @@ Result<SceneBenchResult> execute_workload(const BenchConfig& cfg,
 
     std::vector<double> frame_times_ms;
     frame_times_ms.reserve(cfg.frames);
+    std::vector<double> cpu_times_ms;
+    cpu_times_ms.reserve(cfg.frames);
+    std::vector<double> gpu_times_ms;
+    gpu_times_ms.reserve(cfg.frames);
 
     double sum_cpu_ms = 0.0;
     double sum_cpu_record_ms = 0.0;
@@ -290,9 +363,12 @@ Result<SceneBenchResult> execute_workload(const BenchConfig& cfg,
 
         sum_cpu_record_ms += static_cast<double>(r->cpu_record_ms);
         sum_physics_ms += frame_phys_ms;
-        sum_cpu_ms += std::min(wall_ms, update_ms + static_cast<double>(r->cpu_record_ms));
+        const double frame_cpu_ms = std::min(wall_ms, update_ms + static_cast<double>(r->cpu_record_ms));
+        sum_cpu_ms += frame_cpu_ms;
+        cpu_times_ms.push_back(frame_cpu_ms);
 
         if (r->total_gpu_ms > 0.0f) {
+            gpu_times_ms.push_back(static_cast<double>(r->total_gpu_ms));
             sum_gpu_ms += static_cast<double>(r->total_gpu_ms);
             sum_gpu_cull_ms += static_cast<double>(r->cull_ms);
             sum_gpu_shadow_ms += static_cast<double>(r->shadow_ms);
@@ -337,6 +413,7 @@ Result<SceneBenchResult> execute_workload(const BenchConfig& cfg,
         return std::unexpected(fl.error());
     }
     if (gpu_sample_count == 0 && flushed.total_gpu_ms > 0.0f) {
+        gpu_times_ms.push_back(static_cast<double>(flushed.total_gpu_ms));
         sum_gpu_ms = flushed.total_gpu_ms;
         sum_gpu_cull_ms = flushed.cull_ms;
         sum_gpu_shadow_ms = flushed.shadow_ms;
@@ -376,12 +453,24 @@ Result<SceneBenchResult> execute_workload(const BenchConfig& cfg,
     res.fps = (res.avg_frame_ms > 0.0) ? (1000.0 / res.avg_frame_ms) : 0.0;
 
     res.cpu_ms = sum_cpu_ms / n_frames;
+    if (!cpu_times_ms.empty()) {
+        std::sort(cpu_times_ms.begin(), cpu_times_ms.end());
+        res.p50_cpu_ms = percentile_sorted(cpu_times_ms, 0.50);
+        res.p95_cpu_ms = percentile_sorted(cpu_times_ms, 0.95);
+        res.p99_cpu_ms = percentile_sorted(cpu_times_ms, 0.99);
+    }
     res.cpu_record_ms = sum_cpu_record_ms / n_frames;
     res.physics_ms = sum_physics_ms / n_frames;
 
     if (gpu_sample_count > 0) {
         const double g_cnt = static_cast<double>(gpu_sample_count);
         res.gpu_ms = sum_gpu_ms / g_cnt;
+        if (!gpu_times_ms.empty()) {
+            std::sort(gpu_times_ms.begin(), gpu_times_ms.end());
+            res.p50_gpu_ms = percentile_sorted(gpu_times_ms, 0.50);
+            res.p95_gpu_ms = percentile_sorted(gpu_times_ms, 0.95);
+            res.p99_gpu_ms = percentile_sorted(gpu_times_ms, 0.99);
+        }
         res.gpu_cull_ms = sum_gpu_cull_ms / g_cnt;
         res.gpu_shadow_ms = sum_gpu_shadow_ms / g_cnt;
         res.gpu_pbr_ms = sum_gpu_pbr_ms / g_cnt;
@@ -405,7 +494,9 @@ Result<SceneBenchResult> execute_workload(const BenchConfig& cfg,
     res.peak_vram_driver_mb = max_vram_driver_mb;
     res.vram_driver_budget_mb = last_vram_budget_mb;
 
-    populate_baselines(res, baseline);
+    populate_reference_comparisons(
+        res, target_budget, measured_ue59, gpu_meta.vendor_id, gpu_meta.device_id,
+        cfg.width, cfg.height);
     return res;
 }
 
@@ -415,6 +506,7 @@ render::RendererConfig make_renderer_config(const BenchConfig& cfg) {
     rcfg.width = cfg.width;
     rcfg.height = cfg.height;
     rcfg.enable_validation = false;
+    rcfg.device_selection = cfg.device_selection;
     rcfg.shadow_map_size = 2048;
     rcfg.exposure = 1.0f;
     rcfg.shadow_ortho_half_extent = 45.0f;
@@ -423,10 +515,19 @@ render::RendererConfig make_renderer_config(const BenchConfig& cfg) {
     return rcfg;
 }
 
-Result<SceneBenchResult> run_empty_scene(const BenchConfig& cfg,
-                                         std::string& out_gpu_name,
-                                         uint32_t& out_api_ver,
-                                         float& out_ts_period) {
+GpuDeviceMeta capture_gpu_meta(const render::Renderer& renderer) {
+    GpuDeviceMeta m{};
+    const auto& props = renderer.context().device_properties();
+    m.gpu_name = props.deviceName;
+    m.vendor_id = props.vendorID;
+    m.device_id = props.deviceID;
+    m.device_index = renderer.context().selected_device_index();
+    m.api_version = props.apiVersion;
+    m.timestamp_period_ns = renderer.context().timestamp_period_ns();
+    return m;
+}
+
+Result<SceneBenchResult> run_empty_scene(const BenchConfig& cfg, GpuDeviceMeta& out_meta) {
     SceneBenchResult out{};
     {
         ecs::World world;
@@ -447,24 +548,31 @@ Result<SceneBenchResult> run_empty_scene(const BenchConfig& cfg,
         if (auto st = renderer.init(make_renderer_config(cfg)); !st) {
             return std::unexpected(st.error());
         }
-        out_gpu_name = renderer.context().device_properties().deviceName;
-        out_api_ver = renderer.context().device_properties().apiVersion;
-        out_ts_period = renderer.context().timestamp_period_ns();
+        out_meta = capture_gpu_meta(renderer);
 
-        constexpr BaselineSpec kEmptyBaseline{
-            .ue59_frame_ms = 4.20,
-            .ue59_ram_mb = 1650.0,
-            .ue59_vram_mb = 820.0,
-            .ue6_frame_ms = 3.00,
-            .ue6_ram_mb = 1350.0,
-            .ue6_vram_mb = 680.0
+        constexpr PredefinedTargetBudgetSpec kEmptyTarget{
+            .target_frame_ms = 4.20,
+            .target_ram_mb = 1650.0,
+            .target_vram_mb = 820.0,
+            .projected_nextgen_frame_ms = 3.00,
+            .projected_nextgen_ram_mb = 1350.0,
+            .projected_nextgen_vram_mb = 680.0
+        };
+        constexpr MeasuredSameHostUe59Spec kEmptyMeasuredUe59{
+            .variant_label = "Matched Baseline PBR",
+            .ue59_avg_frame_ms = 0.870,
+            .ue59_gpu_ms = 0.344,
+            .ue59_rss_mb = 3319.3,
+            .ue59_vram_mib = 678.0,
+            .alt_variant_label = "UE 5.9 Default (Lumen+VSM+TSR)",
+            .ue59_alt_avg_frame_ms = 1.206
         };
 
         auto res = execute_workload(
             cfg,
             "empty",
             "Empty / Minimal Scene (1 floor plane, 1 sun light, 1 camera)",
-            world, assets, 1u, 0u, kEmptyBaseline, renderer,
+            world, assets, 1u, 0u, kEmptyTarget, kEmptyMeasuredUe59, out_meta, renderer,
             [](uint32_t, double&) {});
         if (!res) {
             renderer.shutdown();
@@ -477,10 +585,7 @@ Result<SceneBenchResult> run_empty_scene(const BenchConfig& cfg,
     return out;
 }
 
-Result<SceneBenchResult> run_dense_scene(const BenchConfig& cfg,
-                                         std::string& out_gpu_name,
-                                         uint32_t& out_api_ver,
-                                         float& out_ts_period) {
+Result<SceneBenchResult> run_dense_scene(const BenchConfig& cfg, GpuDeviceMeta& out_meta) {
     SceneBenchResult out{};
     {
         ecs::World world;
@@ -557,24 +662,31 @@ Result<SceneBenchResult> run_dense_scene(const BenchConfig& cfg,
         if (auto st = renderer.init(make_renderer_config(cfg)); !st) {
             return std::unexpected(st.error());
         }
-        out_gpu_name = renderer.context().device_properties().deviceName;
-        out_api_ver = renderer.context().device_properties().apiVersion;
-        out_ts_period = renderer.context().timestamp_period_ns();
+        out_meta = capture_gpu_meta(renderer);
 
-        constexpr BaselineSpec kDenseBaseline{
-            .ue59_frame_ms = 18.50,
-            .ue59_ram_mb = 2850.0,
-            .ue59_vram_mb = 1550.0,
-            .ue6_frame_ms = 12.00,
-            .ue6_ram_mb = 2200.0,
-            .ue6_vram_mb = 1200.0
+        constexpr PredefinedTargetBudgetSpec kDenseTarget{
+            .target_frame_ms = 18.50,
+            .target_ram_mb = 2850.0,
+            .target_vram_mb = 1550.0,
+            .projected_nextgen_frame_ms = 12.00,
+            .projected_nextgen_ram_mb = 2200.0,
+            .projected_nextgen_vram_mb = 1200.0
+        };
+        constexpr MeasuredSameHostUe59Spec kDenseMeasuredUe59{
+            .variant_label = "10,081 Individual Components (1:1)",
+            .ue59_avg_frame_ms = 13.497,
+            .ue59_gpu_ms = 1.501,
+            .ue59_rss_mb = 3608.5,
+            .ue59_vram_mib = 750.0,
+            .alt_variant_label = "Batched ISM (3 ISMs)",
+            .ue59_alt_avg_frame_ms = 1.273
         };
 
         auto res = execute_workload(
             cfg,
             "dense",
             "High-Density Multi-Object PBR Scene (10,081 mesh instances, dynamic transforms, GPU culling + shadows + PBR + ACES)",
-            world, assets, kDynamicCount + 1u, 0u, kDenseBaseline, renderer,
+            world, assets, kDynamicCount + 1u, 0u, kDenseTarget, kDenseMeasuredUe59, out_meta, renderer,
             [&](uint32_t frame_idx, double&) {
                 const float t = static_cast<float>(frame_idx) * (1.0f / 60.0f);
                 world.each_chunk<ecs::TransformComponent, BenchOrbitTag>(
@@ -606,10 +718,7 @@ Result<SceneBenchResult> run_dense_scene(const BenchConfig& cfg,
     return out;
 }
 
-Result<SceneBenchResult> run_physics_scene(const BenchConfig& cfg,
-                                           std::string& out_gpu_name,
-                                           uint32_t& out_api_ver,
-                                           float& out_ts_period) {
+Result<SceneBenchResult> run_physics_scene(const BenchConfig& cfg, GpuDeviceMeta& out_meta) {
     SceneBenchResult out{};
     {
         ecs::World world;
@@ -758,24 +867,31 @@ Result<SceneBenchResult> run_physics_scene(const BenchConfig& cfg,
         if (auto st = renderer.init(make_renderer_config(cfg)); !st) {
             return std::unexpected(st.error());
         }
-        out_gpu_name = renderer.context().device_properties().deviceName;
-        out_api_ver = renderer.context().device_properties().apiVersion;
-        out_ts_period = renderer.context().timestamp_period_ns();
+        out_meta = capture_gpu_meta(renderer);
 
-        constexpr BaselineSpec kPhysicsBaseline{
-            .ue59_frame_ms = 24.00,
-            .ue59_ram_mb = 2550.0,
-            .ue59_vram_mb = 1280.0,
-            .ue6_frame_ms = 16.00,
-            .ue6_ram_mb = 2000.0,
-            .ue6_vram_mb = 1020.0
+        constexpr PredefinedTargetBudgetSpec kPhysicsTarget{
+            .target_frame_ms = 24.00,
+            .target_ram_mb = 2550.0,
+            .target_vram_mb = 1280.0,
+            .projected_nextgen_frame_ms = 16.00,
+            .projected_nextgen_ram_mb = 2000.0,
+            .projected_nextgen_vram_mb = 1020.0
+        };
+        constexpr MeasuredSameHostUe59Spec kPhysicsMeasuredUe59{
+            .variant_label = "2,048 Chaos Bodies (60 Hz)",
+            .ue59_avg_frame_ms = 9.333,
+            .ue59_gpu_ms = 0.803,
+            .ue59_rss_mb = 3460.5,
+            .ue59_vram_mib = 742.7,
+            .alt_variant_label = "",
+            .ue59_alt_avg_frame_ms = 0.0
         };
 
         auto res = execute_workload(
             cfg,
             "physics",
             "Physics + Render Stress Scene (2,048 dynamic rigid bodies + 5 static arena colliders + PBR rendering)",
-            world, assets, kTotalBodies, kTotalBodies, kPhysicsBaseline, renderer,
+            world, assets, kTotalBodies, kTotalBodies, kPhysicsTarget, kPhysicsMeasuredUe59, out_meta, renderer,
             [&](uint32_t frame_idx, double& out_phys_ms) {
                 const auto p0 = std::chrono::steady_clock::now();
                 // Periodically re-drop 64 bodies across the arena so continuous
@@ -859,10 +975,7 @@ animation::SkinnedMeshAsset make_bench_skinned_asset() {
     return asset;
 }
 
-Result<SceneBenchResult> run_nextgen_scene(const BenchConfig& cfg,
-                                           std::string& out_gpu_name,
-                                           uint32_t& out_api_ver,
-                                           float& out_ts_period) {
+Result<SceneBenchResult> run_nextgen_scene(const BenchConfig& cfg, GpuDeviceMeta& out_meta) {
     SceneBenchResult out{};
     {
         ecs::World world;
@@ -999,9 +1112,7 @@ Result<SceneBenchResult> run_nextgen_scene(const BenchConfig& cfg,
             scripts.clear();
             return std::unexpected(st.error());
         }
-        out_gpu_name = renderer.context().device_properties().deviceName;
-        out_api_ver = renderer.context().device_properties().apiVersion;
-        out_ts_period = renderer.context().timestamp_period_ns();
+        out_meta = capture_gpu_meta(renderer);
 
         // AnimationSystem + 16 GPU-skinned entities
         animation::AnimationSystem anim;
@@ -1039,13 +1150,22 @@ Result<SceneBenchResult> run_nextgen_scene(const BenchConfig& cfg,
 
         ecs::propagate_transforms(world);
 
-        constexpr BaselineSpec kNextGenBaseline{
-            .ue59_frame_ms = 28.00,
-            .ue59_ram_mb = 3400.0,
-            .ue59_vram_mb = 2100.0,
-            .ue6_frame_ms = 18.00,
-            .ue6_ram_mb = 2600.0,
-            .ue6_vram_mb = 1650.0
+        constexpr PredefinedTargetBudgetSpec kNextGenTarget{
+            .target_frame_ms = 28.00,
+            .target_ram_mb = 3400.0,
+            .target_vram_mb = 2100.0,
+            .projected_nextgen_frame_ms = 18.00,
+            .projected_nextgen_ram_mb = 2600.0,
+            .projected_nextgen_vram_mb = 1650.0
+        };
+        constexpr MeasuredSameHostUe59Spec kNextGenMeasuredUe59{
+            .variant_label = "Full Stack (Lumen+VSM+TSR+Skin+Audio)",
+            .ue59_avg_frame_ms = 1.701,
+            .ue59_gpu_ms = 1.539,
+            .ue59_rss_mb = 3387.7,
+            .ue59_vram_mib = 1273.0,
+            .alt_variant_label = "",
+            .ue59_alt_avg_frame_ms = 0.0
         };
 
         std::vector<float> audio_mix_buf(256u * 2u, 0.0f);
@@ -1055,7 +1175,7 @@ Result<SceneBenchResult> run_nextgen_scene(const BenchConfig& cfg,
             cfg,
             "nextgen",
             "Phase 2 Next-Gen Full Stack (bindless PBR textures + meshlet LODs + GI/SSR + SSAO + bloom + TAA + GPU skinning + 3D spatial audio + scripting)",
-            world, assets, mesh_instances, 0u, kNextGenBaseline, renderer,
+            world, assets, mesh_instances, 0u, kNextGenTarget, kNextGenMeasuredUe59, out_meta, renderer,
             [&](uint32_t, double&) {
                 input.begin_frame();
                 scripts.update(world, physics, input, &audio, kDt);
@@ -1109,6 +1229,8 @@ Result<BenchSuiteResult> run_benchmarks(const BenchConfig& config) {
 
     BenchSuiteResult suite{};
     suite.config = config;
+    suite.backend = "vulkan";
+    GpuDeviceMeta gpu_meta{};
 
     auto append_scene = [&](Result<SceneBenchResult> r) -> Status {
         if (!r) return std::unexpected(r.error());
@@ -1123,39 +1245,89 @@ Result<BenchSuiteResult> run_benchmarks(const BenchConfig& config) {
     };
 
     if (do_empty) {
-        if (auto st = append_scene(run_empty_scene(
-                config, suite.gpu_name, suite.vulkan_api_version, suite.timestamp_period_ns)); !st) {
+        if (auto st = append_scene(run_empty_scene(config, gpu_meta)); !st) {
             return std::unexpected(st.error());
         }
     }
     if (do_dense) {
-        if (auto st = append_scene(run_dense_scene(
-                config, suite.gpu_name, suite.vulkan_api_version, suite.timestamp_period_ns)); !st) {
+        if (auto st = append_scene(run_dense_scene(config, gpu_meta)); !st) {
             return std::unexpected(st.error());
         }
     }
     if (do_physics) {
-        if (auto st = append_scene(run_physics_scene(
-                config, suite.gpu_name, suite.vulkan_api_version, suite.timestamp_period_ns)); !st) {
+        if (auto st = append_scene(run_physics_scene(config, gpu_meta)); !st) {
             return std::unexpected(st.error());
         }
     }
     if (do_nextgen) {
-        if (auto st = append_scene(run_nextgen_scene(
-                config, suite.gpu_name, suite.vulkan_api_version, suite.timestamp_period_ns)); !st) {
+        if (auto st = append_scene(run_nextgen_scene(config, gpu_meta)); !st) {
             return std::unexpected(st.error());
         }
     }
 
+    suite.gpu_name = std::move(gpu_meta.gpu_name);
+    suite.gpu_vendor_id = gpu_meta.vendor_id;
+    suite.gpu_device_id = gpu_meta.device_id;
+    suite.gpu_device_index = gpu_meta.device_index;
+    suite.vulkan_api_version = gpu_meta.api_version;
+    suite.timestamp_period_ns = gpu_meta.timestamp_period_ns;
+
     return suite;
 }
 
-std::string format_bench_json(const BenchSuiteResult& result) {
+core::HardwareFingerprint make_bench_hardware_fingerprint(const BenchSuiteResult& result) {
+    return core::make_host_hardware_fingerprint(
+        result.backend.empty() ? "vulkan" : result.backend,
+        result.gpu_vendor_id,
+        result.gpu_device_id,
+        result.gpu_name);
+}
+
+std::vector<core::PerfBudgetSample> make_bench_budget_samples(const BenchSuiteResult& result) {
+    std::vector<core::PerfBudgetSample> samples;
+    samples.reserve(result.scenes.size());
+    for (const SceneBenchResult& s : result.scenes) {
+        core::PerfBudgetSample item{};
+        item.scene = s.name;
+        item.measured_frames = s.measured_frames;
+        item.avg_frame_ms = s.avg_frame_ms;
+        item.p50_frame_ms = s.p50_frame_ms;
+        item.p95_frame_ms = s.p95_frame_ms;
+        item.p99_frame_ms = s.p99_frame_ms;
+        item.avg_cpu_ms = s.cpu_ms;
+        item.p50_cpu_ms = s.p50_cpu_ms;
+        item.p95_cpu_ms = s.p95_cpu_ms;
+        item.p99_cpu_ms = s.p99_cpu_ms;
+        item.avg_gpu_ms = s.gpu_ms;
+        item.p50_gpu_ms = s.p50_gpu_ms;
+        item.p95_gpu_ms = s.p95_gpu_ms;
+        item.p99_gpu_ms = s.p99_gpu_ms;
+        item.peak_ram_mib = s.peak_rss_mb;
+        item.peak_vram_mib = s.peak_vram_mb;
+        item.draw_calls = s.avg_main_draws + s.avg_shadow_draws;
+        item.live_bytes_after_teardown = s.live_bytes_after_teardown;
+        samples.push_back(std::move(item));
+    }
+    return samples;
+}
+
+std::string format_bench_json(const BenchSuiteResult& result,
+                              const core::PerfBudgetReport* budget_report) {
     using stratum::scene::JsonValue;
+
+    const core::HardwareFingerprint fp = make_bench_hardware_fingerprint(result);
 
     JsonValue root = JsonValue::make_object();
     root.set("engine", "Stratum");
     root.set("gpu_name", result.gpu_name);
+    root.set("gpu_vendor_id", result.gpu_vendor_id);
+    root.set("gpu_vendor_id_hex", core::format_hex_u32(result.gpu_vendor_id));
+    root.set("gpu_device_id", result.gpu_device_id);
+    root.set("gpu_device_id_hex", core::format_hex_u32(result.gpu_device_id));
+    root.set("gpu_device_index", result.gpu_device_index);
+    root.set("backend", fp.backend);
+    root.set("cpu_arch", fp.cpu_arch);
+    root.set("build_type", fp.build_type);
     root.set("vulkan_api_version", result.vulkan_api_version);
     root.set("timestamp_period_ns", result.timestamp_period_ns);
     root.set("all_teardowns_clean", result.all_teardowns_clean);
@@ -1167,6 +1339,9 @@ std::string format_bench_json(const BenchSuiteResult& result) {
     cfg.set("warmup", result.config.warmup);
     cfg.set("width", result.config.width);
     cfg.set("height", result.config.height);
+    if (!result.config.device_selection.is_empty()) {
+        cfg.set("gpu_selector", result.config.device_selection.describe());
+    }
     root.set("config", std::move(cfg));
 
     JsonValue scenes_arr = JsonValue::make_array();
@@ -1191,9 +1366,15 @@ std::string format_bench_json(const BenchSuiteResult& result) {
         sj.set("fps", s.fps);
 
         sj.set("cpu_ms", s.cpu_ms);
+        sj.set("p50_cpu_ms", s.p50_cpu_ms);
+        sj.set("p95_cpu_ms", s.p95_cpu_ms);
+        sj.set("p99_cpu_ms", s.p99_cpu_ms);
         sj.set("cpu_record_ms", s.cpu_record_ms);
         sj.set("physics_ms", s.physics_ms);
         sj.set("gpu_ms", s.gpu_ms);
+        sj.set("p50_gpu_ms", s.p50_gpu_ms);
+        sj.set("p95_gpu_ms", s.p95_gpu_ms);
+        sj.set("p99_gpu_ms", s.p99_gpu_ms);
         sj.set("gpu_cull_ms", s.gpu_cull_ms);
         sj.set("gpu_shadow_ms", s.gpu_shadow_ms);
         sj.set("gpu_pbr_ms", s.gpu_pbr_ms);
@@ -1218,27 +1399,76 @@ std::string format_bench_json(const BenchSuiteResult& result) {
         sj.set("vram_driver_budget_mb", s.vram_driver_budget_mb);
         sj.set("live_bytes_after_teardown", s.live_bytes_after_teardown);
 
-        JsonValue cmp = JsonValue::make_object();
-        cmp.set("ue59_baseline_frame_ms", s.ue59_baseline_frame_ms);
-        cmp.set("ue59_baseline_ram_mb", s.ue59_baseline_ram_mb);
-        cmp.set("ue59_baseline_vram_mb", s.ue59_baseline_vram_mb);
-        cmp.set("ue6_target_frame_ms", s.ue6_target_frame_ms);
-        cmp.set("ue6_target_ram_mb", s.ue6_target_ram_mb);
-        cmp.set("ue6_target_vram_mb", s.ue6_target_vram_mb);
-        cmp.set("speedup_vs_ue59", s.speedup_vs_ue59);
-        cmp.set("speedup_vs_ue6", s.speedup_vs_ue6);
-        cmp.set("ram_ratio_vs_ue59", s.ram_ratio_vs_ue59);
-        cmp.set("vram_ratio_vs_ue59", s.vram_ratio_vs_ue59);
-        cmp.set("vram_driver_ratio_vs_ue59", s.vram_driver_ratio_vs_ue59);
-        cmp.set("ram_ratio_vs_ue6", s.ram_ratio_vs_ue6);
-        cmp.set("vram_ratio_vs_ue6", s.vram_ratio_vs_ue6);
-        cmp.set("passes_speed_target", s.passes_speed_target);
-        cmp.set("passes_memory_target", s.passes_memory_target);
-        sj.set("comparison", std::move(cmp));
+        {
+            const PredefinedTargetBudget& pb = s.predefined_target_budget;
+            JsonValue ptb = JsonValue::make_object();
+            ptb.set("is_measured", false);
+            ptb.set("label", "Predefined Synthetic Target Budget (NOT a measured UE 5.9 comparison)");
+            ptb.set("target_frame_ms", pb.target_frame_ms);
+            ptb.set("target_ram_mb", pb.target_ram_mb);
+            ptb.set("target_vram_mb", pb.target_vram_mb);
+            ptb.set("projected_nextgen_frame_ms", pb.projected_nextgen_frame_ms);
+            ptb.set("projected_nextgen_ram_mb", pb.projected_nextgen_ram_mb);
+            ptb.set("projected_nextgen_vram_mb", pb.projected_nextgen_vram_mb);
+            ptb.set("ratio_vs_target_frame", pb.ratio_vs_target_frame);
+            ptb.set("ratio_vs_projected_frame", pb.ratio_vs_projected_frame);
+            ptb.set("ram_ratio_vs_target", pb.ram_ratio_vs_target);
+            ptb.set("vram_ratio_vs_target", pb.vram_ratio_vs_target);
+            ptb.set("vram_driver_ratio_vs_target", pb.vram_driver_ratio_vs_target);
+            ptb.set("ram_ratio_vs_projected", pb.ram_ratio_vs_projected);
+            ptb.set("vram_ratio_vs_projected", pb.vram_ratio_vs_projected);
+            ptb.set("passes_speed_target", pb.passes_speed_target);
+            ptb.set("passes_memory_target", pb.passes_memory_target);
+            sj.set("predefined_target_budget", std::move(ptb));
+        }
+
+        {
+            const MeasuredSameHostUe59& m = s.measured_same_host_ue59;
+            JsonValue mj = JsonValue::make_object();
+            mj.set("is_measured", true);
+            mj.set("same_host_hardware_match", m.same_host_hardware_match);
+            mj.set("engine_version", m.engine_version);
+            mj.set("reference_host", m.reference_host);
+            mj.set("recorded_date", m.recorded_date);
+            mj.set("variant_label", m.variant_label);
+            mj.set("ue59_avg_frame_ms", m.ue59_avg_frame_ms);
+            mj.set("ue59_gpu_ms", m.ue59_gpu_ms);
+            mj.set("ue59_rss_mb", m.ue59_rss_mb);
+            mj.set("ue59_vram_mib", m.ue59_vram_mib);
+            if (!m.alt_variant_label.empty()) {
+                mj.set("alt_variant_label", m.alt_variant_label);
+                mj.set("ue59_alt_avg_frame_ms", m.ue59_alt_avg_frame_ms);
+            }
+            if (m.same_host_hardware_match) {
+                mj.set("measured_speedup_vs_ue59", m.measured_speedup_vs_ue59);
+                if (m.measured_speedup_vs_ue59_alt > 0.0) {
+                    mj.set("measured_speedup_vs_ue59_alt", m.measured_speedup_vs_ue59_alt);
+                }
+                mj.set("measured_ram_ratio_vs_ue59", m.measured_ram_ratio_vs_ue59);
+                mj.set("measured_vram_ratio_vs_ue59", m.measured_vram_ratio_vs_ue59);
+            }
+            sj.set("measured_same_host_ue59", std::move(mj));
+        }
+
+        {
+            JsonValue cmp = JsonValue::make_object();
+            cmp.set("source", "predefined_target_budget");
+            cmp.set("is_measured_ue59", false);
+            cmp.set("passes_speed_target", s.passes_speed_target);
+            cmp.set("passes_memory_target", s.passes_memory_target);
+            sj.set("comparison", std::move(cmp));
+        }
 
         scenes_arr.push_back(std::move(sj));
     }
     root.set("scenes", std::move(scenes_arr));
+
+    if (budget_report != nullptr) {
+        if (auto parsed_br = stratum::scene::parse_json(
+                core::format_perf_budget_report_json(*budget_report))) {
+            root.set("hardware_budget", std::move(*parsed_br));
+        }
+    }
 
     return stratum::scene::dump_json(root, 2);
 }
@@ -1247,8 +1477,11 @@ std::string format_bench_summary(const BenchSuiteResult& result) {
     std::ostringstream out;
     out << std::format(
         "=== Stratum Benchmark Suite ===\n"
-        "GPU: {} | Resolution: {}x{} | Warmup: {} | Measured Frames: {}\n\n",
+        "GPU[{}]: {} ({}:{}) | Resolution: {}x{} | Warmup: {} | Measured Frames: {}\n\n",
+        result.gpu_device_index,
         result.gpu_name.empty() ? "Unknown" : result.gpu_name,
+        core::format_hex_u32(result.gpu_vendor_id),
+        core::format_hex_u32(result.gpu_device_id),
         result.config.width, result.config.height,
         result.config.warmup, result.config.frames);
 
@@ -1267,27 +1500,65 @@ std::string format_bench_summary(const BenchSuiteResult& result) {
             s.steady_vram_mb, s.peak_vram_mb, s.steady_vram_driver_mb);
     }
 
-    out << "\n=== Comparison vs Cited UE 5.9 Baselines & Projected UE6 Targets ===\n";
+    out << "\n=== Predefined Synthetic Target Budget Reference (Non-Measured Thresholds) ===\n";
     out << std::format(
-        "{:<10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>8}\n",
-        "Scene", "Spd/UE5.9", "Spd/UE6", "RAM/UE5.9", "RAM/UE6", "VRM/UE5.9", "VRM/UE6", "Status");
-    out << std::string(86, '-') << '\n';
+        "{:<10} {:>11} {:>11} {:>10} {:>10} {:>10} {:>10} {:>8}\n",
+        "Scene", "Ratio/Tgt", "Ratio/Proj", "RAM/Tgt", "RAM/Proj", "VRM/Tgt", "VRM/Proj", "Status");
+    out << std::string(88, '-') << '\n';
 
     for (const SceneBenchResult& s : result.scenes) {
-        const bool ok = s.passes_speed_target && s.passes_memory_target && (s.live_bytes_after_teardown == 0ULL);
+        const PredefinedTargetBudget& pb = s.predefined_target_budget;
+        const bool ok = pb.passes_speed_target && pb.passes_memory_target && (s.live_bytes_after_teardown == 0ULL);
         out << std::format(
-            "{:<10} {:>9.2f}x {:>9.2f}x {:>9.3f}x {:>9.3f}x {:>9.3f}x {:>9.3f}x {:>8}\n",
+            "{:<10} {:>10.2f}x {:>10.2f}x {:>9.3f}x {:>9.3f}x {:>9.3f}x {:>9.3f}x {:>8}\n",
             s.name,
-            s.speedup_vs_ue59, s.speedup_vs_ue6,
-            s.ram_ratio_vs_ue59, s.ram_ratio_vs_ue6,
-            s.vram_ratio_vs_ue59, s.vram_ratio_vs_ue6,
+            pb.ratio_vs_target_frame, pb.ratio_vs_projected_frame,
+            pb.ram_ratio_vs_target, pb.ram_ratio_vs_projected,
+            pb.vram_ratio_vs_target, pb.vram_ratio_vs_projected,
             ok ? "PASS" : "FAIL");
     }
 
+    const bool same_host =
+        !result.scenes.empty() && result.scenes[0].measured_same_host_ue59.same_host_hardware_match;
+    out << "\n=== Measured Same-Host Base UE 5.9.0-preview-2 Reference (" << kMeasuredUe59RecordedDate << ") ===\n";
+    if (!same_host) {
+        out << "Note: Active GPU/resolution (" << (result.gpu_name.empty() ? "Unknown" : result.gpu_name)
+            << ", " << result.config.width << "x" << result.config.height
+            << ") differs from the 1280x720 UE 5.9 reference host (" << kMeasuredUe59ReferenceHost
+            << "); cross-GPU/cross-resolution speedup ratios are intentionally omitted.\n";
+    } else {
+        out << std::format(
+            "{:<10} {:>11} {:>11} {:>10} {:>10} {:>10}  {}\n",
+            "Scene", "Stratum", "UE5.9(ms)", "Speedup", "RAM/UE5.9", "VRM/UE5.9", "UE 5.9 Variant");
+        out << std::string(96, '-') << '\n';
+        for (const SceneBenchResult& s : result.scenes) {
+            const MeasuredSameHostUe59& m = s.measured_same_host_ue59;
+            out << std::format(
+                "{:<10} {:>9.3f}ms {:>9.3f}ms {:>9.2f}x {:>9.3f}x {:>9.3f}x  {}\n",
+                s.name,
+                s.avg_frame_ms,
+                m.ue59_avg_frame_ms,
+                m.measured_speedup_vs_ue59,
+                m.measured_ram_ratio_vs_ue59,
+                m.measured_vram_ratio_vs_ue59,
+                m.variant_label);
+            if (!m.alt_variant_label.empty() && m.ue59_alt_avg_frame_ms > 0.0) {
+                out << std::format(
+                    "{:<10} {:>9.3f}ms {:>9.3f}ms {:>9.2f}x {:>10} {:>10}  {}\n",
+                    "",
+                    s.avg_frame_ms,
+                    m.ue59_alt_avg_frame_ms,
+                    m.measured_speedup_vs_ue59_alt,
+                    "-", "-",
+                    m.alt_variant_label);
+            }
+        }
+    }
+
     out << std::format(
-        "\nTeardown MemoryTracker check: {} | Targets (>=2.0x speed, <=0.5x RAM/VRAM): {}\n",
+        "\nTeardown MemoryTracker check: {} | Predefined target thresholds: {}\n",
         result.all_teardowns_clean ? "CLEAN (0 live bytes)" : "LEAK DETECTED",
-        result.all_targets_met ? "ALL PASS" : "NOT MET");
+        result.all_targets_met ? "ALL PASS" : "NOT MET (use --check-budget for hardware-specific gates)");
     return out.str();
 }
 

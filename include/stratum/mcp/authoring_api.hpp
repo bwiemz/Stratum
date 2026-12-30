@@ -162,15 +162,27 @@ struct GpuProfileSample {
     bool gpu_active = false;
     uint32_t frames = 0;
     double avg_frame_ms = 0.0;
+    double p50_frame_ms = 0.0;
+    double p95_frame_ms = 0.0;
+    double p99_frame_ms = 0.0;
+    double avg_cpu_ms = 0.0;
     double avg_gpu_ms = 0.0;
+    double p50_gpu_ms = 0.0;
+    double p95_gpu_ms = 0.0;
+    double p99_gpu_ms = 0.0;
     uint32_t main_draws = 0;
     uint32_t shadow_draws = 0;
     uint64_t vram_used_bytes = 0;
+    uint64_t peak_vram_bytes = 0;
     uint64_t vram_budget_bytes = 0;
     bool pipeline_cache_warm = false;
     uint64_t pipeline_cache_bytes = 0;
     double pipeline_cache_warm_load_ms = 0.0;
     bool pipeline_cache_rebuilt = false;
+    uint32_t vendor_id = 0u;
+    uint32_t device_id = 0u;
+    std::string device_name;
+    std::string backend = "vulkan";
 };
 
 struct RenderCapabilitiesRequest {

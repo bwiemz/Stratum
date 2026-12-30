@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "profile_id": "generic_gpu",
+  "display_name": "Generic Hardware GPU Fallback",
+  "description": "Portable fallback regression budgets for unrecognized Vulkan/OpenGL/Metal/D3D12/WebGPU hardware accelerators.",
+  "debug_time_scale": 4.0,
+  "match": {
+    "is_generic_fallback": true
+  },
+  "scenes": [
+    {
+      "scene": "empty",
+      "max_avg_frame_ms": 8.00,
+      "max_p50_frame_ms": 8.00,
+      "max_p95_frame_ms": 14.00,
+      "max_p99_frame_ms": 20.00,
+      "max_cpu_frame_ms": 8.00,
+      "max_gpu_frame_ms": 8.00,
+      "max_peak_ram_mib": 512.0,
+      "max_peak_vram_mib": 128.0,
+      "max_draw_calls": 16,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "dense",
+      "max_avg_frame_ms": 25.00,
+      "max_p50_frame_ms": 25.00,
+      "max_p95_frame_ms": 35.00,
+      "max_p99_frame_ms": 45.00,
+      "max_cpu_frame_ms": 25.00,
+      "max_gpu_frame_ms": 25.00,
+      "max_peak_ram_mib": 640.0,
+      "max_peak_vram_mib": 192.0,
+      "max_draw_calls": 12000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "physics",
+      "max_avg_frame_ms": 25.00,
+      "max_p50_frame_ms": 25.00,
+      "max_p95_frame_ms": 35.00,
+      "max_p99_frame_ms": 45.00,
+      "max_cpu_frame_ms": 25.00,
+      "max_gpu_frame_ms": 20.00,
+      "max_peak_ram_mib": 640.0,
+      "max_peak_vram_mib": 192.0,
+      "max_draw_calls": 5000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "nextgen",
+      "max_avg_frame_ms": 33.33,
+      "max_p50_frame_ms": 33.33,
+      "max_p95_frame_ms": 48.00,
+      "max_p99_frame_ms": 60.00,
+      "max_cpu_frame_ms": 33.33,
+      "max_gpu_frame_ms": 33.33,
+      "max_peak_ram_mib": 768.0,
+      "max_peak_vram_mib": 320.0,
+      "max_draw_calls": 8000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "aether_citadel",
+      "max_avg_frame_ms": 60.00,
+      "max_p50_frame_ms": 60.00,
+      "max_p95_frame_ms": 95.00,
+      "max_p99_frame_ms": 135.00,
+      "max_cpu_frame_ms": 60.00,
+      "max_gpu_frame_ms": 55.00,
+      "max_peak_ram_mib": 1024.0,
+      "max_peak_vram_mib": 512.0,
+      "max_draw_calls": 16000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "solaris_vanguard",
+      "max_avg_frame_ms": 55.00,
+      "max_p50_frame_ms": 55.00,
+      "max_p95_frame_ms": 75.00,
+      "max_p99_frame_ms": 95.00,
+      "max_cpu_frame_ms": 55.00,
+      "max_gpu_frame_ms": 50.00,
+      "max_peak_ram_mib": 1024.0,
+      "max_peak_vram_mib": 512.0,
+      "max_draw_calls": 16000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "*",
+      "max_avg_frame_ms": 40.00,
+      "max_p50_frame_ms": 40.00,
+      "max_p95_frame_ms": 60.00,
+      "max_p99_frame_ms": 80.00,
+      "max_cpu_frame_ms": 40.00,
+      "max_gpu_frame_ms": 40.00,
+      "max_peak_ram_mib": 1024.0,
+      "max_peak_vram_mib": 512.0,
+      "require_zero_live_bytes": true
+    }
+  ]
+}

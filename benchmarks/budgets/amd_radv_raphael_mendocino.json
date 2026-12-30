@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "profile_id": "amd_radv_raphael_mendocino",
+  "display_name": "AMD RADV RAPHAEL_MENDOCINO Integrated GPU (GPU1)",
+  "description": "Hardware-specific Vulkan regression budgets calibrated on AMD Ryzen 7 9800X3D integrated 2-CU RDNA2 iGPU (RADV RAPHAEL_MENDOCINO, 1280x720 headless, Release; compute+indirect fallback for GFX10.3 mesh-shader errata).",
+  "debug_time_scale": 3.5,
+  "matchers": [
+    {
+      "vendor_id": "0x1002",
+      "device_id": "0x13C0",
+      "backends": ["vulkan"]
+    },
+    {
+      "vendor_id": "0x1002",
+      "device_name_substrings": ["RAPHAEL_MENDOCINO", "RADV RAPHAEL"],
+      "backends": ["vulkan"]
+    }
+  ],
+  "scenes": [
+    {
+      "scene": "empty",
+      "backend": "vulkan",
+      "max_avg_frame_ms": 2.00,
+      "max_p50_frame_ms": 1.80,
+      "max_p95_frame_ms": 2.50,
+      "max_p99_frame_ms": 3.50,
+      "max_cpu_frame_ms": 2.00,
+      "max_gpu_frame_ms": 1.80,
+      "max_peak_ram_mib": 384.0,
+      "max_peak_vram_mib": 64.0,
+      "max_draw_calls": 16,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "dense",
+      "backend": "vulkan",
+      "max_avg_frame_ms": 8.50,
+      "max_p50_frame_ms": 8.00,
+      "max_p95_frame_ms": 10.00,
+      "max_p99_frame_ms": 12.00,
+      "max_cpu_frame_ms": 8.50,
+      "max_gpu_frame_ms": 8.50,
+      "max_peak_ram_mib": 420.0,
+      "max_peak_vram_mib": 64.0,
+      "max_draw_calls": 12000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "physics",
+      "backend": "vulkan",
+      "max_avg_frame_ms": 5.50,
+      "max_p50_frame_ms": 5.00,
+      "max_p95_frame_ms": 7.50,
+      "max_p99_frame_ms": 9.00,
+      "max_cpu_frame_ms": 5.50,
+      "max_gpu_frame_ms": 4.50,
+      "max_peak_ram_mib": 420.0,
+      "max_peak_vram_mib": 64.0,
+      "max_draw_calls": 5000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "nextgen",
+      "backend": "vulkan",
+      "max_avg_frame_ms": 16.67,
+      "max_p50_frame_ms": 16.00,
+      "max_p95_frame_ms": 19.00,
+      "max_p99_frame_ms": 22.00,
+      "max_cpu_frame_ms": 16.67,
+      "max_gpu_frame_ms": 16.67,
+      "max_peak_ram_mib": 448.0,
+      "max_peak_vram_mib": 192.0,
+      "max_draw_calls": 8000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "aether_citadel",
+      "backend": "vulkan",
+      "max_avg_frame_ms": 55.00,
+      "max_p50_frame_ms": 55.00,
+      "max_p95_frame_ms": 85.00,
+      "max_p99_frame_ms": 125.00,
+      "max_cpu_frame_ms": 55.00,
+      "max_gpu_frame_ms": 52.00,
+      "max_peak_ram_mib": 448.0,
+      "max_peak_vram_mib": 320.0,
+      "max_draw_calls": 2000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "solaris_vanguard",
+      "backend": "vulkan",
+      "max_avg_frame_ms": 50.00,
+      "max_p50_frame_ms": 50.00,
+      "max_p95_frame_ms": 60.00,
+      "max_p99_frame_ms": 70.00,
+      "max_cpu_frame_ms": 50.00,
+      "max_gpu_frame_ms": 48.00,
+      "max_peak_ram_mib": 448.0,
+      "max_peak_vram_mib": 320.0,
+      "max_draw_calls": 2000,
+      "require_zero_live_bytes": true
+    },
+    {
+      "scene": "*",
+      "backend": "vulkan",
+      "max_avg_frame_ms": 33.33,
+      "max_p50_frame_ms": 33.33,
+      "max_p95_frame_ms": 48.00,
+      "max_p99_frame_ms": 60.00,
+      "max_cpu_frame_ms": 33.33,
+      "max_gpu_frame_ms": 33.33,
+      "max_peak_ram_mib": 1024.0,
+      "max_peak_vram_mib": 512.0,
+      "require_zero_live_bytes": true
+    }
+  ]
+}

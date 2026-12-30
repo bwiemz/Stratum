@@ -225,6 +225,49 @@ public:
         }
     }
 
+    // Returns true if any non-empty chunk in any archetype contains component T.
+    template <typename T>
+    [[nodiscard]] bool has_any() const noexcept {
+        const ComponentId cid = component_id<std::remove_cvref_t<T>>();
+        for (size_t a = 0; a < archetypes_.size(); ++a) {
+            const Archetype* arch = archetypes_[a].get();
+            if (!arch->has_component(cid)) {
+                continue;
+            }
+            for (size_t c = 0; c < arch->chunks.size(); ++c) {
+                if (arch->chunks[c]->count > 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Chunk iteration over RequiredTs... with an optional component column OptT resolved
+    // once per archetype (passes nullptr when the archetype lacks OptT).
+    template <typename OptT, typename... RequiredTs, typename Fn>
+    void each_chunk_opt(Fn&& fn) const {
+        static_assert(sizeof...(RequiredTs) > 0, "World::each_chunk_opt requires at least one required component");
+        using CleanOpt = std::remove_const_t<OptT>;
+        const std::array<ComponentId, sizeof...(RequiredTs)> ids{
+            component_id<std::remove_const_t<RequiredTs>>()...
+        };
+        const ComponentId opt_id = component_id<CleanOpt>();
+
+        for (size_t a = 0; a < archetypes_.size(); ++a) {
+            const Archetype* arch = archetypes_[a].get();
+            if (!arch->has_all(ids)) {
+                continue;
+            }
+            const std::array<uint32_t, sizeof...(RequiredTs)> cols{
+                static_cast<uint32_t>(arch->column_index(component_id<std::remove_const_t<RequiredTs>>()))...
+            };
+            const int32_t opt_col = arch->column_index(opt_id);
+            each_chunk_opt_const_impl<CleanOpt, RequiredTs...>(
+                arch, cols, opt_col, fn, std::index_sequence_for<RequiredTs...>{});
+        }
+    }
+
     [[nodiscard]] uint32_t alive_count() const noexcept { return alive_count_; }
     [[nodiscard]] uint32_t slot_capacity() const noexcept { return static_cast<uint32_t>(slots_.size()); }
     [[nodiscard]] size_t archetype_count() const noexcept { return archetypes_.size(); }
@@ -316,6 +359,29 @@ private:
             fn(entities,
                std::span<const std::remove_const_t<Ts>>(
                    chunk->column<std::remove_const_t<Ts>>(cols[Is]), n)...);
+        }
+    }
+
+    template <typename OptT, typename... RequiredTs, typename Fn, size_t... Is>
+    static void each_chunk_opt_const_impl(const Archetype* arch,
+                                          const std::array<uint32_t, sizeof...(RequiredTs)>& cols,
+                                          int32_t opt_col,
+                                          Fn& fn,
+                                          std::index_sequence<Is...>) {
+        for (size_t c = 0; c < arch->chunks.size(); ++c) {
+            const Chunk* chunk = arch->chunks[c];
+            const uint32_t n = chunk->count;
+            if (n == 0) {
+                continue;
+            }
+            std::span<const Entity> entities(chunk->entities(), n);
+            const OptT* opt_ptr = (opt_col >= 0)
+                ? chunk->column<OptT>(static_cast<uint32_t>(opt_col))
+                : nullptr;
+            fn(entities,
+               std::span<const std::remove_const_t<RequiredTs>>(
+                   chunk->column<std::remove_const_t<RequiredTs>>(cols[Is]), n)...,
+               opt_ptr);
         }
     }
 

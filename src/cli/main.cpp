@@ -14,6 +14,7 @@
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
+#include "stratum/core/perf_budget.hpp"
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/mcp/mcp_server.hpp"
 #include "stratum/network/dedicated_server.hpp"
@@ -206,7 +207,12 @@ void print_bench_usage(FILE* stream, std::string_view argv0) {
         "  --warmup <W>                                Warmup frames per scene (default: 60)\n"
         "  --width <W>                                 Render width (default: 1280)\n"
         "  --height <H>                                Render height (default: 720)\n"
-        "  --json <path>                               Write JSON benchmark report to <path>\n"
+        "  --gpu <sel>                                 Vulkan GPU selector (0, 1, nvidia, amd, discrete, integrated, name)\n"
+        "  --json [path]                               Emit JSON report to stdout or write to <path>\n"
+        "  --write-report <path>                       Write hardware budget / benchmark JSON report to <path>\n"
+        "  --check-budget                              Enforce hardware-specific regression budgets (non-zero on violation)\n"
+        "  --budget-dir <dir>                          Directory of hardware budget JSON profiles (implies --check-budget)\n"
+        "  --budget-file <path>                        Explicit hardware budget JSON profile file (implies --check-budget)\n"
         "  --save-baseline <path>                      Save performance baseline JSON to <path>\n"
         "  --baseline <path>                           Compare run against baseline JSON\n"
         "  --max-frame-ratio <R>                       Max frame/CPU/physics ratio (default: 1.25)\n"
@@ -1567,18 +1573,49 @@ int cmd_bench(int argc, char** argv) {
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
     stratum::bench::BenchConfig cfg{};
     std::filesystem::path json_path;
+    std::filesystem::path write_report_path;
     std::filesystem::path baseline_path;
     std::filesystem::path save_baseline_path;
+    std::filesystem::path budget_dir;
+    std::filesystem::path budget_file;
+    bool json_stdout = false;
+    bool check_budget = false;
     stratum::bench::PerfRegressionThresholds perf_thresh{};
     bool frame_ratio_set = false;
     bool mem_ratio_set = false;
+
+    for (int j = 2; j < argc; ++j) {
+        if (std::string_view(argv[j]) == "--json") {
+            if (j + 1 >= argc || argv[j + 1][0] == '\0' || argv[j + 1][0] == '-') {
+                json_stdout = true;
+            }
+        }
+    }
+    if (json_stdout) {
+        stratum::set_log_stderr_only(true);
+    }
+
+    auto emit_bench_error = [&](const std::string& msg, stratum::ErrorCode code, int rc) -> int {
+        if (json_stdout) {
+            stratum::scene::JsonValue err_j = stratum::scene::JsonValue::make_object();
+            err_j.set("ok", false);
+            err_j.set("passed", false);
+            err_j.set("error_code", std::string(stratum::to_string(code)));
+            err_j.set("error", msg);
+            const std::string txt = stratum::scene::dump_json(err_j, 2) + "\n";
+            std::fwrite(txt.data(), 1, txt.size(), stdout);
+        }
+        std::fprintf(stderr, "%s\n", msg.c_str());
+        return rc;
+    };
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         auto need_val = [&](std::string_view flag) -> const char* {
             if (i + 1 >= argc) {
-                std::fprintf(stderr, "Missing value for %.*s\n",
-                             static_cast<int>(flag.size()), flag.data());
+                (void)emit_bench_error(
+                    "Missing value for " + std::string(flag),
+                    stratum::ErrorCode::InvalidArgument, 2);
                 return nullptr;
             }
             return argv[++i];
@@ -1593,32 +1630,60 @@ int cmd_bench(int argc, char** argv) {
             cfg.scene = v;
         } else if (arg == "--frames") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, cfg.frames) || cfg.frames == 0) {
-                std::fprintf(stderr, "Invalid --frames value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_u32(v, cfg.frames) || cfg.frames == 0) {
+                return emit_bench_error("Invalid --frames value", stratum::ErrorCode::InvalidArgument, 2);
             }
         } else if (arg == "--warmup") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, cfg.warmup)) {
-                std::fprintf(stderr, "Invalid --warmup value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_u32(v, cfg.warmup)) {
+                return emit_bench_error("Invalid --warmup value", stratum::ErrorCode::InvalidArgument, 2);
             }
         } else if (arg == "--width") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, cfg.width) || cfg.width == 0) {
-                std::fprintf(stderr, "Invalid --width value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_u32(v, cfg.width) || cfg.width == 0) {
+                return emit_bench_error("Invalid --width value", stratum::ErrorCode::InvalidArgument, 2);
             }
         } else if (arg == "--height") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, cfg.height) || cfg.height == 0) {
-                std::fprintf(stderr, "Invalid --height value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_u32(v, cfg.height) || cfg.height == 0) {
+                return emit_bench_error("Invalid --height value", stratum::ErrorCode::InvalidArgument, 2);
             }
-        } else if (arg == "--json") {
+        } else if (arg == "--gpu") {
             const char* v = need_val(arg);
             if (!v) return 2;
-            json_path = v;
+            auto sel = stratum::rhi::parse_vk_device_selection(v);
+            if (!sel) {
+                return emit_bench_error(
+                    std::string("Invalid --gpu selector '") + v + "': " + sel.error().message,
+                    stratum::ErrorCode::InvalidArgument, 2);
+            }
+            cfg.device_selection = std::move(*sel);
+        } else if (arg == "--json") {
+            if (i + 1 < argc && argv[i + 1][0] != '\0' && argv[i + 1][0] != '-') {
+                json_path = argv[++i];
+            } else {
+                json_stdout = true;
+            }
+        } else if (arg == "--write-report") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            write_report_path = v;
+        } else if (arg == "--check-budget") {
+            check_budget = true;
+        } else if (arg == "--budget-dir") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            budget_dir = v;
+            check_budget = true;
+        } else if (arg == "--budget-file") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            budget_file = v;
+            check_budget = true;
         } else if (arg == "--baseline") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -1629,48 +1694,107 @@ int cmd_bench(int argc, char** argv) {
             save_baseline_path = v;
         } else if (arg == "--max-frame-ratio") {
             const char* v = need_val(arg);
+            if (!v) return 2;
             double r = 0.0;
-            if (!v || !parse_f64(v, r) || r <= 0.0) {
-                std::fprintf(stderr, "Invalid --max-frame-ratio value\n");
-                return 2;
+            if (!parse_f64(v, r) || r <= 0.0) {
+                return emit_bench_error("Invalid --max-frame-ratio value", stratum::ErrorCode::InvalidArgument, 2);
             }
             perf_thresh.max_frame_ratio = r;
             frame_ratio_set = true;
         } else if (arg == "--max-mem-ratio") {
             const char* v = need_val(arg);
+            if (!v) return 2;
             double r = 0.0;
-            if (!v || !parse_f64(v, r) || r <= 0.0) {
-                std::fprintf(stderr, "Invalid --max-mem-ratio value\n");
-                return 2;
+            if (!parse_f64(v, r) || r <= 0.0) {
+                return emit_bench_error("Invalid --max-mem-ratio value", stratum::ErrorCode::InvalidArgument, 2);
             }
             perf_thresh.max_mem_ratio = r;
             mem_ratio_set = true;
         } else if (arg == "--max-regression-pct") {
             const char* v = need_val(arg);
+            if (!v) return 2;
             double pct = 0.0;
-            if (!v || !parse_f64(v, pct) || pct < 0.0) {
-                std::fprintf(stderr, "Invalid --max-regression-pct value\n");
-                return 2;
+            if (!parse_f64(v, pct) || pct < 0.0) {
+                return emit_bench_error("Invalid --max-regression-pct value", stratum::ErrorCode::InvalidArgument, 2);
             }
             const double ratio = 1.0 + pct / 100.0;
             if (!frame_ratio_set) perf_thresh.max_frame_ratio = ratio;
             if (!mem_ratio_set) perf_thresh.max_mem_ratio = ratio;
         } else {
-            std::fprintf(stderr, "Unknown option for bench: %.*s\n",
-                         static_cast<int>(arg.size()), arg.data());
-            print_bench_usage(stderr, argv0);
-            return 2;
+            if (!json_stdout) {
+                print_bench_usage(stderr, argv0);
+            }
+            return emit_bench_error(
+                "Unknown option for bench: " + std::string(arg),
+                stratum::ErrorCode::InvalidArgument, 2);
+        }
+    }
+
+    if (!budget_file.empty() && !budget_dir.empty()) {
+        return emit_bench_error(
+            "Specify either --budget-file or --budget-dir, not both",
+            stratum::ErrorCode::InvalidArgument, 2);
+    }
+
+    std::optional<stratum::core::PerfBudgetProfile> explicit_budget_profile;
+    std::vector<stratum::core::PerfBudgetProfile> budget_profiles;
+    if (check_budget) {
+        if (!budget_file.empty()) {
+            auto pres = stratum::core::load_perf_budget_profile(budget_file);
+            if (!pres) {
+                return emit_bench_error(
+                    "Failed loading budget file '" + budget_file.string() + "': " + pres.error().message,
+                    pres.error().code, 1);
+            }
+            explicit_budget_profile = std::move(*pres);
+        } else {
+            const std::filesystem::path resolved_dir =
+                budget_dir.empty() ? stratum::core::resolve_default_budget_dir() : budget_dir;
+            if (resolved_dir.empty()) {
+                return emit_bench_error(
+                    "Failed locating default hardware budget directory (pass --budget-dir or --budget-file)",
+                    stratum::ErrorCode::NotFound, 1);
+            }
+            auto dres = stratum::core::load_perf_budget_profiles_dir(resolved_dir);
+            if (!dres) {
+                return emit_bench_error(
+                    "Failed loading budget profiles from '" + resolved_dir.string() + "': " + dres.error().message,
+                    dres.error().code, 1);
+            }
+            budget_profiles = std::move(*dres);
         }
     }
 
     auto res = stratum::bench::run_benchmarks(cfg);
     if (!res) {
-        std::fprintf(stderr, "Benchmark failed: %s\n", res.error().message.c_str());
-        return 1;
+        return emit_bench_error(
+            "Benchmark failed: " + res.error().message,
+            res.error().code, 1);
     }
 
-    const std::string summary = stratum::bench::format_bench_summary(*res);
-    std::fwrite(summary.data(), 1, summary.size(), stdout);
+    std::optional<stratum::core::PerfBudgetReport> budget_report;
+    if (check_budget) {
+        const auto hw = stratum::bench::make_bench_hardware_fingerprint(*res);
+        const auto samples = stratum::bench::make_bench_budget_samples(*res);
+        if (explicit_budget_profile.has_value()) {
+            budget_report = stratum::core::evaluate_perf_budget(hw, *explicit_budget_profile, samples);
+        } else {
+            budget_report = stratum::core::evaluate_perf_budgets(hw, budget_profiles, samples);
+        }
+    }
+
+    const stratum::core::PerfBudgetReport* budget_ptr = budget_report ? &(*budget_report) : nullptr;
+    if (json_stdout) {
+        const std::string json_str = stratum::bench::format_bench_json(*res, budget_ptr) + "\n";
+        std::fwrite(json_str.data(), 1, json_str.size(), stdout);
+    } else {
+        const std::string summary = stratum::bench::format_bench_summary(*res);
+        std::fwrite(summary.data(), 1, summary.size(), stdout);
+        if (budget_report) {
+            const std::string bsum = stratum::core::format_perf_budget_report_summary(*budget_report);
+            std::fwrite(bsum.data(), 1, bsum.size(), stdout);
+        }
+    }
 
     if (!json_path.empty()) {
         if (json_path.has_parent_path()) {
@@ -1688,14 +1812,47 @@ int cmd_bench(int argc, char** argv) {
                          json_path.string().c_str());
             return 1;
         }
-        const std::string json_str = stratum::bench::format_bench_json(*res);
+        const std::string json_str = stratum::bench::format_bench_json(*res, budget_ptr);
         ofs.write(json_str.data(), static_cast<std::streamsize>(json_str.size()));
         if (!ofs.good()) {
             std::fprintf(stderr, "Failed writing JSON output: %s\n",
                          json_path.string().c_str());
             return 1;
         }
-        std::printf("Wrote JSON benchmark report to: %s\n", json_path.string().c_str());
+        if (!json_stdout) {
+            std::printf("Wrote JSON benchmark report to: %s\n", json_path.string().c_str());
+        }
+    }
+
+    if (!write_report_path.empty()) {
+        if (budget_report) {
+            if (auto st = stratum::core::write_perf_budget_report_json(write_report_path, *budget_report); !st) {
+                std::fprintf(stderr, "Failed writing budget report '%s': %s\n",
+                             write_report_path.string().c_str(), st.error().message.c_str());
+                return 1;
+            }
+        } else {
+            if (write_report_path.has_parent_path()) {
+                std::error_code ec;
+                std::filesystem::create_directories(write_report_path.parent_path(), ec);
+            }
+            std::ofstream ofs(write_report_path, std::ios::binary | std::ios::trunc);
+            if (!ofs.is_open()) {
+                std::fprintf(stderr, "Failed to open report output path: %s\n",
+                             write_report_path.string().c_str());
+                return 1;
+            }
+            const std::string json_str = stratum::bench::format_bench_json(*res, nullptr);
+            ofs.write(json_str.data(), static_cast<std::streamsize>(json_str.size()));
+            if (!ofs.good()) {
+                std::fprintf(stderr, "Failed writing report output: %s\n",
+                             write_report_path.string().c_str());
+                return 1;
+            }
+        }
+        if (!json_stdout) {
+            std::printf("Wrote report to: %s\n", write_report_path.string().c_str());
+        }
     }
 
     if (!save_baseline_path.empty()) {
@@ -1704,11 +1861,17 @@ int cmd_bench(int argc, char** argv) {
                          save_baseline_path.string().c_str(), st.error().message.c_str());
             return 1;
         }
-        std::printf("Saved performance baseline to: %s\n", save_baseline_path.string().c_str());
+        if (!json_stdout) {
+            std::printf("Saved performance baseline to: %s\n", save_baseline_path.string().c_str());
+        }
     }
 
     if (!res->all_teardowns_clean) {
         std::fprintf(stderr, "Memory leak detected after benchmark teardown!\n");
+        return 1;
+    }
+
+    if (budget_report && !budget_report->passed) {
         return 1;
     }
 
@@ -1720,8 +1883,10 @@ int cmd_bench(int argc, char** argv) {
             return 1;
         }
         const auto report = stratum::bench::evaluate_perf_regression(*res, *base_res, perf_thresh);
-        const std::string rep_str = stratum::bench::format_perf_regression_report(report);
-        std::fwrite(rep_str.data(), 1, rep_str.size(), stdout);
+        if (!json_stdout) {
+            const std::string rep_str = stratum::bench::format_perf_regression_report(report);
+            std::fwrite(rep_str.data(), 1, rep_str.size(), stdout);
+        }
         if (!report.passed) {
             return 1;
         }

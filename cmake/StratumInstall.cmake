@@ -141,6 +141,13 @@ if(NOT STRATUM_NO_VULKAN AND EXISTS "${CMAKE_SOURCE_DIR}/benchmarks/include/stra
     )
 endif()
 
+if(EXISTS "${CMAKE_SOURCE_DIR}/benchmarks/budgets")
+    install(DIRECTORY "${CMAKE_SOURCE_DIR}/benchmarks/budgets/"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/stratum/budgets"
+        FILES_MATCHING PATTERN "*.json"
+    )
+endif()
+
 # 4. Compiled SPIR-V shaders (when GPU/Vulkan enabled)
 if(NOT STRATUM_NO_VULKAN)
     get_property(_stratum_spv_files GLOBAL PROPERTY STRATUM_COMPILED_SPV_FILES)
