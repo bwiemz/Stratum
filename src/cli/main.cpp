@@ -2550,7 +2550,10 @@ int cmd_net_test(int argc, char** argv) {
             }
         }
 
-        // Snapshot live SRTT while clients are still active, then cleanly disconnect all clients
+        // Snapshot live SRTT while clients are still active, then cleanly disconnect all clients.
+        // Do NOT pump stale impaired outbound queues after sending Disconnect (a delayed Connect
+        // retry queued earlier under hostile latency/reordering could otherwise arrive after
+        // Disconnect and re-spawn a player entity on the server).
         const double active_avg_srtt_ms = srv.stats().avg_srtt_ms;
         for (auto& c : clients) {
             if (c->ever_connected) ++connected_clients;
@@ -2559,11 +2562,16 @@ int cmd_net_test(int argc, char** argv) {
             c->transport->set_profile(stratum::network::NetworkImpairmentProfile{});
             if (c->client.is_connected()) {
                 (void)c->client.disconnect(*c->transport);
-                c->transport->pump();
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
-        srv.tick(0.05);
+        const uint32_t expected_ambient = (target_net_id != 0u) ? 1u : 0u;
+        for (int drain = 0; drain < 6; ++drain) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            srv.tick(0.05);
+            if (srv.shards().total_authoritative_count() <= expected_ambient) {
+                break;
+            }
+        }
 
         // Remove ambient target to verify 0 leaked player entities
         if (target_net_id != 0u) {

@@ -346,6 +346,7 @@ public:
     [[nodiscard]] bool has_independent_blend() const noexcept { return has_independent_blend_; }
     [[nodiscard]] bool has_texture_compression_bc() const noexcept { return has_texture_compression_bc_; }
     [[nodiscard]] bool has_mesh_shader() const noexcept { return has_mesh_shader_; }
+    [[nodiscard]] bool mesh_shader_errata_disabled() const noexcept { return mesh_shader_errata_disabled_; }
     [[nodiscard]] bool has_fragment_stores_and_atomics() const noexcept { return has_fragment_stores_and_atomics_; }
     [[nodiscard]] bool has_sparse_binding() const noexcept { return has_sparse_binding_; }
     [[nodiscard]] bool has_sparse_residency_image2d() const noexcept { return has_sparse_residency_image2d_; }
@@ -468,6 +469,7 @@ private:
     bool has_independent_blend_ = false;
     bool has_texture_compression_bc_ = false;
     bool has_mesh_shader_ = false;
+    bool mesh_shader_errata_disabled_ = false;
     bool has_fragment_stores_and_atomics_ = false;
     bool has_sparse_binding_ = false;
     bool has_sparse_residency_image2d_ = false;

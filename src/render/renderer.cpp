@@ -10969,14 +10969,22 @@ rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
             e.reason = "VK_EXT_mesh_shader task+mesh pipeline active for VirtualGeometryRenderer";
         } else if (e.fallback_active) {
             e.active_path = "compute_indirect_fallback";
-            e.reason = !config_.prefer_mesh_shaders
-                ? "Mesh shaders disabled by config (prefer_mesh_shaders=false); using compute+indirect fallback"
-                : "VK_EXT_mesh_shader unsupported on device; using compute+indirect fallback";
+            if (!config_.prefer_mesh_shaders) {
+                e.reason = "Mesh shaders disabled by config (prefer_mesh_shaders=false); using compute+indirect fallback";
+            } else if (ctx_.mesh_shader_errata_disabled()) {
+                e.reason = "VK_EXT_mesh_shader disabled by AMD RADV GFX10.3 iGPU errata (set STRATUM_ALLOW_RADV_IGPU_MESH_SHADER=1 to override); using compute+indirect fallback";
+            } else {
+                e.reason = "VK_EXT_mesh_shader unsupported on device; using compute+indirect fallback";
+            }
         } else {
             e.active_path = "inactive";
-            e.reason = e.hardware_supported
-                ? "Supported on hardware; virtual geometry not enabled"
-                : "VK_EXT_mesh_shader unsupported on device";
+            if (e.hardware_supported) {
+                e.reason = "Supported on hardware; virtual geometry not enabled";
+            } else if (ctx_.mesh_shader_errata_disabled()) {
+                e.reason = "VK_EXT_mesh_shader disabled by AMD RADV GFX10.3 iGPU errata (set STRATUM_ALLOW_RADV_IGPU_MESH_SHADER=1 to override)";
+            } else {
+                e.reason = "VK_EXT_mesh_shader unsupported on device";
+            }
         }
         rep.features.push_back(std::move(e));
     }

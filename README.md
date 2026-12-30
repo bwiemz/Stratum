@@ -8,18 +8,18 @@
 
 ---
 
-## Engine Capabilities (P0 – P3 Complete + Production Engineering Ranks 1–17)
+## Engine Capabilities (P0 – P3 Complete + Production Engineering + 15-Rank Updated Roadmap)
 
-- **Core, Memory, Profiling & Crash Diagnostics (`stratum_core`)**: Explicit `ArenaAllocator`, `LinearFrameAllocator`, and `FixedPoolAllocator` with atomic per-tag `MemoryTracker` accounting, AVX2/FMA SIMD math, lock-free Chase-Lev work-stealing `JobSystem`, cross-platform OS/platform capability abstraction (`Linux`, `Windows`, `macOS`, `Android`, `iOS`, `WebAssembly`), lock-free hierarchical CPU + Vulkan GPU profiler exporting Perfetto/Chrome Trace JSON (`--profile-trace`), and async-signal-safe crash reporting & diagnostic snapshots (`stratum crash-dump`, atomic `.stcrash.json` with lock-free log ring buffer, breadcrumbs, stack trace, RSS, and `MemoryTracker` breakdown).
-- **16 KiB SoA Archetype ECS, Parallel Scheduler, Reflection & Canonical Runtime (`stratum_ecs`, `stratum_runtime_cpu`, `stratum_runtime`)**: Cache-resident `16,384`-byte SoA chunks, persistent v2 `EntityId`s, declarative component property reflection (`TypeRegistry` driving Editor Inspector, JSON serialization, MCP `schema.components`, and plugin components), dependency-aware parallel ECS `SystemScheduler` (access-conflict DAG, parallel wave dispatch via `JobSystem`, Graphviz DOT export), canonical pure-CPU `SimulationSession` delivering bit-exact 3-way simulation parity across Standalone `EngineRuntime`, Editor Play mode, and MCP `runtime.step`, strict 100%-checkpoint deterministic `.streplay` verification across 30/60/120 FPS, and transactional `.stsave`/`.stsave.json` save restoration with atomic writes, CRC32 validation, `.bak` fallback, and rollback on mid-restore faults.
-- **Next-Gen GPU-Driven Vulkan 1.3/1.4 Renderer, Pipeline/Shader Caches & Multi-Backend RHI (`stratum_render`, `stratum_rhi_core`)**:
-  - Dynamic `libvulkan` loader, cached `RenderGraph` with dead-pass culling & memory aliasing, persistent `STPC` `VkPipelineCache` & `STSC` content-addressed `ShaderCache` (zero `VK_NULL_HANDLE` pipelines, hardware/UUID validation, corrupt self-healing), 4-cascade CSM sun shadows, clustered point/spot/area lights with local shadow atlas, PBR extensions (clearcoat, sheen, subsurface, alpha-mask, sorted alpha-blend), GPU compute particles with `OnDeath`/`OnCollision` sub-emitters & ribbons, CDLOD 4-layer splatmap terrain, and Bridson Poisson-disk wind-animated instanced foliage.
-  - **P3 Next-Gen Rendering**: Geometry-Aware Voxel-Card **Dynamic Diffuse GI (DDGI)** upgraded to **Hardware RT-DDGI**; **Virtualized Geometry** hierarchical cluster DAG with `VK_EXT_mesh_shader` + Hi-Z occlusion culling; **8K Sparse-Page Virtual Texturing** inside a strict `<= 16 MiB` physical tile atlas; **Hardware Ray Tracing** (`VK_KHR_acceleration_structure`, dynamic BLAS refits, Vogel-disk RT soft shadows, `vkCmdTraceRaysKHR` SBT off-screen reflections); **Temporal Upscaling** (`NativeTSR+RCAS`, live `libnvidia-ngx.so.1` DLSS probe, FSR & plugin upscalers); **XPBD GPU Cloth & Marschner Hair** with skeletal bone pinning & capsule collision; and **Hillaire 2020 Sky-Atmosphere LUTs & Multi-Scattering Volumetric Clouds** with cloud shadows & `.stseq` atmosphere tracks.
-  - **Multi-Backend RHI & Cross-Shader Compiler (`stratum_rhi_core`)**: Zero-dependency pure-CPU SPIR-V reflector & emitter (`GLSL 460`, `HLSL SM 6.0`, `MSL 2.3`, `WGSL`), live **OpenGL 4.6 Core / EGL 1.5 Surfaceless** backend (dynamic `dlopen`, 0 link-time GL/EGL deps), **CPU Software PBR Rasterizer** (works in `cpu-only-release` and WebAssembly with zero GPU), plus OS-guarded **Direct3D 12** & **Apple Metal** backends (`--backend auto|vulkan|opengl|software`).
+- **Core, Memory, Profiling, Frame Debugger & Crash Diagnostics (`stratum_core`)**: Explicit `ArenaAllocator`, `LinearFrameAllocator`, and `FixedPoolAllocator` with atomic per-tag `MemoryTracker` accounting, AVX2/FMA SIMD math, lock-free Chase-Lev work-stealing `JobSystem`, cross-platform OS/platform capability abstraction (`Linux`, `Windows`, `macOS`, `Android`, `iOS`, `WebAssembly` with multi-touch, gamepad dedup, and HiDPI support), lock-free hierarchical CPU + Vulkan GPU profiler exporting Perfetto/Chrome Trace JSON (`--profile-trace`), integrated single-frame CPU/GPU Frame Debugger & Live Memory/VRAM Visualizer (`stratum frame-capture`, MCP `profiler.frame_capture` & `memory.snapshot`, Editor `[Frame Debugger]` & `[Memory]`), built-in zero-alloc test RSS watchdog, and async-signal-safe crash reporting & diagnostic snapshots (`stratum crash-dump`, atomic `.stcrash.json`).
+- **16 KiB SoA Archetype ECS, Parallel Scheduler, Reflection & Canonical Runtime (`stratum_ecs`, `stratum_runtime_cpu`, `stratum_runtime`)**: Cache-resident `16,384`-byte SoA chunks, persistent v2 `EntityId`s, declarative component property reflection (`TypeRegistry` driving Editor Inspector, JSON serialization, MCP `schema.components`, and plugin/host components), dependency-aware parallel ECS `SystemScheduler` (access-conflict DAG, parallel wave dispatch via `JobSystem`, Graphviz DOT export), canonical pure-CPU `SimulationSession` delivering bit-exact 3-way simulation parity across Standalone `EngineRuntime`, Editor Play mode, and MCP `runtime.step`, lossless binary `DET2` `.stsave` / `.stsave.json` transactional save restoration (atomic writes, CRC32 validation, `.bak` fallback, rollback on mid-restore faults), and strict 100%-checkpoint deterministic `.streplay` verification with mid-run save/reload resumption (`seek_for_resumed_session()`, auto-restored `fixed_dt`/`seed`) across 30/60/120/240 FPS.
+- **Next-Gen Multi-GPU Vulkan 1.3/1.4 Renderer, Upscaling & Multi-Backend RHI (`stratum_render`, `stratum_rhi_core`)**:
+  - Dynamic `libvulkan` loader with hardware-validated multi-GPU enumeration & selection (`--gpu`, verified on NVIDIA Blackwell & AMD RADV) plus honest 13-track `HardwareFeatureReport` (`stratum info --backends --json`, MCP `render.capabilities`), cached `RenderGraph` with dead-pass culling & memory aliasing, persistent `STPC` `VkPipelineCache` & `STSC` v2 content-addressed `ShaderCache`, 4-cascade CSM sun shadows, clustered point/spot/area lights with local shadow atlas, PBR extensions (clearcoat, sheen, subsurface, alpha-mask, sorted alpha-blend), GPU compute particles with `OnDeath`/`OnCollision` sub-emitters & ribbons, CDLOD 4-layer splatmap terrain, and Bridson Poisson-disk wind-animated instanced foliage.
+  - **P3 Next-Gen Rendering & Vendor Upscaling**: Geometry-Aware Voxel-Card **Dynamic Diffuse GI (DDGI)** upgraded to **Hardware RT-DDGI**; **Virtualized Geometry** hierarchical cluster DAG with `VK_EXT_mesh_shader` + Hi-Z occlusion culling; **8K Sparse-Page Virtual Texturing** inside a strict `<= 16 MiB` physical tile atlas; **Hardware Ray Tracing** (`VK_KHR_acceleration_structure`, dynamic BLAS refits, Vogel-disk RT soft shadows, `vkCmdTraceRaysKHR` SBT off-screen reflections); **4-Backend Temporal Upscaling** (`NativeTSR+RCAS`, live `libnvidia-ngx.so.1` NVIDIA DLSS probe, AMD FidelityFX FSR 2/3, Intel XeSS, reactive & transparency masks, Halton jitter & mip LOD bias, camera-cut resets); **XPBD GPU Cloth & Marschner Hair** with skeletal bone pinning & capsule collision; and **Hillaire 2020 Sky-Atmosphere LUTs & Multi-Scattering Volumetric Clouds** with cloud shadows & `.stseq` atmosphere tracks.
+  - **Multi-Backend RHI & SSA/CFG Cross-Shader Compiler (`stratum_rhi_core`)**: Clean-room pure-CPU SPIR-V reflector & SSA/CFG body decompiler (`ShaderCrossCompiler` -> `GLSL 460`/`410`, `HLSL SM 6.0`, `MSL 2.3`, `WGSL`; 85/85 `spirv-val --target-env vulkan1.3`), live **OpenGL 4.6 Core / EGL 1.5 Surfaceless** backend (dynamic `dlopen`, 0 link-time GL/EGL deps), **CPU Software PBR Rasterizer** (normal/ORM/emissive maps, 4-bone skinning, particles, terrain, SDF UI; works in `cpu-only-release` and WebAssembly), **WebGPU** (WGSL bind-group/pipeline planner, Emscripten/Dawn native path, honest probe & Software fallback), plus OS-guarded **Direct3D 12** & **Apple Metal** backends (`--backend auto|vulkan|opengl|software`).
 - **3D Physics, Navigation & AI (`stratum_physics`, `stratum_nav`, `stratum_ai`)**: Dynamic SAH BVH, SAT Box-Box & GJK/EPA convex narrowphase, sleeping islands, swept capsule `CharacterController` (stairs, slopes, moving platforms, non-blocking triggers), continuous collision detection (CCD), constraints/joints (`Fixed`, `Distance`, `Hinge`, `BallSocket`, `Slider`), collision layers/masks, tiled `NavMesh` + `OffMeshLink` + dynamic carved `NavObstacle` + `CrowdManager` RVO/ORCA avoidance, and `.stbt` Behavior Trees + Sight (LOS raycast) & Hearing `PerceptionSystem`.
-- **Animation, Audio, UI, Visual Blueprints & Large-Scale Multiplayer (`stratum_animation`, `stratum_audio`, `stratum_ui`, `stratum_scripting`, `stratum_network`)**: Binary `.glb`/glTF 2.0 skeleton/clip/morph import, `.stanim` Visual Animation Graphs (state machines, 2D blendspaces, masked additive layers, 2-bone & FABRIK IK, root motion, `AnimEvent`s), GPU compute skinning & morph targets, 48 kHz spatial 3D audio mixer, retained SDF-text `UiContext` (flex layout, nine-slice, controller navigation, unscaled pause tweens), native `.so`/`.stscript` + **`.stbp` Visual Gameplay Blueprints** (typed DAG compiler -> `ScriptVm`, live breakpoints/watch debugger, `[Blueprint]` Editor panel), and **Large-Scale Multiplayer Infrastructure** (`stratum server`: multi-tier interest LODs, spatial shard handoffs with 0 dropped ticks, 100ms RTT lag compensation, matchmaking/sessions, and strict per-client kbps budgets).
-- **Assets, Residency Budgets, Concurrent Scene Authoring, Visual Editor & Standalone Deployment (`stratum_assets`, `stratum_scene`, `stratum_editor`)**: `.stmeta` UUIDs (`asset://`), incremental `AssetCooker` with BC1/BC3/BC5 compression, `AssetResidencyManager` CPU/GPU LRU streaming budgets with deferred eviction, revisioned atomic CAS scene saving with 3-way merge & conflict detection, nested/variant `.stprefab`s, `.stmat` Visual Material Graph (`GLSL` -> `SPIR-V`), `.stseq` Cinematic Timeline Sequencer (including `atmosphere_track`), `.stpartition` asynchronous `WorldStreamer` with HLOD swaps & entity cell migration, relocatable `cmake --install` SDK + `stratum build --deploy --target all` + 4-stage `stratum deploy verify --relocate` (SHA-256/FNV-1a64 checksums, cross-platform launchers `run.sh`/`run.bat`/`run.command`, ELF RPATH/`ldd` & plugin ABI checks, isolated relocated smoke launch), and native Vulkan+SDL3 `EditorApp` (`stratum editor`) with reflection-driven Inspector, Undo/Redo, multi-select, isolated Play/Stop, `[Blueprint]` editor, and advanced debug visualization (`DebugDrawBatch`, 11 `DebugViewMode`s, Scheduler DAG & Entity Watch overlays).
-- **AI Authoring MCP Server, Automated Quality Gates & Plugin SDK (`stratum_mcp`, `stratum_plugin`, `stratum_cli`)**: Stdio JSON-RPC 2.0 MCP server (`stratum mcp`, 20 built-in structured tools including `scene.patch` with revision CAS/merge & transactional save rollback, `blueprint.inspect`/`edit`/`compile`, `schema.components`, `diagnostic.snapshot`, and auto-verified `project.package` + dynamic plugin tools), unified `stratum` CLI (works in both GPU and pure-CPU builds) with `soak`, `visual-test`, `crash-dump`, `deploy verify`, `server`, and `info --backends`, and a versioned C11/C++23 `Stratum::PluginAPI` ABI (`STRATUM_PLUGIN_API_VERSION = 1`) with copy-to-temp hot-reload, declarative property reflection, scheduled systems, and 8 extension points. See [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md).
+- **Advanced Animation, Audio, UI, Visual Blueprints & Impaired Multiplayer (`stratum_animation`, `stratum_audio`, `stratum_ui`, `stratum_scripting`, `stratum_network`)**: Binary `.glb`/glTF 2.0 skeleton/clip/morph import, `.stanim` Visual Animation Graphs (state machines, 2D blendspaces, masked additive layers, 2-bone & FABRIK IK, root motion, `AnimEvent`s), **Motion Matching** (pose-feature search with AABB pruning), critically-damped spring **Inertialization**, **Procedural Foot Placement / Aim / Hand IK** (losslessly persisted in `DET2` saves), GPU compute skinning & morph targets, 48 kHz spatial 3D audio mixer, retained SDF-text `UiContext` (flex layout, nine-slice, controller navigation, unscaled pause tweens), native `.so`/`.stscript` + **`.stbp` Visual Gameplay Blueprints** (typed DAG compiler -> `ScriptVm`, live breakpoints/watch debugger, `[Blueprint]` Editor panel), and **Large-Scale & Impaired Multiplayer Infrastructure** (`stratum server`, `stratum net-test`: multi-tier interest LODs, spatial shard handoffs with 0 dropped ticks, 100ms RTT lag compensation, matchmaking/sessions, strict per-client kbps budgets, and realistic `lan`/`wifi`/`mobile_4g`/`hostile`/`blackout_3s` UDP impairment & recovery testing).
+- **Assets, Blender Round-Trip, Materials v2, Cinematics v2, Streaming, Visual Editor & Standalone Deployment (`stratum_assets`, `stratum_scene`, `stratum_editor`)**: `.stmeta` UUIDs (`asset://`), incremental `AssetCooker` with BC1/BC3/BC5 compression, `AssetResidencyManager` CPU/GPU LRU streaming budgets with deferred eviction, **Lossless Editor–Blender GLB 2.0 Round-Trip** (`stratum export` / `stratum import --preserve-overrides --diff-json`, Blender bridge v2.0), OS-kernel `flock`/`LockFileEx` `SceneFileLock` with revisioned atomic CAS saving & 3-way merge, nested/variant `.stprefab`s, **`.stmat` v2 Visual Material Graph** (exposed zero-recompile parameter overrides, GLSL line-to-node debugger, solo-node previews, SPIR-V complexity heatmaps via `stratum material-debug`), **`.stseq` v2 Production Cinematic Sequencer** (Hermite/Bezier curves, Crane/LookAt/CrossBlend rigs, DOF/letterbox/fade/subtitles/material-param/anim-blend/atmosphere tracks, deterministic offline PNG export via `stratum render-sequence`), hardened `.stpartition` asynchronous `WorldStreamer` with corrupt-cell recovery & asset dedup (`stratum soak --streaming-stress`), relocatable `cmake --install` SDK with CMake staging helpers + `stratum build --deploy --target all` + 4-stage `stratum deploy verify --relocate`, and native Vulkan+SDL3 `EditorApp` (`stratum editor`) with reflection-driven Inspector, Undo/Redo, multi-select, isolated Play/Stop, `[Blueprint]`, `[Material]`, `[Shader Debug]`, `[Timeline]`, `[Curve Editor]`, `[Frame Debugger]`, `[Memory]`, and 11 `DebugViewMode`s.
+- **AI Authoring MCP Server, Automated Quality Gates & Plugin SDK (`stratum_mcp`, `stratum_plugin`, `stratum_cli`)**: Stdio JSON-RPC 2.0 MCP server (`stratum mcp`, **29 built-in structured tools** covering scene CAS/merge/rollback, Blender GLB export/reimport diff, runtime play/step/inspect/assert, render capture & 13-track capabilities, physics debug, CPU/GPU frame capture & memory snapshots, Blueprint inspect/edit/compile, Material inspect/debug, Cinematic Sequence inspect/edit, reflection `schema.components`, residency `asset.query`, `diagnostic.snapshot`, and verified `project.package` + dynamic plugin tools), unified `stratum` CLI (works in both GPU and pure-CPU builds) with 22 checked-in PNG visual regression goldens (21 `640x360` manifest baselines across Software 6/6, OpenGL 6/6, Vulkan 9/9 + 1 `320x240` `rank4_render_crate` unit golden via `stratum visual-test --sync-validation`), `soak --streaming-stress`, `net-test`, `frame-capture`, `material-debug`, `render-sequence`, `export`, `crash-dump`, `deploy verify`, `server`, and `info --backends`, and a versioned C11/C++23 `Stratum::PluginAPI` ABI (`STRATUM_PLUGIN_API_VERSION = 1`) with copy-to-temp hot-reload, declarative property reflection, scheduled systems, and 8 extension points. See [`docs/PLUGIN_SDK.md`](docs/PLUGIN_SDK.md).
 
 ---
 
@@ -36,6 +36,17 @@ Measured on identical hardware (**AMD Ryzen 7 9800X3D + NVIDIA RTX PRO 4500 Blac
 | **`physics`** (`2,048` Chaos Bodies, 60 Hz) | **2.784 ms** (`359`) | 9.333 ms (`107`) | **3.35x** | **165.2 MB** | 3,460.5 MB | **56.7 MiB** | 742.7 MiB |
 | **`nextgen`** (Full Stack + Lumen/VSM/TSR) | **0.404 ms** (`2,478`) | 1.701 ms (`588`) | **4.21x** | **161.2 MB** | 3,387.7 MB | **144.2 MiB** | 1,273.0 MiB |
 
+### Latest 300-Frame `stratum_bench` Regression Gate (Post 15-Rank Updated Roadmap)
+
+Measured via `./build/benchmarks/stratum_bench --scene all --frames 300 --baseline benchmarks/baselines/default_baseline.json` (`1280x720` Vulkan, NVIDIA RTX PRO 4500 Blackwell, 60 warmup + 300 timed frames, **4/4 PASS, 0 violations, `CLEAN (0 live bytes)`**):
+
+| Scene | Avg Frame | P50 / P95 / P99 | FPS | CPU / GPU | Steady RSS (Peak) | Tracked VRAM (Driver) | Speedup (UE 5.9 / UE6) | Gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`empty`** | **0.055 ms** | 0.051 / 0.070 / 0.156 ms | **18,301.5** | 0.055 / 0.041 ms | 306.4 MB (313.2 MB) | 36.1 MB (56.1 MB) | **76.87x** / **54.90x** | **PASS** |
+| **`dense`** | **1.049 ms** | 1.045 / 1.062 / 1.113 ms | **953.5** | 1.049 / 0.263 ms | 364.7 MB (364.7 MB) | 46.2 MB (56.1 MB) | **17.64x** / **11.44x** | **PASS** |
+| **`physics`** | **3.056 ms** | 2.937 / 4.131 / 4.228 ms | **327.3** | 3.056 / 0.135 ms | 335.2 MB (376.1 MB) | 38.1 MB (56.1 MB) | **7.85x** / **5.24x** | **PASS** |
+| **`nextgen`** | **0.434 ms** | 0.426 / 0.482 / 0.507 ms | **2,303.8** | 0.434 / 0.383 ms | 334.6 MB (376.1 MB) | 130.2 MB (167.1 MB) | **64.51x** / **41.47x** | **PASS** |
+
 ---
 
 ## Quick Start
@@ -48,10 +59,10 @@ cd Stratum
 
 # Configure & build (Release, warnings-as-errors)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATUM_WERROR=ON
-cmake --build build -j
+cmake --build build -j4
 
-# Run full automated CTest suite (61 GPU suites / 52 CPU-only suites, incl. Aether Citadel completion, SDK relocation, deploy verification & full production E2E)
-ctest --test-dir build --output-on-failure
+# Run full automated CTest suite (80 GPU suites / 63 CPU-only suites, incl. Aether Citadel, Solaris Vanguard, SDK relocation, deploy verification & all-15-rank E2E)
+ctest --test-dir build --output-on-failure -j1 --timeout 240
 ```
 
 CPU-only, Windows MSVC, & sanitizer presets are defined in [`CMakePresets.json`](CMakePresets.json):
@@ -74,7 +85,7 @@ cmake --install build --prefix /opt/stratum-sdk
 
 # Build an external game strictly against the installed/relocated SDK
 cmake -S samples/aether_citadel -B build-aether -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="/opt/stratum-sdk"
-cmake --build build-aether -j
+cmake --build build-aether -j4
 
 # Package a self-contained cross-platform standalone deployment bundle (SHA-256/FNV-1a64 checksums, shaders, plugins, runtime binary, run.sh/run.bat/run.command)
 ./build/src/cli/stratum build samples/aether_citadel/scenes/level1_courtyard.stscene \
@@ -85,53 +96,78 @@ cmake --build build-aether -j
 ./build/src/cli/stratum deploy verify dist/aether_citadel --target all --relocate --smoke-frames 20 --backend software --json
 ```
 
-### Build & Play **Aether Citadel: Relic Run — P3 Edition** (`samples/aether_citadel/`)
+### Build & Play Both Standalone Games (`samples/aether_citadel/` & Pure-SDK `samples/solaris_vanguard/`)
 
-`samples/aether_citadel/` is a complete standalone external game project built out-of-tree against Stratum via `find_package(Stratum CONFIG REQUIRED)` (linking `Stratum::Engine` plus its own external plugin `aether_game_plugin` linking only `Stratum::PluginAPI`), exercising all engine subsystems simultaneously:
+- **`samples/aether_citadel/` ("Aether Citadel: Relic Run — P3 Edition")**: Standalone 3D action-adventure game built via `find_package(Stratum CONFIG REQUIRED)` (linking `Stratum::Engine` + external `aether_game_plugin` linking only `Stratum::PluginAPI`), exercising full P3 rendering, Motion Matching + Inertializer + Foot/Aim/Hand IK, `.stbp` Blueprints, `.stseq` v2 cinematics, hostile multiplayer, temporal upscaling, save/reload, and pause menus.
+- **`samples/solaris_vanguard/` ("Solaris Vanguard: Orbital Bastion")**: Strictly external pure-SDK sci-fi arena wave-defense game built solely against an installed/relocated Stratum SDK (`find_package(Stratum CONFIG REQUIRED)` consuming `Stratum::Engine`, `Stratum::PluginAPI`, `Stratum::cli`, and SDK CMake helpers `stratum_stage_plugin` / `stratum_stage_runtime_shaders` / `stratum_generate_launchers`), featuring grapple-hook physics, custom reflected host/plugin ECS components, P3 rendering, and hostile multiplayer with zero source-tree references.
 
 ```bash
 # Build Aether Citadel out-of-tree against your Stratum build or installed SDK
 cmake -S samples/aether_citadel -B build-aether -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/build"
-cmake --build build-aether -j
+cmake --build build-aether -j4
+
+# Build Solaris Vanguard strictly against an installed/relocated Stratum SDK
+cmake --install build --prefix /opt/stratum-sdk
+cmake -S samples/solaris_vanguard -B build-solaris -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="/opt/stratum-sdk"
+cmake --build build-solaris -j4
 
 # Play interactively (windowed Vulkan + SDL3, full P3 stack)
 ./build-aether/run.sh --p3-all
+./build-solaris/run.sh --p3-all
 
-# Run deterministic headless full P3 completion gate (DDGI+VGeo+8K VT+RT+Upscale+Cloth/Hair+Clouds+Blueprint+Multiplayer+Save/Reload+Pause -> Victory)
-./build-aether/run.sh --headless --p3-all --verify-completion --multiplayer-test --sim-ticks 180 --verify-save-reload --verify-pause-menu --dump-ppm build-aether/victory_p3.ppm
+# Run deterministic headless full P3 completion gate (incl. Motion Matching/IK, Upscaler, Hostile Multiplayer, Save/Reload, Pause -> Victory)
+./build-aether/run.sh --headless --p3-all --upscaler auto --upscaler-quality quality --verify-completion --multiplayer-test --net-profile hostile --sim-ticks 180 --verify-save-reload --verify-pause-menu --dump-ppm build-aether/victory_p3.ppm
+./build-solaris/run.sh --headless --p3-all --multiplayer-test --net-profile hostile --verify-completion --verify-save-reload --verify-pause-menu
 
 # Run across multiple RHI backends (Vulkan 1.3/1.4, OpenGL 4.6 EGL, or pure-CPU Software rasterizer)
 ./build-aether/run.sh --headless --frames 15 --backend opengl
 ./build-aether/run.sh --headless --frames 15 --backend software
 ```
 
-### Run Samples, Quality Gates, Dedicated Server, Editor, MCP Server & Benchmarks
+### Run Samples, Quality Gates, Debuggers, Dedicated Server, Editor, MCP Server & Benchmarks
 
 ```bash
 # Built-in Citadel feature demo (`stratum_demo` with --p3-all or individual flags) & `orbital_foundry`
 ./build/samples/stratum_demo/stratum_demo --headless --p3-all --frames 60 --verify-save-reload
 ./build/samples/orbital_foundry/orbital_foundry --headless --frames 120 --nextgen --dump-ppm build/orbital_foundry.ppm
 
-# Inspect host platform, RHI graphics backends (`vulkan`, `opengl`, `d3d12`, `metal`, `software`), shader paths & cache telemetry
+# Inspect host platform, RHI backends (`vulkan`, `opengl`, `d3d12`, `metal`, `webgpu`, `software`), multi-GPU devices, 13 feature tracks & 4 upscalers
 ./build/src/cli/stratum info --backends --json
 
-# Golden visual regression + Vulkan synchronization validation gate
+# Golden visual regression + Vulkan synchronization validation gate (22 checked-in PNGs: 21 640x360 manifest baselines — Software 6/6, OpenGL 6/6, Vulkan 9/9 — + 1 320x240 unit golden)
 ./build/src/cli/stratum visual-test --manifest tests/golden/manifest.json --backend vulkan --sync-validation --json -
+./build/src/cli/stratum visual-test --manifest tests/golden/manifest.json --backend opengl --json -
 ./build/src/cli/stratum visual-test --manifest tests/golden/manifest.json --backend software --json -
 
-# Long-duration stability, RSS slope & memory leak soak harness
+# Long-duration stability soak & large-world async streaming stress harness
 ./build/src/cli/stratum soak --scene samples/aether_citadel/scenes/level1_courtyard.stscene --frames 600 --backend vulkan --json -
+./build/src/cli/stratum soak --streaming-stress --grid 4 --frames 48 --teleports 4 --budget-mb 10 --backend software --json -
+
+# Lossless GLB 2.0 round-trip export & 3-way override-preserving reimport diff
+./build/src/cli/stratum export samples/aether_citadel/scenes/level1_courtyard.stscene --out build/courtyard.glb --json
+./build/src/cli/stratum import build/courtyard.glb --out build/reimp --as scene --preserve-overrides --diff-json --json
+
+# Single-frame CPU/GPU RenderGraph & memory frame debugger + Chrome Trace export
+./build/src/cli/stratum frame-capture samples/aether_citadel/scenes/level1_courtyard.stscene --out build/frame_capture.json --trace build/frame_trace.json
+
+# .stmat v2 visual material compiler, SPIR-V complexity heatmap & solo-node debugger
+./build/src/cli/stratum material-debug tests/golden/materials/golden_crystal.stmat --complexity --json
+./build/src/cli/stratum material-debug tests/golden/materials/golden_crystal.stmat --solo-node RimFresnel --false-color --json
+
+# Deterministic offline .stseq v2 cinematic PNG export with per-frame hash manifest
+./build/src/cli/stratum render-sequence samples/aether_citadel/scenes/level1_courtyard.stscene --sequence samples/aether_citadel/sequences/citadel_cinematic_v2.stseq --out-dir build/seq_out --fps 24 --start 0 --end 0.25 --manifest --json
+
+# Live UDP impaired multiplayer verification & multi-shard dedicated server loopback
+./build/src/cli/stratum net-test --profile hostile --json
+./build/src/cli/stratum server --loopback-bots 16 --shards 4 --ticks 60 --net-profile hostile --json
 
 # Atomic .stcrash.json diagnostic snapshot capture (or controlled fatal signal handler test)
 ./build/src/cli/stratum crash-dump --out build/diagnostic_snapshot.stcrash.json --reason health_check --json
 
-# Run multi-shard dedicated server loopback simulation
-./build/src/cli/stratum server --loopback-bots 16 --shards 4 --ticks 60 --json
-
-# Visual Scene & Blueprint Editor (windowed or --headless; 11 debug views, DebugDraw, Scheduler DAG, Entity Watch)
+# Visual Scene, Blueprint, Material, Timeline & Frame Debugger Editor (windowed or --headless; 11 debug views)
 ./build/src/cli/stratum editor samples/aether_citadel/scenes/level1_courtyard.stscene --plugin build-aether/plugins/libaether_game_plugin.so
 
-# Stdio JSON-RPC 2.0 MCP Server (20 built-in tools incl. revision CAS/merge, blueprint.*, schema.components, diagnostic.snapshot, verified project.package) & plugin scaffold
+# Stdio JSON-RPC 2.0 MCP Server (29 built-in tools across scene, assets/GLB, runtime, render, physics, frame-capture/memory, blueprints, materials, cinematics, reflection & diagnostics)
 ./build/src/cli/stratum mcp --project samples/aether_citadel --scene samples/aether_citadel/scenes/level1_courtyard.stscene --plugin build-aether/plugins/libaether_game_plugin.so
 ./build/src/cli/stratum plugin new my_game_ext --dir ./plugins
 
@@ -166,11 +202,12 @@ Stratum/
 ├── shaders/                     # GLSL 460 compute, vertex, fragment, mesh & ray-tracing shaders
 ├── samples/
 │   ├── aether_citadel/          # Standalone external game ("Aether Citadel: Relic Run") + external plugin
+│   ├── solaris_vanguard/        # Pure external-SDK game ("Solaris Vanguard: Orbital Bastion") + external plugin
 │   ├── stratum_demo/            # Built-in Citadel feature integration showcase
 │   ├── orbital_foundry/         # Physics + PBR + input sample
 │   └── sample_plugin/           # Reference plugin & ABI negative-test plugins
 ├── benchmarks/                  # Reproducible benchmark suite (stratum_bench) + regression baselines
-├── tests/                       # 61 CTest suites (52 CPU-only) incl. visual, soak, SDK relocation, deploy verify & E2E
+├── tests/                       # 80 CTest suites (63 CPU-only) + 22 checked-in PNG goldens (21 640x360 manifest + 1 320x240 unit) + all-15-rank E2E
 └── docs/                        # Guides, SDK docs, schema reference, architecture, benchmarks
 ```
 

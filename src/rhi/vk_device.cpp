@@ -1150,6 +1150,7 @@ struct ProbedPhysicalDevice {
     bool has_buffer_device_address_ext = false;
     bool has_nvx_binary_import = false;
     bool has_nvx_image_view_handle = false;
+    bool mesh_shader_errata_disabled = false;
     int32_t score = -1;
 };
 
@@ -1383,7 +1384,18 @@ ProbedPhysicalDevice probe_physical_device(const VkDispatchTable& vk,
     s.has_bindless_textures = bindless_ok;
     s.has_fill_mode_non_solid = (f2.features.fillModeNonSolid != 0);
     s.has_texture_compression_bc = (f2.features.textureCompressionBC != 0);
-    s.has_mesh_shader = mesh_shader_ok;
+    // AMD RADV GFX10.3 2-CU Raphael/Mendocino iGPUs (PCI 0x13c0/0x164e/0x1506) hit
+    // intermittent NGG mesh-shader hardware hangs (GE/PA/SPI lockup, VK_ERROR_DEVICE_LOST)
+    // under sustained multi-frame mesh-shader rendering; fall back cleanly to compute-cull
+    // + vkCmdDrawIndexedIndirectCount unless explicitly overridden.
+    const bool is_radv_gfx103_igpu_mesh_errata =
+        (out.props.vendorID == 0x1002u) &&
+        (out.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) &&
+        (s.driver_id == static_cast<uint32_t>(VK_DRIVER_ID_MESA_RADV)) &&
+        (out.props.deviceID == 0x13c0u || out.props.deviceID == 0x164eu || out.props.deviceID == 0x1506u) &&
+        !env_flag_enabled("STRATUM_ALLOW_RADV_IGPU_MESH_SHADER");
+    out.mesh_shader_errata_disabled = mesh_shader_ok && is_radv_gfx103_igpu_mesh_errata;
+    s.has_mesh_shader = mesh_shader_ok && !is_radv_gfx103_igpu_mesh_errata;
     s.has_fragment_stores_and_atomics = (f2.features.fragmentStoresAndAtomics != 0);
     s.has_sparse_binding = sparse_binding_ok;
     s.has_sparse_residency_image2d = sparse_residency_2d_ok;
@@ -1454,7 +1466,7 @@ ProbedPhysicalDevice probe_physical_device(const VkDispatchTable& vk,
     }
     if (has_mem_budget) score += 50;
     if (bindless_ok) score += 25;
-    if (mesh_shader_ok) score += 25;
+    if (s.has_mesh_shader) score += 25;
     if (ray_query_ok) score += 25;
     if (rt_pipeline_ok) score += 25;
     out.score = s.meets_minimum_requirements ? score : -1;
@@ -1655,6 +1667,13 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     has_independent_blend_ = best.has_independent_blend;
     has_texture_compression_bc_ = best.summary.has_texture_compression_bc;
     has_mesh_shader_ = best.summary.has_mesh_shader;
+    mesh_shader_errata_disabled_ = best.mesh_shader_errata_disabled;
+    if (mesh_shader_errata_disabled_) {
+        core::log_info("RHI",
+                       "Disabling VK_EXT_mesh_shader on {} (AMD RADV GFX10.3 iGPU NGG errata); "
+                       "using compute+indirect fallback (set STRATUM_ALLOW_RADV_IGPU_MESH_SHADER=1 to override)",
+                       device_props_.deviceName);
+    }
     has_fragment_stores_and_atomics_ = best.summary.has_fragment_stores_and_atomics;
     has_sparse_binding_ = best.summary.has_sparse_binding;
     has_sparse_residency_image2d_ = best.summary.has_sparse_residency_image2d;
@@ -2061,6 +2080,7 @@ void VkContext::shutdown() noexcept {
     has_fill_mode_non_solid_ = false;
     has_texture_compression_bc_ = false;
     has_mesh_shader_ = false;
+    mesh_shader_errata_disabled_ = false;
     has_fragment_stores_and_atomics_ = false;
     has_sparse_binding_ = false;
     has_sparse_residency_image2d_ = false;
