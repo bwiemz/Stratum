@@ -255,6 +255,28 @@ struct FrameDebugCpuNode {
     std::vector<FrameDebugCpuNode> children;
 };
 
+struct FrameDebugUpscalerTelemetry {
+    bool enabled = false;
+    bool active = false;
+    std::string requested_backend = "none";
+    std::string active_backend = "none";
+    std::string quality = "quality";
+    uint32_t render_width = 0u;
+    uint32_t render_height = 0u;
+    uint32_t display_width = 0u;
+    uint32_t display_height = 0u;
+    uint64_t dispatch_failures = 0ULL;
+    uint32_t consecutive_failures = 0u;
+    uint64_t recovery_fallbacks = 0ULL;
+    uint64_t history_resets = 0ULL;
+    uint32_t circuit_breaker_threshold = 1u;
+    bool fallback_active = false;
+    bool circuit_breaker_tripped = false;
+    std::string last_error_code;
+    std::string last_error_message;
+    std::string fallback_reason;
+};
+
 struct FrameDebugCaptureOptions {
     bool capture_pass_previews = false;
     std::filesystem::path pass_preview_dir;
@@ -291,6 +313,7 @@ struct FrameDebugCapture {
     std::vector<FrameDebugPass> passes;
     std::vector<FrameDebugResource> resources;
     std::vector<FrameDebugCpuNode> cpu_flame_roots;
+    FrameDebugUpscalerTelemetry upscaler{};
     MemoryDebugSnapshot memory{};
 
     // Recomputes aggregate pass counters from `passes` (non-culled passes).
@@ -331,6 +354,7 @@ using core::FrameDebugCaptureOptions;
 using core::FrameDebugCpuNode;
 using core::FrameDebugPass;
 using core::FrameDebugResource;
+using core::FrameDebugUpscalerTelemetry;
 using core::GpuMemoryCategory;
 using core::GpuMemoryCategoryStats;
 using core::GpuSlabDebugInfo;

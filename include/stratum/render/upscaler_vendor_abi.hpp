@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/core/error.hpp"
+#include "stratum/plugin/plugin_abi.hpp"
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/ffx_fsr_abi.hpp"
 #include "stratum/rhi/ngx_abi.hpp"
@@ -102,6 +103,14 @@ struct VendorUpscalerEvalParams {
 // Resolves writable NGX/vendor application cache directory (never hardcoded /tmp).
 // Only creates the directory on disk when create_if_missing=true (preserving read-only probes).
 [[nodiscard]] std::string resolve_upscaler_cache_dir(bool create_if_missing = false);
+
+// Pure-CPU Plugin upscaler evaluate marshalling helper shared between PluginUpscalerAdapter
+// and CPU fault-injection tests (propagates non-STRATUM_PLUGIN_OK as ErrorCode::PluginError).
+[[nodiscard]] Status evaluate_plugin_upscaler_dispatch(
+    StratumPluginUpscalerEvaluateFn eval_fn,
+    const StratumPluginUpscalerDispatchDesc& desc,
+    void* user_data,
+    std::string_view provider_name);
 
 // ============================================================================
 // 1. NVIDIA DLSS NGX Clean-Room ABI Session

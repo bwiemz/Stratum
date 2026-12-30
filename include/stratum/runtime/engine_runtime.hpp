@@ -61,6 +61,7 @@ struct RuntimeConfig {
     render::UpscalerQuality upscaler_quality = render::UpscalerQuality::Quality;
     float upscaler_sharpness = 0.35f;
     bool upscaler_bilinear_only = false;
+    uint32_t upscaler_circuit_breaker_threshold = 1u;
     bool enable_cloth_hair = false;
     bool enable_atmosphere = false;
     bool enable_volumetric_clouds = false;
@@ -482,6 +483,7 @@ struct RuntimeConfig {
     render::UpscalerQuality upscaler_quality = render::UpscalerQuality::Quality;
     float upscaler_sharpness = 0.35f;
     bool upscaler_bilinear_only = false;
+    uint32_t upscaler_circuit_breaker_threshold = 1u;
     bool enable_cloth_hair = false;
     bool enable_atmosphere = false;
     bool enable_volumetric_clouds = false;

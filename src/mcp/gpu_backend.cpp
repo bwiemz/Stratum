@@ -1,5 +1,6 @@
 #include "stratum/mcp/gpu_backend.hpp"
 
+#include "stratum/assets/mesh.hpp"
 #include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/render/renderer.hpp"
@@ -468,13 +469,17 @@ public:
         render::RendererConfig rcfg{};
         if (req.p3_all) {
             rcfg.enable_p3_defaults();
-        } else if (req.nextgen) {
+        } else if (req.nextgen || req.probe_frames > 0u) {
             rcfg.enable_nextgen_defaults();
         }
+        if (req.probe_frames > 0u) {
+            rcfg.enable_upscaling = true;
+        }
+        rcfg.upscaler_circuit_breaker_threshold = std::max(req.upscaler_circuit_breaker_threshold, 1u);
         rcfg.backend = rhi::RhiBackendKind::Vulkan;
         rcfg.headless = true;
-        rcfg.width = 64u;
-        rcfg.height = 64u;
+        rcfg.width = (req.probe_frames > 0u) ? 128u : 64u;
+        rcfg.height = (req.probe_frames > 0u) ? 128u : 64u;
         rcfg.device_selection = req.device_selection;
         rcfg.prefer_mesh_shaders = req.prefer_mesh_shaders;
         rcfg.enable_validation = req.enable_sync_validation;
@@ -502,8 +507,60 @@ public:
         }
 
         render::Renderer renderer;
+        if (req.plugin_manager) {
+            renderer.set_plugin_manager(req.plugin_manager);
+        }
         if (auto st = renderer.init(rcfg); !st) {
             return std::unexpected(st.error());
+        }
+        if (req.probe_frames > 0u) {
+            ecs::World probe_world;
+            assets::AssetRegistry probe_assets;
+            const uint64_t cube_id = probe_assets.register_mesh("proc://cap_probe_cube", assets::make_cube_mesh());
+            const ecs::Entity cam = probe_world.create_entity();
+            probe_world.add_component(cam, ecs::TransformComponent{
+                .position = {0.0f, 1.5f, 4.0f},
+                .rotation = Quat::from_euler_xyz(-0.25f, 0.0f, 0.0f),
+                .scale = {1.0f, 1.0f, 1.0f}
+            });
+            probe_world.add_component(cam, ecs::CameraComponent{
+                .fov_y_deg = 55.0f, .near_z = 0.1f, .far_z = 100.0f, .primary = true
+            });
+            const ecs::Entity sun = probe_world.create_entity();
+            probe_world.add_component(sun, ecs::DirectionalLightComponent{
+                .direction = {-0.4f, -0.8f, -0.4f},
+                .color = {1.0f, 0.96f, 0.90f},
+                .intensity = 2.8f,
+                .cast_shadows = false
+            });
+            const ecs::Entity box = probe_world.create_entity();
+            probe_world.add_component(box, ecs::TransformComponent{
+                .position = {0.0f, 0.5f, 0.0f},
+                .scale = {1.2f, 1.2f, 1.2f}
+            });
+            probe_world.add_component(box, ecs::MeshRendererComponent{
+                .mesh_asset_id = cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                .visible = true, .cast_shadows = false
+            });
+            probe_world.add_component(box, ecs::MaterialComponent{
+                .base_color = {0.75f, 0.55f, 0.35f, 1.0f},
+                .metallic = 0.1f, .roughness = 0.45f
+            });
+            ecs::propagate_transforms(probe_world);
+            const uint32_t nframes = std::min(req.probe_frames, 16u);
+            for (uint32_t f = 0u; f < nframes; ++f) {
+                if (auto rres = renderer.render_world(probe_world, probe_assets); !rres) {
+                    renderer.shutdown();
+                    return std::unexpected(rres.error());
+                }
+            }
+            render::FrameStats fstats{};
+            if (auto fst = renderer.flush_and_readback_stats(fstats); !fst) {
+                renderer.shutdown();
+                return std::unexpected(fst.error());
+            }
         }
         rhi::HardwareFeatureReport report = renderer.hardware_feature_report();
         if (!rcfg.enable_upscaling && renderer.context().is_initialized()) {
@@ -570,12 +627,37 @@ public:
         }
 
         const bool auto_adv = scene_uses_advanced_lighting(doc, world);
-        render::RendererConfig rcfg = req.nextgen
-            ? render::RendererConfig::nextgen_defaults()
-            : render::RendererConfig{};
-        if (req.nextgen || auto_adv) {
+        render::RendererConfig rcfg{};
+        if (req.p3_all) {
+            rcfg.enable_p3_defaults();
+        } else if (req.nextgen || req.enable_upscaling || !req.upscaler_backend.empty()) {
+            rcfg.enable_nextgen_defaults();
+        }
+        if (req.nextgen || req.p3_all || req.enable_upscaling || auto_adv) {
             rcfg.enable_advanced_lighting = true;
         }
+        if (req.enable_upscaling || !req.upscaler_backend.empty()) {
+            rcfg.enable_upscaling = true;
+        }
+        if (!req.upscaler_backend.empty()) {
+            render::UpscalerBackend parsed_up = render::UpscalerBackend::Auto;
+            if (!render::parse_upscaler_backend(req.upscaler_backend, parsed_up)) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidArgument,
+                    "Unknown profiler.frame_capture 'upscaler_backend': " + req.upscaler_backend));
+            }
+            rcfg.upscaler_backend = parsed_up;
+        }
+        if (!req.upscaler_quality.empty()) {
+            render::UpscalerQuality parsed_q = render::UpscalerQuality::Quality;
+            if (!render::parse_upscaler_quality(req.upscaler_quality, parsed_q)) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidArgument,
+                    "Unknown profiler.frame_capture 'upscaler_quality': " + req.upscaler_quality));
+            }
+            rcfg.upscaler_quality = parsed_q;
+        }
+        rcfg.upscaler_circuit_breaker_threshold = std::max(req.upscaler_circuit_breaker_threshold, 1u);
         rcfg.headless = true;
         rcfg.width = w;
         rcfg.height = h;
@@ -583,6 +665,9 @@ public:
         rcfg.enable_validation = false;
 
         render::Renderer renderer;
+        if (req.plugin_manager) {
+            renderer.set_plugin_manager(req.plugin_manager);
+        }
         if (auto st = renderer.init(rcfg); !st) {
             return std::unexpected(st.error());
         }
@@ -614,12 +699,15 @@ public:
             }
         }
 
-        // Warmup 1 frame so textures/meshes/residency are resident before capturing
-        if (auto wr = renderer.render_world(world, assets); !wr) {
-            if (ov_handle != 0u) renderer.remove_overlay_callback(ov_handle);
-            ui_ren.shutdown();
-            renderer.shutdown();
-            return std::unexpected(wr.error());
+        // Warmup frames so textures/meshes/residency (and optional upscaler pre-fault frames) run before capturing
+        const uint32_t warmups = std::min(req.warmup_frames, 16u);
+        for (uint32_t wf = 0u; wf < warmups; ++wf) {
+            if (auto wr = renderer.render_world(world, assets); !wr) {
+                if (ov_handle != 0u) renderer.remove_overlay_callback(ov_handle);
+                ui_ren.shutdown();
+                renderer.shutdown();
+                return std::unexpected(wr.error());
+            }
         }
 
         const bool prof_on = core::Profiler::is_enabled();

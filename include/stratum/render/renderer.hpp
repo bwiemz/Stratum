@@ -182,6 +182,7 @@ struct RendererConfig {
     UpscalerQuality upscaler_quality = UpscalerQuality::Quality;
     float upscaler_sharpness = 0.35f;
     bool upscaler_bilinear_only = false;
+    uint32_t upscaler_circuit_breaker_threshold = 1u;
     bool enable_cloth_hair = false;
     bool enable_atmosphere = false;
     bool enable_volumetric_clouds = false;
@@ -191,6 +192,8 @@ struct RendererConfig {
     // Per-frame GPU mesh+texture streaming upload byte budget (0 = unlimited).
     // Always uploads at least 1 mesh/texture when pending so large assets never starve.
     uint64_t streaming_upload_budget_bytes_per_frame = 0ULL;
+
+    bool operator==(const RendererConfig&) const = default;
 
     void enable_nextgen_defaults() noexcept {
         enable_bindless_textures = true;
@@ -423,6 +426,8 @@ public:
     [[nodiscard]] uint32_t render_width() const noexcept { return render_width_; }
     [[nodiscard]] uint32_t render_height() const noexcept { return render_height_; }
     void reset_upscaler_history() noexcept { upscale_reset_pending_ = true; }
+    [[nodiscard]] bool is_upscaler_reset_pending() const noexcept { return upscale_reset_pending_; }
+    [[nodiscard]] Status reset_upscaler_circuit_breaker();
 
     // Rank 31 Advanced Cloth & Hair Simulation (XPBD CPU+GPU) hooks
     void set_cloth_hair_step_params(ClothHairStepParams params) noexcept {
@@ -1097,6 +1102,7 @@ private:
     VirtualTextureRenderer vt_renderer_{};
     RayTracingRenderer rt_renderer_{};
     UpscalerManager upscaler_manager_{};
+    Status last_upscale_record_status_{};
     ClothHairRenderer cloth_hair_renderer_{};
     AtmosphereRenderer atmosphere_renderer_{};
     ClothHairStepParams cloth_hair_step_params_{};

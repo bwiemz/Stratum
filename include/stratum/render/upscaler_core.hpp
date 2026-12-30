@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stratum/core/error.hpp"
 #include "stratum/core/math.hpp"
 
 #include <cstdint>
@@ -68,14 +69,83 @@ struct UpscalerStats {
     bool xess_supported = false;
     bool plugin_provider_active = false;
     bool used_fallback = false;
+    bool fallback_active = false;
+    bool circuit_breaker_tripped = false;
     bool camera_cut_reset_last_frame = false;
     uint64_t camera_cut_reset_count = 0ULL;
+    uint64_t dispatch_failures = 0ULL;
+    uint32_t consecutive_failures = 0u;
+    uint64_t recovery_fallbacks = 0ULL;
+    uint64_t history_resets = 0ULL;
+    uint32_t circuit_breaker_threshold = 1u;
+    UpscalerBackend last_failed_backend = UpscalerBackend::NativeTsr;
     std::string active_backend_name = "none";
     std::string probe_detail;
+    std::string last_error_code;
+    std::string last_error_message;
+    std::string fallback_reason;
     std::string dlss_reason;
     std::string fsr_reason;
     std::string xess_reason;
     std::string native_tsr_reason;
+};
+
+// Pure-CPU deterministic failure-recovery, history-invalidation & circuit-breaker
+// controller shared identically between live GPU UpscalerManager and CPU unit tests.
+class UpscalerRecoveryController {
+public:
+    void reset_all(uint32_t circuit_breaker_threshold = 1u) noexcept;
+    void set_threshold(uint32_t circuit_breaker_threshold) noexcept;
+    void arm_all_history_resets() noexcept;
+
+    // Resets circuit breaker & transient error fields on explicit reconfigure().
+    // Preserves monotonic lifetime telemetry counters unless preserve_lifetime_counters == false.
+    void reset_for_reconfigure(UpscalerStats& stats,
+                               uint32_t circuit_breaker_threshold,
+                               bool preserve_lifetime_counters = true) noexcept;
+
+    void on_init_fallback(UpscalerStats& stats,
+                          UpscalerBackend requested,
+                          std::string_view reason);
+
+    void on_resize_failure(UpscalerStats& stats,
+                           UpscalerBackend failed_backend,
+                           std::string_view failed_name,
+                           const Error& err);
+
+    [[nodiscard]] bool effective_active_reset(bool requested_reset) const noexcept {
+        return requested_reset || pending_active_history_reset_;
+    }
+    [[nodiscard]] bool effective_fallback_reset(bool requested_reset) const noexcept {
+        return requested_reset || pending_fallback_history_reset_;
+    }
+
+    void on_active_dispatch_success(UpscalerStats& stats,
+                                    bool did_reset,
+                                    std::string_view active_detail = {}) noexcept;
+
+    // Records a failed vendor/plugin dispatch, updates failure & circuit-breaker telemetry,
+    // and arms history resets. Does NOT credit recovery_fallbacks/history_resets until
+    // on_recovery_fallback_dispatched(stats) confirms fallback execution succeeded.
+    [[nodiscard]] bool on_active_dispatch_failure(UpscalerStats& stats,
+                                                  UpscalerBackend failed_backend,
+                                                  std::string_view failed_name,
+                                                  const Error& err);
+
+    // Credits recovery_fallbacks & history_resets after same-frame fallback succeeds.
+    void on_recovery_fallback_dispatched(UpscalerStats& stats) noexcept;
+
+    // Marks that a normal fallback/NativeTSR dispatch executed cleanly.
+    void on_fallback_dispatch_success(UpscalerStats& stats, bool did_reset) noexcept;
+
+    [[nodiscard]] uint32_t threshold() const noexcept { return threshold_; }
+    [[nodiscard]] bool pending_active_history_reset() const noexcept { return pending_active_history_reset_; }
+    [[nodiscard]] bool pending_fallback_history_reset() const noexcept { return pending_fallback_history_reset_; }
+
+private:
+    uint32_t threshold_ = 1u;
+    bool pending_active_history_reset_ = true;
+    bool pending_fallback_history_reset_ = true;
 };
 
 struct CameraCutCheckInput {

@@ -23,6 +23,7 @@ struct UpscalerCreateDesc {
     UpscalerQuality quality = UpscalerQuality::Quality;
     float sharpness = 0.35f;
     bool bilinear_only = false;
+    uint32_t circuit_breaker_threshold = 1u;
 };
 
 struct UpscalerPassViews {
@@ -83,7 +84,8 @@ public:
     [[nodiscard]] virtual Status resize(const UpscalerCreateDesc& desc) = 0;
     virtual void update_pass_views(uint32_t slot, const UpscalerPassViews& views) = 0;
     virtual void prepare_frame(uint32_t slot, const UpscalerDispatchDesc& desc) = 0;
-    virtual void record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc) = 0;
+    [[nodiscard]] virtual Status record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc) = 0;
+    virtual void force_history_reset() noexcept {}
     virtual void shutdown() noexcept = 0;
 };
 
@@ -115,7 +117,8 @@ public:
     [[nodiscard]] Status resize(const UpscalerCreateDesc& desc) override;
     void update_pass_views(uint32_t slot, const UpscalerPassViews& views) override;
     void prepare_frame(uint32_t slot, const UpscalerDispatchDesc& desc) override;
-    void record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc) override;
+    [[nodiscard]] Status record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc) override;
+    void force_history_reset() noexcept override { history_needs_reset_ = true; }
     void shutdown() noexcept override;
 
     [[nodiscard]] VkImageView fused_reactive_view() const noexcept { return reactive_img_.view; }
@@ -194,7 +197,9 @@ public:
 
     void update_pass_views(uint32_t slot, const UpscalerPassViews& views);
     void prepare_frame(uint32_t slot, const UpscalerDispatchDesc& desc);
-    void record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc);
+    [[nodiscard]] Status record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc);
+    void set_circuit_breaker_threshold(uint32_t threshold) noexcept;
+    [[nodiscard]] Status reset_circuit_breaker();
     void mark_inactive() noexcept;
     void shutdown() noexcept;
 
@@ -205,7 +210,8 @@ public:
 private:
     [[nodiscard]] Status select_and_init_backend(UpscalerBackend requested,
                                                  const UpscalerCreateDesc& desc,
-                                                 const plugin::PluginManager* plugin_mgr);
+                                                 const plugin::PluginManager* plugin_mgr,
+                                                 bool preserve_lifetime_counters = false);
 
     rhi::VkContext* ctx_ = nullptr;
     const plugin::PluginManager* last_plugin_mgr_ = nullptr;
@@ -213,11 +219,14 @@ private:
     UpscalerCreateDesc desc_{};
     UpscalerResolution res_{};
     UpscalerStats stats_{};
+    UpscalerRecoveryController recovery_{};
     bool initialized_ = false;
 
     std::unique_ptr<ITemporalUpscaler> active_;
     NativeTsrUpscaler fallback_tsr_{};
     bool using_fallback_ = false;
+    std::array<UpscalerPassViews, NativeTsrUpscaler::kMaxSlots> cached_views_{};
+    std::array<bool, NativeTsrUpscaler::kMaxSlots> slot_effective_reset_{false, false};
 };
 
 } // namespace stratum::render

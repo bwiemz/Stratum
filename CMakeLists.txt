@@ -292,6 +292,12 @@ if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/
                 STRATUM_AETHER_CITADEL_PATH="$<TARGET_FILE:aether_citadel>"
             )
         endif()
+        if(TARGET test_upscaler_gpu AND TARGET aether_citadel)
+            add_dependencies(test_upscaler_gpu aether_citadel aether_game_plugin)
+            target_compile_definitions(test_upscaler_gpu PRIVATE
+                STRATUM_AETHER_CITADEL_PATH="$<TARGET_FILE:aether_citadel>"
+            )
+        endif()
         foreach(_aether_refl_test IN ITEMS test_authoring_api test_mcp_server test_editor)
             if(TARGET ${_aether_refl_test})
                 target_compile_definitions(${_aether_refl_test} PRIVATE

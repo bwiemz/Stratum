@@ -3292,8 +3292,10 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("nextgen", make_schema_prop("boolean", "Probe capabilities under Next-Gen PBR rendering configuration (default false)"));
         p.set("p3_all", make_schema_prop("boolean", "Probe capabilities under full Phase 3 rendering configuration (VGeo, VT, RT, Upscaler; default false)"));
         p.set("prefer_mesh_shaders", make_schema_prop("boolean", "Prefer VK_EXT_mesh_shader over compute+indirect fallback during probe (default true)"));
-        p.set("upscaler_backend", make_schema_prop("string", "Upscaler backend to probe when p3_all=true: auto|native_tsr|dlss|fsr|xess|plugin (default auto)"));
-        p.set("upscaler_quality", make_schema_prop("string", "Upscaler quality preset when p3_all=true: native_aa|ultra_quality|quality|balanced|performance|ultra_performance (default quality)"));
+        p.set("upscaler_backend", make_schema_prop("string", "Upscaler backend to probe when p3_all=true or probe_frames>0: auto|native_tsr|dlss|fsr|xess|plugin (default auto)"));
+        p.set("upscaler_quality", make_schema_prop("string", "Upscaler quality preset when p3_all=true or probe_frames>0: native_aa|ultra_quality|quality|balanced|performance|ultra_performance (default quality)"));
+        p.set("upscaler_circuit_breaker_threshold", make_schema_prop("integer", "Consecutive upscaler dispatch failures before latching NativeTSR circuit breaker (default 1)"));
+        p.set("probe_frames", make_schema_prop("integer", "Optional number of headless frames (0..16) to execute during probe to populate live upscaler dispatch & recovery telemetry (default 0)"));
         p.set("enable_sync_validation", make_schema_prop("boolean", "Request Vulkan synchronization validation during probe (default false)"));
         defs.push_back({"render.capabilities", "Return structured HardwareFeatureReport across all 13 feature tracks, enumerated Vulkan devices, RHI backends, and active-vs-fallback paths", make_tool_schema(std::move(p))});
     }
@@ -3324,6 +3326,12 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("width", make_schema_prop("integer", "Render width for frame capture (default 640)"));
         p.set("height", make_schema_prop("integer", "Render height for frame capture (default 480)"));
         p.set("nextgen", make_schema_prop("boolean", "Use Next-Gen GPU pipeline if GPU active (default false)"));
+        p.set("p3_all", make_schema_prop("boolean", "Enable full Phase 3 GPU stack including temporal upscaling (default false)"));
+        p.set("enable_upscaling", make_schema_prop("boolean", "Enable temporal upscaling during frame capture (default false; implied by p3_all or upscaler_backend)"));
+        p.set("upscaler_backend", make_schema_prop("string", "Optional upscaler backend override: auto|native_tsr|dlss|fsr|xess|plugin"));
+        p.set("upscaler_quality", make_schema_prop("string", "Optional upscaler quality preset: native_aa|ultra_quality|quality|balanced|performance|ultra_performance"));
+        p.set("upscaler_circuit_breaker_threshold", make_schema_prop("integer", "Consecutive upscaler dispatch failures before latching NativeTSR circuit breaker (default 1)"));
+        p.set("warmup_frames", make_schema_prop("integer", "Number of warmup frames before the captured frame (0..16, default 1)"));
         p.set("include_gpu", make_schema_prop("boolean", "Capture live Vulkan RenderGraph passes/barriers/lifetimes/GPU timestamps when available (default true)"));
         p.set("include_culled_passes", make_schema_prop("boolean", "Include culled RenderGraph passes in output (default true)"));
         p.set("capture_pass_previews", make_schema_prop("boolean", "Export intermediate pass attachment preview PNGs (default false)"));
@@ -5831,7 +5839,12 @@ Result<JsonValue> AuthoringSession::tool_render_capabilities(const JsonValue& ar
     (void)try_get_bool(args.find("prefer_mesh_shaders"), req.prefer_mesh_shaders);
     (void)try_get_str(args.find("upscaler_backend"), req.upscaler_backend);
     (void)try_get_str(args.find("upscaler_quality"), req.upscaler_quality);
+    (void)try_get_u32(args.find("upscaler_circuit_breaker_threshold"), req.upscaler_circuit_breaker_threshold);
+    (void)try_get_u32(args.find("probe_frames"), req.probe_frames);
+    req.upscaler_circuit_breaker_threshold = std::max(req.upscaler_circuit_breaker_threshold, 1u);
+    req.probe_frames = std::min(req.probe_frames, 16u);
     (void)try_get_bool(args.find("enable_sync_validation"), req.enable_sync_validation);
+    req.plugin_manager = plugin_manager_;
 
     rhi::HardwareFeatureReport rep{};
     if (gpu_backend_) {
@@ -5934,6 +5947,9 @@ Result<JsonValue> AuthoringSession::tool_render_capabilities(const JsonValue& ar
     out.set("fallback_features", std::move(fallback_arr));
 
     if (auto parsed_rep = scene::parse_json(rhi::to_json(rep, 0))) {
+        if (const auto* ut = parsed_rep->find("upscaler_telemetry")) {
+            out.set("upscaler_telemetry", *ut);
+        }
         out.set("hardware_feature_report", std::move(*parsed_rep));
     }
     return out;
@@ -6462,6 +6478,12 @@ Result<JsonValue> AuthoringSession::tool_profiler_frame_capture(const JsonValue&
     uint32_t width = 640u;
     uint32_t height = 480u;
     bool nextgen = false;
+    bool p3_all = false;
+    bool enable_upscaling = false;
+    std::string upscaler_backend;
+    std::string upscaler_quality;
+    uint32_t upscaler_cb_threshold = 1u;
+    uint32_t warmup_frames = 1u;
     bool include_gpu = true;
     bool include_culled = true;
     bool capture_previews = false;
@@ -6474,6 +6496,12 @@ Result<JsonValue> AuthoringSession::tool_profiler_frame_capture(const JsonValue&
     (void)try_get_u32(args.find("width"), width);
     (void)try_get_u32(args.find("height"), height);
     (void)try_get_bool(args.find("nextgen"), nextgen);
+    (void)try_get_bool(args.find("p3_all"), p3_all);
+    (void)try_get_bool(args.find("enable_upscaling"), enable_upscaling);
+    (void)try_get_str(args.find("upscaler_backend"), upscaler_backend);
+    (void)try_get_str(args.find("upscaler_quality"), upscaler_quality);
+    (void)try_get_u32(args.find("upscaler_circuit_breaker_threshold"), upscaler_cb_threshold);
+    (void)try_get_u32(args.find("warmup_frames"), warmup_frames);
     (void)try_get_bool(args.find("include_gpu"), include_gpu);
     (void)try_get_bool(args.find("include_culled_passes"), include_culled);
     (void)try_get_bool(args.find("capture_pass_previews"), capture_previews);
@@ -6553,9 +6581,16 @@ Result<JsonValue> AuthoringSession::tool_profiler_frame_capture(const JsonValue&
         FrameDebugMcpRequest req{};
         req.width = std::clamp(width, 16u, 4096u);
         req.height = std::clamp(height, 16u, 4096u);
-        req.nextgen = nextgen;
+        req.nextgen = nextgen || p3_all || enable_upscaling || !upscaler_backend.empty();
+        req.p3_all = p3_all;
+        req.enable_upscaling = enable_upscaling || p3_all || !upscaler_backend.empty();
+        req.upscaler_backend = upscaler_backend;
+        req.upscaler_quality = upscaler_quality;
+        req.upscaler_circuit_breaker_threshold = std::max(upscaler_cb_threshold, 1u);
+        req.warmup_frames = std::min(warmup_frames, 16u);
         req.device_selection = dev_sel;
         req.capture_opts = opts;
+        req.plugin_manager = plugin_manager_;
         auto gres = gpu_backend_->capture_frame_debug(doc_, w, reg, uictx, req);
         if (!gres) {
             return std::unexpected(gres.error());

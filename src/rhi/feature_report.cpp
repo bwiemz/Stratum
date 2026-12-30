@@ -219,6 +219,36 @@ void serialize_upscaler_entry(std::string& out, const UpscalerBackendReport& u, 
     out.push_back('}');
 }
 
+void serialize_upscaler_telemetry(std::string& out, const UpscalerTelemetryReport& t, int indent, int depth) {
+    const std::string_view sep = (indent > 0) ? ": " : ":";
+    out.push_back('{');
+    bool first = true;
+    auto key = [&](std::string_view k) {
+        if (!first) out.push_back(',');
+        first = false;
+        append_nl_indent(out, indent, depth + 1);
+        append_json_escaped(out, k);
+        out += sep;
+    };
+    auto kv_str = [&](std::string_view k, std::string_view v) { key(k); append_json_escaped(out, v); };
+    auto kv_bool = [&](std::string_view k, bool v) { key(k); out += (v ? "true" : "false"); };
+    auto kv_u64 = [&](std::string_view k, uint64_t v) { key(k); out += std::to_string(v); };
+
+    kv_u64("dispatch_failures", t.dispatch_failures);
+    kv_u64("consecutive_failures", t.consecutive_failures);
+    kv_u64("recovery_fallbacks", t.recovery_fallbacks);
+    kv_u64("history_resets", t.history_resets);
+    kv_u64("circuit_breaker_threshold", t.circuit_breaker_threshold);
+    kv_bool("fallback_active", t.fallback_active);
+    kv_bool("circuit_breaker_tripped", t.circuit_breaker_tripped);
+    kv_str("last_error_code", t.last_error_code);
+    kv_str("last_error_message", t.last_error_message);
+    kv_str("fallback_reason", t.fallback_reason);
+
+    append_nl_indent(out, indent, depth);
+    out.push_back('}');
+}
+
 void serialize_device_summary(std::string& out, const VulkanDeviceSummary& d, int indent, int depth) {
     const std::string_view sep = (indent > 0) ? ": " : ":";
     out.push_back('{');
@@ -885,6 +915,44 @@ Result<UpscalerBackendReport> decode_upscaler_entry(const MiniJson& obj) {
     return u;
 }
 
+Result<UpscalerTelemetryReport> decode_upscaler_telemetry(const MiniJson& obj) {
+    if (obj.kind != MiniJson::Kind::Object) {
+        return std::unexpected(make_error(ErrorCode::ParseError, "UpscalerTelemetryReport JSON must be an object"));
+    }
+    UpscalerTelemetryReport t{};
+    if (auto st = parse_opt_u64_field(obj, "dispatch_failures", t.dispatch_failures); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u32_field(obj, "consecutive_failures", t.consecutive_failures); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u64_field(obj, "recovery_fallbacks", t.recovery_fallbacks); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u64_field(obj, "history_resets", t.history_resets); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_u32_field(obj, "circuit_breaker_threshold", t.circuit_breaker_threshold); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_bool_field(obj, "fallback_active", t.fallback_active); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_bool_field(obj, "circuit_breaker_tripped", t.circuit_breaker_tripped); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_str_field(obj, "last_error_code", t.last_error_code); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_str_field(obj, "last_error_message", t.last_error_message); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_str_field(obj, "fallback_reason", t.fallback_reason); !st) {
+        return std::unexpected(st.error());
+    }
+    return t;
+}
+
 } // namespace
 
 bool parse_feature_state(std::string_view text, FeatureState& out) noexcept {
@@ -1317,6 +1385,8 @@ std::string to_json(const HardwareFeatureReport& report, int indent) {
     key("upscaler_display_height"); out += std::to_string(report.upscaler_display_height);
     key("upscaler_mip_lod_bias"); out += format_f32_json(report.upscaler_mip_lod_bias);
     key("upscaler_jitter_phase_count"); out += std::to_string(report.upscaler_jitter_phase_count);
+    key("upscaler_telemetry");
+    serialize_upscaler_telemetry(out, report.upscaler_telemetry, indent, 1);
 
     key("upscalers");
     out.push_back('[');
@@ -1475,6 +1545,11 @@ Result<HardwareFeatureReport> parse_hardware_feature_report_json(std::string_vie
     }
     if (auto st = parse_opt_u32_field(obj, "upscaler_jitter_phase_count", rep.upscaler_jitter_phase_count); !st) {
         return std::unexpected(st.error());
+    }
+    if (const MiniJson* ut = obj.find("upscaler_telemetry")) {
+        auto tr = decode_upscaler_telemetry(*ut);
+        if (!tr) return std::unexpected(tr.error());
+        rep.upscaler_telemetry = std::move(*tr);
     }
 
     if (const MiniJson* ups = obj.find("upscalers")) {

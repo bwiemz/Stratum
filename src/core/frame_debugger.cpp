@@ -851,6 +851,38 @@ std::string frame_debug_capture_to_json(const FrameDebugCapture& capture) {
     }
     out += "]";
 
+    // Upscaler telemetry
+    {
+        const FrameDebugUpscalerTelemetry& u = capture.upscaler;
+        out += ",\n  \"upscaler\": {\n";
+        out += "    \"enabled\": " + std::string(u.enabled ? "true" : "false") + ",\n";
+        out += "    \"active\": " + std::string(u.active ? "true" : "false") + ",\n";
+        out += "    \"requested_backend\": ";
+        append_json_string(out, u.requested_backend);
+        out += ",\n    \"active_backend\": ";
+        append_json_string(out, u.active_backend);
+        out += ",\n    \"quality\": ";
+        append_json_string(out, u.quality);
+        out += ",\n    \"render_width\": " + std::to_string(u.render_width);
+        out += ",\n    \"render_height\": " + std::to_string(u.render_height);
+        out += ",\n    \"display_width\": " + std::to_string(u.display_width);
+        out += ",\n    \"display_height\": " + std::to_string(u.display_height);
+        out += ",\n    \"dispatch_failures\": " + std::to_string(u.dispatch_failures);
+        out += ",\n    \"consecutive_failures\": " + std::to_string(u.consecutive_failures);
+        out += ",\n    \"recovery_fallbacks\": " + std::to_string(u.recovery_fallbacks);
+        out += ",\n    \"history_resets\": " + std::to_string(u.history_resets);
+        out += ",\n    \"circuit_breaker_threshold\": " + std::to_string(u.circuit_breaker_threshold);
+        out += ",\n    \"fallback_active\": " + std::string(u.fallback_active ? "true" : "false");
+        out += ",\n    \"circuit_breaker_tripped\": " + std::string(u.circuit_breaker_tripped ? "true" : "false");
+        out += ",\n    \"last_error_code\": ";
+        append_json_string(out, u.last_error_code);
+        out += ",\n    \"last_error_message\": ";
+        append_json_string(out, u.last_error_message);
+        out += ",\n    \"fallback_reason\": ";
+        append_json_string(out, u.fallback_reason);
+        out += "\n  }";
+    }
+
     // Memory snapshot
     out += ",\n  \"memory\":\n";
     append_memory_snapshot_json_impl(out, capture.memory, 2);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <format>
 #include <limits>
 #include <numbers>
 
@@ -455,6 +456,188 @@ double compute_rgb_laplacian_sharpness(std::span<const uint8_t> img_rgb,
         }
     }
     return (count > 0ULL) ? (acc / static_cast<double>(count)) : 0.0;
+}
+
+// ============================================================================
+// UpscalerRecoveryController Implementation
+// ============================================================================
+
+void UpscalerRecoveryController::reset_all(uint32_t circuit_breaker_threshold) noexcept {
+    threshold_ = std::max(circuit_breaker_threshold, 1u);
+    pending_active_history_reset_ = true;
+    pending_fallback_history_reset_ = true;
+}
+
+void UpscalerRecoveryController::set_threshold(uint32_t circuit_breaker_threshold) noexcept {
+    threshold_ = std::max(circuit_breaker_threshold, 1u);
+}
+
+void UpscalerRecoveryController::arm_all_history_resets() noexcept {
+    pending_active_history_reset_ = true;
+    pending_fallback_history_reset_ = true;
+}
+
+void UpscalerRecoveryController::reset_for_reconfigure(UpscalerStats& stats,
+                                                       uint32_t circuit_breaker_threshold,
+                                                       bool preserve_lifetime_counters) noexcept {
+    threshold_ = std::max(circuit_breaker_threshold, 1u);
+    pending_active_history_reset_ = true;
+    pending_fallback_history_reset_ = true;
+
+    stats.circuit_breaker_threshold = threshold_;
+    stats.consecutive_failures = 0u;
+    stats.circuit_breaker_tripped = false;
+    stats.used_fallback = false;
+    stats.fallback_active = false;
+    stats.last_error_code.clear();
+    stats.last_error_message.clear();
+    stats.fallback_reason.clear();
+    if (!preserve_lifetime_counters) {
+        stats.dispatch_failures = 0ULL;
+        stats.recovery_fallbacks = 0ULL;
+        stats.history_resets = 0ULL;
+        stats.camera_cut_reset_count = 0ULL;
+        stats.last_failed_backend = UpscalerBackend::NativeTsr;
+    }
+}
+
+void UpscalerRecoveryController::on_init_fallback(UpscalerStats& stats,
+                                                  UpscalerBackend requested,
+                                                  std::string_view reason) {
+    const bool is_fallback = (requested != UpscalerBackend::NativeTsr);
+    stats.used_fallback = is_fallback;
+    stats.fallback_active = is_fallback;
+    stats.circuit_breaker_tripped = false;
+    stats.circuit_breaker_threshold = threshold_;
+    if (is_fallback) {
+        stats.fallback_reason = reason.empty()
+            ? std::format("Requested backend '{}' unavailable -> fallback NativeTSR",
+                          upscaler_backend_name(requested))
+            : std::string(reason);
+    } else {
+        stats.fallback_reason.clear();
+    }
+    pending_fallback_history_reset_ = true;
+}
+
+void UpscalerRecoveryController::on_resize_failure(UpscalerStats& stats,
+                                                   UpscalerBackend failed_backend,
+                                                   std::string_view failed_name,
+                                                   const Error& err) {
+    const std::string code_str(to_string(err.code));
+    stats.last_failed_backend = failed_backend;
+    stats.last_error_code = code_str;
+    stats.last_error_message = err.message;
+    stats.used_fallback = true;
+    stats.fallback_active = true;
+    stats.plugin_provider_active = false;
+    stats.active_backend = UpscalerBackend::NativeTsr;
+    stats.active_backend_name = "NativeTSR";
+    ++stats.recovery_fallbacks;
+    stats.fallback_reason = std::format("{} resize failed ({}): {} -> fallback NativeTSR",
+                                        failed_name.empty() ? upscaler_backend_name(failed_backend) : failed_name,
+                                        code_str,
+                                        err.message);
+    stats.probe_detail = stats.fallback_reason;
+    if (failed_backend == UpscalerBackend::Dlss) {
+        stats.dlss_reason = stats.fallback_reason;
+    } else if (failed_backend == UpscalerBackend::Fsr) {
+        stats.fsr_reason = stats.fallback_reason;
+    } else if (failed_backend == UpscalerBackend::Xess) {
+        stats.xess_reason = stats.fallback_reason;
+    }
+    pending_active_history_reset_ = true;
+    pending_fallback_history_reset_ = true;
+}
+
+void UpscalerRecoveryController::on_active_dispatch_success(UpscalerStats& stats,
+                                                            bool did_reset,
+                                                            std::string_view active_detail) noexcept {
+    stats.consecutive_failures = 0u;
+    stats.used_fallback = false;
+    stats.fallback_active = false;
+    stats.fallback_reason.clear();
+    stats.circuit_breaker_threshold = threshold_;
+    if (!active_detail.empty()) {
+        stats.probe_detail.assign(active_detail.data(), active_detail.size());
+        if (stats.active_backend == UpscalerBackend::Dlss) {
+            stats.dlss_reason.assign(active_detail.data(), active_detail.size());
+        } else if (stats.active_backend == UpscalerBackend::Fsr) {
+            stats.fsr_reason.assign(active_detail.data(), active_detail.size());
+        } else if (stats.active_backend == UpscalerBackend::Xess) {
+            stats.xess_reason.assign(active_detail.data(), active_detail.size());
+        }
+    }
+    pending_active_history_reset_ = false;
+    // Fallback TSR did not accumulate this frame, so it MUST reset history if invoked mid-frame later.
+    pending_fallback_history_reset_ = true;
+    if (did_reset) {
+        ++stats.history_resets;
+    }
+}
+
+bool UpscalerRecoveryController::on_active_dispatch_failure(UpscalerStats& stats,
+                                                            UpscalerBackend failed_backend,
+                                                            std::string_view failed_name,
+                                                            const Error& err) {
+    const std::string code_str(to_string(err.code));
+    ++stats.dispatch_failures;
+    ++stats.consecutive_failures;
+    stats.last_failed_backend = failed_backend;
+    stats.last_error_code = code_str;
+    stats.last_error_message = err.message;
+    stats.used_fallback = true;
+    stats.fallback_active = true;
+    stats.circuit_breaker_threshold = threshold_;
+
+    // Future retries of active backend MUST also reset history so zero stale vendor state blends.
+    pending_active_history_reset_ = true;
+    pending_fallback_history_reset_ = true;
+
+    const bool tripped = (stats.consecutive_failures >= threshold_);
+    if (tripped) {
+        stats.circuit_breaker_tripped = true;
+        stats.active_backend = UpscalerBackend::NativeTsr;
+        stats.active_backend_name = "NativeTSR";
+        stats.plugin_provider_active = false;
+    }
+
+    const std::string_view label = failed_name.empty()
+        ? upscaler_backend_name(failed_backend)
+        : failed_name;
+    stats.fallback_reason = std::format(
+        "{} dispatch failed ({}): {} -> same-frame NativeTSR fallback{}",
+        label,
+        code_str,
+        err.message,
+        tripped ? std::format(" (circuit breaker tripped at {}/{})",
+                              stats.consecutive_failures, threshold_)
+                : std::format(" (attempt {}/{})",
+                              stats.consecutive_failures, threshold_));
+    stats.probe_detail = stats.fallback_reason;
+    if (failed_backend == UpscalerBackend::Dlss) {
+        stats.dlss_reason = stats.fallback_reason;
+    } else if (failed_backend == UpscalerBackend::Fsr) {
+        stats.fsr_reason = stats.fallback_reason;
+    } else if (failed_backend == UpscalerBackend::Xess) {
+        stats.xess_reason = stats.fallback_reason;
+    }
+    return tripped;
+}
+
+void UpscalerRecoveryController::on_recovery_fallback_dispatched(UpscalerStats& stats) noexcept {
+    // Same-frame fallback ran with reset_history=true and wrote clean history for the current slot.
+    ++stats.recovery_fallbacks;
+    ++stats.history_resets;
+    pending_fallback_history_reset_ = false;
+}
+
+void UpscalerRecoveryController::on_fallback_dispatch_success(UpscalerStats& stats, bool did_reset) noexcept {
+    stats.circuit_breaker_threshold = threshold_;
+    pending_fallback_history_reset_ = false;
+    if (did_reset) {
+        ++stats.history_resets;
+    }
 }
 
 } // namespace stratum::render

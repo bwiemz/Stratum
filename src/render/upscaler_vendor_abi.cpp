@@ -214,6 +214,30 @@ std::string resolve_upscaler_cache_dir(bool create_if_missing) {
     return ".";
 }
 
+Status evaluate_plugin_upscaler_dispatch(StratumPluginUpscalerEvaluateFn eval_fn,
+                                         const StratumPluginUpscalerDispatchDesc& desc,
+                                         void* user_data,
+                                         std::string_view provider_name) {
+    const std::string_view pname = provider_name.empty() ? std::string_view("plugin-upscaler") : provider_name;
+    if (!eval_fn) {
+        return std::unexpected(make_error(
+            ErrorCode::PluginError,
+            std::format("Plugin upscaler '{}' missing evaluate callback", pname)));
+    }
+    if (desc.vk_command_buffer == nullptr) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            std::format("Plugin upscaler '{}' received null command buffer", pname)));
+    }
+    const int32_t rc = eval_fn(&desc, user_data);
+    if (rc != STRATUM_PLUGIN_OK) {
+        return std::unexpected(make_error(
+            ErrorCode::PluginError,
+            std::format("Plugin upscaler '{}' evaluate failed (code {})", pname, rc)));
+    }
+    return {};
+}
+
 // ============================================================================
 // 1. DlssNgxAbiSession Implementation
 // ============================================================================

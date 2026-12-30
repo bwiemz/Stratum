@@ -179,15 +179,25 @@ struct RenderCapabilitiesRequest {
     bool prefer_mesh_shaders = true;
     std::string upscaler_backend = "auto";
     std::string upscaler_quality = "quality";
+    uint32_t upscaler_circuit_breaker_threshold = 1u;
+    uint32_t probe_frames = 0u;
     bool enable_sync_validation = false;
+    const plugin::PluginManager* plugin_manager = nullptr;
 };
 
 struct FrameDebugMcpRequest {
     uint32_t width = 640u;
     uint32_t height = 480u;
     bool nextgen = false;
+    bool p3_all = false;
+    bool enable_upscaling = false;
+    std::string upscaler_backend;
+    std::string upscaler_quality;
+    uint32_t upscaler_circuit_breaker_threshold = 1u;
+    uint32_t warmup_frames = 1u;
     rhi::VkDeviceSelection device_selection{};
     core::FrameDebugCaptureOptions capture_opts{};
+    const plugin::PluginManager* plugin_manager = nullptr;
 };
 
 class IMcpGpuBackend {

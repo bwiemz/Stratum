@@ -69,6 +69,8 @@ struct GameOptions {
     bool upscaler_quality_specified = false;
     float upscaler_sharpness = 0.35f;
     bool upscaler_sharpness_specified = false;
+    uint32_t upscaler_cb_threshold = 1u;
+    std::vector<std::filesystem::path> extra_plugin_paths;
     bool multiplayer_test = false;
     network::NetworkImpairmentPreset net_profile = network::NetworkImpairmentPreset::None;
     bool net_profile_specified = false;
@@ -131,9 +133,11 @@ void print_usage(const char* argv0) {
         "  --no-plugin             Disable dynamic aether_game_plugin loading\n"
         "  --no-intro              Skip opening cinematic sequence\n"
         "  --nextgen               Enable Next-Gen PBR rendering stack\n"
-        "  --upscaler <mode>       Temporal upscaler: off|auto|native_tsr|dlss|fsr|xess\n"
+        "  --upscaler <mode>       Temporal upscaler: off|auto|native_tsr|dlss|fsr|xess|plugin\n"
         "  --upscaler-quality <q>  Quality: native_aa|ultra_quality|quality|balanced|performance|ultra_performance\n"
         "  --upscaler-sharpness <v> Sharpening strength in [0.0, 1.0] (default 0.35)\n"
+        "  --upscaler-cb-threshold <N> Consecutive dispatch failures before latching NativeTSR fallback (default 1)\n"
+        "  --plugin <path>         Load additional Stratum plugin dynamic library (repeatable)\n"
         "  --p3-all                Enable ALL P3 features (DDGI+VGeo+8K VT+RT+Upscale+Cloth/Hair+Clouds+Blueprint)\n"
         "  --multiplayer-test      Run live sharded DedicatedServer + RTT lag-comp & handoff verification\n"
         "  --net-profile <name>    Impairment profile for --multiplayer-test: none|lan|wifi|mobile_4g|hostile|blackout_3s\n"
@@ -160,7 +164,7 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             opts.nextgen = true;
         } else if (arg == "--upscaler" && i + 1 < argc) {
             if (!render::parse_upscaler_cli_option(argv[++i], opts.upscaler_enabled, opts.upscaler_backend)) {
-                std::fprintf(stderr, "Invalid --upscaler value (expected off|auto|native_tsr|dlss|fsr|xess)\n");
+                std::fprintf(stderr, "Invalid --upscaler value (expected off|auto|native_tsr|dlss|fsr|xess|plugin)\n");
                 return false;
             }
             opts.upscaler_specified = true;
@@ -182,6 +186,13 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             }
             opts.upscaler_sharpness = static_cast<float>(v);
             opts.upscaler_sharpness_specified = true;
+        } else if (arg == "--upscaler-cb-threshold" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], opts.upscaler_cb_threshold) || opts.upscaler_cb_threshold == 0u) {
+                std::fprintf(stderr, "Invalid --upscaler-cb-threshold value (expected integer >= 1)\n");
+                return false;
+            }
+        } else if (arg == "--plugin" && i + 1 < argc) {
+            opts.extra_plugin_paths.emplace_back(argv[++i]);
         } else if (arg == "--p3-all") {
             opts.p3_all = true;
             opts.nextgen = true;
@@ -954,6 +965,15 @@ int main(int argc, char** argv) {
     uint32_t up_jitter_phases = 0u;
     float up_sharpness = 0.35f;
     uint64_t up_camera_cut_resets = 0ULL;
+    uint64_t up_dispatch_failures = 0ULL;
+    uint32_t up_consecutive_failures = 0u;
+    uint64_t up_recovery_fallbacks = 0ULL;
+    uint64_t up_history_resets = 0ULL;
+    uint32_t up_cb_threshold = 1u;
+    bool up_cb_tripped = false;
+    std::string up_last_error_code;
+    std::string up_last_error_message;
+    std::string up_fallback_reason;
     bool up_ngx_detected = false;
     bool up_dlss_supported = false;
     bool up_fsr_detected = false;
@@ -1074,6 +1094,7 @@ int main(int argc, char** argv) {
         if (opts.upscaler_sharpness_specified) {
             cfg.upscaler_sharpness = opts.upscaler_sharpness;
         }
+        cfg.upscaler_circuit_breaker_threshold = std::max(opts.upscaler_cb_threshold, 1u);
 #endif
         if (!opts.no_plugin) {
             cfg.scene_path = level1_path;
@@ -1081,6 +1102,9 @@ int main(int argc, char** argv) {
             if (!pp.empty()) {
                 cfg.plugin_paths.push_back(pp);
             }
+        }
+        for (const auto& extra_p : opts.extra_plugin_paths) {
+            cfg.plugin_paths.push_back(extra_p);
         }
 
         auto load_game_scene = [&](ActiveRuntime& r, const std::filesystem::path& spath) -> Status {
@@ -2916,7 +2940,7 @@ int main(int argc, char** argv) {
                 if (ups.active) {
                     up_on = true;
                     up_backend = ups.active_backend_name;
-                    up_fallback = ups.used_fallback;
+                    up_fallback = ups.fallback_active;
                     up_rw = ups.render_width;
                     up_rh = ups.render_height;
                     up_dw = ups.display_width;
@@ -2924,6 +2948,15 @@ int main(int argc, char** argv) {
                     up_lod_bias = ups.mip_lod_bias;
                     up_jitter_phases = ups.jitter_phase_count;
                     up_camera_cut_resets = std::max(up_camera_cut_resets, ups.camera_cut_reset_count);
+                    up_dispatch_failures = std::max(up_dispatch_failures, ups.dispatch_failures);
+                    up_consecutive_failures = ups.consecutive_failures;
+                    up_recovery_fallbacks = std::max(up_recovery_fallbacks, ups.recovery_fallbacks);
+                    up_history_resets = std::max(up_history_resets, ups.history_resets);
+                    up_cb_threshold = ups.circuit_breaker_threshold;
+                    up_cb_tripped = up_cb_tripped || ups.circuit_breaker_tripped;
+                    if (!ups.last_error_code.empty()) up_last_error_code = ups.last_error_code;
+                    if (!ups.last_error_message.empty()) up_last_error_message = ups.last_error_message;
+                    if (!ups.fallback_reason.empty()) up_fallback_reason = ups.fallback_reason;
                     up_ngx_detected = ups.ngx_runtime_detected;
                     up_dlss_supported = ups.ngx_dlss_supported;
                     up_fsr_detected = ups.fsr_runtime_detected;
@@ -3660,6 +3693,15 @@ int main(int argc, char** argv) {
             upj.set("jitter_phase_count", static_cast<uint64_t>(up_jitter_phases));
             upj.set("sharpness", static_cast<double>(up_sharpness));
             upj.set("camera_cut_resets", up_camera_cut_resets);
+            upj.set("dispatch_failures", up_dispatch_failures);
+            upj.set("consecutive_failures", static_cast<uint64_t>(up_consecutive_failures));
+            upj.set("recovery_fallbacks", up_recovery_fallbacks);
+            upj.set("history_resets", up_history_resets);
+            upj.set("circuit_breaker_threshold", static_cast<uint64_t>(up_cb_threshold));
+            upj.set("circuit_breaker_tripped", up_cb_tripped);
+            upj.set("last_error_code", up_last_error_code);
+            upj.set("last_error_message", up_last_error_message);
+            upj.set("fallback_reason", up_fallback_reason);
             upj.set("ngx_detected", up_ngx_detected);
             upj.set("dlss_supported", up_dlss_supported);
             upj.set("fsr_detected", up_fsr_detected);

@@ -519,7 +519,7 @@ public:
     void cycle_debug_view_mode(int32_t delta = 1) noexcept;
     [[nodiscard]] DebugViewMode debug_view_mode() const noexcept { return debug_view_mode_; }
 
-    // Rank 14 Editor Upscaler controls & Reactive Mask debug preview
+    // Rank 14 / P0 Rank 5 Editor Upscaler controls, recovery telemetry panel & Reactive Mask preview
     void set_upscaler_enabled(bool enabled) noexcept;
     void set_upscaler_backend(render::UpscalerBackend backend) noexcept;
     void set_upscaler_quality(render::UpscalerQuality quality) noexcept;
@@ -527,6 +527,10 @@ public:
     void cycle_upscaler_backend() noexcept;
     void cycle_upscaler_quality() noexcept;
     void toggle_reactive_mask_preview() noexcept;
+    void set_upscaling_panel_visible(bool visible) noexcept { upscaling_panel_visible_ = visible; }
+    [[nodiscard]] bool upscaling_panel_visible() const noexcept { return upscaling_panel_visible_; }
+    [[nodiscard]] Status reset_upscaler_circuit_breaker() noexcept;
+    [[nodiscard]] render::UpscalerStats upscaler_stats() const;
     [[nodiscard]] bool upscaler_enabled() const noexcept;
     [[nodiscard]] render::UpscalerBackend upscaler_backend() const noexcept;
     [[nodiscard]] render::UpscalerQuality upscaler_quality() const noexcept;
@@ -619,6 +623,7 @@ private:
     void build_frame_debugger_ui();
     void build_memory_visualizer_ui();
     void build_debug_toolbar_ui();
+    void build_upscaling_panel_ui();
     void build_scheduler_dag_ui();
     void build_entity_watch_ui();
     void update_debug_draw_overlays();
@@ -711,6 +716,7 @@ private:
     uint64_t frame_count_ = 0;
     uint32_t current_frame_slot_ = 0;
     bool profiler_overlay_visible_ = false;
+    bool upscaling_panel_visible_ = false;
 
     // Rank 10 Frame Debugger & Memory Visualizer panel state
     bool frame_debugger_visible_ = false;

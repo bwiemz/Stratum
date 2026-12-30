@@ -5100,7 +5100,7 @@ Status Renderer::rebuild_frame_graph(FrameResources& fr, uint32_t slot) {
             [&, slot](VkCommandBuffer cmd, const RenderGraph&) {
                 fr.submitted_pass_ts_mask |= (1ULL << 24);
                 write_timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, fr.timestamp_pool, 48u);
-                upscaler_manager_.record_upscale(cmd, slot, fr.submitted_upscale_dispatch);
+                last_upscale_record_status_ = upscaler_manager_.record_upscale(cmd, slot, fr.submitted_upscale_dispatch);
                 write_timestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, fr.timestamp_pool, 49u);
             });
     } else if (legacy_taa_active) {
@@ -7060,6 +7060,7 @@ Status Renderer::set_config(const RendererConfig& config) {
         return {};
     }
     ctx_.vk().device_wait_idle(ctx_.device());
+    const RendererConfig old_cfg = config_;
     const uint32_t old_w = config_.width;
     const uint32_t old_h = config_.height;
     const uint32_t old_rw = render_width_;
@@ -7119,11 +7120,42 @@ Status Renderer::set_config(const RendererConfig& config) {
         }
     }
 
+    const bool upscaler_cfg_changed =
+        (config_.enable_upscaling != old_cfg.enable_upscaling) ||
+        (config_.upscaler_backend != old_cfg.upscaler_backend) ||
+        (config_.upscaler_quality != old_cfg.upscaler_quality) ||
+        (std::abs(config_.upscaler_sharpness - old_cfg.upscaler_sharpness) > 1e-6f) ||
+        (config_.upscaler_bilinear_only != old_cfg.upscaler_bilinear_only) ||
+        (config_.upscaler_circuit_breaker_threshold != old_cfg.upscaler_circuit_breaker_threshold) ||
+        (config_.width != old_w) || (config_.height != old_h) ||
+        (render_width_ != old_rw) || (render_height_ != old_rh);
+    const bool non_upscaler_only_change = [&]() {
+        if (upscaler_cfg_changed) return false;
+        RendererConfig norm_old = old_cfg;
+        RendererConfig norm_new = config_;
+        auto zero_upscaler = [](RendererConfig& c) {
+            c.width = 0u;
+            c.height = 0u;
+            c.enable_upscaling = false;
+            c.upscaler_backend = UpscalerBackend::Auto;
+            c.upscaler_quality = UpscalerQuality::Quality;
+            c.upscaler_sharpness = 0.0f;
+            c.upscaler_bilinear_only = false;
+            c.upscaler_circuit_breaker_threshold = 1u;
+        };
+        zero_upscaler(norm_old);
+        zero_upscaler(norm_new);
+        return norm_old != norm_new;
+    }();
+
     if (auto st = sync_ddgi_renderer_state(); !st) return st;
     if (auto st = sync_vgeo_renderer_state(); !st) return st;
     if (auto st = sync_vt_renderer_state(); !st) return st;
     if (auto st = sync_rt_renderer_state(); !st) return st;
-    if (auto st = sync_upscaler_state(); !st) return st;
+    if (!upscaler_manager_.is_initialized() || !config_.enable_upscaling ||
+        upscaler_cfg_changed || !non_upscaler_only_change) {
+        if (auto st = sync_upscaler_state(); !st) return st;
+    }
     if (auto st = sync_cloth_hair_state(); !st) return st;
     if (auto st = sync_atmosphere_state(); !st) return st;
 
@@ -7684,6 +7716,7 @@ Status Renderer::sync_upscaler_state() {
         udesc.quality = config_.upscaler_quality;
         udesc.sharpness = config_.upscaler_sharpness;
         udesc.bilinear_only = config_.upscaler_bilinear_only;
+        udesc.circuit_breaker_threshold = std::max(config_.upscaler_circuit_breaker_threshold, 1u);
 
         if (!upscaler_manager_.is_initialized()) {
             if (auto st = upscaler_manager_.init(ctx_, config_.upscaler_backend, udesc, plugin_mgr_); !st) {
@@ -7707,6 +7740,28 @@ Status Renderer::sync_upscaler_state() {
         upscale_reset_pending_ = true;
         for (FrameResources& fr : frames_) {
             fr.graph_signature = 0u;
+        }
+    }
+    return {};
+}
+
+Status Renderer::reset_upscaler_circuit_breaker() {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
+    }
+    if (alt_backend_ || !upscaler_manager_.is_initialized()) {
+        upscale_reset_pending_ = true;
+        return {};
+    }
+    ctx_.vk().device_wait_idle(ctx_.device());
+    if (auto st = sync_upscaler_state(); !st) {
+        return st;
+    }
+    for (uint32_t i = 0; i < kMaxFramesInFlight; ++i) {
+        if (frames_[i].graph_signature != compute_graph_signature()) {
+            if (auto st = rebuild_frame_graph(frames_[i], i); !st) {
+                return st;
+            }
         }
     }
     return {};
@@ -9155,7 +9210,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         last_stats_.upscale_active = ust.active;
         last_stats_.render_width = render_width_;
         last_stats_.render_height = render_height_;
-        last_stats_.active_upscaler = ust.active_backend;
+        last_stats_.active_upscaler = ust.fallback_active ? UpscalerBackend::NativeTsr : ust.active_backend;
     } else {
         if (upscaler_manager_.is_initialized()) {
             upscaler_manager_.mark_inactive();
@@ -9169,7 +9224,6 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     prev_cam_pos_ = cam_pos;
     prev_cam_fwd_ = cam_fwd;
     prev_cam_fov_deg_ = fov_deg;
-    upscale_reset_pending_ = false;
 
     // Sync external layouts & stages into cached RenderGraph and execute with zero per-frame allocs
     fr.graph.reset_transient_states();
@@ -9229,9 +9283,21 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
     const bool capture_this_frame = frame_debug_capture_armed_;
     FrameDebugGraphObserver rg_observer;
+    last_upscale_record_status_ = {};
     {
         STRATUM_PROFILE_CAT("Renderer::GraphExecute", "render");
         fr.graph.execute(fr.cmd, vk, capture_this_frame ? &rg_observer : nullptr);
+    }
+    if (upscale_active) {
+        const UpscalerStats& ust = upscaler_manager_.stats();
+        last_stats_.upscale_active = ust.active;
+        last_stats_.active_upscaler = ust.fallback_active ? UpscalerBackend::NativeTsr : ust.active_backend;
+        if (!last_upscale_record_status_) {
+            (void)vk.end_command_buffer(fr.cmd);
+            return std::unexpected(last_upscale_record_status_.error());
+        }
+        // Only clear upscale_reset_pending_ after upscaling recorded cleanly this frame.
+        upscale_reset_pending_ = false;
     }
 
     // Sync persistent layouts & barrier states after graph execution
@@ -9664,6 +9730,32 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         cap.height = config_.height;
         cap.render_width = render_width_;
         cap.render_height = render_height_;
+        {
+            const UpscalerStats& ust = upscaler_manager_.stats();
+            cap.upscaler.enabled = config_.enable_upscaling;
+            cap.upscaler.active = upscale_active && ust.active;
+            cap.upscaler.requested_backend = config_.enable_upscaling
+                ? std::string(upscaler_backend_name(config_.upscaler_backend))
+                : std::string("off");
+            cap.upscaler.active_backend = upscale_active
+                ? (ust.fallback_active ? std::string("NativeTSR") : ust.active_backend_name)
+                : std::string("none");
+            cap.upscaler.quality = std::string(upscaler_quality_name(config_.upscaler_quality));
+            cap.upscaler.render_width = render_width_;
+            cap.upscaler.render_height = render_height_;
+            cap.upscaler.display_width = config_.width;
+            cap.upscaler.display_height = config_.height;
+            cap.upscaler.dispatch_failures = ust.dispatch_failures;
+            cap.upscaler.consecutive_failures = ust.consecutive_failures;
+            cap.upscaler.recovery_fallbacks = ust.recovery_fallbacks;
+            cap.upscaler.history_resets = ust.history_resets;
+            cap.upscaler.circuit_breaker_threshold = ust.circuit_breaker_threshold;
+            cap.upscaler.fallback_active = ust.fallback_active;
+            cap.upscaler.circuit_breaker_tripped = ust.circuit_breaker_tripped;
+            cap.upscaler.last_error_code = ust.last_error_code;
+            cap.upscaler.last_error_message = ust.last_error_message;
+            cap.upscaler.fallback_reason = ust.fallback_reason;
+        }
 
         fr.graph.inspect_capture(cap, frame_debug_opts_.include_culled_passes, false);
 
@@ -9894,7 +9986,7 @@ Status Renderer::flush_and_readback_stats(FrameStats& out_stats) {
         last_stats_.upscale_active = ust.active;
         last_stats_.render_width = render_width_;
         last_stats_.render_height = render_height_;
-        last_stats_.active_upscaler = ust.active_backend;
+        last_stats_.active_upscaler = ust.fallback_active ? UpscalerBackend::NativeTsr : ust.active_backend;
     } else {
         last_stats_.upscale_active = false;
         last_stats_.render_width = render_width_;
@@ -10827,15 +10919,26 @@ rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
     const bool upscaler_on = upscaling_active();
     const UpscalerStats* us_ptr = upscaler_on ? &upscaler_manager_.stats() : nullptr;
     if (us_ptr != nullptr) {
-        rep.upscaler_active = us_ptr->active_backend_name;
+        rep.upscaler_active = us_ptr->fallback_active ? std::string("NativeTSR") : us_ptr->active_backend_name;
         rep.upscaler_ngx_detected = us_ptr->ngx_runtime_detected;
         rep.upscaler_dlss_supported = us_ptr->ngx_dlss_supported;
         rep.upscaler_fsr_detected = us_ptr->fsr_runtime_detected;
         rep.upscaler_fsr_supported = us_ptr->fsr_supported;
         rep.upscaler_xess_detected = us_ptr->xess_runtime_detected;
         rep.upscaler_xess_supported = us_ptr->xess_supported;
+        rep.upscaler_telemetry.dispatch_failures = us_ptr->dispatch_failures;
+        rep.upscaler_telemetry.consecutive_failures = us_ptr->consecutive_failures;
+        rep.upscaler_telemetry.recovery_fallbacks = us_ptr->recovery_fallbacks;
+        rep.upscaler_telemetry.history_resets = us_ptr->history_resets;
+        rep.upscaler_telemetry.circuit_breaker_threshold = us_ptr->circuit_breaker_threshold;
+        rep.upscaler_telemetry.fallback_active = us_ptr->fallback_active;
+        rep.upscaler_telemetry.circuit_breaker_tripped = us_ptr->circuit_breaker_tripped;
+        rep.upscaler_telemetry.last_error_code = us_ptr->last_error_code;
+        rep.upscaler_telemetry.last_error_message = us_ptr->last_error_message;
+        rep.upscaler_telemetry.fallback_reason = us_ptr->fallback_reason;
     } else {
         rep.upscaler_active = "none";
+        rep.upscaler_telemetry.circuit_breaker_threshold = std::max(config_.upscaler_circuit_breaker_threshold, 1u);
     }
 
     // Populate per-backend upscaler status table (all 4 backends: dlss, fsr, xess, native_tsr)
@@ -10863,10 +10966,18 @@ rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
                 ur.runtime_library_found = us_ptr->ngx_runtime_detected;
                 ur.sdk_payload_present = us_ptr->ngx_sdk_payload_present;
                 ur.hardware_supported = us_ptr->ngx_dlss_supported;
-                ur.active = (us_ptr->active_backend == UpscalerBackend::Dlss);
-                ur.fallback_active = (config_.upscaler_backend == UpscalerBackend::Dlss) && us_ptr->used_fallback;
+                ur.active = (us_ptr->active_backend == UpscalerBackend::Dlss) && !us_ptr->fallback_active;
+                ur.fallback_active = ((config_.upscaler_backend == UpscalerBackend::Dlss) ||
+                                      (config_.upscaler_backend == UpscalerBackend::Auto &&
+                                       us_ptr->dispatch_failures > 0ULL &&
+                                       us_ptr->last_failed_backend == UpscalerBackend::Dlss)) &&
+                                     us_ptr->fallback_active;
                 ur.active_path = ur.active ? "dlss_ngx"
-                                           : (ur.fallback_active ? "native_tsr_fallback" : "inactive");
+                                           : (ur.fallback_active
+                                                  ? (us_ptr->circuit_breaker_tripped
+                                                         ? "native_tsr_circuit_breaker_fallback"
+                                                         : "native_tsr_fallback")
+                                                  : "inactive");
                 ur.reason = !us_ptr->dlss_reason.empty()
                     ? us_ptr->dlss_reason
                     : (ur.active ? "NVIDIA DLSS Super Resolution active"
@@ -10889,10 +11000,18 @@ rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
                 ur.runtime_library_found = us_ptr->fsr_runtime_detected;
                 ur.sdk_payload_present = us_ptr->fsr_sdk_payload_present;
                 ur.hardware_supported = us_ptr->fsr_supported;
-                ur.active = (us_ptr->active_backend == UpscalerBackend::Fsr);
-                ur.fallback_active = (config_.upscaler_backend == UpscalerBackend::Fsr) && us_ptr->used_fallback;
+                ur.active = (us_ptr->active_backend == UpscalerBackend::Fsr) && !us_ptr->fallback_active;
+                ur.fallback_active = ((config_.upscaler_backend == UpscalerBackend::Fsr) ||
+                                      (config_.upscaler_backend == UpscalerBackend::Auto &&
+                                       us_ptr->dispatch_failures > 0ULL &&
+                                       us_ptr->last_failed_backend == UpscalerBackend::Fsr)) &&
+                                     us_ptr->fallback_active;
                 ur.active_path = ur.active ? "fsr_ffx"
-                                           : (ur.fallback_active ? "native_tsr_fallback" : "inactive");
+                                           : (ur.fallback_active
+                                                  ? (us_ptr->circuit_breaker_tripped
+                                                         ? "native_tsr_circuit_breaker_fallback"
+                                                         : "native_tsr_fallback")
+                                                  : "inactive");
                 ur.reason = !us_ptr->fsr_reason.empty()
                     ? us_ptr->fsr_reason
                     : (ur.active ? "AMD FidelityFX FSR active"
@@ -10915,10 +11034,18 @@ rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
                 ur.runtime_library_found = us_ptr->xess_runtime_detected;
                 ur.sdk_payload_present = us_ptr->xess_sdk_payload_present;
                 ur.hardware_supported = us_ptr->xess_supported;
-                ur.active = (us_ptr->active_backend == UpscalerBackend::Xess);
-                ur.fallback_active = (config_.upscaler_backend == UpscalerBackend::Xess) && us_ptr->used_fallback;
+                ur.active = (us_ptr->active_backend == UpscalerBackend::Xess) && !us_ptr->fallback_active;
+                ur.fallback_active = ((config_.upscaler_backend == UpscalerBackend::Xess) ||
+                                      (config_.upscaler_backend == UpscalerBackend::Auto &&
+                                       us_ptr->dispatch_failures > 0ULL &&
+                                       us_ptr->last_failed_backend == UpscalerBackend::Xess)) &&
+                                     us_ptr->fallback_active;
                 ur.active_path = ur.active ? "xess_vk"
-                                           : (ur.fallback_active ? "native_tsr_fallback" : "inactive");
+                                           : (ur.fallback_active
+                                                  ? (us_ptr->circuit_breaker_tripped
+                                                         ? "native_tsr_circuit_breaker_fallback"
+                                                         : "native_tsr_fallback")
+                                                  : "inactive");
                 ur.reason = !us_ptr->xess_reason.empty()
                     ? us_ptr->xess_reason
                     : (ur.active ? "Intel XeSS active"
@@ -10940,13 +11067,19 @@ rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
             ur.requested = config_.enable_upscaling &&
                            (config_.upscaler_backend == UpscalerBackend::NativeTsr ||
                             config_.upscaler_backend == UpscalerBackend::Auto);
-            ur.active = (us_ptr != nullptr && us_ptr->active_backend == UpscalerBackend::NativeTsr);
-            ur.fallback_active = (us_ptr != nullptr && ur.active && us_ptr->used_fallback);
-            ur.active_path = ur.active ? (ur.fallback_active ? "native_tsr_fallback" : "native_tsr_rcas")
-                                       : "ready";
+            ur.active = (us_ptr != nullptr &&
+                         (us_ptr->active_backend == UpscalerBackend::NativeTsr || us_ptr->fallback_active));
+            ur.fallback_active = (us_ptr != nullptr && ur.active && us_ptr->fallback_active);
+            ur.active_path = ur.active
+                ? (ur.fallback_active
+                       ? (us_ptr->circuit_breaker_tripped ? "native_tsr_circuit_breaker_fallback" : "native_tsr_fallback")
+                       : "native_tsr_rcas")
+                : "ready";
             ur.reason = ur.active
                 ? (ur.fallback_active
-                       ? "Built-in NativeTSR + RCAS active as clean fallback with reactive/transparency masks"
+                       ? (!us_ptr->fallback_reason.empty()
+                              ? us_ptr->fallback_reason
+                              : "Built-in NativeTSR + RCAS active as clean fallback with reactive/transparency masks")
                        : "Built-in NativeTSR + RCAS Vulkan 1.3 compute upscaler active")
                 : "Built-in NativeTSR + RCAS Vulkan 1.3 compute upscaler ready";
             rep.upscalers.push_back(std::move(ur));
@@ -11242,12 +11375,16 @@ rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
             } else {
                 e.hardware_supported = true;
             }
-            e.fallback_active = us.used_fallback;
-            e.active = !us.used_fallback;
-            e.active_path = us.used_fallback ? "native_tsr_fallback" : us.active_backend_name;
-            e.reason = !us.probe_detail.empty()
-                ? us.probe_detail
-                : std::format("Upscaler active: {}", us.active_backend_name);
+            e.fallback_active = us.fallback_active;
+            e.active = !us.fallback_active;
+            e.active_path = us.fallback_active
+                ? (us.circuit_breaker_tripped ? "native_tsr_circuit_breaker_fallback" : "native_tsr_fallback")
+                : us.active_backend_name;
+            e.reason = (us.fallback_active && !us.fallback_reason.empty())
+                ? us.fallback_reason
+                : (!us.probe_detail.empty()
+                       ? us.probe_detail
+                       : std::format("Upscaler active: {}", us.active_backend_name));
         } else if (e.requested) {
             e.hardware_supported = true;
             e.active = false;
@@ -12191,6 +12328,33 @@ Status Renderer::finalize_frame_debug_capture(core::FrameDebugCapture& out,
 
     if (frame_debug_opts_.include_memory_snapshot) {
         out.memory = capture_memory_snapshot(assets, "frame_capture");
+    }
+
+    if (!alt_backend_ && upscaler_manager_.is_initialized()) {
+        const UpscalerStats& ust = upscaler_manager_.stats();
+        out.upscaler.enabled = config_.enable_upscaling;
+        out.upscaler.active = upscaling_active() && ust.active;
+        out.upscaler.requested_backend = config_.enable_upscaling
+            ? std::string(upscaler_backend_name(config_.upscaler_backend))
+            : std::string("off");
+        out.upscaler.active_backend = upscaling_active()
+            ? (ust.fallback_active ? std::string("NativeTSR") : ust.active_backend_name)
+            : std::string("none");
+        out.upscaler.quality = std::string(upscaler_quality_name(config_.upscaler_quality));
+        out.upscaler.render_width = render_width_;
+        out.upscaler.render_height = render_height_;
+        out.upscaler.display_width = config_.width;
+        out.upscaler.display_height = config_.height;
+        out.upscaler.dispatch_failures = ust.dispatch_failures;
+        out.upscaler.consecutive_failures = ust.consecutive_failures;
+        out.upscaler.recovery_fallbacks = ust.recovery_fallbacks;
+        out.upscaler.history_resets = ust.history_resets;
+        out.upscaler.circuit_breaker_threshold = ust.circuit_breaker_threshold;
+        out.upscaler.fallback_active = ust.fallback_active;
+        out.upscaler.circuit_breaker_tripped = ust.circuit_breaker_tripped;
+        out.upscaler.last_error_code = ust.last_error_code;
+        out.upscaler.last_error_message = ust.last_error_message;
+        out.upscaler.fallback_reason = ust.fallback_reason;
     }
 
     out.recompute_totals();

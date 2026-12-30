@@ -474,6 +474,7 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.upscaler_quality = config_.upscaler_quality;
         rcfg.upscaler_sharpness = config_.upscaler_sharpness;
         rcfg.upscaler_bilinear_only = config_.upscaler_bilinear_only;
+        rcfg.upscaler_circuit_breaker_threshold = std::max(config_.upscaler_circuit_breaker_threshold, 1u);
         rcfg.enable_cloth_hair = config_.enable_cloth_hair;
         rcfg.enable_atmosphere = config_.enable_atmosphere;
         rcfg.enable_volumetric_clouds = config_.enable_volumetric_clouds;

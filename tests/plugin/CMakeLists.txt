@@ -63,3 +63,11 @@ if(TARGET test_render)
     )
     add_dependencies(test_render upscaler_test_plugin)
 endif()
+
+if(TARGET test_upscaler_gpu)
+    target_compile_definitions(test_upscaler_gpu
+        PRIVATE
+            STRATUM_UPSCALER_TEST_PLUGIN_PATH="$<TARGET_FILE:upscaler_test_plugin>"
+    )
+    add_dependencies(test_upscaler_gpu upscaler_test_plugin)
+endif()

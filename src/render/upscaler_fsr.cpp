@@ -301,8 +301,13 @@ public:
         (void)desc;
     }
 
-    void record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc) override {
-        if (!initialized_) return;
+    [[nodiscard]] Status record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc) override {
+        if (!initialized_) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "FsrDynamicUpscaler not initialized"));
+        }
+        if (cmd == VK_NULL_HANDLE) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "FsrDynamicUpscaler received null command buffer"));
+        }
         const UpscalerPassViews& v =
             (desc.views.curr_hdr_view != VK_NULL_HANDLE)
                 ? desc.views
@@ -337,7 +342,13 @@ public:
         ep.delta_ms = desc.delta_ms;
         ep.frame_index = desc.frame_index;
         ep.reset_history = desc.reset_history;
-        (void)session_.evaluate(ep);
+        Status st = session_.evaluate(ep);
+        if (!st) {
+            detail_ = st.error().message;
+            return st;
+        }
+        detail_ = std::string(session_.detail());
+        return {};
     }
 
     void shutdown() noexcept override {

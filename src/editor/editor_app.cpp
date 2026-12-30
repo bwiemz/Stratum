@@ -4951,6 +4951,7 @@ void EditorApp::build_ui() {
     build_blueprint_ui();
     build_plugin_panels_ui();
     build_debug_toolbar_ui();
+    build_upscaling_panel_ui();
     build_scheduler_dag_ui();
     build_entity_watch_ui();
     build_profiler_overlay_ui();
@@ -5432,6 +5433,7 @@ void EditorApp::shutdown() noexcept {
     }
     profiler_used_by_editor_ = false;
     profiler_overlay_visible_ = false;
+    upscaling_panel_visible_ = false;
     last_profiler_trace_path_.clear();
     frame_debugger_visible_ = false;
     frame_debug_capture_pending_ = false;
@@ -8908,6 +8910,123 @@ void EditorApp::toggle_reactive_mask_preview() noexcept {
     set_debug_view_mode(debug_view_mode_ == DebugViewMode::ReactiveMask
                             ? DebugViewMode::Lit
                             : DebugViewMode::ReactiveMask);
+}
+
+Status EditorApp::reset_upscaler_circuit_breaker() noexcept {
+    if (!runtime_.renderer().is_initialized()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Editor renderer not initialized"));
+    }
+    Status st = runtime_.renderer().reset_upscaler_circuit_breaker();
+    if (!st) {
+        status_message_ = "Upscaler breaker reset failed: " + st.error().message;
+        return st;
+    }
+    const render::UpscalerStats ust = runtime_.renderer().upscaler_stats();
+    status_message_ = std::format("Upscaler circuit breaker reset ({})", ust.active_backend_name);
+    return {};
+}
+
+render::UpscalerStats EditorApp::upscaler_stats() const {
+    if (!runtime_.renderer().is_initialized()) {
+        return render::UpscalerStats{};
+    }
+    return runtime_.renderer().upscaler_stats();
+}
+
+void EditorApp::build_upscaling_panel_ui() {
+    if (!upscaling_panel_visible_) {
+        return;
+    }
+
+    const UiRect vp = viewport_rect();
+    const bool strip_vis = debug_toolbar_visible_ ||
+                           debug_view_mode_ != DebugViewMode::Lit ||
+                           debug_overlay_flags_ != DebugOverlayFlags::None ||
+                           scheduler_dag_visible_ ||
+                           entity_watch_visible_;
+    const float top_off = strip_vis ? ((std::max(220.0f, vp.w - 16.0f) < kDebugStripTwoRowThreshold) ? 66.0f : 40.0f) : 8.0f;
+    const float pw = std::clamp(vp.w - 24.0f, 240.0f, 420.0f);
+    const float ph = std::clamp(vp.h - top_off - 16.0f, 160.0f, 256.0f);
+    const float px = vp.x + 8.0f;
+    const float py = vp.y + top_off;
+
+    ui_.begin_panel(fit_overlay_label("Upscaling Telemetry & Recovery", pw - 16.0f),
+                    px, py, pw, ph, pack_rgba(16, 20, 30, 244));
+    const float ix = px + 8.0f;
+    const float iw = pw - 16.0f;
+    const float bottom_y = py + ph - 8.0f;
+    float y = py + 28.0f;
+
+    const bool up_on = upscaler_enabled();
+    const render::UpscalerStats ust = upscaler_stats();
+
+    // Control row
+    if (ui_.button("up_pnl_toggle", up_on ? "Enabled" : "Disabled", ix, y, 72.0f, 20.0f, up_on)) {
+        set_upscaler_enabled(!up_on);
+    }
+    if (ui_.button("up_pnl_backend", compact_upscaler_backend_label(upscaler_backend()), ix + 76.0f, y, 68.0f, 20.0f, up_on)) {
+        cycle_upscaler_backend();
+    }
+    if (ui_.button("up_pnl_qual", compact_upscaler_quality_label(upscaler_quality()), ix + 148.0f, y, 68.0f, 20.0f, up_on)) {
+        cycle_upscaler_quality();
+    }
+    if (ix + 220.0f + 86.0f <= px + pw - 32.0f) {
+        if (ui_.button("up_pnl_reset_cb", "Reset CB", ix + 220.0f, y, 74.0f, 20.0f, ust.circuit_breaker_tripped)) {
+            (void)reset_upscaler_circuit_breaker();
+        }
+    }
+    if (ui_.button("up_pnl_close", "X", px + pw - 28.0f, y, 20.0f, 20.0f, false)) {
+        upscaling_panel_visible_ = false;
+    }
+    y += 26.0f;
+
+    auto draw_row = [&](const std::string& line, uint32_t col) {
+        if (y + 13.0f <= bottom_y) {
+            ui_.add_text(ix, y, fit_overlay_label(line, iw), col, 1.0f);
+            y += 15.0f;
+        }
+    };
+
+    draw_row(std::format("Backend: {} (req:{}) | {}x{} -> {}x{}",
+                         ust.active_backend_name,
+                         render::upscaler_backend_name(ust.requested_backend),
+                         ust.render_width, ust.render_height,
+                         ust.display_width, ust.display_height),
+             pack_rgba(185, 225, 255, 255));
+
+    const uint32_t health_col = ust.circuit_breaker_tripped
+        ? pack_rgba(245, 95, 90, 255)
+        : (ust.fallback_active ? pack_rgba(245, 195, 80, 255) : pack_rgba(125, 235, 155, 255));
+    draw_row(std::format("Fallback: {} | CircuitBreaker: {} (thresh:{})",
+                         ust.fallback_active ? "ACTIVE" : "none",
+                         ust.circuit_breaker_tripped ? "TRIPPED" : "OK",
+                         ust.circuit_breaker_threshold),
+             health_col);
+
+    draw_row(std::format("DispatchFail: {} (consec:{}) | RecoveryFB: {}",
+                         static_cast<unsigned long long>(ust.dispatch_failures),
+                         ust.consecutive_failures,
+                         static_cast<unsigned long long>(ust.recovery_fallbacks)),
+             ust.dispatch_failures > 0ULL ? pack_rgba(245, 195, 95, 255) : pack_rgba(190, 215, 235, 255));
+
+    draw_row(std::format("HistoryResets: {} | CamCuts: {} | LOD:{:.2f}",
+                         static_cast<unsigned long long>(ust.history_resets),
+                         static_cast<unsigned long long>(ust.camera_cut_reset_count),
+                         static_cast<double>(ust.mip_lod_bias)),
+             pack_rgba(175, 215, 240, 255));
+
+    draw_row(std::format("LastError: [{}] {}",
+                         ust.last_error_code.empty() ? "None" : ust.last_error_code,
+                         ust.last_error_message.empty() ? "-" : ust.last_error_message),
+             ust.last_error_code.empty() ? pack_rgba(155, 175, 195, 255) : pack_rgba(245, 120, 105, 255));
+
+    draw_row(std::format("Reason: {}",
+                         ust.fallback_reason.empty()
+                             ? (ust.probe_detail.empty() ? "-" : ust.probe_detail)
+                             : ust.fallback_reason),
+             ust.fallback_active ? pack_rgba(245, 200, 115, 255) : pack_rgba(155, 175, 195, 255));
+
+    ui_.end_panel();
 }
 
 bool EditorApp::upscaler_enabled() const noexcept {

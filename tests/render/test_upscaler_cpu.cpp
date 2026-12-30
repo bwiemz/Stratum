@@ -1,3 +1,4 @@
+#include "stratum/core/frame_debugger.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/render/upscaler_core.hpp"
@@ -124,6 +125,8 @@ struct MockNgxState {
     bool had_transparency = false;
     bool had_exposure = false;
     bool simulate_unsupported = false;
+    int32_t fail_eval_after = -1;
+    uint32_t eval_failures = 0u;
     int dummy_handle_storage = 42;
 };
 
@@ -208,6 +211,11 @@ rhi::ngx::NgxResult mock_ngx_release_feature(rhi::ngx::NgxHandle*) {
 rhi::ngx::NgxResult mock_ngx_eval_feature(VkCommandBuffer, const rhi::ngx::NgxHandle*,
                                           const rhi::ngx::NgxParameter* params, void*) {
     if (!params || !g_ngx_state) return rhi::ngx::kNgxFailInvalidParameter;
+    if (g_ngx_state->fail_eval_after >= 0 &&
+        g_ngx_state->eval_calls >= static_cast<uint32_t>(g_ngx_state->fail_eval_after)) {
+        ++g_ngx_state->eval_failures;
+        return rhi::ngx::kNgxFailFeatureNotSupported;
+    }
     ++g_ngx_state->eval_calls;
     (void)params->Get(rhi::ngx::kNgxParamJitterOffsetX, &g_ngx_state->last_jitter_x);
     (void)params->Get(rhi::ngx::kNgxParamJitterOffsetY, &g_ngx_state->last_jitter_y);
@@ -260,6 +268,8 @@ struct MockFsrState {
     rhi::ffx::FfxDimensions2D max_render{};
     rhi::ffx::FfxDimensions2D max_upscale{};
     rhi::ffx::FfxFsr3UpscalerDispatchDescription last_dispatch{};
+    int32_t fail_dispatch_after = -1;
+    uint32_t dispatch_failures = 0u;
 };
 
 MockFsrState* g_fsr_state = nullptr;
@@ -299,6 +309,11 @@ rhi::ffx::FfxErrorCode mock_ffx_dispatch(rhi::ffx::FfxUpscalerContext* ctx,
     if (!ctx || !desc || !g_fsr_state || ctx->data[0] != 0xCAFEBABEu) {
         return rhi::ffx::kFfxErrorInvalidArgument;
     }
+    if (g_fsr_state->fail_dispatch_after >= 0 &&
+        g_fsr_state->dispatch_calls >= static_cast<uint32_t>(g_fsr_state->fail_dispatch_after)) {
+        ++g_fsr_state->dispatch_failures;
+        return rhi::ffx::kFfxErrorBackendApiError;
+    }
     ++g_fsr_state->dispatch_calls;
     g_fsr_state->last_dispatch = *desc;
     return rhi::ffx::kFfxOk;
@@ -336,6 +351,8 @@ struct MockXessState {
     float vel_scale_y = 0.0f;
     rhi::xess::XessVkInitParams last_init{};
     rhi::xess::XessVkExecuteParams last_exec{};
+    int32_t fail_exec_after = -1;
+    uint32_t exec_failures = 0u;
     int dummy_ctx = 99;
 };
 
@@ -388,6 +405,11 @@ rhi::xess::XessResult mock_xess_exec(rhi::xess::XessContextHandle*,
                                      VkCommandBuffer,
                                      const rhi::xess::XessVkExecuteParams* p) {
     if (!p || !g_xess_state) return rhi::xess::kXessResultErrorInvalidArgument;
+    if (g_xess_state->fail_exec_after >= 0 &&
+        g_xess_state->exec_calls >= static_cast<uint32_t>(g_xess_state->fail_exec_after)) {
+        ++g_xess_state->exec_failures;
+        return rhi::xess::kXessResultErrorDevice;
+    }
     ++g_xess_state->exec_calls;
     g_xess_state->last_exec = *p;
     return rhi::xess::kXessResultSuccess;
@@ -989,6 +1011,348 @@ STRATUM_TEST(upscaler_kernels_metrics_and_feature_report_json_roundtrip) {
         }
 
         set_env(had_prev ? prev_val.c_str() : nullptr);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(upscaler_cpu_all_four_fault_injection_recovery_and_circuit_breaker) {
+    const std::string cache_dir = resolve_upscaler_cache_dir(/*create_if_missing=*/false);
+    VendorUpscalerCreateParams cparams{};
+    cparams.instance = reinterpret_cast<VkInstance>(static_cast<uintptr_t>(0x100u));
+    cparams.physical_device = reinterpret_cast<VkPhysicalDevice>(static_cast<uintptr_t>(0x200u));
+    cparams.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x300u));
+    cparams.vendor_id = rhi::ngx::kNgxVendorIdNvidia;
+    cparams.device_name = "FaultInject GPU";
+    cparams.render_width = 858u;
+    cparams.render_height = 482u;
+    cparams.display_width = 1280u;
+    cparams.display_height = 720u;
+    cparams.quality = UpscalerQuality::Quality;
+    cparams.sharpness = 0.35f;
+    cparams.cache_dir = cache_dir;
+    cparams.immediate_submit = [](std::function<void(VkCommandBuffer)> fn) -> Status {
+        fn(reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(0x9001u)));
+        return {};
+    };
+
+    // 1. DLSS NGX fault injection (init succeeds, frames 0..1 succeed, frame 2 fails -> threshold=1 breaker trips)
+    {
+        MockNgxState st{};
+        st.fail_eval_after = 2;
+        g_ngx_state = &st;
+
+        DlssNgxAbiSession dlss;
+        STRATUM_EXPECT_TRUE(dlss.init(make_mock_ngx_table(), cparams, "fault-dlss", true, false).has_value());
+
+        UpscalerRecoveryController ctrl;
+        ctrl.reset_all(/*circuit_breaker_threshold=*/1u);
+        UpscalerStats stats{};
+        stats.active = true;
+        stats.requested_backend = UpscalerBackend::Dlss;
+        stats.active_backend = UpscalerBackend::Dlss;
+        stats.active_backend_name = "DLSS-NGX";
+
+        for (uint32_t f = 0u; f < 2u; ++f) {
+            const bool reset = ctrl.effective_active_reset(f == 0u);
+            const auto ev = make_synthetic_eval(858u, 482u, 1280u, 720u, Float2{0.1f, -0.1f}, reset);
+            Status es = dlss.evaluate(ev);
+            STRATUM_EXPECT_TRUE(es.has_value());
+            ctrl.on_active_dispatch_success(stats, reset);
+        }
+        STRATUM_EXPECT_EQ(dlss.evaluate_count(), 2ULL);
+        STRATUM_EXPECT_EQ(stats.dispatch_failures, 0ULL);
+        STRATUM_EXPECT_EQ(stats.history_resets, 1ULL);
+        STRATUM_EXPECT_FALSE(stats.fallback_active);
+        STRATUM_EXPECT_FALSE(stats.circuit_breaker_tripped);
+
+        // Frame 2 fails dispatch
+        const auto ev2 = make_synthetic_eval(858u, 482u, 1280u, 720u, Float2{0.2f, 0.2f}, false);
+        Status fail_st = dlss.evaluate(ev2);
+        STRATUM_EXPECT_FALSE(fail_st.has_value());
+        STRATUM_EXPECT_EQ(fail_st.error().code, ErrorCode::VulkanError);
+        STRATUM_EXPECT_EQ(dlss.evaluate_count(), 2ULL);
+        STRATUM_EXPECT_EQ(st.eval_failures, 1u);
+
+        const bool tripped = ctrl.on_active_dispatch_failure(stats, UpscalerBackend::Dlss, "DLSS-NGX", fail_st.error());
+        STRATUM_EXPECT_TRUE(tripped);
+        STRATUM_EXPECT_TRUE(ctrl.effective_fallback_reset(false)); // immediate fallback history invalidation!
+        // Before fallback dispatch confirms success, recovery_fallbacks & history_resets must NOT be credited!
+        STRATUM_EXPECT_EQ(stats.dispatch_failures, 1ULL);
+        STRATUM_EXPECT_EQ(stats.recovery_fallbacks, 0ULL);
+        STRATUM_EXPECT_EQ(stats.history_resets, 1ULL);
+        ctrl.on_recovery_fallback_dispatched(stats);
+        STRATUM_EXPECT_FALSE(ctrl.effective_fallback_reset(false)); // next fallback frame accumulates smoothly
+
+        STRATUM_EXPECT_EQ(stats.dispatch_failures, 1ULL);
+        STRATUM_EXPECT_EQ(stats.consecutive_failures, 1u);
+        STRATUM_EXPECT_EQ(stats.recovery_fallbacks, 1ULL);
+        STRATUM_EXPECT_EQ(stats.history_resets, 2ULL);
+        STRATUM_EXPECT_TRUE(stats.fallback_active);
+        STRATUM_EXPECT_TRUE(stats.used_fallback);
+        STRATUM_EXPECT_TRUE(stats.circuit_breaker_tripped);
+        STRATUM_EXPECT_EQ(stats.active_backend, UpscalerBackend::NativeTsr);
+        STRATUM_EXPECT_EQ(stats.active_backend_name, std::string("NativeTSR"));
+        STRATUM_EXPECT_EQ(stats.last_error_code, std::string("VulkanError"));
+        STRATUM_EXPECT_TRUE(stats.last_error_message.find("EvaluateFeature failed") != std::string::npos);
+        STRATUM_EXPECT_TRUE(stats.fallback_reason.find("circuit breaker tripped") != std::string::npos);
+
+        // Explicit reconfigure resets breaker & re-arms history resets while preserving lifetime counters
+        ctrl.reset_for_reconfigure(stats, 1u, /*preserve_lifetime_counters=*/true);
+        STRATUM_EXPECT_FALSE(stats.circuit_breaker_tripped);
+        STRATUM_EXPECT_EQ(stats.consecutive_failures, 0u);
+        STRATUM_EXPECT_FALSE(stats.fallback_active);
+        STRATUM_EXPECT_TRUE(stats.last_error_code.empty());
+        STRATUM_EXPECT_TRUE(stats.last_error_message.empty());
+        STRATUM_EXPECT_TRUE(stats.fallback_reason.empty());
+        STRATUM_EXPECT_EQ(stats.dispatch_failures, 1ULL);
+        STRATUM_EXPECT_TRUE(ctrl.pending_active_history_reset());
+        STRATUM_EXPECT_TRUE(ctrl.pending_fallback_history_reset());
+
+        dlss.shutdown();
+        g_ngx_state = nullptr;
+    }
+
+    // 2. AMD FSR 3/2 fault injection with threshold=3 (transient recovery + 3-strike breaker trip)
+    for (bool is_fsr3 : {true, false}) {
+        MockFsrState st{};
+        st.fail_dispatch_after = 2;
+        g_fsr_state = &st;
+
+        FsrFfxAbiSession fsr;
+        STRATUM_EXPECT_TRUE(fsr.init(make_mock_fsr_table(is_fsr3), cparams, is_fsr3 ? "fault-fsr3" : "fault-fsr2").has_value());
+
+        UpscalerRecoveryController ctrl;
+        ctrl.reset_all(/*circuit_breaker_threshold=*/3u);
+        UpscalerStats stats{};
+        stats.active = true;
+        stats.requested_backend = UpscalerBackend::Fsr;
+        stats.active_backend = UpscalerBackend::Fsr;
+        stats.active_backend_name = "FSR-Dynamic";
+
+        const auto ev_ok = make_synthetic_eval(858u, 482u, 1280u, 720u, Float2{0.15f, -0.25f}, false);
+        for (uint32_t f = 0u; f < 2u; ++f) {
+            const bool rst = ctrl.effective_active_reset(f == 0u);
+            auto ev = ev_ok;
+            ev.reset_history = rst;
+            STRATUM_EXPECT_TRUE(fsr.evaluate(ev).has_value());
+            ctrl.on_active_dispatch_success(stats, rst);
+        }
+
+        // Transient single failure -> does NOT trip threshold=3, arms active history reset for retry!
+        Status transient_fail = fsr.evaluate(ev_ok);
+        STRATUM_EXPECT_FALSE(transient_fail.has_value());
+        STRATUM_EXPECT_FALSE(ctrl.on_active_dispatch_failure(stats, UpscalerBackend::Fsr, "FSR-Dynamic", transient_fail.error()));
+        ctrl.on_recovery_fallback_dispatched(stats);
+        STRATUM_EXPECT_EQ(stats.consecutive_failures, 1u);
+        STRATUM_EXPECT_FALSE(stats.circuit_breaker_tripped);
+        STRATUM_EXPECT_TRUE(stats.fallback_active);
+        STRATUM_EXPECT_TRUE(ctrl.effective_active_reset(false)); // next vendor attempt MUST reset history!
+
+        // Transient glitch heals -> retry succeeds with reset_history=true and restores healthy detail/reason!
+        st.fail_dispatch_after = 3; // allow 1 more success (dispatch_calls 2 -> 3), then fail forever
+        auto ev_retry = ev_ok;
+        ev_retry.reset_history = ctrl.effective_active_reset(false);
+        STRATUM_EXPECT_TRUE(ev_retry.reset_history);
+        STRATUM_EXPECT_TRUE(fsr.evaluate(ev_retry).has_value());
+        STRATUM_EXPECT_TRUE(st.last_dispatch.reset);
+        ctrl.on_active_dispatch_success(stats, ev_retry.reset_history, fsr.detail());
+        STRATUM_EXPECT_EQ(stats.consecutive_failures, 0u);
+        STRATUM_EXPECT_FALSE(stats.fallback_active);
+        STRATUM_EXPECT_FALSE(stats.circuit_breaker_tripped);
+        STRATUM_EXPECT_TRUE(stats.probe_detail.find("dispatch failed") == std::string::npos);
+        STRATUM_EXPECT_TRUE(stats.fsr_reason.find("dispatch failed") == std::string::npos);
+        STRATUM_EXPECT_EQ(stats.fsr_reason, std::string(fsr.detail()));
+
+        // Now 3 consecutive failures trip the circuit breaker cleanly on failure #3
+        for (uint32_t k = 1u; k <= 3u; ++k) {
+            Status fs = fsr.evaluate(ev_ok);
+            STRATUM_EXPECT_FALSE(fs.has_value());
+            const bool tripped = ctrl.on_active_dispatch_failure(stats, UpscalerBackend::Fsr, "FSR-Dynamic", fs.error());
+            ctrl.on_recovery_fallback_dispatched(stats);
+            STRATUM_EXPECT_EQ(tripped, (k == 3u));
+            STRATUM_EXPECT_EQ(stats.consecutive_failures, k);
+            STRATUM_EXPECT_EQ(stats.circuit_breaker_tripped, (k == 3u));
+        }
+        STRATUM_EXPECT_EQ(stats.dispatch_failures, 4ULL);
+        STRATUM_EXPECT_EQ(stats.recovery_fallbacks, 4ULL);
+        STRATUM_EXPECT_EQ(stats.active_backend, UpscalerBackend::NativeTsr);
+        STRATUM_EXPECT_TRUE(stats.last_error_message.find("FidelityFX dispatch failed") != std::string::npos);
+
+        // Threshold 0 must clamp cleanly to 1 (never divide-by-zero or trip on 0 failures)
+        ctrl.reset_for_reconfigure(stats, /*circuit_breaker_threshold=*/0u, /*preserve_lifetime_counters=*/true);
+        STRATUM_EXPECT_EQ(ctrl.threshold(), 1u);
+        STRATUM_EXPECT_EQ(stats.circuit_breaker_threshold, 1u);
+        // Simulate fallback_tsr_ failing after active failure -> recovery_fallbacks & history_resets stay unincremented!
+        const uint64_t fb_before_err = stats.recovery_fallbacks;
+        const uint64_t hr_before_err = stats.history_resets;
+        STRATUM_EXPECT_TRUE(ctrl.on_active_dispatch_failure(
+            stats, UpscalerBackend::Fsr, "FSR-Dynamic", make_error(ErrorCode::VulkanError, "err")));
+        STRATUM_EXPECT_EQ(stats.recovery_fallbacks, fb_before_err);
+        STRATUM_EXPECT_EQ(stats.history_resets, hr_before_err);
+        STRATUM_EXPECT_TRUE(ctrl.pending_fallback_history_reset());
+
+        fsr.shutdown();
+        g_fsr_state = nullptr;
+    }
+
+    // 3. Intel XeSS Vulkan ABI fault injection
+    {
+        MockXessState st{};
+        st.fail_exec_after = 2;
+        g_xess_state = &st;
+
+        XessVkAbiSession xess;
+        STRATUM_EXPECT_TRUE(xess.init(make_mock_xess_table(), cparams, "fault-xess").has_value());
+
+        UpscalerRecoveryController ctrl;
+        ctrl.reset_all(1u);
+        UpscalerStats stats{};
+        stats.requested_backend = UpscalerBackend::Xess;
+        stats.active_backend = UpscalerBackend::Xess;
+        stats.active_backend_name = "XeSS-Dynamic";
+
+        const auto ev = make_synthetic_eval(858u, 482u, 1280u, 720u, Float2{0.05f, 0.10f}, false);
+        STRATUM_EXPECT_TRUE(xess.evaluate(ev).has_value());
+        STRATUM_EXPECT_TRUE(xess.evaluate(ev).has_value());
+        Status xfail = xess.evaluate(ev);
+        STRATUM_EXPECT_FALSE(xfail.has_value());
+        STRATUM_EXPECT_EQ(xfail.error().code, ErrorCode::VulkanError);
+        STRATUM_EXPECT_TRUE(ctrl.on_active_dispatch_failure(stats, UpscalerBackend::Xess, "XeSS-Dynamic", xfail.error()));
+        STRATUM_EXPECT_TRUE(stats.circuit_breaker_tripped);
+        STRATUM_EXPECT_TRUE(stats.xess_reason.find("xessVKExecute failed") != std::string::npos);
+
+        // Resize failure fallback also invalidates history & records error cleanly
+        ctrl.on_resize_failure(stats, UpscalerBackend::Xess, "XeSS-Dynamic",
+                               make_error(ErrorCode::VulkanError, "simulated XeSS resize failure"));
+        STRATUM_EXPECT_TRUE(stats.fallback_active);
+        STRATUM_EXPECT_TRUE(ctrl.pending_fallback_history_reset());
+        STRATUM_EXPECT_TRUE(stats.fallback_reason.find("simulated XeSS resize failure") != std::string::npos);
+
+        xess.shutdown();
+        g_xess_state = nullptr;
+    }
+
+    // 4. PluginUpscalerAdapter dispatch fault injection (exact shared ABI marshalling helper)
+    {
+        struct MockPluginState {
+            uint32_t ok_calls = 0u;
+            uint32_t fail_calls = 0u;
+            uint32_t fail_after = 2u;
+        } pstate{};
+
+        auto plugin_eval = [](const StratumPluginUpscalerDispatchDesc*, void* ud) -> int32_t {
+            auto* ps = static_cast<MockPluginState*>(ud);
+            if (!ps) return STRATUM_PLUGIN_ERR_INVALID_ARG;
+            if (ps->ok_calls >= ps->fail_after) {
+                ++ps->fail_calls;
+                return STRATUM_PLUGIN_ERR_INTERNAL;
+            }
+            ++ps->ok_calls;
+            return STRATUM_PLUGIN_OK;
+        };
+
+        StratumPluginUpscalerDispatchDesc pdesc{};
+        pdesc.struct_size = static_cast<uint32_t>(sizeof(pdesc));
+        pdesc.vk_command_buffer = reinterpret_cast<void*>(static_cast<uintptr_t>(0x4001u));
+
+        // Null callback / null command buffer must fail with explicit Status error
+        STRATUM_EXPECT_FALSE(evaluate_plugin_upscaler_dispatch(nullptr, pdesc, &pstate, "MockPlug").has_value());
+        StratumPluginUpscalerDispatchDesc null_cmd = pdesc;
+        null_cmd.vk_command_buffer = nullptr;
+        STRATUM_EXPECT_FALSE(evaluate_plugin_upscaler_dispatch(plugin_eval, null_cmd, &pstate, "MockPlug").has_value());
+
+        UpscalerRecoveryController ctrl;
+        ctrl.reset_all(1u);
+        UpscalerStats stats{};
+        stats.requested_backend = UpscalerBackend::Plugin;
+        stats.active_backend = UpscalerBackend::Plugin;
+        stats.plugin_provider_active = true;
+
+        STRATUM_EXPECT_TRUE(evaluate_plugin_upscaler_dispatch(plugin_eval, pdesc, &pstate, "MockPlug").has_value());
+        ctrl.on_active_dispatch_success(stats, true);
+        STRATUM_EXPECT_TRUE(evaluate_plugin_upscaler_dispatch(plugin_eval, pdesc, &pstate, "MockPlug").has_value());
+        ctrl.on_active_dispatch_success(stats, false);
+
+        Status pfail = evaluate_plugin_upscaler_dispatch(plugin_eval, pdesc, &pstate, "MockPlug");
+        STRATUM_EXPECT_FALSE(pfail.has_value());
+        STRATUM_EXPECT_EQ(pfail.error().code, ErrorCode::PluginError);
+        STRATUM_EXPECT_TRUE(ctrl.on_active_dispatch_failure(stats, UpscalerBackend::Plugin, "MockPlug", pfail.error()));
+        STRATUM_EXPECT_FALSE(stats.plugin_provider_active);
+        STRATUM_EXPECT_TRUE(stats.circuit_breaker_tripped);
+        STRATUM_EXPECT_EQ(stats.last_error_code, std::string("PluginError"));
+        STRATUM_EXPECT_TRUE(stats.last_error_message.find("MockPlug") != std::string::npos);
+    }
+
+    // 5. HardwareFeatureReport upscaler_telemetry & FrameDebugCapture upscaler JSON round-trip + strict validation
+    {
+        rhi::HardwareFeatureReport rep = rhi::make_non_vulkan_feature_report("vulkan", "fault-test");
+        rep.vulkan_active = true;
+        rep.upscaler_requested = "dlss";
+        rep.upscaler_active = "NativeTSR";
+        rep.upscaler_telemetry.dispatch_failures = 3ULL;
+        rep.upscaler_telemetry.consecutive_failures = 3u;
+        rep.upscaler_telemetry.recovery_fallbacks = 3ULL;
+        rep.upscaler_telemetry.history_resets = 5ULL;
+        rep.upscaler_telemetry.circuit_breaker_threshold = 3u;
+        rep.upscaler_telemetry.fallback_active = true;
+        rep.upscaler_telemetry.circuit_breaker_tripped = true;
+        rep.upscaler_telemetry.last_error_code = "VulkanError";
+        rep.upscaler_telemetry.last_error_message = "mock-dlss evaluate failed (0xBAD00001)";
+        rep.upscaler_telemetry.fallback_reason = "DLSS-NGX dispatch failed -> same-frame NativeTSR fallback";
+
+        const std::string j = rhi::to_json(rep, 2);
+        auto parsed = rhi::parse_hardware_feature_report_json(j);
+        STRATUM_EXPECT_TRUE(parsed.has_value());
+        if (parsed) {
+            STRATUM_EXPECT_TRUE(*parsed == rep);
+            STRATUM_EXPECT_EQ(parsed->upscaler_telemetry.dispatch_failures, 3ULL);
+            STRATUM_EXPECT_EQ(parsed->upscaler_telemetry.consecutive_failures, 3u);
+            STRATUM_EXPECT_EQ(parsed->upscaler_telemetry.recovery_fallbacks, 3ULL);
+            STRATUM_EXPECT_EQ(parsed->upscaler_telemetry.history_resets, 5ULL);
+            STRATUM_EXPECT_TRUE(parsed->upscaler_telemetry.fallback_active);
+            STRATUM_EXPECT_TRUE(parsed->upscaler_telemetry.circuit_breaker_tripped);
+            STRATUM_EXPECT_EQ(parsed->upscaler_telemetry.last_error_code, std::string("VulkanError"));
+            STRATUM_EXPECT_EQ(parsed->upscaler_telemetry.last_error_message,
+                              std::string("mock-dlss evaluate failed (0xBAD00001)"));
+        }
+
+        // Strict type-mismatch rejection on upscaler_telemetry fields
+        STRATUM_EXPECT_FALSE(rhi::parse_hardware_feature_report_json(
+            R"({"backend":"vulkan","upscaler_telemetry":{"dispatch_failures":-1}})").has_value());
+        STRATUM_EXPECT_FALSE(rhi::parse_hardware_feature_report_json(
+            R"({"backend":"vulkan","upscaler_telemetry":{"circuit_breaker_tripped":"yes"}})").has_value());
+        STRATUM_EXPECT_FALSE(rhi::parse_hardware_feature_report_json(
+            R"({"backend":"vulkan","upscaler_telemetry":{"last_error_message":123}})").has_value());
+
+        // FrameDebugCapture upscaler telemetry JSON serialization
+        core::FrameDebugCapture cap{};
+        cap.frame_index = 42ULL;
+        cap.backend = "vulkan";
+        cap.upscaler.enabled = true;
+        cap.upscaler.active = true;
+        cap.upscaler.requested_backend = "fsr";
+        cap.upscaler.active_backend = "NativeTSR";
+        cap.upscaler.dispatch_failures = 2ULL;
+        cap.upscaler.consecutive_failures = 2u;
+        cap.upscaler.recovery_fallbacks = 2ULL;
+        cap.upscaler.history_resets = 4ULL;
+        cap.upscaler.circuit_breaker_threshold = 2u;
+        cap.upscaler.fallback_active = true;
+        cap.upscaler.circuit_breaker_tripped = true;
+        cap.upscaler.last_error_code = "VulkanError";
+        cap.upscaler.last_error_message = "fsr dispatch failed";
+        cap.upscaler.fallback_reason = "FSR-Dynamic circuit breaker tripped";
+        const std::string cap_json = core::frame_debug_capture_to_json(cap);
+        STRATUM_EXPECT_TRUE(cap_json.find("\"dispatch_failures\": 2") != std::string::npos);
+        STRATUM_EXPECT_TRUE(cap_json.find("\"consecutive_failures\": 2") != std::string::npos);
+        STRATUM_EXPECT_TRUE(cap_json.find("\"recovery_fallbacks\": 2") != std::string::npos);
+        STRATUM_EXPECT_TRUE(cap_json.find("\"history_resets\": 4") != std::string::npos);
+        STRATUM_EXPECT_TRUE(cap_json.find("\"fallback_active\": true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(cap_json.find("\"circuit_breaker_tripped\": true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(cap_json.find("\"last_error_code\": \"VulkanError\"") != std::string::npos);
+        STRATUM_EXPECT_TRUE(cap_json.find("\"last_error_message\": \"fsr dispatch failed\"") != std::string::npos);
+        STRATUM_EXPECT_TRUE(cap_json.find("\"fallback_reason\": \"FSR-Dynamic circuit breaker tripped\"") != std::string::npos);
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

@@ -99,7 +99,8 @@ public:
 
         supported_ = true;
         initialized_ = true;
-        detail_ = std::format("Plugin '{}' upscaler '{}' active", info_.plugin_name, info_.name);
+        healthy_detail_ = std::format("Plugin '{}' upscaler '{}' active", info_.plugin_name, info_.name);
+        detail_ = healthy_detail_;
         return {};
     }
 
@@ -121,9 +122,10 @@ public:
         (void)desc;
     }
 
-    void record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc) override {
-        if (!initialized_ || !info_.evaluate) {
-            return;
+    [[nodiscard]] Status record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc) override {
+        if (!initialized_) {
+            detail_ = std::format("Plugin upscaler '{}' not initialized", info_.name);
+            return std::unexpected(make_error(ErrorCode::PluginError, detail_));
         }
         const UpscalerPassViews& v =
             (desc.views.curr_hdr_view != VK_NULL_HANDLE)
@@ -152,7 +154,13 @@ public:
         d.velocity_view = reinterpret_cast<void*>(v.velocity_view);
         d.output_image = reinterpret_cast<void*>(v.out_upscaled_image);
         d.output_view = reinterpret_cast<void*>(v.out_upscaled_view);
-        (void)info_.evaluate(&d, info_.user_data);
+        Status st = evaluate_plugin_upscaler_dispatch(info_.evaluate, d, info_.user_data, info_.name);
+        if (!st) {
+            detail_ = st.error().message;
+            return st;
+        }
+        detail_ = healthy_detail_;
+        return {};
     }
 
     void shutdown() noexcept override {
@@ -170,6 +178,7 @@ private:
     std::array<UpscalerPassViews, 2> cached_views_{};
     bool supported_ = false;
     bool initialized_ = false;
+    std::string healthy_detail_;
     std::string detail_;
 };
 
@@ -750,13 +759,19 @@ void NativeTsrUpscaler::prepare_frame(uint32_t slot, const UpscalerDispatchDesc&
     std::memcpy(slots_[slot].ubo_buf.alloc.mapped, &u, sizeof(u));
 }
 
-void NativeTsrUpscaler::record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc) {
+Status NativeTsrUpscaler::record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc) {
     (void)desc;
     if (!initialized_ || !ctx_ || slot >= kMaxSlots) {
-        return;
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "NativeTsrUpscaler not initialized for slot"));
+    }
+    if (cmd == VK_NULL_HANDLE) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "NativeTsrUpscaler received null command buffer"));
+    }
+    const SlotResources& sr = slots_[slot];
+    if (sr.cached_views.out_upscaled_view == VK_NULL_HANDLE || sr.cached_views.curr_hdr_view == VK_NULL_HANDLE) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "NativeTsrUpscaler pass views not bound for slot"));
     }
     const auto& vk = ctx_->vk();
-    const SlotResources& sr = slots_[slot];
     const uint32_t write_slot = slot % kMaxSlots;
 
     // 1. Transition internal scratch, current linear-depth & target history SHADER_READ_ONLY_OPTIMAL -> GENERAL
@@ -848,6 +863,7 @@ void NativeTsrUpscaler::record_upscale(VkCommandBuffer cmd, uint32_t slot, const
     vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 rcas_pipe_layout_, 0u, 1u, &sr.rcas_set, 0u, nullptr);
     vk.cmd_dispatch(cmd, (res_.display_width + 7u) / 8u, (res_.display_height + 7u) / 8u, 1u);
+    return {};
 }
 
 void NativeTsrUpscaler::shutdown() noexcept {
@@ -952,20 +968,25 @@ Status UpscalerManager::init(rhi::VkContext& ctx,
         return st;
     }
 
-    if (auto st = select_and_init_backend(requested_backend, desc, plugin_mgr); !st) {
+    recovery_.reset_all(desc.circuit_breaker_threshold);
+    cached_views_.fill(UpscalerPassViews{});
+    slot_effective_reset_.fill(true);
+
+    if (auto st = select_and_init_backend(requested_backend, desc, plugin_mgr, /*preserve_lifetime_counters=*/false); !st) {
         shutdown();
         return st;
     }
 
     initialized_ = true;
     core::log_info("Upscaler",
-                   "Initialized {} ({}x{} -> {}x{}, quality={}, lod_bias={:.2f}, phases={}, ngx_rt={}, fsr_rt={}, xess_rt={}, detail={})",
+                   "Initialized {} ({}x{} -> {}x{}, quality={}, lod_bias={:.2f}, phases={}, cb_thresh={}, ngx_rt={}, fsr_rt={}, xess_rt={}, detail={})",
                    stats_.active_backend_name,
                    res_.render_width, res_.render_height,
                    res_.display_width, res_.display_height,
                    upscaler_quality_name(desc.quality),
                    static_cast<double>(res_.mip_lod_bias),
                    res_.jitter_phase_count,
+                   stats_.circuit_breaker_threshold,
                    stats_.ngx_runtime_detected ? "yes" : "no",
                    stats_.fsr_runtime_detected ? "yes" : "no",
                    stats_.xess_runtime_detected ? "yes" : "no",
@@ -975,13 +996,32 @@ Status UpscalerManager::init(rhi::VkContext& ctx,
 
 Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
                                                 const UpscalerCreateDesc& desc,
-                                                const plugin::PluginManager* plugin_mgr) {
+                                                const plugin::PluginManager* plugin_mgr,
+                                                bool preserve_lifetime_counters) {
     if (active_) {
+        if (ctx_ && ctx_->is_initialized()) {
+            ctx_->vk().device_wait_idle(ctx_->device());
+        }
         active_->shutdown();
         active_.reset();
     }
     using_fallback_ = false;
+    const uint64_t saved_dispatch_failures = stats_.dispatch_failures;
+    const uint64_t saved_recovery_fallbacks = stats_.recovery_fallbacks;
+    const uint64_t saved_history_resets = stats_.history_resets;
+    const uint64_t saved_camera_cut_resets = stats_.camera_cut_reset_count;
+    const UpscalerBackend saved_last_failed_backend = stats_.last_failed_backend;
+
     stats_ = UpscalerStats{};
+    if (preserve_lifetime_counters) {
+        stats_.dispatch_failures = saved_dispatch_failures;
+        stats_.recovery_fallbacks = saved_recovery_fallbacks;
+        stats_.history_resets = saved_history_resets;
+        stats_.camera_cut_reset_count = saved_camera_cut_resets;
+        stats_.last_failed_backend = saved_last_failed_backend;
+    }
+    recovery_.reset_for_reconfigure(stats_, desc.circuit_breaker_threshold, preserve_lifetime_counters);
+
     stats_.active = false; // stays false until prepare_frame executes
     stats_.requested_backend = requested;
     stats_.quality = desc.quality;
@@ -1157,7 +1197,6 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
 
     if (!selected) {
         using_fallback_ = true;
-        stats_.used_fallback = (requested != UpscalerBackend::NativeTsr);
         stats_.active_backend = UpscalerBackend::NativeTsr;
         stats_.active_backend_name = "NativeTSR";
         if (stats_.probe_detail.empty()) {
@@ -1165,8 +1204,10 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
         } else {
             stats_.probe_detail += " -> fallback NativeTSR";
         }
+        recovery_.on_init_fallback(stats_, requested, stats_.probe_detail);
     }
 
+    fallback_tsr_.force_history_reset();
     populate_unprobed_vendor_status();
     return {};
 }
@@ -1178,6 +1219,14 @@ Status UpscalerManager::reconfigure(UpscalerBackend requested_backend,
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "UpscalerManager not initialized"));
     }
 
+    const uint32_t new_rw = std::max(desc.render_width, 2u);
+    const uint32_t new_rh = std::max(desc.render_height, 2u);
+    const uint32_t new_dw = std::max(desc.display_width, 2u);
+    const uint32_t new_dh = std::max(desc.display_height, 2u);
+    const bool dims_changed =
+        (new_rw != res_.render_width) || (new_rh != res_.render_height) ||
+        (new_dw != res_.display_width) || (new_dh != res_.display_height);
+
     const bool plugin_mgr_changed = (plugin_mgr != last_plugin_mgr_);
     const bool backend_changed =
         (requested_backend != requested_backend_) ||
@@ -1185,38 +1234,83 @@ Status UpscalerManager::reconfigure(UpscalerBackend requested_backend,
         (plugin_mgr_changed && (requested_backend == UpscalerBackend::Plugin ||
                                 requested_backend == UpscalerBackend::Auto ||
                                 stats_.plugin_provider_active));
+    const bool breaker_or_fallback_recovery =
+        stats_.circuit_breaker_tripped ||
+        (using_fallback_ && requested_backend != UpscalerBackend::NativeTsr && !desc.bilinear_only);
+
     last_plugin_mgr_ = plugin_mgr;
     requested_backend_ = requested_backend;
     desc_ = desc;
     res_ = UpscalerResolution{
-        std::max(desc.render_width, 2u),
-        std::max(desc.render_height, 2u),
-        std::max(desc.display_width, 2u),
-        std::max(desc.display_height, 2u),
-        static_cast<float>(std::max(desc.render_width, 2u)) / static_cast<float>(std::max(desc.display_width, 2u)),
-        compute_upscaler_mip_lod_bias(desc.render_width, desc.display_width),
-        compute_jitter_phase_count(desc.render_width, desc.display_width)
+        new_rw, new_rh, new_dw, new_dh,
+        static_cast<float>(new_rw) / static_cast<float>(new_dw),
+        compute_upscaler_mip_lod_bias(new_rw, new_dw),
+        compute_jitter_phase_count(new_rw, new_dw)
     };
+
+    if (ctx_->is_initialized()) {
+        ctx_->vk().device_wait_idle(ctx_->device());
+    }
 
     if (auto st = fallback_tsr_.resize(desc); !st) {
         return st;
     }
+    // Always invalidate fallback TSR history on reconfigure, even when dimensions are unchanged.
+    fallback_tsr_.force_history_reset();
+    recovery_.arm_all_history_resets();
 
-    if (backend_changed) {
-        if (auto st = select_and_init_backend(requested_backend, desc, plugin_mgr); !st) {
+    if (backend_changed || breaker_or_fallback_recovery) {
+        if (auto st = select_and_init_backend(requested_backend, desc, plugin_mgr, /*preserve_lifetime_counters=*/true); !st) {
             return st;
         }
     } else if (active_ && !using_fallback_) {
+        recovery_.reset_for_reconfigure(stats_, desc.circuit_breaker_threshold, /*preserve_lifetime_counters=*/true);
         if (auto st = active_->resize(desc); !st) {
+            const UpscalerBackend failed_backend = active_->backend();
+            const std::string failed_name(active_->name());
             active_->shutdown();
             active_.reset();
             using_fallback_ = true;
-            stats_.used_fallback = true;
-            stats_.active_backend = UpscalerBackend::NativeTsr;
-            stats_.active_backend_name = "NativeTSR";
+            fallback_tsr_.force_history_reset();
+            recovery_.on_resize_failure(stats_, failed_backend, failed_name, st.error());
+            core::log_warn("Upscaler", "{}", stats_.fallback_reason);
+        } else {
+            const std::string_view active_det = active_->probe_detail();
+            if (!active_det.empty()) {
+                stats_.probe_detail = std::string(active_det);
+                if (active_->backend() == UpscalerBackend::Dlss) {
+                    stats_.dlss_reason = stats_.probe_detail;
+                } else if (active_->backend() == UpscalerBackend::Fsr) {
+                    stats_.fsr_reason = stats_.probe_detail;
+                } else if (active_->backend() == UpscalerBackend::Xess) {
+                    stats_.xess_reason = stats_.probe_detail;
+                }
+            }
+        }
+    } else {
+        const bool was_bilinear = desc.bilinear_only;
+        recovery_.reset_for_reconfigure(stats_, desc.circuit_breaker_threshold, /*preserve_lifetime_counters=*/true);
+        using_fallback_ = true;
+        if (!was_bilinear) {
+            recovery_.on_init_fallback(stats_, requested_backend, stats_.probe_detail);
         }
     }
 
+    if (dims_changed) {
+        cached_views_.fill(UpscalerPassViews{});
+    } else {
+        // Re-bind cached pass views when dimensions did not change (vendor resize/re-init clears internal caches).
+        for (uint32_t s = 0u; s < NativeTsrUpscaler::kMaxSlots; ++s) {
+            if (cached_views_[s].out_upscaled_view != VK_NULL_HANDLE) {
+                fallback_tsr_.update_pass_views(s, cached_views_[s]);
+                if (active_ && !using_fallback_) {
+                    active_->update_pass_views(s, cached_views_[s]);
+                }
+            }
+        }
+    }
+
+    slot_effective_reset_.fill(true);
     stats_.requested_backend = requested_backend_;
     stats_.quality = desc.quality;
     stats_.render_width = res_.render_width;
@@ -1228,20 +1322,37 @@ Status UpscalerManager::reconfigure(UpscalerBackend requested_backend,
     stats_.sharpness = desc.sharpness;
     stats_.jitter_phase_count = res_.jitter_phase_count;
     stats_.bilinear_only = desc.bilinear_only;
+    stats_.circuit_breaker_threshold = recovery_.threshold();
     stats_.native_tsr_reason = std::string(fallback_tsr_.probe_detail());
     return {};
 }
 
+void UpscalerManager::set_circuit_breaker_threshold(uint32_t threshold) noexcept {
+    desc_.circuit_breaker_threshold = std::max(threshold, 1u);
+    recovery_.set_threshold(desc_.circuit_breaker_threshold);
+    stats_.circuit_breaker_threshold = recovery_.threshold();
+}
+
+Status UpscalerManager::reset_circuit_breaker() {
+    if (!initialized_ || !ctx_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "UpscalerManager not initialized"));
+    }
+    return reconfigure(requested_backend_, desc_, last_plugin_mgr_);
+}
+
 void UpscalerManager::update_pass_views(uint32_t slot, const UpscalerPassViews& views) {
     if (!initialized_) return;
-    fallback_tsr_.update_pass_views(slot, views);
+    const uint32_t s = slot % NativeTsrUpscaler::kMaxSlots;
+    cached_views_[s] = views;
+    fallback_tsr_.update_pass_views(s, views);
     if (active_ && !using_fallback_) {
-        active_->update_pass_views(slot, views);
+        active_->update_pass_views(s, views);
     }
 }
 
 void UpscalerManager::prepare_frame(uint32_t slot, const UpscalerDispatchDesc& desc) {
     if (!initialized_) return;
+    const uint32_t s = slot % NativeTsrUpscaler::kMaxSlots;
     stats_.active = true;
     stats_.sharpness = desc.sharpness;
     stats_.pre_exposure = desc.exposure;
@@ -1250,20 +1361,106 @@ void UpscalerManager::prepare_frame(uint32_t slot, const UpscalerDispatchDesc& d
     if (desc.reset_history) {
         ++stats_.camera_cut_reset_count;
     }
+
     if (active_ && !using_fallback_) {
-        active_->prepare_frame(slot, desc);
+        const bool active_reset = recovery_.effective_active_reset(desc.reset_history);
+        slot_effective_reset_[s] = active_reset;
+        UpscalerDispatchDesc active_desc = desc;
+        active_desc.reset_history = active_reset;
+        active_->prepare_frame(s, active_desc);
+
+        // Keep fallback_tsr_ per-slot UBO completely valid & history-reset armed so mid-frame
+        // vendor failure can immediately dispatch NativeTSR in the exact same RenderGraph pass.
+        UpscalerDispatchDesc fb_desc = desc;
+        fb_desc.reset_history = true;
+        fallback_tsr_.force_history_reset();
+        fallback_tsr_.prepare_frame(s, fb_desc);
     } else {
-        fallback_tsr_.prepare_frame(slot, desc);
+        const bool fb_reset = recovery_.effective_fallback_reset(desc.reset_history);
+        slot_effective_reset_[s] = fb_reset;
+        UpscalerDispatchDesc fb_desc = desc;
+        fb_desc.reset_history = fb_reset;
+        if (fb_reset) {
+            fallback_tsr_.force_history_reset();
+        }
+        fallback_tsr_.prepare_frame(s, fb_desc);
     }
 }
 
-void UpscalerManager::record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc) {
-    if (!initialized_) return;
-    if (active_ && !using_fallback_) {
-        active_->record_upscale(cmd, slot, desc);
-    } else {
-        fallback_tsr_.record_upscale(cmd, slot, desc);
+Status UpscalerManager::record_upscale(VkCommandBuffer cmd, uint32_t slot, const UpscalerDispatchDesc& desc) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "UpscalerManager not initialized"));
     }
+    if (cmd == VK_NULL_HANDLE) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "UpscalerManager received null command buffer"));
+    }
+    const uint32_t s = slot % NativeTsrUpscaler::kMaxSlots;
+
+    if (active_ && !using_fallback_) {
+        const bool active_reset = slot_effective_reset_[s] || recovery_.effective_active_reset(desc.reset_history);
+        UpscalerDispatchDesc active_desc = desc;
+        active_desc.reset_history = active_reset;
+
+        Status st = active_->record_upscale(cmd, s, active_desc);
+        if (st.has_value()) {
+            recovery_.on_active_dispatch_success(stats_, active_reset, active_->probe_detail());
+            fallback_tsr_.force_history_reset();
+            return {};
+        }
+
+        // Vendor/plugin dispatch failed -> record telemetry, invalidate history, trip circuit breaker
+        // if consecutive failures reached threshold, and immediately recover same-frame via NativeTSR!
+        const UpscalerBackend failed_backend = active_->backend();
+        const std::string failed_name(active_->name());
+        const bool tripped = recovery_.on_active_dispatch_failure(stats_, failed_backend, failed_name, st.error());
+        if (tripped) {
+            // Latch fallback without calling active_->shutdown() inside active command recording
+            // (deferred safely to reconfigure() / shutdown() after vkDeviceWaitIdle).
+            using_fallback_ = true;
+        }
+        core::log_warn("Upscaler", "{}", stats_.fallback_reason);
+
+        // Defensive Sync2 barrier on out_upscaled_image (GENERAL -> GENERAL) in case a misbehaving
+        // vendor/plugin issued writes before returning an error code.
+        const VkImage out_img = (desc.views.out_upscaled_image != VK_NULL_HANDLE)
+            ? desc.views.out_upscaled_image
+            : cached_views_[s].out_upscaled_image;
+        if (ctx_ && out_img != VK_NULL_HANDLE) {
+            const VkImageMemoryBarrier2 guard_bar = make_img_barrier(
+                out_img,
+                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.imageMemoryBarrierCount = 1u;
+            dep.pImageMemoryBarriers = &guard_bar;
+            ctx_->vk().cmd_pipeline_barrier2(cmd, &dep);
+        }
+
+        UpscalerDispatchDesc fb_desc = desc;
+        fb_desc.reset_history = true;
+        fallback_tsr_.force_history_reset();
+        fallback_tsr_.prepare_frame(s, fb_desc);
+        Status fb_st = fallback_tsr_.record_upscale(cmd, s, fb_desc);
+        if (!fb_st) {
+            stats_.fallback_reason += " [NativeTSR fallback failed: " + fb_st.error().message + "]";
+            core::log_error("Upscaler", "Same-frame NativeTSR fallback also failed: {}", fb_st.error().message);
+            return fb_st;
+        }
+        recovery_.on_recovery_fallback_dispatched(stats_);
+        return {};
+    }
+
+    const bool fb_reset = slot_effective_reset_[s] || recovery_.effective_fallback_reset(desc.reset_history);
+    UpscalerDispatchDesc fb_desc = desc;
+    fb_desc.reset_history = fb_reset;
+    Status fb_st = fallback_tsr_.record_upscale(cmd, s, fb_desc);
+    if (!fb_st) {
+        return fb_st;
+    }
+    recovery_.on_fallback_dispatch_success(stats_, fb_reset);
+    return {};
 }
 
 void UpscalerManager::mark_inactive() noexcept {
@@ -1271,6 +1468,9 @@ void UpscalerManager::mark_inactive() noexcept {
 }
 
 void UpscalerManager::shutdown() noexcept {
+    if (ctx_ && ctx_->is_initialized()) {
+        ctx_->vk().device_wait_idle(ctx_->device());
+    }
     if (active_) {
         active_->shutdown();
         active_.reset();
@@ -1279,6 +1479,9 @@ void UpscalerManager::shutdown() noexcept {
     using_fallback_ = false;
     initialized_ = false;
     stats_ = UpscalerStats{};
+    recovery_.reset_all(1u);
+    cached_views_.fill(UpscalerPassViews{});
+    slot_effective_reset_.fill(false);
     last_plugin_mgr_ = nullptr;
     ctx_ = nullptr;
 }

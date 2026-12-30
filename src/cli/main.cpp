@@ -4313,6 +4313,16 @@ int cmd_info(int argc, char** argv) {
             upj.set("display_height", stratum::scene::JsonValue(static_cast<uint64_t>(hw_report.upscaler_display_height)));
             upj.set("mip_lod_bias", stratum::scene::JsonValue(static_cast<double>(hw_report.upscaler_mip_lod_bias)));
             upj.set("jitter_phase_count", stratum::scene::JsonValue(static_cast<uint64_t>(hw_report.upscaler_jitter_phase_count)));
+            upj.set("fallback_active", stratum::scene::JsonValue(hw_report.upscaler_telemetry.fallback_active));
+            upj.set("fallback_reason", stratum::scene::JsonValue(hw_report.upscaler_telemetry.fallback_reason));
+            upj.set("dispatch_failures", stratum::scene::JsonValue(hw_report.upscaler_telemetry.dispatch_failures));
+            upj.set("consecutive_failures", stratum::scene::JsonValue(static_cast<uint64_t>(hw_report.upscaler_telemetry.consecutive_failures)));
+            upj.set("recovery_fallbacks", stratum::scene::JsonValue(hw_report.upscaler_telemetry.recovery_fallbacks));
+            upj.set("history_resets", stratum::scene::JsonValue(hw_report.upscaler_telemetry.history_resets));
+            upj.set("circuit_breaker_threshold", stratum::scene::JsonValue(static_cast<uint64_t>(hw_report.upscaler_telemetry.circuit_breaker_threshold)));
+            upj.set("circuit_breaker_tripped", stratum::scene::JsonValue(hw_report.upscaler_telemetry.circuit_breaker_tripped));
+            upj.set("last_error_code", stratum::scene::JsonValue(hw_report.upscaler_telemetry.last_error_code));
+            upj.set("last_error_message", stratum::scene::JsonValue(hw_report.upscaler_telemetry.last_error_message));
             stratum::scene::JsonValue uarr = stratum::scene::JsonValue::make_array();
             for (const auto& u : hw_report.upscalers) {
                 stratum::scene::JsonValue uo = stratum::scene::JsonValue::make_object();

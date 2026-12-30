@@ -176,6 +176,21 @@ struct UpscalerBackendReport {
     bool operator==(const UpscalerBackendReport&) const = default;
 };
 
+struct UpscalerTelemetryReport {
+    uint64_t dispatch_failures = 0ULL;
+    uint32_t consecutive_failures = 0u;
+    uint64_t recovery_fallbacks = 0ULL;
+    uint64_t history_resets = 0ULL;
+    uint32_t circuit_breaker_threshold = 1u;
+    bool fallback_active = false;
+    bool circuit_breaker_tripped = false;
+    std::string last_error_code;
+    std::string last_error_message;
+    std::string fallback_reason;
+
+    bool operator==(const UpscalerTelemetryReport&) const = default;
+};
+
 struct HardwareFeatureReport {
     std::string backend = "software";
     bool vulkan_active = false;
@@ -206,6 +221,7 @@ struct HardwareFeatureReport {
     uint32_t upscaler_display_height = 0u;
     float upscaler_mip_lod_bias = 0.0f;
     uint32_t upscaler_jitter_phase_count = 0u;
+    UpscalerTelemetryReport upscaler_telemetry{};
     std::vector<UpscalerBackendReport> upscalers;
 
     std::vector<FeatureStatusEntry> features;
