@@ -304,6 +304,7 @@ struct SkinnedTargetSlice {
     VkDeviceSize byte_offset = 0;
     uint32_t vertex_offset = 0;
     uint32_t gpu_mesh_id = 0;
+    uint64_t vertex_buffer_generation = 0ULL;
 };
 
 // M3 Overlay Hook
@@ -577,6 +578,9 @@ public:
     [[nodiscard]] VkFormat texture_gpu_format(uint64_t texture_asset_id) const noexcept;
 
     [[nodiscard]] rhi::VramStats vram_stats() const;
+    [[nodiscard]] uint32_t gpu_slab_count() const noexcept;
+    [[nodiscard]] double gpu_fragmentation_pct() const noexcept;
+    [[nodiscard]] uint32_t descriptor_pool_count() const noexcept;
     [[nodiscard]] core::MemoryDebugSnapshot capture_memory_snapshot(
         const assets::AssetRegistry* assets = nullptr,
         std::string_view label = {}) const;
@@ -975,6 +979,7 @@ private:
     std::vector<GpuMeshLodDesc> cpu_mesh_lod_descs_;
     std::vector<assets::MeshletDesc> cpu_meshlets_;
     rhi::GpuBuffer vertex_buf_{};
+    uint64_t vertex_buf_generation_ = 1ULL;
     rhi::GpuBuffer index_buf_{};
     rhi::GpuBuffer mesh_desc_buf_{};
     rhi::GpuBuffer mesh_lod_buf_{};

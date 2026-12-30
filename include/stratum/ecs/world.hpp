@@ -270,6 +270,8 @@ public:
 
     [[nodiscard]] uint32_t alive_count() const noexcept { return alive_count_; }
     [[nodiscard]] uint32_t slot_capacity() const noexcept { return static_cast<uint32_t>(slots_.size()); }
+    [[nodiscard]] uint64_t recycled_count() const noexcept { return recycled_count_; }
+    [[nodiscard]] uint32_t max_generation() const noexcept { return max_generation_; }
     [[nodiscard]] size_t archetype_count() const noexcept { return archetypes_.size(); }
     [[nodiscard]] const Archetype* entity_archetype(Entity e) const noexcept;
     [[nodiscard]] const Chunk* entity_chunk(Entity e) const noexcept;
@@ -396,6 +398,8 @@ private:
     std::vector<EntitySlot> slots_;
     std::vector<uint32_t> free_indices_;
     uint32_t alive_count_ = 0;
+    uint64_t recycled_count_ = 0ULL;
+    uint32_t max_generation_ = 0u;
 
     std::unordered_map<ComponentId, ComponentMeta> component_metas_;
     std::vector<std::unique_ptr<Archetype>> archetypes_;

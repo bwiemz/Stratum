@@ -36,6 +36,7 @@
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/sequence_exporter.hpp"
 #include "stratum/runtime/simulation_session.hpp"
+#include "stratum/runtime/soak_harness.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/soak_harness.hpp"
@@ -264,7 +265,23 @@ void print_soak_usage(FILE* stream, std::string_view argv0) {
         "  --max-tracked-growth-kb <K>      Max post-warmup tracked memory growth in KiB (default: 256.0)\n"
         "  --max-tag-growth-kb <K>          Max per-MemoryTag growth in KiB (default: 256.0)\n"
         "  --max-vram-growth-mb <M>         Max post-warmup GPU VRAM growth in MiB (default: 16.0)\n"
-        "  --json <path|->                  Write JSON stability report to <path>, or '-' for stdout\n"
+        "  --json [path|-]                  Write JSON stability report to <path>, or stdout when omitted/'-'\n"
+        "  --output-report <path>           Write gameplay soak JSON report to <path>\n"
+        "  --gameplay-soak                  Run multi-hour realistic multi-system gameplay stability soak\n"
+        "  --hours <H>                      Simulated gameplay hours @ 60 Hz (default: 4.0 = 864,000 ticks)\n"
+        "  --ticks <N>                      Explicit tick count override for gameplay soak\n"
+        "  --warmup-ticks <W>               Warmup ticks before steady-state drift window\n"
+        "  --sample-interval-ticks <S>      Telemetry sample interval in ticks\n"
+        "  --gpu <0|1|sel>                  Enable GPU (0|1 in gameplay soak) or Vulkan device selector\n"
+        "  --gpu-device <sel>               Explicit Vulkan GPU device selector (0, 1, discrete, integrated)\n"
+        "  --max-rss-drift-mib <M>          Max steady-state early-vs-late RSS drift MiB (default: 32.0)\n"
+        "  --max-tracked-drift-mib <M>      Max steady-state tracked memory drift MiB (default: 1.0)\n"
+        "  --max-vram-drift-mib <M>         Max steady-state VRAM drift MiB (default: 16.0)\n"
+        "  --max-vram-fragmentation-pct <P> Max GPU allocator fragmentation %% (default: 35.0)\n"
+        "  --max-p99-ratio <R>              Max late/early P99 tick-time ratio (default: 2.5)\n"
+        "  --save-cycles <N>                Number of DET2 save+reload checkpoints (default: 16)\n"
+        "  --render-every <N>               Render every N ticks in GPU/software gameplay soak (default: 60)\n"
+        "  --catastrophic-rss-limit-mib <M> Immediate abort threshold in MiB (default: 4096)\n"
         "  --streaming-stress               Run large-world async streaming & residency stress mode (no --scene needed)\n"
         "  --grid <N>                       Streaming stress grid dimension N (NxN cells, default: 8)\n"
         "  --budget-mb <M>                  Streaming stress CPU+GPU residency hard budget in MiB (default: 10)\n"
@@ -2977,21 +2994,65 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
     uint32_t width = 320u;
     uint32_t height = 180u;
     stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
+    std::string backend_raw;
     stratum::rhi::VkDeviceSelection gpu_selection{};
+    std::string gpu_raw;
+    std::string gpu_device_raw;
     bool p3_all = false;
     bool no_auto_plugins = false;
     bool warmup_explicit = false;
     bool frames_explicit = false;
+    bool hours_explicit = false;
     bool streaming_stress = false;
+    bool gameplay_soak = false;
     stratum::test::StreamingStressConfig ss_cfg{};
+    stratum::runtime::GameplaySoakConfig gp_cfg{};
     std::string json_out;
+    std::string output_report_path;
+
+    // Pre-scan for stdout JSON mode & gameplay soak flag so all logs stay strictly off stdout
+    // and argument errors emit valid structured JSON when --json targets stdout.
+    bool prescan_json_stdout = false;
+    bool prescan_gameplay_soak = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view a(argv[i]);
+        if (a == "--gameplay-soak") {
+            prescan_gameplay_soak = true;
+        } else if (a == "--json") {
+            if (i + 1 >= argc) {
+                prescan_json_stdout = true;
+            } else {
+                const std::string_view nxt(argv[i + 1]);
+                if (nxt == "-" || nxt.starts_with("-")) {
+                    prescan_json_stdout = true;
+                }
+            }
+        }
+    }
+    if (prescan_json_stdout) {
+        stratum::set_log_stderr_only(true);
+    }
+
+    auto fail_soak = [&](int rc, const std::string& msg) -> int {
+        std::fprintf(stderr, "%s\n", msg.c_str());
+        if (prescan_json_stdout) {
+            stratum::scene::JsonValue err_obj = stratum::scene::JsonValue::make_object();
+            err_obj.set("mode", std::string(prescan_gameplay_soak ? "gameplay_soak" : "soak"));
+            err_obj.set("passed", false);
+            err_obj.set("error", msg);
+            err_obj.set("live_bytes", stratum::MemoryTracker::total_live_bytes());
+            const std::string payload = stratum::scene::dump_json(err_obj, 2) + "\n";
+            std::fwrite(payload.data(), 1u, payload.size(), stdout);
+            std::fflush(stdout);
+        }
+        return rc;
+    };
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         auto need_val = [&](std::string_view flag) -> const char* {
             if (i + 1 >= argc) {
-                std::fprintf(stderr, "Missing value for %.*s\n",
-                             static_cast<int>(flag.size()), flag.data());
+                (void)fail_soak(2, "Missing value for " + std::string(flag));
                 return nullptr;
             }
             return argv[++i];
@@ -3000,6 +3061,94 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
         if (arg == "--help" || arg == "-h") {
             print_soak_usage(stdout, argv0);
             return 0;
+        } else if (arg == "--gameplay-soak") {
+            gameplay_soak = true;
+        } else if (arg == "--hours") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_f64(v, gp_cfg.simulated_hours) || gp_cfg.simulated_hours <= 0.0) {
+                return fail_soak(2, "Invalid --hours value (expected finite number > 0)");
+            }
+            hours_explicit = true;
+        } else if (arg == "--ticks") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_u64(v, gp_cfg.override_total_ticks) || gp_cfg.override_total_ticks < 2ULL) {
+                return fail_soak(2, "Invalid --ticks value (expected integer >= 2)");
+            }
+        } else if (arg == "--warmup-ticks") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_u64(v, gp_cfg.warmup_ticks)) {
+                return fail_soak(2, "Invalid --warmup-ticks value");
+            }
+        } else if (arg == "--sample-interval-ticks") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_u64(v, gp_cfg.sample_interval_ticks) || gp_cfg.sample_interval_ticks == 0ULL) {
+                return fail_soak(2, "Invalid --sample-interval-ticks value (expected integer >= 1)");
+            }
+        } else if (arg == "--max-rss-drift-mib") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_f64(v, gp_cfg.max_rss_drift_mib) || gp_cfg.max_rss_drift_mib < 0.0) {
+                return fail_soak(2, "Invalid --max-rss-drift-mib value");
+            }
+        } else if (arg == "--max-tracked-drift-mib") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_f64(v, gp_cfg.max_tracked_drift_mib) || gp_cfg.max_tracked_drift_mib < 0.0) {
+                return fail_soak(2, "Invalid --max-tracked-drift-mib value");
+            }
+        } else if (arg == "--max-vram-drift-mib") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_f64(v, gp_cfg.max_vram_drift_mib) || gp_cfg.max_vram_drift_mib < 0.0) {
+                return fail_soak(2, "Invalid --max-vram-drift-mib value");
+            }
+        } else if (arg == "--max-vram-fragmentation-pct") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_f64(v, gp_cfg.max_vram_fragmentation_pct) || gp_cfg.max_vram_fragmentation_pct < 0.0) {
+                return fail_soak(2, "Invalid --max-vram-fragmentation-pct value");
+            }
+        } else if (arg == "--max-p99-ratio") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_f64(v, gp_cfg.max_p99_ratio) || gp_cfg.max_p99_ratio < 0.0) {
+                return fail_soak(2, "Invalid --max-p99-ratio value");
+            }
+        } else if (arg == "--save-cycles") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_u32(v, gp_cfg.save_reload_cycles)) {
+                return fail_soak(2, "Invalid --save-cycles value");
+            }
+        } else if (arg == "--render-every") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_u32(v, gp_cfg.render_every_n_ticks)) {
+                return fail_soak(2, "Invalid --render-every value");
+            }
+        } else if (arg == "--catastrophic-rss-limit-mib") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_u64(v, gp_cfg.catastrophic_rss_limit_mib)) {
+                return fail_soak(2, "Invalid --catastrophic-rss-limit-mib value");
+            }
+        } else if (arg == "--output-report") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            output_report_path = v;
+        } else if (arg == "--gpu-device") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            auto parsed = stratum::rhi::parse_vk_device_selection(v);
+            if (!parsed) {
+                return fail_soak(2, "Invalid --gpu-device selector '" + std::string(v) + "': " + parsed.error().message);
+            }
+            gpu_selection = *parsed;
+            gpu_device_raw = v;
         } else if (arg == "--scene") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -3010,50 +3159,53 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             cfg.partition_path = v;
         } else if (arg == "--frames") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, cfg.frames) || cfg.frames == 0u) {
-                std::fprintf(stderr, "Invalid --frames value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_u32(v, cfg.frames) || cfg.frames == 0u) {
+                return fail_soak(2, "Invalid --frames value");
             }
             frames_explicit = true;
             ss_cfg.frames = cfg.frames;
         } else if (arg == "--warmup") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, cfg.warmup_frames)) {
-                std::fprintf(stderr, "Invalid --warmup value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_u32(v, cfg.warmup_frames)) {
+                return fail_soak(2, "Invalid --warmup value");
             }
             warmup_explicit = true;
         } else if (arg == "--sample-interval") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, cfg.sample_interval) || cfg.sample_interval == 0u) {
-                std::fprintf(stderr, "Invalid --sample-interval value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_u32(v, cfg.sample_interval) || cfg.sample_interval == 0u) {
+                return fail_soak(2, "Invalid --sample-interval value");
             }
         } else if (arg == "--width") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, width) || width == 0u) {
-                std::fprintf(stderr, "Invalid --width value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_u32(v, width) || width == 0u) {
+                return fail_soak(2, "Invalid --width value");
             }
         } else if (arg == "--height") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, height) || height == 0u) {
-                std::fprintf(stderr, "Invalid --height value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_u32(v, height) || height == 0u) {
+                return fail_soak(2, "Invalid --height value");
             }
         } else if (arg == "--backend") {
             const char* v = need_val(arg);
-            if (!v || !stratum::rhi::parse_rhi_backend(v, backend)) {
-                std::fprintf(stderr, "Invalid --backend value (expected auto|vulkan|opengl|software)\n");
-                return 2;
+            if (!v) return 2;
+            backend_raw = v;
+            if (std::string_view(v) == "cpu") {
+                backend = stratum::rhi::RhiBackendKind::Software;
+            } else if (!stratum::rhi::parse_rhi_backend(v, backend)) {
+                return fail_soak(2, "Invalid --backend value (expected cpu|auto|vulkan|opengl|software)");
             }
         } else if (arg == "--gpu") {
             const char* v = need_val(arg);
             if (!v) return 2;
+            gpu_raw = v;
             auto parsed = stratum::rhi::parse_vk_device_selection(v);
             if (!parsed) {
-                std::fprintf(stderr, "Invalid --gpu selector '%s': %s\n", v, parsed.error().message.c_str());
-                return 2;
+                return fail_soak(2, "Invalid --gpu selector '" + std::string(v) + "': " + parsed.error().message);
             }
             gpu_selection = *parsed;
         } else if (arg == "--p3-all") {
@@ -3062,62 +3214,73 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             no_auto_plugins = true;
         } else if (arg == "--max-rss-growth-mb") {
             const char* v = need_val(arg);
-            if (!v || !parse_f64(v, cfg.max_rss_growth_mb) || cfg.max_rss_growth_mb < 0.0) {
-                std::fprintf(stderr, "Invalid --max-rss-growth-mb value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_f64(v, cfg.max_rss_growth_mb) || cfg.max_rss_growth_mb < 0.0) {
+                return fail_soak(2, "Invalid --max-rss-growth-mb value");
             }
         } else if (arg == "--max-rss-slope-kb-per-1k") {
             const char* v = need_val(arg);
-            if (!v || !parse_f64(v, cfg.max_rss_slope_kb_per_1k) || cfg.max_rss_slope_kb_per_1k < 0.0) {
-                std::fprintf(stderr, "Invalid --max-rss-slope-kb-per-1k value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_f64(v, cfg.max_rss_slope_kb_per_1k) || cfg.max_rss_slope_kb_per_1k < 0.0) {
+                return fail_soak(2, "Invalid --max-rss-slope-kb-per-1k value");
             }
         } else if (arg == "--max-tracked-growth-kb") {
             const char* v = need_val(arg);
-            if (!v || !parse_f64(v, cfg.max_tracked_growth_kb) || cfg.max_tracked_growth_kb < 0.0) {
-                std::fprintf(stderr, "Invalid --max-tracked-growth-kb value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_f64(v, cfg.max_tracked_growth_kb) || cfg.max_tracked_growth_kb < 0.0) {
+                return fail_soak(2, "Invalid --max-tracked-growth-kb value");
             }
         } else if (arg == "--max-tag-growth-kb") {
             const char* v = need_val(arg);
-            if (!v || !parse_f64(v, cfg.max_tag_growth_kb) || cfg.max_tag_growth_kb < 0.0) {
-                std::fprintf(stderr, "Invalid --max-tag-growth-kb value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_f64(v, cfg.max_tag_growth_kb) || cfg.max_tag_growth_kb < 0.0) {
+                return fail_soak(2, "Invalid --max-tag-growth-kb value");
             }
         } else if (arg == "--max-vram-growth-mb") {
             const char* v = need_val(arg);
-            if (!v || !parse_f64(v, cfg.max_vram_growth_mb) || cfg.max_vram_growth_mb < 0.0) {
-                std::fprintf(stderr, "Invalid --max-vram-growth-mb value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_f64(v, cfg.max_vram_growth_mb) || cfg.max_vram_growth_mb < 0.0) {
+                return fail_soak(2, "Invalid --max-vram-growth-mb value");
             }
         } else if (arg == "--json") {
-            const char* v = need_val(arg);
-            if (!v) return 2;
-            json_out = v;
+            if (i + 1 >= argc) {
+                json_out = "-";
+            } else {
+                const std::string_view nxt(argv[i + 1]);
+                if (nxt == "-") {
+                    json_out = "-";
+                    ++i;
+                } else if (nxt.starts_with("-")) {
+                    json_out = "-";
+                } else {
+                    json_out = argv[++i];
+                }
+            }
         } else if (arg == "--streaming-stress") {
             streaming_stress = true;
         } else if (arg == "--grid") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, ss_cfg.grid_dim) || ss_cfg.grid_dim < 2u || ss_cfg.grid_dim > 32u) {
-                std::fprintf(stderr, "Invalid --grid value (expected 2..32)\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_u32(v, ss_cfg.grid_dim) || ss_cfg.grid_dim < 2u || ss_cfg.grid_dim > 32u) {
+                return fail_soak(2, "Invalid --grid value (expected 2..32)");
             }
         } else if (arg == "--budget-mb") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, ss_cfg.budget_mb)) {
-                std::fprintf(stderr, "Invalid --budget-mb value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_u32(v, ss_cfg.budget_mb)) {
+                return fail_soak(2, "Invalid --budget-mb value");
             }
         } else if (arg == "--teleports") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, ss_cfg.teleports)) {
-                std::fprintf(stderr, "Invalid --teleports value\n");
-                return 2;
+            if (!v) return 2;
+            if (!parse_u32(v, ss_cfg.teleports)) {
+                return fail_soak(2, "Invalid --teleports value");
             }
         } else if (arg == "--work-dir") {
             const char* v = need_val(arg);
             if (!v) return 2;
             ss_cfg.work_dir = v;
+            gp_cfg.work_dir = v;
         } else if (arg == "--plugin") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -3125,11 +3288,159 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
         } else if (!arg.starts_with("-") && cfg.scene_path.empty()) {
             cfg.scene_path = arg;
         } else {
-            std::fprintf(stderr, "Unknown soak option: %.*s\n",
-                         static_cast<int>(arg.size()), arg.data());
-            print_soak_usage(stderr, argv0);
-            return 2;
+            if (!prescan_json_stdout) {
+                print_soak_usage(stderr, argv0);
+            }
+            return fail_soak(2, "Unknown soak option: " + std::string(arg));
         }
+    }
+
+    if (gameplay_soak) {
+        if (!cfg.scene_path.empty()) {
+            return fail_soak(2, "Unexpected positional argument for --gameplay-soak: " + cfg.scene_path.string());
+        }
+        if (frames_explicit && !hours_explicit && gp_cfg.override_total_ticks == 0ULL) {
+            gp_cfg.override_total_ticks = static_cast<uint64_t>(cfg.frames);
+        }
+        if (warmup_explicit && gp_cfg.warmup_ticks == 3600ULL) {
+            gp_cfg.warmup_ticks = static_cast<uint64_t>(cfg.warmup_frames);
+        }
+        if (stratum::runtime::resolve_gameplay_soak_total_ticks(gp_cfg) < 2ULL) {
+            return fail_soak(
+                2,
+                "Requested gameplay soak duration is invalid or exceeds max_absolute_iterations (" +
+                std::to_string(gp_cfg.max_absolute_iterations) + " ticks)");
+        }
+        gp_cfg.render_width = width;
+        gp_cfg.render_height = height;
+
+        // Resolve backend + GPU enablement + Vulkan device selection unambiguously:
+        //   --gpu 0 (without --backend vulkan) -> CPU gameplay soak
+        //   --gpu 1                            -> Vulkan GPU soak (honors STRATUM_VK_DEVICE if set)
+        //   --backend vulkan [--gpu 0|1|sel]   -> Vulkan GPU soak
+        //   --backend software                 -> Software RHI gameplay soak
+        //   --backend cpu                      -> Pure CPU gameplay soak
+        bool want_gpu = false;
+        if (!gpu_device_raw.empty()) {
+            want_gpu = true;
+            gp_cfg.gpu_selector = gpu_device_raw;
+        }
+        if (backend_raw == "vulkan") {
+            want_gpu = true;
+            gp_cfg.backend = "vulkan";
+            if (!gpu_raw.empty() && gpu_raw != "1" && gp_cfg.gpu_selector.empty()) {
+                gp_cfg.gpu_selector = gpu_raw;
+            }
+        } else if (backend_raw == "software") {
+            if (gpu_raw == "1" || !gpu_device_raw.empty()) {
+                return fail_soak(2, "Conflicting options: --backend software cannot be combined with --gpu 1");
+            }
+            want_gpu = false;
+            gp_cfg.backend = "software";
+        } else if (backend_raw == "cpu") {
+            if (gpu_raw == "1" || !gpu_device_raw.empty()) {
+                return fail_soak(2, "Conflicting options: --backend cpu cannot be combined with --gpu 1");
+            }
+            want_gpu = false;
+            gp_cfg.backend = "cpu";
+        } else if (backend_raw == "opengl") {
+            return fail_soak(2, "Gameplay soak supports --backend cpu|software|vulkan (not opengl)");
+        } else {
+            // --backend omitted or auto
+            if (gpu_raw == "1") {
+                want_gpu = true;
+                gp_cfg.backend = "vulkan";
+            } else if (gpu_raw == "0" || gpu_raw.empty()) {
+                gp_cfg.backend = want_gpu ? "vulkan" : "cpu";
+            } else {
+                want_gpu = true;
+                gp_cfg.backend = "vulkan";
+                if (gp_cfg.gpu_selector.empty()) {
+                    gp_cfg.gpu_selector = gpu_raw;
+                }
+            }
+        }
+        gp_cfg.enable_gpu = want_gpu;
+
+#if defined(STRATUM_NO_VULKAN)
+        if (want_gpu) {
+            return fail_soak(2, "Vulkan GPU gameplay soak is unavailable in CPU-only build");
+        }
+#endif
+
+        auto res = want_gpu
+            ? stratum::runtime::run_gameplay_soak_gpu(gp_cfg)
+            : stratum::runtime::run_gameplay_soak(gp_cfg);
+        if (!res) {
+            return fail_soak(1, "Gameplay soak failed: " + res.error().message);
+        }
+        const stratum::runtime::GameplaySoakReport& grep = *res;
+
+        const bool emit_stdout_json = (json_out == "-");
+        const std::string report_file = !output_report_path.empty()
+            ? output_report_path
+            : ((!json_out.empty() && json_out != "-") ? json_out : std::string());
+
+        if (!report_file.empty()) {
+            if (auto wst = stratum::runtime::write_gameplay_soak_report_json(report_file, grep); !wst) {
+                return fail_soak(1, "Failed writing gameplay soak report: " + wst.error().message);
+            }
+        }
+
+        if (emit_stdout_json) {
+            const std::string payload = stratum::runtime::format_gameplay_soak_report_json(grep, 2) + "\n";
+            std::fwrite(payload.data(), 1u, payload.size(), stdout);
+            std::fflush(stdout);
+        } else {
+            std::printf(
+                "StratumGameplaySoak | backend=%s | hours=%.3f (%llu ticks, wall=%.2fs) | "
+                "rss=%.2f->%.2fMiB (drift=%.2fMiB) | tracked=%.3f->%.3fMiB (drift=%.4fMiB) | "
+                "vram=%.2f->%.2fMiB (drift=%.2fMiB, frag=%.2f%%, slabs=%u, pools=%u) | "
+                "p99=%.4f->%.4fms (ratio=%.3fx) | ecs_recycled=%llu phys_wraps=%llu | "
+                "saves=%llu stream_in=%llu stream_out=%llu waves=%llu undo=%llu renders=%llu | "
+                "vvl=%llu sync=%llu nan=%llu live_bytes=%llu | status=%s\n",
+                grep.backend.c_str(),
+                grep.simulated_hours,
+                static_cast<unsigned long long>(grep.total_ticks),
+                grep.wall_elapsed_sec,
+                grep.drift.early_rss_mib,
+                grep.drift.late_rss_mib,
+                grep.drift.rss_drift_mib,
+                grep.drift.early_tracked_mib,
+                grep.drift.late_tracked_mib,
+                grep.drift.tracked_drift_mib,
+                grep.drift.early_vram_mib,
+                grep.drift.late_vram_mib,
+                grep.drift.vram_drift_mib,
+                grep.drift.peak_vram_fragmentation_pct,
+                grep.drift.peak_gpu_slab_count,
+                grep.drift.peak_gpu_descriptor_pool_count,
+                grep.drift.early_p99_tick_ms,
+                grep.drift.late_p99_tick_ms,
+                grep.drift.p99_degradation_ratio,
+                static_cast<unsigned long long>(grep.drift.total_ecs_recycled),
+                static_cast<unsigned long long>(grep.drift.physics_generation_wraps),
+                static_cast<unsigned long long>(grep.save_reload_cycles),
+                static_cast<unsigned long long>(grep.stream_cell_loads),
+                static_cast<unsigned long long>(grep.stream_cell_unloads),
+                static_cast<unsigned long long>(grep.combat_waves_completed),
+                static_cast<unsigned long long>(grep.undo_redo_cycles),
+                static_cast<unsigned long long>(grep.rendered_frames),
+                static_cast<unsigned long long>(grep.vvl_error_count),
+                static_cast<unsigned long long>(grep.vvl_sync_error_count),
+                static_cast<unsigned long long>(grep.nan_count),
+                static_cast<unsigned long long>(grep.drift.leaked_bytes_after_teardown),
+                grep.passed ? "PASS" : "FAIL");
+        }
+
+        if (!grep.passed) {
+            std::fprintf(stderr, "StratumGameplaySoak FAILED (%zu violations):\n", grep.violations.size());
+            for (const std::string& v : grep.violations) {
+                std::fprintf(stderr, "  [FAIL] %s\n", v.c_str());
+            }
+            return 1;
+        }
+        return 0;
     }
 
     if (streaming_stress) {

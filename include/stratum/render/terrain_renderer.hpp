@@ -80,6 +80,9 @@ public:
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] bool has_active_terrains() const noexcept { return gpu_stats_.active_chunks > 0u; }
     [[nodiscard]] const TerrainGpuStats& gpu_stats() const noexcept { return gpu_stats_; }
+    [[nodiscard]] uint32_t descriptor_pool_count() const noexcept {
+        return static_cast<uint32_t>(desc_pools_.size());
+    }
 
 private:
     struct alignas(16) GpuTerrainUbo {

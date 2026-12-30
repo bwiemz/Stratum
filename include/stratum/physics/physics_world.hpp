@@ -319,6 +319,9 @@ public:
     [[nodiscard]] uint64_t compute_state_hash() const noexcept;
 
     [[nodiscard]] PhysicsStats stats() const noexcept { return stats_; }
+    [[nodiscard]] uint32_t slot_capacity() const noexcept { return static_cast<uint32_t>(slots_.size()); }
+    [[nodiscard]] uint64_t recycled_body_count() const noexcept { return recycled_body_count_; }
+    [[nodiscard]] uint64_t generation_wrap_count() const noexcept { return generation_wrap_count_; }
     [[nodiscard]] const DynamicBvh& bvh() const noexcept { return bvh_; }
     [[nodiscard]] size_t plane_count() const noexcept { return plane_indices_.size(); }
 
@@ -694,6 +697,8 @@ private:
     detail::PhysicsVector<uint8_t> processed_awake_;
 
     PhysicsStats stats_{};
+    uint64_t recycled_body_count_ = 0ULL;
+    uint64_t generation_wrap_count_ = 0ULL;
 };
 
 template <typename PreStepFn, typename PostStepFn>

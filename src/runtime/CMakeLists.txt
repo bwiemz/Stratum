@@ -53,6 +53,7 @@ if(NOT STRATUM_NO_VULKAN)
     add_library(stratum_runtime STATIC
         engine_runtime.cpp
         sequence_exporter.cpp
+        soak_harness_gpu.cpp
         ../render/hardware_validation.cpp
     )
 

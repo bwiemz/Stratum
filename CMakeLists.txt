@@ -277,6 +277,8 @@ if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/
             test_hardware_validation_cpu
             test_hardware_validation_gpu
             test_soak_stability
+            test_soak_stability_cpu
+            test_soak_stability_gpu
             test_soak_gpu
             test_authoring_api
             test_mcp_server
@@ -300,6 +302,14 @@ if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/
                 STRATUM_AETHER_CITADEL_PATH="$<TARGET_FILE:aether_citadel>"
             )
         endif()
+        foreach(_aether_soak_test IN ITEMS test_soak_stability_cpu test_soak_stability_gpu)
+            if(TARGET ${_aether_soak_test} AND TARGET aether_citadel)
+                add_dependencies(${_aether_soak_test} aether_citadel aether_game_plugin)
+                target_compile_definitions(${_aether_soak_test} PRIVATE
+                    STRATUM_AETHER_CITADEL_PATH="$<TARGET_FILE:aether_citadel>"
+                )
+            endif()
+        endforeach()
         foreach(_aether_refl_test IN ITEMS test_authoring_api test_mcp_server test_editor)
             if(TARGET ${_aether_refl_test})
                 target_compile_definitions(${_aether_refl_test} PRIVATE

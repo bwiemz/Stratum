@@ -1724,13 +1724,19 @@ Status StagedScene::commit_reconcile(SceneDocument& out_doc,
     std::unordered_set<uint64_t> claimed_packed;
     claimed_packed.reserve(n_incoming);
 
+    auto is_protected = [&](ecs::Entity ent) noexcept -> bool {
+        return opts.protected_entities != nullptr &&
+               opts.protected_entities->contains(ent.packed());
+    };
+
     // Pass 1: Match surviving entities by persistent EntityId FIRST (preserves live
     // ecs::Entity handles across renames, reparents, and prefab edits!).
     for (size_t i = 0; i < n_incoming; ++i) {
         const SceneEntity& se = expanded_doc_.entities[i];
         if (!se.id.is_valid()) continue;
         auto id_it = entity_map.by_id.find(se.id);
-        if (id_it != entity_map.by_id.end() && world.is_alive(id_it->second)) {
+        if (id_it != entity_map.by_id.end() && world.is_alive(id_it->second) &&
+            !is_protected(id_it->second)) {
             if (claimed_packed.insert(id_it->second.packed()).second) {
                 matched_entities[i] = id_it->second;
             }
@@ -1743,7 +1749,8 @@ Status StagedScene::commit_reconcile(SceneDocument& out_doc,
         if (matched_entities[i].is_valid()) continue;
         const SceneEntity& se = expanded_doc_.entities[i];
         auto name_it = entity_map.entities.find(se.name);
-        if (name_it != entity_map.entities.end() && world.is_alive(name_it->second)) {
+        if (name_it != entity_map.entities.end() && world.is_alive(name_it->second) &&
+            !is_protected(name_it->second)) {
             if (se.id.is_valid()) {
                 if (const auto* existing_pid = world.get<ecs::PersistentIdComponent>(name_it->second);
                     existing_pid && existing_pid->is_valid() &&
@@ -1757,27 +1764,66 @@ Status StagedScene::commit_reconcile(SceneDocument& out_doc,
         }
     }
 
+    // Preserve externally-owned (e.g. WorldStreamer) entity map entries and resource bindings
+    std::vector<std::pair<std::string, ecs::Entity>> preserved_named_entities;
+    std::vector<std::pair<EntityId, ecs::Entity>> preserved_id_entities;
+    std::vector<SceneResourceBinding> preserved_skeleton_bindings;
+    std::vector<SceneResourceBinding> preserved_audio_bindings;
+    std::vector<SceneResourceBinding> preserved_script_bindings;
+    std::vector<SceneResourceBinding> preserved_material_graph_bindings;
+    std::vector<SceneResourceBinding> preserved_anim_graph_bindings;
+    std::vector<SceneResourceBinding> preserved_ai_agent_bindings;
+
+    if (opts.protected_entities && !opts.protected_entities->empty()) {
+        for (const auto& [name, ent] : entity_map.entities) {
+            if (world.is_alive(ent) && is_protected(ent)) {
+                preserved_named_entities.emplace_back(name, ent);
+            }
+        }
+        for (const auto& [eid, ent] : entity_map.by_id) {
+            if (world.is_alive(ent) && is_protected(ent)) {
+                preserved_id_entities.emplace_back(eid, ent);
+            }
+        }
+        auto save_bindings = [&](const std::vector<SceneResourceBinding>& src,
+                                 std::vector<SceneResourceBinding>& dst) {
+            for (const SceneResourceBinding& b : src) {
+                if (world.is_alive(b.entity) && is_protected(b.entity)) {
+                    dst.push_back(b);
+                }
+            }
+        };
+        save_bindings(entity_map.skeleton_bindings, preserved_skeleton_bindings);
+        save_bindings(entity_map.audio_bindings, preserved_audio_bindings);
+        save_bindings(entity_map.script_bindings, preserved_script_bindings);
+        save_bindings(entity_map.material_graph_bindings, preserved_material_graph_bindings);
+        save_bindings(entity_map.anim_graph_bindings, preserved_anim_graph_bindings);
+        save_bindings(entity_map.ai_agent_bindings, preserved_ai_agent_bindings);
+    }
+
     // Collect all existing scene entities before tearing down unclaimed ones
     std::unordered_set<uint64_t> seen_old;
     std::vector<ecs::Entity> old_entities;
     old_entities.reserve(entity_map.entities.size() + entity_map.by_id.size());
     for (const auto& [name, ent] : entity_map.entities) {
         (void)name;
-        if (world.is_alive(ent) && seen_old.insert(ent.packed()).second) {
+        if (world.is_alive(ent) && !is_protected(ent) && seen_old.insert(ent.packed()).second) {
             old_entities.push_back(ent);
         }
     }
     for (const auto& [eid, ent] : entity_map.by_id) {
         (void)eid;
-        if (world.is_alive(ent) && seen_old.insert(ent.packed()).second) {
+        if (world.is_alive(ent) && !is_protected(ent) && seen_old.insert(ent.packed()).second) {
             old_entities.push_back(ent);
         }
     }
 
-    // Detach existing hierarchy links cleanly and destroy unclaimed removed entities
+    // Detach existing hierarchy links cleanly (preserving protected entities' links from
+    // dangling parent/child/sibling pointers) and destroy unclaimed removed entities
     for (ecs::Entity ent : old_entities) {
         if (!world.is_alive(ent)) continue;
         if (world.has<ecs::HierarchyComponent>(ent)) {
+            ecs::unlink_hierarchy(world, ent);
             world.remove_component<ecs::HierarchyComponent>(ent);
         }
         if (!claimed_packed.contains(ent.packed())) {
@@ -1806,6 +1852,26 @@ Status StagedScene::commit_reconcile(SceneDocument& out_doc,
             entity_map.by_id.emplace(se.id, target);
         }
     }
+
+    // Re-attach preserved externally-owned (e.g. WorldStreamer) entries into EntityMap
+    for (auto& [name, ent] : preserved_named_entities) {
+        entity_map.entities.emplace(std::move(name), ent);
+    }
+    for (const auto& [eid, ent] : preserved_id_entities) {
+        entity_map.by_id.emplace(eid, ent);
+    }
+    auto restore_bindings = [](std::vector<SceneResourceBinding>& src,
+                               std::vector<SceneResourceBinding>& dst) {
+        for (SceneResourceBinding& b : src) {
+            dst.push_back(std::move(b));
+        }
+    };
+    restore_bindings(preserved_skeleton_bindings, entity_map.skeleton_bindings);
+    restore_bindings(preserved_audio_bindings, entity_map.audio_bindings);
+    restore_bindings(preserved_script_bindings, entity_map.script_bindings);
+    restore_bindings(preserved_material_graph_bindings, entity_map.material_graph_bindings);
+    restore_bindings(preserved_anim_graph_bindings, entity_map.anim_graph_bindings);
+    restore_bindings(preserved_ai_agent_bindings, entity_map.ai_agent_bindings);
 
     // Re-wire parent-child hierarchy links
     for (const SceneEntity& se : expanded_doc_.entities) {

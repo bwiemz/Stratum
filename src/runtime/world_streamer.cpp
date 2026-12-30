@@ -1153,30 +1153,33 @@ void WorldStreamer::destroy_entity_fully(ecs::Entity e) noexcept {
 }
 
 void WorldStreamer::unload_cell_entities(CellRuntime& cell) noexcept {
-    if (cell.owned_entities.empty()) return;
+    const bool was_loaded = (cell.state == CellStreamState::Loaded);
+    if (!cell.owned_entities.empty()) {
+        // Collect currently alive entities still owned by this cell
+        std::vector<ecs::Entity> live_owned;
+        live_owned.reserve(cell.owned_entities.size());
+        for (ecs::Entity e : cell.owned_entities) {
+            entity_owner_cell_.erase(e.packed());
+            if (world_ && world_->is_alive(e)) {
+                live_owned.push_back(e);
+            }
+        }
+        cell.owned_entities.clear();
 
-    // Collect currently alive entities still owned by this cell
-    std::vector<ecs::Entity> live_owned;
-    live_owned.reserve(cell.owned_entities.size());
-    for (ecs::Entity e : cell.owned_entities) {
-        entity_owner_cell_.erase(e.packed());
-        if (world_ && world_->is_alive(e)) {
-            live_owned.push_back(e);
+        if (!live_owned.empty() && callbacks_.on_cell_unloading) {
+            callbacks_.on_cell_unloading(cell.desc.coord, live_owned);
+        }
+
+        for (ecs::Entity e : live_owned) {
+            destroy_entity_fully(e);
+        }
+        if (physics_ && world_) {
+            physics_->sync_from_ecs(*world_);
         }
     }
-    cell.owned_entities.clear();
-
-    if (!live_owned.empty() && callbacks_.on_cell_unloading) {
-        callbacks_.on_cell_unloading(cell.desc.coord, live_owned);
+    if (was_loaded) {
+        ++stats_.total_cells_unloaded;
     }
-
-    for (ecs::Entity e : live_owned) {
-        destroy_entity_fully(e);
-    }
-    if (physics_ && world_) {
-        physics_->sync_from_ecs(*world_);
-    }
-    ++stats_.total_cells_unloaded;
 }
 
 Status WorldStreamer::commit_cell_payload(CellRuntime& cell,
@@ -1317,11 +1320,12 @@ Status WorldStreamer::commit_cell_payload(CellRuntime& cell,
         cell.fail_count = 0u;
         cell.last_error_msg.clear();
     }
+    const bool was_loaded = (cell.state == CellStreamState::Loaded);
     cell.load_failed = false;
     cell.outside_unload_frames = 0u;
     cell.state = CellStreamState::Loaded;
     busy_cells_.insert(cell.desc.coord);
-    if (!replenish_only) {
+    if (!replenish_only && !was_loaded) {
         ++stats_.total_cells_committed;
     }
 
@@ -2139,6 +2143,20 @@ void WorldStreamer::notify_entity_destroyed(ecs::Entity entity) noexcept {
         }
     }
     recompute_state_counts();
+}
+
+void WorldStreamer::collect_owned_entity_packed_ids(std::unordered_set<uint64_t>& out) const {
+    out.reserve(out.size() + entity_owner_cell_.size() + cells_.size());
+    for (const auto& [packed, coord] : entity_owner_cell_) {
+        (void)coord;
+        out.insert(packed);
+    }
+    for (const auto& [coord, cell] : cells_) {
+        (void)coord;
+        if (cell.hlod_entity.is_valid()) {
+            out.insert(cell.hlod_entity.packed());
+        }
+    }
 }
 
 void WorldStreamer::prune_dead_entities() noexcept {

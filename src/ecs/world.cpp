@@ -25,6 +25,8 @@ void World::clear() noexcept {
     slots_.clear();
     free_indices_.clear();
     alive_count_ = 0;
+    recycled_count_ = 0ULL;
+    max_generation_ = 0u;
     empty_archetype_ = nullptr;
 }
 
@@ -37,6 +39,7 @@ Entity World::create_entity() {
     if (!free_indices_.empty()) {
         idx = free_indices_.back();
         free_indices_.pop_back();
+        ++recycled_count_;
     } else {
         idx = static_cast<uint32_t>(slots_.size());
         slots_.push_back(EntitySlot{});
@@ -86,6 +89,9 @@ void World::destroy_entity(Entity e) {
 
     slot.alive = false;
     ++slot.generation;
+    if (slot.generation > max_generation_) {
+        max_generation_ = slot.generation;
+    }
     slot.archetype = nullptr;
     slot.chunk = nullptr;
     slot.row_index = 0;

@@ -309,6 +309,7 @@ uint32_t PhysicsWorld::create_body(const BodyDesc& desc) {
     if (!free_indices_.empty()) {
         idx = free_indices_.back();
         free_indices_.pop_back();
+        ++recycled_body_count_;
     } else {
         idx = static_cast<uint32_t>(slots_.size());
         slots_.push_back(BodySlot{});
@@ -447,7 +448,12 @@ void PhysicsWorld::destroy_body(uint32_t handle) {
 
     slot.alive = false;
     slot.body = Body{};
-    slot.generation = (slot.generation >= kMaxGeneration) ? 1u : (slot.generation + 1u);
+    if (slot.generation >= kMaxGeneration) {
+        slot.generation = 1u;
+        ++generation_wrap_count_;
+    } else {
+        ++slot.generation;
+    }
     free_indices_.push_back(idx);
     if (stats_.body_count > 0) {
         --stats_.body_count;
@@ -2857,6 +2863,8 @@ void PhysicsWorld::clear() noexcept {
     island_min_timer_.clear();
     island_has_awake_.clear();
     processed_awake_.clear();
+    recycled_body_count_ = 0ULL;
+    generation_wrap_count_ = 0ULL;
     accumulator_ = 0.0;
     set_rng_seed(0ULL);
     sync_epoch_ = 0;

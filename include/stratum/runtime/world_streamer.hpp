@@ -219,6 +219,7 @@ public:
                                              std::span<const scene::EntityId> missing_saved_ids = {});
     void notify_entity_destroyed(ecs::Entity entity) noexcept;
     void prune_dead_entities() noexcept;
+    void collect_owned_entity_packed_ids(std::unordered_set<uint64_t>& out) const;
 
 private:
     struct AsyncCellPayload;

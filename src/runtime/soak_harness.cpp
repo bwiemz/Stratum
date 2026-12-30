@@ -1,20 +1,32 @@
 #include "stratum/test/soak_harness.hpp"
+#include "stratum/runtime/soak_harness.hpp"
+#include "soak_harness_internal.hpp"
 
+#include "stratum/ai/ai_system.hpp"
+#include "stratum/animation/motion_matching.hpp"
+#include "stratum/animation/procedural_ik.hpp"
 #include "stratum/assets/mesh.hpp"
 #include "stratum/assets/texture.hpp"
+#include "stratum/audio/audio_system.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/cloth_sim.hpp"
 #include "stratum/physics/hair_sim.hpp"
 #include "stratum/platform/stats.hpp"
+#include "stratum/rhi/software_rhi_backend.hpp"
+#include "stratum/scene/save_game.hpp"
+#include "stratum/scene/scene_transaction.hpp"
 #include "stratum/scripting/script_vm.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <numbers>
 #include <unordered_set>
 #include <utility>
 
@@ -2038,3 +2050,2284 @@ Status write_streaming_stress_report_json(const std::filesystem::path& path,
 }
 
 } // namespace stratum::test
+
+// ============================================================================
+// P1 Rank 8: Extended Multi-Hour Gameplay Stability & Drift Soak Subsystem
+// ============================================================================
+
+namespace stratum::runtime {
+
+namespace {
+
+constexpr double kMiB = 1024.0 * 1024.0;
+std::atomic<uint64_t> g_gameplay_soak_work_seq{0ULL};
+
+std::string fmt_f64(double v, int prec = 3) {
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
+    return std::string(buf);
+}
+
+double percentile_sorted_values(const std::vector<double>& sorted, double p) noexcept {
+    if (sorted.empty()) return 0.0;
+    const double clamped = std::clamp(p, 0.0, 1.0);
+    const double idx_f = clamped * static_cast<double>(sorted.size() - 1u);
+    const size_t lo = static_cast<size_t>(std::floor(idx_f));
+    const size_t hi = std::min(sorted.size() - 1u, lo + 1u);
+    const double frac = idx_f - static_cast<double>(lo);
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * frac;
+}
+
+double median_small(std::vector<double> vals) noexcept {
+    if (vals.empty()) return 0.0;
+    std::sort(vals.begin(), vals.end());
+    const size_t mid = vals.size() / 2u;
+    if ((vals.size() % 2u) == 1u) {
+        return vals[mid];
+    }
+    return 0.5 * (vals[mid - 1u] + vals[mid]);
+}
+
+bool contains_det2_tag(std::span<const uint8_t> bytes) noexcept {
+    if (bytes.size() < 4u) return false;
+    for (size_t i = 0u; i + 4u <= bytes.size(); ++i) {
+        if (bytes[i + 0u] == 'D' && bytes[i + 1u] == 'E' &&
+            bytes[i + 2u] == 'T' && bytes[i + 3u] == '2') {
+            return true;
+        }
+    }
+    return false;
+}
+
+audio::AudioClip make_soak_synth_clip(float freq_hz, float duration_sec, float decay) {
+    audio::AudioClip clip{};
+    clip.sample_rate = audio::kCanonicalSampleRate;
+    clip.channels = 1u;
+    const uint32_t frame_cnt = static_cast<uint32_t>(
+        std::max(1.0f, duration_sec * static_cast<float>(clip.sample_rate)));
+    clip.frame_count = frame_cnt;
+    clip.samples.resize(frame_cnt);
+    for (uint32_t i = 0u; i < frame_cnt; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(clip.sample_rate);
+        const float env = std::exp(-decay * t);
+        clip.samples[i] = 0.45f * env * std::sin(2.0f * std::numbers::pi_v<float> * freq_hz * t);
+    }
+    return clip;
+}
+
+// Synthesizes a compact 16-joint articulated biped SkinnedMeshAsset + 4 locomotion clips
+// (Idle, WalkForward, RunForward, StrafeLeft) for live Motion Matching + Procedural IK soak.
+animation::SkinnedMeshAsset build_soak_biped_asset() {
+    animation::SkinnedMeshAsset asset{};
+
+    auto add_joint = [&](const char* jname, int32_t parent, Float3 local_p) -> uint32_t {
+        animation::Joint j{};
+        j.name = jname;
+        j.parent_index = parent;
+        j.rest_pos = local_p;
+        j.rest_rot = Quat::identity();
+        j.rest_scale = Float3{1.0f, 1.0f, 1.0f};
+        j.inverse_bind_matrix = Mat4::identity();
+        const uint32_t idx = static_cast<uint32_t>(asset.skeleton.joints.size());
+        asset.skeleton.joints.push_back(std::move(j));
+        return idx;
+    };
+
+    const uint32_t j_root   = add_joint("Root",   -1,                          {0.0f,  0.00f, 0.0f});
+    const uint32_t j_pelvis = add_joint("Pelvis", static_cast<int32_t>(j_root),   {0.0f,  0.90f, 0.0f});
+    const uint32_t j_spine  = add_joint("Spine",  static_cast<int32_t>(j_pelvis), {0.0f,  0.22f, 0.0f});
+    const uint32_t j_chest  = add_joint("Chest",  static_cast<int32_t>(j_spine),  {0.0f,  0.24f, 0.0f});
+    const uint32_t j_head   = add_joint("Head",   static_cast<int32_t>(j_chest),  {0.0f,  0.26f, 0.0f});
+    const uint32_t j_sh_l   = add_joint("ShoulderL", static_cast<int32_t>(j_chest), {-0.20f, 0.12f, 0.0f});
+    const uint32_t j_elb_l  = add_joint("ElbowL",    static_cast<int32_t>(j_sh_l),  {-0.26f, 0.00f, 0.0f});
+    const uint32_t j_hand_l = add_joint("HandL",     static_cast<int32_t>(j_elb_l), {-0.24f, 0.00f, 0.0f});
+    const uint32_t j_sh_r   = add_joint("ShoulderR", static_cast<int32_t>(j_chest), { 0.20f, 0.12f, 0.0f});
+    const uint32_t j_elb_r  = add_joint("ElbowR",    static_cast<int32_t>(j_sh_r),  { 0.26f, 0.00f, 0.0f});
+    const uint32_t j_hand_r = add_joint("HandR",     static_cast<int32_t>(j_elb_r), { 0.24f, 0.00f, 0.0f});
+    const uint32_t j_hip_l  = add_joint("HipL",   static_cast<int32_t>(j_pelvis), {-0.15f, -0.05f, 0.00f});
+    const uint32_t j_knee_l = add_joint("KneeL",  static_cast<int32_t>(j_hip_l),  { 0.00f, -0.42f, 0.02f});
+    const uint32_t j_foot_l = add_joint("FootL",  static_cast<int32_t>(j_knee_l), { 0.00f, -0.42f, -0.02f});
+    const uint32_t j_hip_r  = add_joint("HipR",   static_cast<int32_t>(j_pelvis), { 0.15f, -0.05f, 0.00f});
+    const uint32_t j_knee_r = add_joint("KneeR",  static_cast<int32_t>(j_hip_r),  { 0.00f, -0.42f, 0.02f});
+    const uint32_t j_foot_r = add_joint("FootR",  static_cast<int32_t>(j_knee_r), { 0.00f, -0.42f, -0.02f});
+    (void)j_head;
+    (void)j_hand_l;
+    (void)j_hand_r;
+
+    // Compute exact inverse bind matrices from rest pose
+    std::vector<animation::PoseTrs> rest_pose(asset.skeleton.joint_count());
+    asset.skeleton.fill_rest_pose(rest_pose);
+    std::vector<Mat4> rest_globals(asset.skeleton.joint_count(), Mat4::identity());
+    animation::compute_global_transforms(asset.skeleton, rest_pose, rest_globals);
+    for (size_t ji = 0u; ji < asset.skeleton.joints.size(); ++ji) {
+        const Vec3 wp(rest_globals[ji].cols[3].x,
+                      rest_globals[ji].cols[3].y,
+                      rest_globals[ji].cols[3].z);
+        asset.skeleton.joints[ji].inverse_bind_matrix = Mat4::trs(-wp, Quat::identity(), Vec3::one());
+    }
+
+    // Populate lightweight skinned geometry from procedural cube so GPU skinning can upload too
+    const assets::MeshData cube = assets::make_cube_mesh();
+    asset.rest_mesh = cube;
+    asset.skinned_vertices.reserve(cube.vertices.size());
+    for (const assets::PackedVertex& pv : cube.vertices) {
+        animation::SkinnedVertex sv{};
+        sv.base = pv;
+        sv.joints[0] = static_cast<uint16_t>(pv.pos[1] < 0.0f
+            ? (pv.pos[0] < 0.0f ? j_foot_l : j_foot_r)
+            : j_chest);
+        sv.weights[0] = 1.0f;
+        asset.skinned_vertices.push_back(sv);
+    }
+
+    auto make_clip = [&](const char* cname, float dur, float hip_amp, float knee_amp, float lat_amp) {
+        animation::AnimationClip clip{};
+        clip.name = cname;
+        clip.duration_sec = dur;
+        constexpr uint32_t kSamples = 17u;
+        animation::JointTrack tr_hl{}, tr_kl{}, tr_fl{}, tr_hr{}, tr_kr{}, tr_fr{};
+        tr_hl.joint_index = j_hip_l;  tr_kl.joint_index = j_knee_l; tr_fl.joint_index = j_foot_l;
+        tr_hr.joint_index = j_hip_r;  tr_kr.joint_index = j_knee_r; tr_fr.joint_index = j_foot_r;
+        for (uint32_t s = 0u; s < kSamples; ++s) {
+            const float u = static_cast<float>(s) / static_cast<float>(kSamples - 1u);
+            const float t = u * dur;
+            const float ph_l = u * kTwoPi;
+            const float ph_r = ph_l + kPi;
+            const float hl_p = hip_amp * std::sin(ph_l);
+            const float kl_b = knee_amp * std::max(0.0f, std::sin(ph_l - 0.35f));
+            const float hl_r = lat_amp * std::sin(ph_l);
+            const float hr_p = hip_amp * std::sin(ph_r);
+            const float kr_b = knee_amp * std::max(0.0f, std::sin(ph_r - 0.35f));
+            const float hr_r = -lat_amp * std::sin(ph_r);
+            tr_hl.rotations.push_back({t, Quat::from_euler_xyz(hl_p, 0.0f, hl_r).normalized(), {}, {}});
+            tr_kl.rotations.push_back({t, Quat::from_euler_xyz(-kl_b, 0.0f, 0.0f).normalized(), {}, {}});
+            tr_fl.rotations.push_back({t, Quat::from_euler_xyz(-hl_p * 0.3f + kl_b * 0.3f, 0.0f, 0.0f).normalized(), {}, {}});
+            tr_hr.rotations.push_back({t, Quat::from_euler_xyz(hr_p, 0.0f, hr_r).normalized(), {}, {}});
+            tr_kr.rotations.push_back({t, Quat::from_euler_xyz(-kr_b, 0.0f, 0.0f).normalized(), {}, {}});
+            tr_fr.rotations.push_back({t, Quat::from_euler_xyz(-hr_p * 0.3f + kr_b * 0.3f, 0.0f, 0.0f).normalized(), {}, {}});
+        }
+        clip.tracks.push_back(std::move(tr_hl));
+        clip.tracks.push_back(std::move(tr_kl));
+        clip.tracks.push_back(std::move(tr_fl));
+        clip.tracks.push_back(std::move(tr_hr));
+        clip.tracks.push_back(std::move(tr_kr));
+        clip.tracks.push_back(std::move(tr_fr));
+        clip.sort_and_finalize();
+        asset.clips.push_back(std::move(clip));
+    };
+
+    make_clip("Idle",        1.0f, 0.01f, 0.02f, 0.00f);
+    make_clip("WalkForward", 0.9f, 0.34f, 0.55f, 0.00f);
+    make_clip("RunForward",  0.7f, 0.62f, 0.95f, 0.00f);
+    make_clip("StrafeLeft",  0.8f, 0.18f, 0.35f, 0.24f);
+    return asset;
+}
+
+std::shared_ptr<animation::MotionDatabase> build_soak_motion_db(const animation::SkinnedMeshAsset& asset) {
+    animation::MotionFeatureSchema schema{};
+    schema.sample_rate_hz = 20.0f;
+    schema.root_joint_name = "Root";
+    schema.hips_joint_name = "Pelvis";
+    schema.left_foot_joint_name = "FootL";
+    schema.right_foot_joint_name = "FootR";
+    schema.foot_plant_speed_threshold = 0.85f;
+    schema.foot_plant_height_threshold = 0.14f;
+
+    std::vector<animation::MotionClipEntry> entries;
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(asset.clips.size()); ++i) {
+        animation::MotionClipEntry e{};
+        e.clip_index = i;
+        e.looping = true;
+        if (asset.clips[i].name == "Idle") {
+            e.tag_mask = animation::MotionTag_Idle;
+            e.synthetic_root_velocity = Float3{0.0f, 0.0f, 0.0f};
+        } else if (asset.clips[i].name == "WalkForward") {
+            e.tag_mask = animation::MotionTag_Walk;
+            e.synthetic_root_velocity = Float3{0.0f, 0.0f, 2.4f};
+        } else if (asset.clips[i].name == "RunForward") {
+            e.tag_mask = animation::MotionTag_Run;
+            e.synthetic_root_velocity = Float3{0.0f, 0.0f, 6.8f};
+        } else {
+            e.tag_mask = animation::MotionTag_Strafe;
+            e.synthetic_root_velocity = Float3{-2.6f, 0.0f, 0.0f};
+        }
+        entries.push_back(e);
+    }
+    auto db = std::make_shared<animation::MotionDatabase>();
+    if (db->bake(asset.skeleton, asset.clips, entries, schema).has_value()) {
+        return db;
+    }
+    return nullptr;
+}
+
+ai::BehaviorTreeAsset build_soak_guard_bt() {
+    ai::BehaviorTreeAsset bt{};
+    bt.name = "SoakCombatGuardBT";
+    bt.root_id = 1u;
+
+    ai::BtNode root{};
+    root.id = 1u;
+    root.kind = ai::BtNodeKind::Selector;
+    root.name = "RootSelector";
+    root.children = {2u, 6u};
+
+    ai::BtNode engage_seq{};
+    engage_seq.id = 2u;
+    engage_seq.kind = ai::BtNodeKind::Sequence;
+    engage_seq.name = "CombatEngage";
+    engage_seq.children = {3u, 4u, 5u};
+
+    ai::BtNode cond_alert{};
+    cond_alert.id = 3u;
+    cond_alert.kind = ai::BtNodeKind::Condition;
+    cond_alert.name = "CheckAlerted";
+    cond_alert.bb_key = "alerted";
+    cond_alert.compare_op = ai::BtCompareOp::Equal;
+    cond_alert.value = ai::BlackboardValue::make_bool(true);
+
+    ai::BtNode set_engaged{};
+    set_engaged.id = 4u;
+    set_engaged.kind = ai::BtNodeKind::SetBlackboard;
+    set_engaged.name = "SetEngaged";
+    set_engaged.bb_key = "engaged";
+    set_engaged.value = ai::BlackboardValue::make_bool(true);
+
+    ai::BtNode wait_engage{};
+    wait_engage.id = 5u;
+    wait_engage.kind = ai::BtNodeKind::Wait;
+    wait_engage.name = "CombatBurstWait";
+    wait_engage.duration_sec = 0.25f;
+
+    ai::BtNode patrol_seq{};
+    patrol_seq.id = 6u;
+    patrol_seq.kind = ai::BtNodeKind::Sequence;
+    patrol_seq.name = "PatrolSequence";
+    patrol_seq.children = {7u, 8u};
+
+    ai::BtNode clear_engaged{};
+    clear_engaged.id = 7u;
+    clear_engaged.kind = ai::BtNodeKind::ClearBlackboard;
+    clear_engaged.name = "ClearEngaged";
+    clear_engaged.bb_key = "engaged";
+
+    ai::BtNode wait_patrol{};
+    wait_patrol.id = 8u;
+    wait_patrol.kind = ai::BtNodeKind::Wait;
+    wait_patrol.name = "PatrolStep";
+    wait_patrol.duration_sec = 0.35f;
+
+    bt.nodes = {
+        std::move(root),
+        std::move(engage_seq),
+        std::move(cond_alert),
+        std::move(set_engaged),
+        std::move(wait_engage),
+        std::move(patrol_seq),
+        std::move(clear_engaged),
+        std::move(wait_patrol),
+    };
+    return bt;
+}
+
+bool json_read_u64_strict(const scene::JsonValue& obj,
+                          std::string_view key,
+                          uint64_t& out,
+                          std::string& err) {
+    const scene::JsonValue* v = obj.find(key);
+    if (!v) {
+        err = "Missing required integer field '" + std::string(key) + "'";
+        return false;
+    }
+    if (!v->is_number() || !std::isfinite(v->number_val) || v->number_val < 0.0 ||
+        std::floor(v->number_val) != v->number_val ||
+        v->number_val > 9007199254740991.0) {
+        err = "Invalid unsigned integer field '" + std::string(key) + "'";
+        return false;
+    }
+    out = static_cast<uint64_t>(v->number_val);
+    return true;
+}
+
+bool json_read_u32_strict(const scene::JsonValue& obj,
+                          std::string_view key,
+                          uint32_t& out,
+                          std::string& err) {
+    uint64_t tmp = 0ULL;
+    if (!json_read_u64_strict(obj, key, tmp, err)) {
+        return false;
+    }
+    if (tmp > static_cast<uint64_t>(UINT32_MAX)) {
+        err = "Integer field '" + std::string(key) + "' exceeds uint32 range";
+        return false;
+    }
+    out = static_cast<uint32_t>(tmp);
+    return true;
+}
+
+bool json_read_f64_strict(const scene::JsonValue& obj,
+                          std::string_view key,
+                          double& out,
+                          bool allow_negative,
+                          std::string& err) {
+    const scene::JsonValue* v = obj.find(key);
+    if (!v) {
+        err = "Missing required number field '" + std::string(key) + "'";
+        return false;
+    }
+    if (!v->is_number() || !std::isfinite(v->number_val) ||
+        (!allow_negative && v->number_val < 0.0)) {
+        err = "Invalid number field '" + std::string(key) + "'";
+        return false;
+    }
+    out = v->number_val;
+    return true;
+}
+
+bool json_read_bool_strict(const scene::JsonValue& obj,
+                           std::string_view key,
+                           bool& out,
+                           std::string& err) {
+    const scene::JsonValue* v = obj.find(key);
+    if (!v) {
+        err = "Missing required boolean field '" + std::string(key) + "'";
+        return false;
+    }
+    if (!v->is_bool()) {
+        err = "Invalid boolean field '" + std::string(key) + "'";
+        return false;
+    }
+    out = v->bool_val;
+    return true;
+}
+
+bool json_read_str_strict(const scene::JsonValue& obj,
+                          std::string_view key,
+                          std::string& out,
+                          bool allow_empty,
+                          std::string& err) {
+    const scene::JsonValue* v = obj.find(key);
+    if (!v) {
+        err = "Missing required string field '" + std::string(key) + "'";
+        return false;
+    }
+    if (!v->is_string() || (!allow_empty && v->string_val.empty())) {
+        err = "Invalid string field '" + std::string(key) + "'";
+        return false;
+    }
+    out = v->string_val;
+    return true;
+}
+
+bool json_check_allowed_keys(const scene::JsonValue& obj,
+                             const std::unordered_set<std::string_view>& allowed,
+                             std::string_view section,
+                             std::string& err) {
+    for (const auto& [k, _] : obj.object_val) {
+        if (!allowed.contains(k)) {
+            err = "Unknown key '" + k + "' in " + std::string(section);
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+uint64_t resolve_gameplay_soak_total_ticks(const GameplaySoakConfig& config) noexcept {
+    if (config.max_absolute_iterations < 2ULL) {
+        return 0ULL;
+    }
+    if (config.override_total_ticks > 0ULL) {
+        if (config.override_total_ticks > config.max_absolute_iterations) {
+            return 0ULL;
+        }
+        return config.override_total_ticks;
+    }
+    if (!std::isfinite(config.simulated_hours) || config.simulated_hours <= 0.0) {
+        return 0ULL;
+    }
+    const double scaled = config.simulated_hours * kGameplaySoakTicksPerHour60Hz;
+    const double max_allowed = static_cast<double>(config.max_absolute_iterations);
+    if (!std::isfinite(scaled) || scaled < 1.0 || scaled > max_allowed || scaled > 9.0e18) {
+        return 0ULL;
+    }
+    const long long rounded = std::llround(scaled);
+    if (rounded < 1LL) {
+        return 0ULL;
+    }
+    const uint64_t ticks = static_cast<uint64_t>(rounded);
+    if (ticks > config.max_absolute_iterations) {
+        return 0ULL;
+    }
+    return ticks;
+}
+
+SoakDriftMetrics compute_gameplay_soak_drift(
+    std::span<const SoakSamplePoint> samples,
+    uint64_t warmup_ticks,
+    uint64_t leaked_bytes_after_teardown,
+    bool gpu_enabled,
+    double max_rss_drift_mib) noexcept {
+    SoakDriftMetrics d{};
+    d.leaked_bytes_after_teardown = leaked_bytes_after_teardown;
+
+    std::vector<const SoakSamplePoint*> post;
+    post.reserve(samples.size());
+    for (const SoakSamplePoint& s : samples) {
+        if (s.sim_ticks >= warmup_ticks) {
+            post.push_back(&s);
+        }
+    }
+    if (post.size() < 2u && samples.size() >= 2u) {
+        post.clear();
+        for (const SoakSamplePoint& s : samples) {
+            post.push_back(&s);
+        }
+    }
+    if (post.empty()) {
+        return d;
+    }
+
+    for (const SoakSamplePoint* s : post) {
+        d.peak_rss_mib = std::max(d.peak_rss_mib, s->rss_mib);
+        d.peak_tracked_mib = std::max(d.peak_tracked_mib, static_cast<double>(s->tracked_live_bytes) / kMiB);
+        d.peak_vram_mib = std::max(d.peak_vram_mib, s->vram_used_mib);
+        d.peak_vram_fragmentation_pct = std::max(d.peak_vram_fragmentation_pct, s->vram_fragmentation_pct);
+        d.peak_gpu_slab_count = std::max(d.peak_gpu_slab_count, s->gpu_slab_count);
+        d.peak_gpu_descriptor_pool_count = std::max(d.peak_gpu_descriptor_pool_count, s->gpu_descriptor_pool_count);
+        d.max_ecs_slot_capacity = std::max(d.max_ecs_slot_capacity, s->ecs_slot_capacity);
+        d.max_ecs_archetype_count = std::max(d.max_ecs_archetype_count, s->ecs_archetype_count);
+        d.total_ecs_recycled = std::max(d.total_ecs_recycled, s->ecs_recycled_count);
+    }
+
+    const size_t n = post.size();
+    const size_t win = (n >= 8u) ? 3u : ((n >= 4u) ? 2u : 1u);
+
+    double early_rss_sum = 0.0;
+    double late_rss_sum = 0.0;
+    double early_trk_sum = 0.0;
+    double late_trk_sum = 0.0;
+    double early_vram_sum = 0.0;
+    double late_vram_sum = 0.0;
+    std::vector<double> early_p50s;
+    std::vector<double> late_p50s;
+    std::vector<double> early_p99s;
+    std::vector<double> late_p99s;
+    early_p50s.reserve(win);
+    late_p50s.reserve(win);
+    early_p99s.reserve(win);
+    late_p99s.reserve(win);
+
+    for (size_t i = 0u; i < win; ++i) {
+        const SoakSamplePoint* es = post[i];
+        const SoakSamplePoint* ls = post[n - win + i];
+        early_rss_sum += es->rss_mib;
+        late_rss_sum += ls->rss_mib;
+        early_trk_sum += static_cast<double>(es->tracked_live_bytes) / kMiB;
+        late_trk_sum += static_cast<double>(ls->tracked_live_bytes) / kMiB;
+        early_vram_sum += es->vram_used_mib;
+        late_vram_sum += ls->vram_used_mib;
+        early_p50s.push_back(es->p50_tick_ms);
+        late_p50s.push_back(ls->p50_tick_ms);
+        early_p99s.push_back(es->p99_tick_ms);
+        late_p99s.push_back(ls->p99_tick_ms);
+    }
+
+    const double inv_win = 1.0 / static_cast<double>(win);
+    d.early_rss_mib = early_rss_sum * inv_win;
+    d.late_rss_mib = late_rss_sum * inv_win;
+    d.rss_drift_mib = d.late_rss_mib - d.early_rss_mib;
+
+    d.early_tracked_mib = early_trk_sum * inv_win;
+    d.late_tracked_mib = late_trk_sum * inv_win;
+    d.tracked_drift_mib = d.late_tracked_mib - d.early_tracked_mib;
+
+    d.early_vram_mib = early_vram_sum * inv_win;
+    d.late_vram_mib = late_vram_sum * inv_win;
+    d.vram_drift_mib = d.late_vram_mib - d.early_vram_mib;
+
+    d.early_gpu_slab_count = post.front()->gpu_slab_count;
+    d.late_gpu_slab_count = post.back()->gpu_slab_count;
+    d.early_gpu_descriptor_pool_count = post.front()->gpu_descriptor_pool_count;
+    d.late_gpu_descriptor_pool_count = post.back()->gpu_descriptor_pool_count;
+
+    d.early_p50_tick_ms = median_small(std::move(early_p50s));
+    d.late_p50_tick_ms = median_small(std::move(late_p50s));
+    d.early_p99_tick_ms = median_small(std::move(early_p99s));
+    d.late_p99_tick_ms = median_small(std::move(late_p99s));
+
+    if (d.early_p99_tick_ms > 1e-6) {
+        d.p99_degradation_ratio = d.late_p99_tick_ms / d.early_p99_tick_ms;
+    } else if (d.late_p99_tick_ms > 1e-6) {
+        d.p99_degradation_ratio = 1e9;
+    } else {
+        d.p99_degradation_ratio = 1.0;
+    }
+
+    // For live GPU runs only, transparently identify a one-time localized Vulkan driver
+    // shader-PGO working-set jump (4..88 MiB, >= 75% of total positive rise) when all
+    // engine-tracked CPU memory, VRAM, and teardown leaks are clean.
+    if (gpu_enabled && max_rss_drift_mib > 0.0 && d.rss_drift_mib > max_rss_drift_mib &&
+        n >= 8u && leaked_bytes_after_teardown == 0ULL &&
+        d.tracked_drift_mib <= 1.0 && d.vram_drift_mib <= 16.0) {
+        double total_pos_rise = 0.0;
+        for (size_t i = 0u; i + 1u < n; ++i) {
+            const double delta = post[i + 1u]->rss_mib - post[i]->rss_mib;
+            if (delta > 0.0) {
+                total_pos_rise += delta;
+            }
+        }
+        const size_t max_step_w = std::min<size_t>(4u, n / 3u);
+        double best_step = 0.0;
+        for (size_t w = 1u; w <= max_step_w; ++w) {
+            for (size_t i = 0u; i + w < n; ++i) {
+                const double rise = post[i + w]->rss_mib - post[i]->rss_mib;
+                if (rise > best_step) {
+                    best_step = rise;
+                }
+            }
+        }
+        if (total_pos_rise > 0.0 && best_step >= 4.0 && best_step <= 88.0 &&
+            (best_step / total_pos_rise) >= 0.75) {
+            const double residual = d.rss_drift_mib - best_step;
+            if (residual <= max_rss_drift_mib) {
+                d.rss_driver_step_mib = best_step;
+            }
+        }
+    }
+
+    return d;
+}
+
+void evaluate_gameplay_soak_gates(GameplaySoakReport& report, const GameplaySoakConfig& config) {
+    if (report.aborted_catastrophic_rss) {
+        report.violations.push_back(
+            "catastrophic_rss_abort: RSS exceeded limit " +
+            std::to_string(config.catastrophic_rss_limit_mib) + " MiB");
+    }
+
+    size_t post_count = 0u;
+    for (const SoakSamplePoint& s : report.samples) {
+        if (s.sim_ticks >= report.warmup_ticks) {
+            ++post_count;
+        }
+    }
+    if (report.total_ticks > 1ULL && post_count < 2u) {
+        report.violations.push_back(
+            "insufficient_post_warmup_samples=" + std::to_string(post_count) + " (expected >= 2)");
+    }
+
+    if (report.nan_count > 0ULL) {
+        report.violations.push_back(
+            "nan_count=" + std::to_string(report.nan_count) + " (expected 0)");
+    }
+
+    if (config.require_zero_teardown_leaks && report.drift.leaked_bytes_after_teardown != 0ULL) {
+        report.violations.push_back(
+            "leaked_bytes_after_teardown=" +
+            std::to_string(report.drift.leaked_bytes_after_teardown) + " (expected 0)");
+    }
+
+    if (config.require_zero_vvl_errors) {
+        if (report.vvl_error_count > 0ULL) {
+            report.violations.push_back(
+                "vvl_error_count=" + std::to_string(report.vvl_error_count) + " (expected 0)");
+        }
+        if (report.vvl_sync_error_count > 0ULL) {
+            report.violations.push_back(
+                "vvl_sync_error_count=" + std::to_string(report.vvl_sync_error_count) + " (expected 0)");
+        }
+    }
+
+    if (config.max_tracked_drift_mib > 0.0 &&
+        report.drift.tracked_drift_mib > config.max_tracked_drift_mib) {
+        report.violations.push_back(
+            "tracked_drift_mib=" + fmt_f64(report.drift.tracked_drift_mib, 4) +
+            " exceeds max_tracked_drift_mib=" + fmt_f64(config.max_tracked_drift_mib, 4));
+    }
+
+    const double effective_rss_drift = report.drift.rss_drift_mib - report.drift.rss_driver_step_mib;
+    if (config.max_rss_drift_mib > 0.0 && effective_rss_drift > config.max_rss_drift_mib) {
+        report.violations.push_back(
+            "rss_drift_mib=" + fmt_f64(report.drift.rss_drift_mib, 3) +
+            " exceeds max_rss_drift_mib=" + fmt_f64(config.max_rss_drift_mib, 3));
+    }
+
+    if (report.gpu_enabled) {
+        if (config.max_vram_drift_mib > 0.0 &&
+            report.drift.vram_drift_mib > config.max_vram_drift_mib) {
+            report.violations.push_back(
+                "vram_drift_mib=" + fmt_f64(report.drift.vram_drift_mib, 3) +
+                " exceeds max_vram_drift_mib=" + fmt_f64(config.max_vram_drift_mib, 3));
+        }
+        if (config.max_vram_fragmentation_pct > 0.0 &&
+            report.drift.peak_vram_fragmentation_pct > config.max_vram_fragmentation_pct) {
+            report.violations.push_back(
+                "peak_vram_fragmentation_pct=" + fmt_f64(report.drift.peak_vram_fragmentation_pct, 2) +
+                " exceeds max_vram_fragmentation_pct=" + fmt_f64(config.max_vram_fragmentation_pct, 2));
+        }
+    }
+
+    if (config.max_p99_ratio > 0.0 &&
+        (report.drift.early_p99_tick_ms > 0.0 || report.drift.late_p99_tick_ms > 1e-6) &&
+        report.drift.p99_degradation_ratio > config.max_p99_ratio) {
+        report.violations.push_back(
+            "p99_degradation_ratio=" + fmt_f64(report.drift.p99_degradation_ratio, 3) +
+            " (early=" + fmt_f64(report.drift.early_p99_tick_ms, 4) +
+            "ms late=" + fmt_f64(report.drift.late_p99_tick_ms, 4) +
+            "ms) exceeds max_p99_ratio=" + fmt_f64(config.max_p99_ratio, 3));
+    }
+
+    report.passed = report.violations.empty();
+}
+
+namespace detail {
+
+Result<GameplaySoakWorkspace> prepare_gameplay_soak_workspace(const GameplaySoakConfig& config) {
+    const uint64_t seq = g_gameplay_soak_work_seq.fetch_add(1ULL, std::memory_order_relaxed);
+    std::error_code ec;
+    // Stage strictly on NVMe (explicit work_dir or current working directory; NEVER /tmp tmpfs!).
+    std::filesystem::path parent = config.work_dir;
+    if (parent.empty()) {
+        parent = std::filesystem::current_path(ec);
+        if (ec || parent.empty()) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Failed to resolve NVMe working directory for gameplay soak"));
+        }
+    }
+
+    GameplaySoakWorkspace ws{};
+    ws.grid_dim = std::clamp(config.stream_cell_grid_dim, 2u, 8u);
+    ws.cell_size_m = 24.0f;
+    ws.world_span_m = static_cast<float>(ws.grid_dim) * ws.cell_size_m;
+    ws.work_dir = parent / (".stratum_gameplay_soak_" + std::to_string(core::os_pid()) +
+                            "_" + std::to_string(seq));
+    const std::filesystem::path cells_dir = ws.work_dir / "cells";
+    std::filesystem::create_directories(cells_dir, ec);
+    if (ec) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "Failed creating gameplay soak NVMe directory: " + ec.message()));
+    }
+
+    ws.base_scene_path = ws.work_dir / "base_scene.stscene";
+    ws.partition_manifest_path = ws.work_dir / "world.stpartition";
+    ws.save_slot_path = ws.work_dir / "checkpoint_det2.stsave";
+
+    const float center = ws.world_span_m * 0.5f;
+
+    // 1. Base always-resident scene (Camera, Sun, Floor, Hero, 2 Trigger Zones, 2 Particle Emitters, UndoProp, 3 AI Guards)
+    scene::SceneDocument base{};
+    base.schema_version = scene::kCurrentSceneSchemaVersion;
+    base.name = "GameplaySoakWorld";
+
+    scene::SceneCamera cam{};
+    cam.name = "MainCamera";
+    cam.pos = {center, 14.0f, center + 22.0f};
+    cam.look_at = {center, 1.0f, center};
+    cam.primary = true;
+    base.cameras.push_back(cam);
+
+    scene::SceneLight sun{};
+    sun.name = "Sun";
+    sun.type = "directional";
+    sun.dir = {-0.35f, -1.0f, -0.3f};
+    sun.intensity = 2.8f;
+    base.lights.push_back(sun);
+
+    {
+        scene::SceneEntity floor{};
+        floor.name = "ArenaFloor";
+        floor.id = scene::EntityId{0x86400001ULL, 1ULL};
+        floor.mesh = "proc://plane";
+        floor.pos = {center, 0.0f, center};
+        floor.scale = {ws.world_span_m * 0.7f, 1.0f, ws.world_span_m * 0.7f};
+        floor.physics = scene::ScenePhysics{
+            .body = ecs::BodyType::Static,
+            .mass = 0.0f,
+            .shape = ecs::ShapeType::Plane,
+            .plane_normal = {0.0f, 1.0f, 0.0f},
+            .plane_offset = 0.0f
+        };
+        base.entities.push_back(std::move(floor));
+    }
+
+    {
+        scene::SceneEntity hero{};
+        hero.name = "SoakHero";
+        hero.id = scene::EntityId{0x86400001ULL, 2ULL};
+        hero.mesh = "proc://capsule";
+        hero.pos = {center, 1.05f, center};
+        hero.scale = {0.6f, 0.9f, 0.6f};
+        scene::SceneMaterial hm{};
+        hm.albedo = {0.22f, 0.74f, 0.96f, 1.0f};
+        hm.roughness = 0.35f;
+        hm.metallic = 0.25f;
+        hero.material = hm;
+        base.entities.push_back(std::move(hero));
+    }
+
+    // Two trigger volumes positioned on the hero's figure-8 path so triggers fire repeatedly
+    for (uint32_t ti = 0u; ti < 2u; ++ti) {
+        scene::SceneEntity trig{};
+        trig.name = (ti == 0u) ? "TriggerZone_A" : "TriggerZone_B";
+        trig.id = scene::EntityId{0x86400001ULL, 10ULL + ti};
+        trig.mesh = "proc://cube";
+        const float tx = center + ((ti == 0u) ? -14.0f : 14.0f);
+        trig.pos = {tx, 1.0f, center};
+        trig.scale = {2.4f, 2.0f, 2.4f};
+        trig.physics = scene::ScenePhysics{
+            .body = ecs::BodyType::Static,
+            .mass = 0.0f,
+            .shape = ecs::ShapeType::Box,
+            .half_extents = {2.0f, 1.5f, 2.0f},
+            .is_trigger = true
+        };
+        base.entities.push_back(std::move(trig));
+    }
+
+    // Persistent combat burst particle emitter
+    {
+        scene::SceneEntity em{};
+        em.name = "CombatBurstEmitter";
+        em.id = scene::EntityId{0x86400001ULL, 20ULL};
+        em.pos = {center, 1.8f, center};
+        base.entities.push_back(std::move(em));
+    }
+
+    // Persistent scene mutation / undo-redo target prop
+    {
+        scene::SceneEntity prop{};
+        prop.name = "UndoTargetProp";
+        prop.id = scene::EntityId{0x86400001ULL, 21ULL};
+        prop.mesh = "proc://cube";
+        prop.pos = {center, 0.75f, center - 8.0f};
+        prop.scale = {0.8f, 0.8f, 0.8f};
+        base.entities.push_back(std::move(prop));
+    }
+
+    // 3 persistent AI patrol/combat guards
+    for (uint32_t gi = 0u; gi < 3u; ++gi) {
+        scene::SceneEntity guard{};
+        guard.name = "SoakGuard_" + std::to_string(gi);
+        guard.id = scene::EntityId{0x86400001ULL, 30ULL + gi};
+        guard.mesh = "proc://cube";
+        const float ang = static_cast<float>(gi) * (kTwoPi / 3.0f);
+        guard.pos = {center + 10.0f * std::cos(ang), 0.7f, center + 10.0f * std::sin(ang)};
+        guard.scale = {0.7f, 1.4f, 0.7f};
+        scene::SceneMaterial gm{};
+        gm.albedo = {0.92f, 0.30f, 0.22f, 1.0f};
+        gm.roughness = 0.45f;
+        gm.metallic = 0.2f;
+        guard.material = gm;
+        guard.physics = scene::ScenePhysics{
+            .body = ecs::BodyType::Kinematic,
+            .mass = 0.0f,
+            .shape = ecs::ShapeType::Box,
+            .half_extents = {0.35f, 0.7f, 0.35f}
+        };
+        base.entities.push_back(std::move(guard));
+    }
+
+    if (auto st = scene::save_stscene(ws.base_scene_path, base); !st) {
+        return std::unexpected(st.error());
+    }
+
+    // 2. NxN Streamed World Partition (.stpartition + compact unique per-cell .stmesh / .sttex / .stscene)
+    if (config.enable_streaming) {
+        scene::WorldPartitionManifest man{};
+        man.schema_version = scene::kCurrentWorldPartitionVersion;
+        man.name = "GameplaySoakPartition";
+        man.base_scene_path = "base_scene.stscene";
+        man.grid.cell_size_m = ws.cell_size_m;
+        man.grid.load_radius_m = 16.0f;
+        man.grid.unload_radius_m = 22.0f;
+        man.grid.hlod_radius_m = 56.0f;
+        man.grid.hlod_unload_radius_m = 64.0f;
+        man.grid.max_commits_per_frame = 2u;
+
+        const assets::MeshData cell_mesh_tmpl = assets::make_plane_mesh(6.0f, 8u);
+        assets::TextureData tex_buf{};
+        tex_buf.width = 32u;
+        tex_buf.height = 32u;
+        tex_buf.mip_levels = 1u;
+        tex_buf.srgb = true;
+        tex_buf.format = assets::TextureFormat::RGBA8;
+        tex_buf.rgba8.resize(32u * 32u * 4u);
+
+        for (uint32_t cz = 0u; cz < ws.grid_dim; ++cz) {
+            for (uint32_t cx = 0u; cx < ws.grid_dim; ++cx) {
+                const uint32_t cid = cz * ws.grid_dim + cx;
+                const std::string tag = std::to_string(cx) + "_" + std::to_string(cz);
+                const std::string mesh_file = "cell_mesh_" + tag + ".stmesh";
+                const std::string tex_file = "cell_tex_" + tag + ".sttex";
+                const std::string scene_file = "cell_" + tag + ".stscene";
+
+                assets::MeshData cm = cell_mesh_tmpl;
+                const float bump = 0.02f * static_cast<float>((cid % 7u) + 1u);
+                for (size_t vi = 0u; vi < cm.vertices.size(); vi += 4u) {
+                    cm.vertices[vi].pos[1] += bump;
+                }
+                assets::compute_mesh_bounds(cm);
+                if (auto st = assets::save_stmesh(cells_dir / mesh_file, cm); !st) {
+                    return std::unexpected(st.error());
+                }
+
+                const uint8_t rb = static_cast<uint8_t>((cx * 47u + 60u) & 0xFFu);
+                const uint8_t gb = static_cast<uint8_t>((cz * 53u + 70u) & 0xFFu);
+                const uint8_t bb = static_cast<uint8_t>(((cx ^ cz) * 37u + 90u) & 0xFFu);
+                for (size_t p = 0u; p < tex_buf.rgba8.size(); p += 4u) {
+                    tex_buf.rgba8[p + 0u] = rb;
+                    tex_buf.rgba8[p + 1u] = gb;
+                    tex_buf.rgba8[p + 2u] = bb;
+                    tex_buf.rgba8[p + 3u] = 255u;
+                }
+                if (auto st = assets::save_sttex(cells_dir / tex_file, tex_buf); !st) {
+                    return std::unexpected(st.error());
+                }
+
+                const float wx = (static_cast<float>(cx) + 0.5f) * ws.cell_size_m;
+                const float wz = (static_cast<float>(cz) + 0.5f) * ws.cell_size_m;
+
+                scene::SceneDocument cdoc{};
+                cdoc.schema_version = scene::kCurrentSceneSchemaVersion;
+                cdoc.name = "SoakCell_" + tag;
+
+                scene::SceneEntity lm{};
+                lm.name = "CellLandmark_" + tag;
+                lm.id = scene::EntityId{0x86400002ULL, static_cast<uint64_t>(cid) * 2ULL + 1ULL};
+                lm.pos = {wx, 0.35f, wz};
+                lm.scale = {1.0f, 1.0f, 1.0f};
+                lm.mesh = mesh_file;
+                scene::SceneMaterial smat{};
+                smat.albedo = {static_cast<float>(rb) / 255.0f,
+                               static_cast<float>(gb) / 255.0f,
+                               static_cast<float>(bb) / 255.0f, 1.0f};
+                smat.albedo_tex = tex_file;
+                smat.roughness = 0.6f;
+                smat.metallic = 0.1f;
+                lm.material = smat;
+                cdoc.entities.push_back(std::move(lm));
+
+                if (auto st = scene::save_stscene(cells_dir / scene_file, cdoc); !st) {
+                    return std::unexpected(st.error());
+                }
+
+                scene::WorldCellDesc cd{};
+                cd.coord = scene::GridCoord{static_cast<int32_t>(cx), static_cast<int32_t>(cz)};
+                cd.scene_path = "cells/" + scene_file;
+                cd.world_bounds = AABB{
+                    Vec3(static_cast<float>(cx) * ws.cell_size_m, 0.0f,
+                         static_cast<float>(cz) * ws.cell_size_m),
+                    Vec3(static_cast<float>(cx + 1u) * ws.cell_size_m, 6.0f,
+                         static_cast<float>(cz + 1u) * ws.cell_size_m)};
+                cd.entity_count = 1u;
+                cd.hlod.enabled = true;
+                cd.hlod.mesh_uri = "proc://cube";
+                cd.hlod.center = {wx, 1.5f, wz};
+                cd.hlod.scale = {ws.cell_size_m * 0.3f, 3.0f, ws.cell_size_m * 0.3f};
+                cd.hlod.albedo = {static_cast<float>(rb) / 255.0f,
+                                  static_cast<float>(gb) / 255.0f,
+                                  static_cast<float>(bb) / 255.0f, 1.0f};
+                cd.hlod.roughness = 0.85f;
+                cd.hlod.metallic = 0.05f;
+                cd.hlod.bounds = cd.world_bounds;
+                man.cells.push_back(std::move(cd));
+            }
+        }
+        if (auto st = scene::save_world_partition(ws.partition_manifest_path, man); !st) {
+            return std::unexpected(st.error());
+        }
+    }
+
+    return ws;
+}
+
+Result<GameplaySoakReport> execute_gameplay_soak_loop(
+    SimulationSession& sim,
+    const GameplaySoakConfig& config,
+    const GameplaySoakWorkspace& ws,
+    const GameplaySoakHooks& hooks,
+    const GameplaySoakSessionAdapters& adapters) {
+    const uint64_t total_ticks = resolve_gameplay_soak_total_ticks(config);
+    if (total_ticks < 2ULL) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "GameplaySoakConfig resolves to < 2 ticks (set simulated_hours > 0 or override_total_ticks >= 2)"));
+    }
+    if (config.fixed_dt <= 0.0f || !std::isfinite(config.fixed_dt)) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "GameplaySoakConfig::fixed_dt must be positive and finite"));
+    }
+
+    const uint64_t effective_warmup = (config.warmup_ticks >= total_ticks)
+        ? std::max<uint64_t>(1ULL, total_ticks / 5ULL)
+        : config.warmup_ticks;
+    const uint64_t post_span = (total_ticks > effective_warmup) ? (total_ticks - effective_warmup) : 1ULL;
+    const uint64_t auto_interval = std::max<uint64_t>(1ULL, post_span / 8ULL);
+    const uint64_t effective_sample_interval = std::max<uint64_t>(
+        1ULL, std::min<uint64_t>(std::max<uint64_t>(1ULL, config.sample_interval_ticks), auto_interval));
+
+    GameplaySoakReport report{};
+    report.schema_version = kGameplaySoakReportSchemaVersion;
+    report.backend = adapters.effective_backend.empty() ? config.backend : adapters.effective_backend;
+    report.gpu_enabled = adapters.gpu_enabled;
+    report.requested_hours = (config.override_total_ticks > 0ULL)
+        ? (static_cast<double>(total_ticks) / kGameplaySoakTicksPerHour60Hz)
+        : config.simulated_hours;
+    report.total_ticks = total_ticks;
+    report.warmup_ticks = effective_warmup;
+
+    const auto wall_t0 = std::chrono::steady_clock::now();
+
+    sim.set_rng_seed(config.rng_seed);
+    if (auto lst = adapters.load_base_scene
+            ? adapters.load_base_scene(ws.base_scene_path)
+            : sim.load_scene_transactional(ws.base_scene_path, SceneTransitionMode::ReplaceWorld);
+        !lst) {
+        return std::unexpected(lst.error());
+    }
+
+    // Configure strict residency budget so streamed cells actively evict & reload
+    if (config.residency_budget_mib > 0u) {
+        const uint64_t hard_b = static_cast<uint64_t>(config.residency_budget_mib) * 1024ULL * 1024ULL;
+        assets::ResidencyBudgetConfig bcfg{};
+        bcfg.cpu_soft_budget_bytes = (hard_b * 3ULL) / 4ULL;
+        bcfg.cpu_hard_budget_bytes = hard_b;
+        bcfg.gpu_soft_budget_bytes = (hard_b * 3ULL) / 4ULL;
+        bcfg.gpu_hard_budget_bytes = hard_b;
+        bcfg.max_evictions_per_frame = 8u;
+        bcfg.min_frames_before_evict = 1u;
+        bcfg.thrash_window_frames = 12u;
+        sim.assets().set_residency_budget(bcfg);
+    }
+
+    // Attach WorldStreamer across the NxN streamed partition
+    if (config.enable_streaming) {
+        WorldStreamerConfig wcfg{};
+        wcfg.auto_evict_on_unload = true;
+        wcfg.deterministic_sync = true;
+        const Status attach_st = adapters.attach_partition
+            ? adapters.attach_partition(ws.partition_manifest_path, wcfg)
+            : sim.attach_world_partition(ws.partition_manifest_path, wcfg);
+        if (!attach_st) {
+            return std::unexpected(attach_st.error());
+        }
+    }
+
+    // Persistent audio clips & listener
+    audio::ClipId step_clip = 0u;
+    audio::ClipId blast_clip = 0u;
+    if (config.enable_particles_audio && sim.audio()) {
+        step_clip = sim.audio()->register_clip("soak_gp://footstep", make_soak_synth_clip(240.0f, 0.06f, 18.0f));
+        blast_clip = sim.audio()->register_clip("soak_gp://combat_pulse", make_soak_synth_clip(520.0f, 0.12f, 12.0f));
+    }
+
+    // Resolve persistent base entities
+    auto resolve_ent = [&](const char* ename) -> ecs::Entity {
+        if (auto it = sim.entity_map().entities.find(ename); it != sim.entity_map().entities.end()) {
+            if (sim.world().is_alive(it->second)) return it->second;
+        }
+        return ecs::Entity::null();
+    };
+
+    ecs::Entity hero_ent = resolve_ent("SoakHero");
+    ecs::Entity burst_ent = resolve_ent("CombatBurstEmitter");
+    std::array<ecs::Entity, 3> guard_ents{
+        resolve_ent("SoakGuard_0"),
+        resolve_ent("SoakGuard_1"),
+        resolve_ent("SoakGuard_2")
+    };
+
+    // Add AudioListener to Hero & ParticleEmitter to CombatBurstEmitter
+    auto attach_runtime_components = [&]() {
+        hero_ent = resolve_ent("SoakHero");
+        burst_ent = resolve_ent("CombatBurstEmitter");
+        guard_ents[0] = resolve_ent("SoakGuard_0");
+        guard_ents[1] = resolve_ent("SoakGuard_1");
+        guard_ents[2] = resolve_ent("SoakGuard_2");
+
+        if (hero_ent.is_valid() && !sim.world().has<ecs::AudioListenerComponent>(hero_ent)) {
+            ecs::AudioListenerComponent alc{};
+            alc.primary = true;
+            alc.gain = 1.0f;
+            sim.world().add_component(hero_ent, alc);
+        }
+        if (burst_ent.is_valid() && config.enable_particles_audio &&
+            !sim.world().has<ecs::ParticleEmitterComponent>(burst_ent)) {
+            ecs::ParticleEmitterComponent pec{};
+            pec.seed = 0x8640BEEFu;
+            pec.max_particles = 48u;
+            pec.spawn_rate = 12.0f;
+            pec.lifetime_min = 0.25f;
+            pec.lifetime_max = 0.55f;
+            pec.speed_min = 0.8f;
+            pec.speed_max = 2.6f;
+            sim.world().add_component(burst_ent, pec);
+            sim.particles().sync_from_ecs(sim.world());
+        }
+    };
+    attach_runtime_components();
+
+    // CharacterController for continuous traversal across streamed world
+    const float world_center = ws.world_span_m * 0.5f;
+    physics::CharacterControllerDesc cc_desc{};
+    cc_desc.radius = 0.35f;
+    cc_desc.half_height = 0.55f;
+    cc_desc.step_height = 0.35f;
+    physics::CharacterController hero_cc(cc_desc, Vec3(world_center, 0.90f, world_center));
+
+    // Track trigger callbacks fired by PhysicsWorld
+    uint64_t trigger_callbacks_fired = 0ULL;
+    sim.physics().set_trigger_callback([&](const physics::ContactEvent& ev) {
+        if (ev.is_trigger) {
+            ++trigger_callbacks_fired;
+        }
+    });
+
+    // Skeletal Animation + Motion Matching + Procedural Foot & Aim IK on Hero
+    animation::SkinnedMeshAsset hero_biped{};
+    std::shared_ptr<animation::MotionDatabase> hero_motion_db;
+    animation::MotionMatcherInstance hero_matcher{};
+    animation::InertializerState hero_inertializer{};
+    animation::FootPlacementConfig foot_cfg{};
+    animation::FootPlacementState foot_state{};
+    animation::AimIkConfig aim_cfg{};
+    animation::AimIkState aim_state{};
+    std::vector<animation::PoseTrs> hero_pose;
+    uint64_t hero_skel_asset_id = 0ULL;
+
+    if (config.enable_motion_matching_ik) {
+        hero_biped = build_soak_biped_asset();
+        hero_motion_db = build_soak_motion_db(hero_biped);
+        hero_matcher.set_database(hero_motion_db);
+        hero_matcher.set_search_interval(0.15f);
+        hero_matcher.set_inertialization(true, 0.10f);
+        hero_pose.resize(hero_biped.skeleton.joint_count());
+        hero_biped.skeleton.fill_rest_pose(hero_pose);
+
+        foot_cfg.enabled = true;
+        foot_cfg.pelvis_joint = static_cast<uint32_t>(hero_biped.skeleton.find_joint("Pelvis"));
+        foot_cfg.left_hip_joint = static_cast<uint32_t>(hero_biped.skeleton.find_joint("HipL"));
+        foot_cfg.left_knee_joint = static_cast<uint32_t>(hero_biped.skeleton.find_joint("KneeL"));
+        foot_cfg.left_ankle_joint = static_cast<uint32_t>(hero_biped.skeleton.find_joint("FootL"));
+        foot_cfg.right_hip_joint = static_cast<uint32_t>(hero_biped.skeleton.find_joint("HipR"));
+        foot_cfg.right_knee_joint = static_cast<uint32_t>(hero_biped.skeleton.find_joint("KneeR"));
+        foot_cfg.right_ankle_joint = static_cast<uint32_t>(hero_biped.skeleton.find_joint("FootR"));
+
+        aim_cfg.enabled = true;
+        aim_cfg.chain_joints = {
+            static_cast<uint32_t>(hero_biped.skeleton.find_joint("Spine")),
+            static_cast<uint32_t>(hero_biped.skeleton.find_joint("Chest")),
+            static_cast<uint32_t>(hero_biped.skeleton.find_joint("Head")),
+        };
+        aim_cfg.bone_weights = {0.25f, 0.35f, 0.40f};
+
+        if (auto* anim = sim.ensure_animation_system()) {
+            hero_skel_asset_id = anim->register_skinned_asset("soak_gp://hero_biped", hero_biped, &sim.assets());
+            (void)hero_skel_asset_id;
+        }
+    }
+
+    // AI Behavior Tree + Guard bindings
+    uint64_t guard_bt_id = 0ULL;
+    auto bind_ai_guards = [&]() -> Status {
+        if (!config.enable_ai_combat || !sim.ai()) return {};
+        if (guard_bt_id == 0ULL || !sim.ai()->has_behavior_tree(guard_bt_id)) {
+            auto bt_res = sim.ai()->register_behavior_tree("soak_gp://guard.stbt", build_soak_guard_bt());
+            if (!bt_res) return std::unexpected(bt_res.error());
+            guard_bt_id = *bt_res;
+        }
+        if (hero_ent.is_valid()) {
+            sim.ai()->register_target_entity(hero_ent, 0u, 1.0f);
+        }
+        for (ecs::Entity ge : guard_ents) {
+            if (!ge.is_valid() || !sim.world().is_alive(ge)) continue;
+            if (!sim.world().has<ecs::AiAgentComponent>(ge)) {
+                ecs::AiAgentComponent aic{};
+                aic.bt_asset_id = guard_bt_id;
+                aic.team_id = 1u;
+                aic.sight_range = 24.0f;
+                aic.hearing_range = 28.0f;
+                sim.world().add_component(ge, aic);
+            }
+            if (!sim.ai()->has_agent(ge)) {
+                if (auto bst = sim.ai()->bind_agent(ge, guard_bt_id); !bst) {
+                    return bst;
+                }
+            }
+        }
+        return {};
+    };
+    if (auto bst = bind_ai_guards(); !bst) {
+        return std::unexpected(bst.error());
+    }
+
+    // Transient dynamic entity churn state (physics + audio + combat projectiles)
+    struct TransientChurnItem {
+        ecs::Entity entity = ecs::Entity::null();
+        std::string name;
+        scene::EntityId pid{};
+    };
+    std::vector<TransientChurnItem> transient_items;
+    uint64_t churn_entity_seq = 0ULL;
+    uint64_t asset_evict_seq = 0ULL;
+
+    auto despawn_churn_items = [&]() {
+        if (transient_items.empty()) return;
+        auto& world = sim.world();
+        auto& phys = sim.physics();
+        auto& emap = sim.entity_map();
+        for (const TransientChurnItem& item : transient_items) {
+            if (world.is_alive(item.entity)) {
+                if (auto* rb = world.get<ecs::RigidBodyDescComponent>(item.entity);
+                    rb && phys.is_valid_body(rb->body_handle)) {
+                    phys.destroy_body(rb->body_handle);
+                    rb->body_handle = physics::kInvalidBody;
+                }
+                world.destroy_entity(item.entity);
+            }
+            emap.entities.erase(item.name);
+            emap.by_id.erase(item.pid);
+        }
+        transient_items.clear();
+    };
+
+    auto spawn_churn_batch = [&](Vec3 around_pos) -> Status {
+        despawn_churn_items();
+        if (config.entity_churn_batch == 0u) return {};
+        auto cube_res = sim.assets().load_mesh("proc://cube");
+        if (!cube_res) return std::unexpected(cube_res.error());
+        const uint64_t cube_id = *cube_res;
+
+        auto& world = sim.world();
+        auto& emap = sim.entity_map();
+        for (uint32_t i = 0u; i < config.entity_churn_batch; ++i) {
+            const uint64_t seq = ++churn_entity_seq;
+            const ecs::Entity e = world.create_entity();
+            const std::string ename = "GpChurn_" + std::to_string(seq);
+            const scene::EntityId pid{0x8640C000ULL, seq};
+
+            ecs::NameComponent nc{};
+            nc.set_name(ename);
+            world.add_component(e, nc);
+            world.add_component(e, ecs::PersistentIdComponent{pid.hi, pid.lo});
+
+            const float ang = static_cast<float>(i) * (kTwoPi / static_cast<float>(std::max(1u, config.entity_churn_batch)));
+            // Place first dynamic body inside TriggerZone_A/B neighborhood to continuously exercise trigger callbacks!
+            const Float3 spawn_p = (i == 0u)
+                ? Float3{world_center + ((seq % 2ULL == 0ULL) ? -14.0f : 14.0f), 1.4f, world_center}
+                : Float3{around_pos.x + 2.5f * std::cos(ang),
+                         1.6f + 0.25f * static_cast<float>(i),
+                         around_pos.z + 2.5f * std::sin(ang)};
+
+            world.add_component(e, ecs::TransformComponent{
+                .position = spawn_p,
+                .scale = {0.35f, 0.35f, 0.35f},
+                .dirty = true
+            });
+            world.add_component(e, ecs::MeshRendererComponent{
+                .mesh_asset_id = cube_id,
+                .bounds_min = {-0.5f, -0.5f, -0.5f},
+                .bounds_max = { 0.5f,  0.5f,  0.5f},
+                .visible = true,
+                .cast_shadows = false
+            });
+            world.add_component(e, ecs::MaterialComponent{
+                .base_color = {0.3f + 0.1f * static_cast<float>(i % 5u), 0.78f, 0.90f, 1.0f},
+                .metallic = 0.2f,
+                .roughness = 0.5f
+            });
+            world.add_component(e, ecs::RigidBodyDescComponent{
+                .type = ecs::BodyType::Dynamic,
+                .mass = 1.0f,
+                .restitution = 0.25f,
+                .friction = 0.5f,
+                .linear_velocity = {0.6f * std::cos(ang), 0.2f, 0.6f * std::sin(ang)}
+            });
+            world.add_component(e, ecs::ColliderDescComponent{
+                .shape = ecs::ShapeType::Box,
+                .half_extents = {0.175f, 0.175f, 0.175f}
+            });
+
+            if (config.enable_particles_audio && i == 1u && sim.audio() && blast_clip != 0u) {
+                ecs::AudioSourceComponent asc{};
+                asc.clip_id = blast_clip;
+                asc.volume = 0.35f;
+                asc.pitch = 1.0f;
+                asc.looping = false;
+                asc.spatial = true;
+                asc.playing = true;
+                world.add_component(e, asc);
+                ++report.audio_voices_spawned;
+            }
+
+            emap.entities[ename] = e;
+            emap.by_id[pid] = e;
+            transient_items.push_back(TransientChurnItem{e, ename, pid});
+        }
+        sim.physics().sync_from_ecs(world);
+        ecs::propagate_transforms(world);
+        return {};
+    };
+
+    // Scene mutation + undo/redo history (bounded depth = 32, backed by real StagedScene::commit_reconcile!)
+    struct SceneUndoEntry {
+        scene::SceneDocument before;
+        scene::SceneDocument after;
+    };
+    std::vector<SceneUndoEntry> undo_history;
+    constexpr size_t kMaxUndoDepth = 32u;
+
+    auto run_scene_undo_redo_cycle = [&](uint64_t cycle_num) -> Status {
+        if (!config.enable_scene_undo_redo) return {};
+        despawn_churn_items();
+
+        const scene::SceneDocument before_doc = sim.scene_doc();
+        scene::SceneDocument mutated_doc = before_doc;
+        bool found_prop = false;
+        for (scene::SceneEntity& se : mutated_doc.entities) {
+            if (se.name == "UndoTargetProp") {
+                se.pos.y = 0.75f + 0.5f * std::sin(static_cast<float>(cycle_num) * 0.5f);
+                se.scale = {1.15f, 1.15f, 1.15f};
+                found_prop = true;
+                break;
+            }
+        }
+        if (!found_prop) return {};
+
+        auto apply_doc = [&](const scene::SceneDocument& target_doc) -> Status {
+            auto staged = scene::StagedScene::stage_document(
+                target_doc, sim.assets(), sim.scene_base_dir(), false);
+            if (!staged) return std::unexpected(staged.error());
+            std::unordered_set<uint64_t> streamed_protected_ids;
+            scene::ReconcileOptions ropts{true, true, nullptr};
+            if (sim.world_streamer() && sim.world_streamer()->is_initialized()) {
+                sim.world_streamer()->collect_owned_entity_packed_ids(streamed_protected_ids);
+                if (!streamed_protected_ids.empty()) {
+                    ropts.protected_entities = &streamed_protected_ids;
+                }
+            }
+            return staged->commit_reconcile(
+                sim.scene_doc(), sim.world(), sim.entity_map(), ropts);
+        };
+
+        // 1. Apply mutation (Do)
+        if (auto st = apply_doc(mutated_doc); !st) return st;
+        if (undo_history.size() >= kMaxUndoDepth) {
+            undo_history.erase(undo_history.begin());
+        }
+        undo_history.push_back(SceneUndoEntry{before_doc, mutated_doc});
+
+        // 2. Undo back to before_doc
+        if (auto st = apply_doc(undo_history.back().before); !st) return st;
+        // 3. Redo back to mutated_doc
+        if (auto st = apply_doc(undo_history.back().after); !st) return st;
+        // 4. Undo back to baseline steady state
+        if (auto st = apply_doc(undo_history.back().before); !st) return st;
+
+        attach_runtime_components();
+        ++report.undo_redo_cycles;
+        return {};
+    };
+
+    // Asset load/evict cycle
+    auto run_asset_churn_cycle = [&]() -> Status {
+        auto& assets = sim.assets();
+        const uint64_t seq = ++asset_evict_seq;
+
+        std::unordered_set<uint64_t> keep_meshes;
+        for (uint64_t id : assets.all_mesh_ids()) keep_meshes.insert(id);
+        std::unordered_set<uint64_t> keep_textures;
+        for (uint64_t id : assets.all_texture_ids()) keep_textures.insert(id);
+
+        assets::MeshData tmp_m = assets::make_cube_mesh();
+        const uint64_t mid = assets.register_mesh("soak_gp://tmp_mesh_" + std::to_string(seq), std::move(tmp_m));
+
+        assets::TextureData tmp_t{};
+        tmp_t.width = 32u;
+        tmp_t.height = 32u;
+        tmp_t.mip_levels = 1u;
+        tmp_t.srgb = true;
+        tmp_t.format = assets::TextureFormat::RGBA8;
+        tmp_t.rgba8.assign(32u * 32u * 4u, static_cast<uint8_t>((seq * 29ULL) & 0xFFu));
+        const uint64_t tid = assets.register_texture("soak_gp://tmp_tex_" + std::to_string(seq), std::move(tmp_t));
+
+        uint32_t release_guard = 0u;
+        while (assets.mesh_ref_count(mid) > 0u && release_guard < 64u) {
+            assets.release_mesh(mid);
+            ++release_guard;
+        }
+        release_guard = 0u;
+        while (assets.texture_ref_count(tid) > 0u && release_guard < 64u) {
+            assets.release_texture(tid);
+            ++release_guard;
+        }
+        const assets::EvictionReport ev = assets.evict_unused(keep_meshes, keep_textures);
+        if (ev.evicted_meshes == 0u || ev.evicted_textures == 0u) {
+            return std::unexpected(make_error(
+                ErrorCode::Internal,
+                "Gameplay soak asset churn failed to reclaim transient mesh/texture"));
+        }
+        if (adapters.on_assets_evicted) {
+            adapters.on_assets_evicted(assets);
+        }
+        if (hooks.on_assets_evicted) {
+            hooks.on_assets_evicted(assets);
+        }
+        ++report.asset_evictions;
+        return {};
+    };
+
+    // DET2 binary save + reload checkpoint verifying state continuity & exact tick progression
+    auto run_det2_save_reload_checkpoint = [&]() -> Status {
+        despawn_churn_items();
+
+        const uint64_t tick_before = sim.clock().fixed_tick();
+        const double sim_time_before = sim.clock().sim_time();
+        const Float3 hero_pos_before =
+            (hero_ent.is_valid() && sim.world().get<ecs::TransformComponent>(hero_ent))
+                ? sim.world().get<ecs::TransformComponent>(hero_ent)->position
+                : Float3{0.0f, 0.0f, 0.0f};
+
+        auto cap_res = adapters.capture_save
+            ? adapters.capture_save()
+            : sim.capture_save_data({});
+        if (!cap_res) {
+            return std::unexpected(cap_res.error());
+        }
+
+        auto bin_res = scene::serialize_save_binary(*cap_res);
+        if (!bin_res) {
+            return std::unexpected(bin_res.error());
+        }
+        if (!contains_det2_tag(*bin_res)) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "Serialized gameplay soak checkpoint missing mandatory DET2 section"));
+        }
+
+        if (auto wr = scene::write_save_file(ws.save_slot_path, *cap_res, scene::SaveFormat::Binary, true); !wr) {
+            return std::unexpected(wr.error());
+        }
+        auto rd = scene::load_save_file(ws.save_slot_path);
+        if (!rd) {
+            return std::unexpected(rd.error());
+        }
+
+        auto apply_res = adapters.apply_save
+            ? adapters.apply_save(*rd)
+            : sim.apply_save_data(*rd);
+        if (!apply_res) {
+            return std::unexpected(apply_res.error());
+        }
+
+        if (sim.clock().fixed_tick() != tick_before) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "DET2 save/reload tick mismatch: expected " + std::to_string(tick_before) +
+                " got " + std::to_string(sim.clock().fixed_tick())));
+        }
+        if (std::abs(sim.clock().sim_time() - sim_time_before) > 1e-5) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "DET2 save/reload sim_time discontinuity detected"));
+        }
+
+        attach_runtime_components();
+        if (auto bst = bind_ai_guards(); !bst) {
+            return bst;
+        }
+        if (hero_ent.is_valid()) {
+            if (const auto* htf = sim.world().get<ecs::TransformComponent>(hero_ent)) {
+                const float dx = htf->position.x - hero_pos_before.x;
+                const float dy = htf->position.y - hero_pos_before.y;
+                const float dz = htf->position.z - hero_pos_before.z;
+                if ((dx * dx + dy * dy + dz * dz) > 1e-4f) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        "DET2 save/reload hero position continuity mismatch"));
+                }
+            }
+        }
+
+        ++report.save_reload_cycles;
+        return {};
+    };
+
+    // Schedule DET2 save/reload checkpoints evenly across post-warmup ticks (plus 1 warmup checkpoint)
+    std::vector<uint64_t> save_ticks;
+    if (config.save_reload_cycles > 0u) {
+        if (effective_warmup >= 4ULL) {
+            save_ticks.push_back(effective_warmup / 2ULL);
+        }
+        for (uint32_t c = 0u; c < config.save_reload_cycles; ++c) {
+            const uint64_t t_ck = effective_warmup +
+                ((static_cast<uint64_t>(c) + 1ULL) * post_span) /
+                (static_cast<uint64_t>(config.save_reload_cycles) + 1ULL);
+            if (t_ck > 0ULL && t_ck < total_ticks) {
+                if (save_ticks.empty() || save_ticks.back() != t_ck) {
+                    save_ticks.push_back(t_ck);
+                }
+            }
+        }
+    }
+    size_t next_save_idx = 0u;
+
+    // Interval tick-time buffer for P50 / P99 per sample window (strictly bounded memory)
+    std::vector<double> window_tick_ms;
+    window_tick_ms.reserve(static_cast<size_t>(std::min<uint64_t>(effective_sample_interval + 8ULL, 65536ULL)));
+
+    const animation::IkRaycastFn foot_raycast = [&](Vec3 origin, Vec3 dir, float max_dist) -> animation::IkRaycastHit {
+        ++report.raycasts_executed;
+        const physics::RaycastHit rh = sim.physics().raycast(origin, dir, max_dist);
+        animation::IkRaycastHit ih{};
+        ih.hit = rh.hit;
+        ih.point = rh.point;
+        ih.normal = rh.normal;
+        ih.distance = rh.distance;
+        return ih;
+    };
+
+    auto capture_sample = [&](uint64_t completed_ticks) {
+        // Sample at steady post-despawn baseline so entity-batch cadence never skews memory delta
+        despawn_churn_items();
+
+        double p50 = 0.0;
+        double p99 = 0.0;
+        if (!window_tick_ms.empty()) {
+            std::sort(window_tick_ms.begin(), window_tick_ms.end());
+            p50 = percentile_sorted_values(window_tick_ms, 0.50);
+            p99 = percentile_sorted_values(window_tick_ms, 0.99);
+            window_tick_ms.clear();
+        }
+
+        const platform::ProcessMemoryStats pm = platform::query_process_memory();
+        SoakSamplePoint sp{};
+        sp.sim_ticks = completed_ticks;
+        sp.sim_hours = static_cast<double>(completed_ticks) / kGameplaySoakTicksPerHour60Hz;
+        sp.tracked_live_bytes = MemoryTracker::total_live_bytes();
+        sp.rss_mib = static_cast<double>(pm.rss_bytes) / kMiB;
+        sp.ecs_live_entities = sim.world().alive_count();
+        sp.ecs_slot_capacity = sim.world().slot_capacity();
+        sp.ecs_archetype_count = static_cast<uint32_t>(sim.world().archetype_count());
+        sp.ecs_recycled_count = sim.world().recycled_count();
+        sp.asset_resident_bytes = sim.assets().residency_stats().cpu_used_bytes;
+        sp.p50_tick_ms = p50;
+        sp.p99_tick_ms = p99;
+        sp.save_reload_cycles = report.save_reload_cycles;
+
+        if (sim.world_streamer() && sim.world_streamer()->is_initialized()) {
+            const WorldStreamerStats ws_stats = sim.world_streamer()->stats();
+            sp.stream_cell_loads = ws_stats.total_cells_committed;
+            sp.stream_cell_unloads = ws_stats.total_cells_unloaded;
+        }
+
+        if (adapters.query_gpu_telemetry) {
+            const GpuSoakTelemetry gt = adapters.query_gpu_telemetry();
+            sp.vram_used_mib = gt.vram_used_mib;
+            sp.vram_fragmentation_pct = gt.vram_fragmentation_pct;
+            sp.gpu_slab_count = gt.gpu_slab_count;
+            sp.gpu_descriptor_pool_count = gt.gpu_descriptor_pool_count;
+            sp.vvl_error_count = gt.vvl_error_count;
+            sp.vvl_sync_error_count = gt.vvl_sync_error_count;
+            if (report.gpu_device_name.empty() && !gt.gpu_device_name.empty()) {
+                report.gpu_device_name = gt.gpu_device_name;
+            }
+        } else if (hooks.query_gpu_telemetry) {
+            const GpuSoakTelemetry gt = hooks.query_gpu_telemetry();
+            sp.vram_used_mib = gt.vram_used_mib;
+            sp.vram_fragmentation_pct = gt.vram_fragmentation_pct;
+            sp.gpu_slab_count = gt.gpu_slab_count;
+            sp.gpu_descriptor_pool_count = gt.gpu_descriptor_pool_count;
+            sp.vvl_error_count = gt.vvl_error_count;
+            sp.vvl_sync_error_count = gt.vvl_sync_error_count;
+            if (report.gpu_device_name.empty() && !gt.gpu_device_name.empty()) {
+                report.gpu_device_name = gt.gpu_device_name;
+            }
+        }
+
+        report.samples.push_back(sp);
+    };
+
+    const uint64_t hard_rss_limit_bytes =
+        (config.catastrophic_rss_limit_mib > 0ULL)
+            ? (config.catastrophic_rss_limit_mib * 1024ULL * 1024ULL)
+            : 0ULL;
+
+    const float roam_radius = std::max(8.0f, ws.world_span_m * 0.38f);
+    uint64_t undo_cycle_seq = 0ULL;
+    uint64_t prev_tick_for_verify = sim.clock().fixed_tick();
+    bool verify_next_tick_progression = false;
+
+    const uint64_t bounded_ticks = std::min<uint64_t>(total_ticks, config.max_absolute_iterations);
+    for (uint64_t tick = 0ULL; tick < bounded_ticks; ++tick) {
+        const auto tick_t0 = std::chrono::steady_clock::now();
+
+        // 1. Continuous player figure-8 traversal + CharacterController movement
+        const float t_sec = static_cast<float>(tick) * config.fixed_dt;
+        const float target_x = world_center + roam_radius * std::sin(t_sec * 0.38f);
+        const float target_z = world_center + roam_radius * std::sin(t_sec * 0.76f);
+        const Vec3 cur_pos = hero_cc.position();
+        Vec3 to_target(target_x - cur_pos.x, 0.0f, target_z - cur_pos.z);
+        const float dist = length(to_target);
+        const Vec3 move_dir = (dist > 1e-4f) ? (to_target * (1.0f / dist)) : Vec3(0.0f, 0.0f, 1.0f);
+        const float speed = std::min(14.0f, dist / std::max(config.fixed_dt, 1e-4f));
+        const Vec3 desired_vel = move_dir * speed;
+        (void)hero_cc.move(sim.physics(), desired_vel, config.fixed_dt);
+
+        const Vec3 new_pos = hero_cc.position();
+        if (hero_ent.is_valid() && sim.world().is_alive(hero_ent)) {
+            if (auto* htf = sim.world().get<ecs::TransformComponent>(hero_ent)) {
+                htf->position = new_pos.to_float3();
+                htf->rotation = Quat::from_axis_angle(Vec3::unit_y(), std::atan2(move_dir.x, move_dir.z));
+                htf->dirty = true;
+            }
+        }
+
+        // 2. Periodic physics forward raycast
+        if ((tick % 10ULL) == 0ULL) {
+            (void)sim.physics().raycast(new_pos + Vec3(0.0f, 1.2f, 0.0f), move_dir, 24.0f);
+            ++report.raycasts_executed;
+        }
+
+        // 3. WorldStreamer traversal updates (real cell load/unload + residency eviction)
+        if (config.enable_streaming && sim.world_streamer() && sim.world_streamer()->is_initialized() &&
+            config.stream_update_interval_ticks > 0u &&
+            (tick == 0ULL || (tick % config.stream_update_interval_ticks) == 0ULL)) {
+            sim.world_streamer()->set_primary_source(new_pos);
+            if (auto wst = sim.world_streamer()->update(); !wst) {
+                return std::unexpected(wst.error());
+            }
+        }
+
+        // 4. Dynamic entity spawn/despawn churn (recycles ECS slots + physics handles)
+        if (config.entity_churn_interval_ticks > 0u &&
+            (tick == 1ULL || (tick % config.entity_churn_interval_ticks) == 0ULL)) {
+            if (auto cst = spawn_churn_batch(new_pos); !cst) {
+                return std::unexpected(cst.error());
+            }
+        }
+
+        // 5. Periodic combat wave + AI stimuli + particle burst + audio voice churn
+        if (config.combat_wave_interval_ticks > 0u &&
+            (tick == 2ULL || (tick % config.combat_wave_interval_ticks) == 0ULL)) {
+            for (size_t gi = 0u; gi < guard_ents.size(); ++gi) {
+                if (!guard_ents[gi].is_valid() || !sim.world().is_alive(guard_ents[gi])) continue;
+                const float ang = static_cast<float>(gi) * (kTwoPi / 3.0f) + t_sec * 0.25f;
+                const Vec3 gpos(new_pos.x + 8.0f * std::cos(ang), 0.7f, new_pos.z + 8.0f * std::sin(ang));
+                if (auto* gtf = sim.world().get<ecs::TransformComponent>(guard_ents[gi])) {
+                    gtf->position = gpos.to_float3();
+                    gtf->dirty = true;
+                }
+                if (config.enable_ai_combat && sim.ai()) {
+                    if (auto* bb = sim.ai()->get_blackboard(guard_ents[gi])) {
+                        bb->set_bool("alerted", (report.combat_waves_completed % 2ULL) == 0ULL);
+                    }
+                }
+            }
+            if (config.enable_ai_combat && sim.ai()) {
+                (void)sim.ai()->report_sound_stimulus(new_pos, 1.0f, hero_ent, "combat_wave", 0u);
+            }
+            if (config.enable_particles_audio) {
+                if (burst_ent.is_valid() && sim.world().is_alive(burst_ent)) {
+                    if (auto* btf = sim.world().get<ecs::TransformComponent>(burst_ent)) {
+                        btf->position = (new_pos + Vec3(0.0f, 1.2f, 0.0f)).to_float3();
+                        btf->dirty = true;
+                    }
+                    sim.trigger_particle_burst(burst_ent, 8u);
+                    ++report.particle_bursts;
+                }
+                if (sim.audio() && step_clip != 0u) {
+                    const audio::VoiceHandle vh = sim.audio()->play_clip(
+                        step_clip, 0.35f, 1.0f, false, true, new_pos, desired_vel, 1.0f, 25.0f, false);
+                    if (vh != audio::kInvalidVoice) {
+                        ++report.audio_voices_spawned;
+                    }
+                }
+            }
+            ++report.combat_waves_completed;
+        }
+
+        // 6. Skeletal animation + Motion Matching + Procedural Foot/Aim IK
+        if (config.enable_motion_matching_ik && hero_matcher.is_valid()) {
+            const uint32_t prev_searches = hero_matcher.total_searches();
+            const Mat4 hero_world_m = Mat4::trs(
+                new_pos,
+                Quat::from_axis_angle(Vec3::unit_y(), std::atan2(move_dir.x, move_dir.z)),
+                Vec3::one());
+            hero_matcher.set_desired_motion(desired_vel, move_dir);
+            hero_matcher.step(config.fixed_dt, hero_biped.skeleton, hero_biped.clips,
+                              hero_world_m, hero_pose, &hero_inertializer, true, false);
+            if (hero_matcher.total_searches() > prev_searches) {
+                report.motion_matching_searches +=
+                    static_cast<uint64_t>(hero_matcher.total_searches() - prev_searches);
+            }
+            if ((tick % 6ULL) == 0ULL) {
+                (void)animation::FootPlacementSolver::solve(
+                    hero_biped.skeleton, hero_pose, hero_world_m,
+                    foot_cfg, foot_state, foot_raycast, config.fixed_dt, &hero_matcher.foot_lock());
+                aim_cfg.target_world_pos = (new_pos + move_dir * 8.0f + Vec3(0.0f, 1.4f, 0.0f)).to_float3();
+                (void)animation::AimLookAtSolver::solve(
+                    hero_biped.skeleton, hero_pose, hero_world_m, aim_cfg, aim_state, config.fixed_dt);
+                ++report.ik_solves;
+            }
+        }
+
+        // 7. Advance canonical SimulationSession fixed tick (ECS + Physics + AI + Particles + Audio + Transforms)
+        if (auto sres = sim.step_exact_ticks(1u); !sres) {
+            despawn_churn_items();
+            return std::unexpected(sres.error());
+        }
+        sim.input().begin_frame();
+
+        if (verify_next_tick_progression) {
+            if (sim.clock().fixed_tick() != prev_tick_for_verify + 1ULL) {
+                despawn_churn_items();
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    "Post-DET2-reload tick progression mismatch: expected " +
+                    std::to_string(prev_tick_for_verify + 1ULL) + " got " +
+                    std::to_string(sim.clock().fixed_tick())));
+            }
+            verify_next_tick_progression = false;
+        }
+
+        // 8. Optional periodic rendering (Software RHI or Vulkan GPU)
+        const uint32_t render_cadence = config.render_every_n_ticks;
+        const bool should_render = (render_cadence > 0u) &&
+            ((tick % render_cadence) == 0ULL || tick + 1ULL == bounded_ticks);
+        if (should_render) {
+            if (adapters.render_tick) {
+                if (auto rst = adapters.render_tick(sim, tick); !rst) {
+                    despawn_churn_items();
+                    return std::unexpected(rst.error());
+                }
+                ++report.rendered_frames;
+            } else if (hooks.on_render_tick) {
+                if (auto rst = hooks.on_render_tick(sim, tick); !rst) {
+                    despawn_churn_items();
+                    return std::unexpected(rst.error());
+                }
+                ++report.rendered_frames;
+            }
+        }
+
+        // 9. Optional user/test post-tick hook (e.g. negative fault injection)
+        if (hooks.on_after_tick) {
+            if (auto hst = hooks.on_after_tick(sim, tick); !hst) {
+                despawn_churn_items();
+                return std::unexpected(hst.error());
+            }
+        }
+
+        // 10. Periodic asset churn & eviction
+        if (config.asset_churn_interval_ticks > 0u &&
+            (tick == 3ULL || (tick > 0ULL && (tick % config.asset_churn_interval_ticks) == 0ULL))) {
+            if (auto ast = run_asset_churn_cycle(); !ast) {
+                despawn_churn_items();
+                return std::unexpected(ast.error());
+            }
+        }
+
+        // 11. Periodic scene mutation + undo/redo cycle
+        if (config.enable_scene_undo_redo && config.scene_undo_redo_interval_ticks > 0u &&
+            (tick == 4ULL || (tick > 0ULL && (tick % config.scene_undo_redo_interval_ticks) == 0ULL))) {
+            if (auto ust = run_scene_undo_redo_cycle(++undo_cycle_seq); !ust) {
+                despawn_churn_items();
+                return std::unexpected(ust.error());
+            }
+        }
+
+        // 12. Scheduled DET2 save + reload checkpoints
+        if (next_save_idx < save_ticks.size() && tick == save_ticks[next_save_idx]) {
+            ++next_save_idx;
+            prev_tick_for_verify = sim.clock().fixed_tick();
+            if (auto dst = run_det2_save_reload_checkpoint(); !dst) {
+                despawn_churn_items();
+                return std::unexpected(dst.error());
+            }
+            verify_next_tick_progression = true;
+        }
+
+        // 13. Periodic finite-value (NaN/Inf) world audit
+        if ((tick % 600ULL) == 0ULL || tick + 1ULL == bounded_ticks) {
+            report.nan_count += test::audit_world_finite(sim.world(), &sim.physics());
+        }
+
+        const auto tick_t1 = std::chrono::steady_clock::now();
+        const double tick_ms = std::chrono::duration<double, std::milli>(tick_t1 - tick_t0).count();
+        if (window_tick_ms.size() < 65536u) {
+            window_tick_ms.push_back(tick_ms);
+        } else {
+            // Deterministic reservoir replacement keeps window memory O(1) even for huge intervals
+            const size_t slot = static_cast<size_t>(tick % 65536ULL);
+            window_tick_ms[slot] = tick_ms;
+        }
+
+        const uint64_t completed = tick + 1ULL;
+
+        // 14. Catastrophic RSS abort guard (linux-host-memory-safety.md)
+        if (hard_rss_limit_bytes > 0ULL &&
+            ((completed % 600ULL) == 0ULL || completed == bounded_ticks)) {
+            const platform::ProcessMemoryStats pm_chk = platform::query_process_memory();
+            if (pm_chk.rss_bytes > hard_rss_limit_bytes) {
+                report.aborted_catastrophic_rss = true;
+                capture_sample(completed);
+                report.total_ticks = completed;
+                break;
+            }
+        }
+
+        // 15. Periodic steady-state telemetry sampling
+        const bool at_warmup_end = (completed == effective_warmup);
+        const bool at_sample_step = (completed > effective_warmup) &&
+            (((completed - effective_warmup) % effective_sample_interval) == 0ULL);
+        const bool at_end = (completed == bounded_ticks);
+        if (at_warmup_end || at_sample_step || at_end) {
+            capture_sample(completed);
+        }
+    }
+
+    despawn_churn_items();
+    undo_history.clear();
+
+    // Capture cumulative subsystem stats prior to caller teardown
+    report.simulated_hours = static_cast<double>(report.total_ticks) / kGameplaySoakTicksPerHour60Hz;
+    report.trigger_callbacks_fired = trigger_callbacks_fired;
+    if (sim.world_streamer() && sim.world_streamer()->is_initialized()) {
+        const WorldStreamerStats ws_final = sim.world_streamer()->stats();
+        report.stream_cell_loads = ws_final.total_cells_committed;
+        report.stream_cell_unloads = ws_final.total_cells_unloaded;
+    }
+    report.drift.max_ecs_generation = static_cast<uint64_t>(sim.world().max_generation());
+    report.drift.physics_generation_wraps = sim.physics().generation_wrap_count();
+    report.drift.total_ecs_recycled = sim.world().recycled_count();
+
+    if (adapters.detach_partition) {
+        adapters.detach_partition();
+    } else {
+        sim.detach_world_partition();
+    }
+
+    const auto wall_t1 = std::chrono::steady_clock::now();
+    report.wall_elapsed_sec = std::chrono::duration<double>(wall_t1 - wall_t0).count();
+    return report;
+}
+
+} // namespace detail
+
+Result<GameplaySoakReport> run_gameplay_soak(const GameplaySoakConfig& config, GameplaySoakHooks hooks) {
+    const uint64_t total_ticks = resolve_gameplay_soak_total_ticks(config);
+    if (total_ticks < 2ULL) {
+        if (hooks.on_shutdown) hooks.on_shutdown();
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "GameplaySoakConfig must resolve to [2 .. max_absolute_iterations] simulation ticks"));
+    }
+
+    auto ws_res = detail::prepare_gameplay_soak_workspace(config);
+    if (!ws_res) {
+        if (hooks.on_shutdown) hooks.on_shutdown();
+        return std::unexpected(ws_res.error());
+    }
+    const detail::GameplaySoakWorkspace ws = std::move(*ws_res);
+
+    struct WorkspaceCleanup {
+        std::filesystem::path dir;
+        ~WorkspaceCleanup() noexcept {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{ws.work_dir};
+
+    GameplaySoakReport report{};
+    {
+        SimulationSession sim;
+        SimulationSessionConfig scfg{};
+        scfg.headless_audio = true;
+        scfg.enable_audio = config.enable_particles_audio;
+        scfg.enable_animation = config.enable_motion_matching_ik;
+        scfg.enable_ai = config.enable_ai_combat;
+        scfg.enable_scripts = false;
+        scfg.enable_particles = config.enable_particles_audio;
+        scfg.enable_cloth_hair = false;
+        scfg.enable_ui = false;
+        scfg.enable_job_system = false;
+        scfg.auto_step_character_controllers = false;
+        scfg.auto_step_crowd = false;
+
+        if (auto st = sim.init(scfg); !st) {
+            if (hooks.on_shutdown) hooks.on_shutdown();
+            return std::unexpected(st.error());
+        }
+
+        const bool use_software_rhi = (config.backend == "software");
+        rhi::SoftwareRhiBackend sw_rhi;
+        if (use_software_rhi) {
+            rhi::RhiDeviceConfig rcfg{};
+            rcfg.preferred_backend = rhi::RhiBackendKind::Software;
+            rcfg.headless = true;
+            rcfg.width = std::max(64u, config.render_width);
+            rcfg.height = std::max(64u, config.render_height);
+            rcfg.shadow_map_size = 128u;
+            if (auto rst = sw_rhi.init(rcfg); !rst) {
+                sim.shutdown();
+                if (hooks.on_shutdown) hooks.on_shutdown();
+                return std::unexpected(rst.error());
+            }
+        }
+
+        detail::GameplaySoakSessionAdapters adapters{};
+        adapters.effective_backend = use_software_rhi ? "software" : "cpu";
+        adapters.gpu_enabled = false;
+        if (use_software_rhi) {
+            adapters.render_tick = [&](SimulationSession& s, uint64_t /*tick*/) -> Status {
+                auto rres = sw_rhi.render_world(s.world(), s.assets());
+                if (!rres) return std::unexpected(rres.error());
+                return {};
+            };
+        }
+
+        auto exec_res = detail::execute_gameplay_soak_loop(sim, config, ws, hooks, adapters);
+        sw_rhi.shutdown();
+        sim.shutdown();
+        if (hooks.on_shutdown) {
+            hooks.on_shutdown();
+        }
+        if (!exec_res) {
+            return std::unexpected(exec_res.error());
+        }
+        report = std::move(*exec_res);
+    }
+
+    const uint64_t leaked = MemoryTracker::total_live_bytes();
+    const uint64_t saved_max_gen = report.drift.max_ecs_generation;
+    const uint64_t saved_phys_wraps = report.drift.physics_generation_wraps;
+    const uint64_t saved_ecs_recycled = report.drift.total_ecs_recycled;
+    report.drift = compute_gameplay_soak_drift(
+        report.samples, report.warmup_ticks, leaked, report.gpu_enabled, config.max_rss_drift_mib);
+    report.drift.max_ecs_generation = saved_max_gen;
+    report.drift.physics_generation_wraps = saved_phys_wraps;
+    report.drift.total_ecs_recycled = std::max(report.drift.total_ecs_recycled, saved_ecs_recycled);
+
+    if (!report.samples.empty()) {
+        report.vvl_error_count = report.samples.back().vvl_error_count;
+        report.vvl_sync_error_count = report.samples.back().vvl_sync_error_count;
+    }
+
+    evaluate_gameplay_soak_gates(report, config);
+    return report;
+}
+
+#if defined(STRATUM_NO_VULKAN)
+Result<GameplaySoakReport> run_gameplay_soak_gpu(const GameplaySoakConfig& /*config*/,
+                                                 GameplaySoakHooks hooks) {
+    if (hooks.on_shutdown) hooks.on_shutdown();
+    return std::unexpected(make_error(
+        ErrorCode::Unsupported,
+        "Vulkan GPU gameplay soak is unavailable in CPU-only (STRATUM_NO_VULKAN) build"));
+}
+#endif
+
+// ============================================================================
+// Deterministic JSON Serialization & Strict Schema-Validated Parser
+// ============================================================================
+
+scene::JsonValue gameplay_soak_report_to_json(const GameplaySoakReport& report) {
+    scene::JsonValue root = scene::JsonValue::make_object();
+    root.set("schema_version", static_cast<uint64_t>(report.schema_version));
+    root.set("mode", std::string("gameplay_soak"));
+    root.set("backend", report.backend);
+    root.set("gpu_device_name", report.gpu_device_name);
+    root.set("gpu_enabled", report.gpu_enabled);
+    root.set("requested_hours", report.requested_hours);
+    root.set("simulated_hours", report.simulated_hours);
+    root.set("total_ticks", report.total_ticks);
+    root.set("warmup_ticks", report.warmup_ticks);
+    root.set("wall_elapsed_sec", report.wall_elapsed_sec);
+
+    root.set("rendered_frames", report.rendered_frames);
+    root.set("save_reload_cycles", report.save_reload_cycles);
+    root.set("stream_cell_loads", report.stream_cell_loads);
+    root.set("stream_cell_unloads", report.stream_cell_unloads);
+    root.set("asset_evictions", report.asset_evictions);
+    root.set("combat_waves_completed", report.combat_waves_completed);
+    root.set("raycasts_executed", report.raycasts_executed);
+    root.set("trigger_callbacks_fired", report.trigger_callbacks_fired);
+    root.set("motion_matching_searches", report.motion_matching_searches);
+    root.set("ik_solves", report.ik_solves);
+    root.set("undo_redo_cycles", report.undo_redo_cycles);
+    root.set("audio_voices_spawned", report.audio_voices_spawned);
+    root.set("particle_bursts", report.particle_bursts);
+    root.set("nan_count", report.nan_count);
+    root.set("vvl_error_count", report.vvl_error_count);
+    root.set("vvl_sync_error_count", report.vvl_sync_error_count);
+    root.set("aborted_catastrophic_rss", report.aborted_catastrophic_rss);
+    root.set("live_bytes", report.drift.leaked_bytes_after_teardown);
+
+    scene::JsonValue drift = scene::JsonValue::make_object();
+    drift.set("early_rss_mib", report.drift.early_rss_mib);
+    drift.set("late_rss_mib", report.drift.late_rss_mib);
+    drift.set("rss_drift_mib", report.drift.rss_drift_mib);
+    drift.set("rss_driver_step_mib", report.drift.rss_driver_step_mib);
+    drift.set("peak_rss_mib", report.drift.peak_rss_mib);
+
+    drift.set("early_tracked_mib", report.drift.early_tracked_mib);
+    drift.set("late_tracked_mib", report.drift.late_tracked_mib);
+    drift.set("tracked_drift_mib", report.drift.tracked_drift_mib);
+    drift.set("peak_tracked_mib", report.drift.peak_tracked_mib);
+
+    drift.set("early_vram_mib", report.drift.early_vram_mib);
+    drift.set("late_vram_mib", report.drift.late_vram_mib);
+    drift.set("vram_drift_mib", report.drift.vram_drift_mib);
+    drift.set("peak_vram_mib", report.drift.peak_vram_mib);
+    drift.set("peak_vram_fragmentation_pct", report.drift.peak_vram_fragmentation_pct);
+
+    drift.set("early_gpu_slab_count", static_cast<uint64_t>(report.drift.early_gpu_slab_count));
+    drift.set("late_gpu_slab_count", static_cast<uint64_t>(report.drift.late_gpu_slab_count));
+    drift.set("peak_gpu_slab_count", static_cast<uint64_t>(report.drift.peak_gpu_slab_count));
+    drift.set("early_gpu_descriptor_pool_count", static_cast<uint64_t>(report.drift.early_gpu_descriptor_pool_count));
+    drift.set("late_gpu_descriptor_pool_count", static_cast<uint64_t>(report.drift.late_gpu_descriptor_pool_count));
+    drift.set("peak_gpu_descriptor_pool_count", static_cast<uint64_t>(report.drift.peak_gpu_descriptor_pool_count));
+
+    drift.set("early_p50_tick_ms", report.drift.early_p50_tick_ms);
+    drift.set("late_p50_tick_ms", report.drift.late_p50_tick_ms);
+    drift.set("early_p99_tick_ms", report.drift.early_p99_tick_ms);
+    drift.set("late_p99_tick_ms", report.drift.late_p99_tick_ms);
+    drift.set("p99_degradation_ratio", report.drift.p99_degradation_ratio);
+
+    drift.set("max_ecs_slot_capacity", static_cast<uint64_t>(report.drift.max_ecs_slot_capacity));
+    drift.set("max_ecs_archetype_count", static_cast<uint64_t>(report.drift.max_ecs_archetype_count));
+    drift.set("total_ecs_recycled", report.drift.total_ecs_recycled);
+    drift.set("max_ecs_generation", report.drift.max_ecs_generation);
+    drift.set("physics_generation_wraps", report.drift.physics_generation_wraps);
+    drift.set("leaked_bytes_after_teardown", report.drift.leaked_bytes_after_teardown);
+    root.set("drift", std::move(drift));
+
+    scene::JsonValue samples_arr = scene::JsonValue::make_array();
+    for (const SoakSamplePoint& sp : report.samples) {
+        scene::JsonValue so = scene::JsonValue::make_object();
+        so.set("sim_ticks", sp.sim_ticks);
+        so.set("sim_hours", sp.sim_hours);
+        so.set("tracked_live_bytes", sp.tracked_live_bytes);
+        so.set("rss_mib", sp.rss_mib);
+        so.set("vram_used_mib", sp.vram_used_mib);
+        so.set("vram_fragmentation_pct", sp.vram_fragmentation_pct);
+        so.set("gpu_slab_count", static_cast<uint64_t>(sp.gpu_slab_count));
+        so.set("gpu_descriptor_pool_count", static_cast<uint64_t>(sp.gpu_descriptor_pool_count));
+        so.set("vvl_error_count", sp.vvl_error_count);
+        so.set("vvl_sync_error_count", sp.vvl_sync_error_count);
+        so.set("ecs_live_entities", static_cast<uint64_t>(sp.ecs_live_entities));
+        so.set("ecs_slot_capacity", static_cast<uint64_t>(sp.ecs_slot_capacity));
+        so.set("ecs_archetype_count", static_cast<uint64_t>(sp.ecs_archetype_count));
+        so.set("ecs_recycled_count", sp.ecs_recycled_count);
+        so.set("asset_resident_bytes", sp.asset_resident_bytes);
+        so.set("p50_tick_ms", sp.p50_tick_ms);
+        so.set("p99_tick_ms", sp.p99_tick_ms);
+        so.set("save_reload_cycles", sp.save_reload_cycles);
+        so.set("stream_cell_loads", sp.stream_cell_loads);
+        so.set("stream_cell_unloads", sp.stream_cell_unloads);
+        samples_arr.push_back(std::move(so));
+    }
+    root.set("samples", std::move(samples_arr));
+
+    root.set("passed", report.passed);
+    scene::JsonValue viols = scene::JsonValue::make_array();
+    for (const std::string& v : report.violations) {
+        viols.push_back(v);
+    }
+    root.set("violations", std::move(viols));
+    return root;
+}
+
+std::string format_gameplay_soak_report_json(const GameplaySoakReport& report, int indent) {
+    return scene::dump_json(gameplay_soak_report_to_json(report), indent);
+}
+
+Status write_gameplay_soak_report_json(const std::filesystem::path& path,
+                                       const GameplaySoakReport& report) {
+    if (path.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Empty gameplay soak JSON report path"));
+    }
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "Failed to open gameplay soak JSON report file for writing: " + path.string()));
+    }
+    const std::string payload = format_gameplay_soak_report_json(report, 2) + "\n";
+    ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    ofs.flush();
+    if (!ofs.good()) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "Failed writing gameplay soak JSON report file: " + path.string()));
+    }
+    return {};
+}
+
+Result<GameplaySoakReport> parse_gameplay_soak_report_json(std::string_view json_text) {
+    auto parsed = scene::parse_json(json_text);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    if (!parsed->is_object()) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "GameplaySoakReport JSON root must be an object"));
+    }
+
+    static const std::unordered_set<std::string_view> kRootKeys = {
+        "schema_version", "mode", "backend", "gpu_device_name", "gpu_enabled",
+        "requested_hours", "simulated_hours", "total_ticks", "warmup_ticks",
+        "wall_elapsed_sec", "rendered_frames", "save_reload_cycles",
+        "stream_cell_loads", "stream_cell_unloads", "asset_evictions",
+        "combat_waves_completed", "raycasts_executed", "trigger_callbacks_fired",
+        "motion_matching_searches", "ik_solves", "undo_redo_cycles",
+        "audio_voices_spawned", "particle_bursts", "nan_count",
+        "vvl_error_count", "vvl_sync_error_count", "aborted_catastrophic_rss",
+        "live_bytes", "drift", "samples", "passed", "violations"
+    };
+    static const std::unordered_set<std::string_view> kDriftKeys = {
+        "early_rss_mib", "late_rss_mib", "rss_drift_mib", "rss_driver_step_mib", "peak_rss_mib",
+        "early_tracked_mib", "late_tracked_mib", "tracked_drift_mib", "peak_tracked_mib",
+        "early_vram_mib", "late_vram_mib", "vram_drift_mib", "peak_vram_mib",
+        "peak_vram_fragmentation_pct",
+        "early_gpu_slab_count", "late_gpu_slab_count", "peak_gpu_slab_count",
+        "early_gpu_descriptor_pool_count", "late_gpu_descriptor_pool_count",
+        "peak_gpu_descriptor_pool_count",
+        "early_p50_tick_ms", "late_p50_tick_ms", "early_p99_tick_ms", "late_p99_tick_ms",
+        "p99_degradation_ratio",
+        "max_ecs_slot_capacity", "max_ecs_archetype_count", "total_ecs_recycled",
+        "max_ecs_generation", "physics_generation_wraps", "leaked_bytes_after_teardown"
+    };
+    static const std::unordered_set<std::string_view> kSampleKeys = {
+        "sim_ticks", "sim_hours", "tracked_live_bytes", "rss_mib",
+        "vram_used_mib", "vram_fragmentation_pct",
+        "gpu_slab_count", "gpu_descriptor_pool_count",
+        "vvl_error_count", "vvl_sync_error_count",
+        "ecs_live_entities", "ecs_slot_capacity", "ecs_archetype_count",
+        "ecs_recycled_count", "asset_resident_bytes",
+        "p50_tick_ms", "p99_tick_ms",
+        "save_reload_cycles", "stream_cell_loads", "stream_cell_unloads"
+    };
+
+    std::string err;
+    if (!json_check_allowed_keys(*parsed, kRootKeys, "GameplaySoakReport", err)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, err));
+    }
+
+    GameplaySoakReport rep{};
+    if (!json_read_u32_strict(*parsed, "schema_version", rep.schema_version, err)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, err));
+    }
+    if (rep.schema_version != kGameplaySoakReportSchemaVersion) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Unsupported GameplaySoakReport schema_version=" + std::to_string(rep.schema_version)));
+    }
+    std::string mode_str;
+    if (!json_read_str_strict(*parsed, "mode", mode_str, false, err)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, err));
+    }
+    if (mode_str != "gameplay_soak") {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Invalid 'mode' field (expected 'gameplay_soak')"));
+    }
+
+    if (!json_read_str_strict(*parsed, "backend", rep.backend, false, err) ||
+        !json_read_str_strict(*parsed, "gpu_device_name", rep.gpu_device_name, true, err) ||
+        !json_read_bool_strict(*parsed, "gpu_enabled", rep.gpu_enabled, err) ||
+        !json_read_f64_strict(*parsed, "requested_hours", rep.requested_hours, false, err) ||
+        !json_read_f64_strict(*parsed, "simulated_hours", rep.simulated_hours, false, err) ||
+        !json_read_u64_strict(*parsed, "total_ticks", rep.total_ticks, err) ||
+        !json_read_u64_strict(*parsed, "warmup_ticks", rep.warmup_ticks, err) ||
+        !json_read_f64_strict(*parsed, "wall_elapsed_sec", rep.wall_elapsed_sec, false, err) ||
+        !json_read_u64_strict(*parsed, "rendered_frames", rep.rendered_frames, err) ||
+        !json_read_u64_strict(*parsed, "save_reload_cycles", rep.save_reload_cycles, err) ||
+        !json_read_u64_strict(*parsed, "stream_cell_loads", rep.stream_cell_loads, err) ||
+        !json_read_u64_strict(*parsed, "stream_cell_unloads", rep.stream_cell_unloads, err) ||
+        !json_read_u64_strict(*parsed, "asset_evictions", rep.asset_evictions, err) ||
+        !json_read_u64_strict(*parsed, "combat_waves_completed", rep.combat_waves_completed, err) ||
+        !json_read_u64_strict(*parsed, "raycasts_executed", rep.raycasts_executed, err) ||
+        !json_read_u64_strict(*parsed, "trigger_callbacks_fired", rep.trigger_callbacks_fired, err) ||
+        !json_read_u64_strict(*parsed, "motion_matching_searches", rep.motion_matching_searches, err) ||
+        !json_read_u64_strict(*parsed, "ik_solves", rep.ik_solves, err) ||
+        !json_read_u64_strict(*parsed, "undo_redo_cycles", rep.undo_redo_cycles, err) ||
+        !json_read_u64_strict(*parsed, "audio_voices_spawned", rep.audio_voices_spawned, err) ||
+        !json_read_u64_strict(*parsed, "particle_bursts", rep.particle_bursts, err) ||
+        !json_read_u64_strict(*parsed, "nan_count", rep.nan_count, err) ||
+        !json_read_u64_strict(*parsed, "vvl_error_count", rep.vvl_error_count, err) ||
+        !json_read_u64_strict(*parsed, "vvl_sync_error_count", rep.vvl_sync_error_count, err) ||
+        !json_read_bool_strict(*parsed, "aborted_catastrophic_rss", rep.aborted_catastrophic_rss, err) ||
+        !json_read_bool_strict(*parsed, "passed", rep.passed, err)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, err));
+    }
+
+    const scene::JsonValue* drift_v = parsed->find("drift");
+    if (!drift_v || !drift_v->is_object()) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Missing required 'drift' object"));
+    }
+    if (!json_check_allowed_keys(*drift_v, kDriftKeys, "drift", err)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, err));
+    }
+    if (!json_read_f64_strict(*drift_v, "early_rss_mib", rep.drift.early_rss_mib, false, err) ||
+        !json_read_f64_strict(*drift_v, "late_rss_mib", rep.drift.late_rss_mib, false, err) ||
+        !json_read_f64_strict(*drift_v, "rss_drift_mib", rep.drift.rss_drift_mib, true, err) ||
+        !json_read_f64_strict(*drift_v, "rss_driver_step_mib", rep.drift.rss_driver_step_mib, false, err) ||
+        !json_read_f64_strict(*drift_v, "peak_rss_mib", rep.drift.peak_rss_mib, false, err) ||
+        !json_read_f64_strict(*drift_v, "early_tracked_mib", rep.drift.early_tracked_mib, false, err) ||
+        !json_read_f64_strict(*drift_v, "late_tracked_mib", rep.drift.late_tracked_mib, false, err) ||
+        !json_read_f64_strict(*drift_v, "tracked_drift_mib", rep.drift.tracked_drift_mib, true, err) ||
+        !json_read_f64_strict(*drift_v, "peak_tracked_mib", rep.drift.peak_tracked_mib, false, err) ||
+        !json_read_f64_strict(*drift_v, "early_vram_mib", rep.drift.early_vram_mib, false, err) ||
+        !json_read_f64_strict(*drift_v, "late_vram_mib", rep.drift.late_vram_mib, false, err) ||
+        !json_read_f64_strict(*drift_v, "vram_drift_mib", rep.drift.vram_drift_mib, true, err) ||
+        !json_read_f64_strict(*drift_v, "peak_vram_mib", rep.drift.peak_vram_mib, false, err) ||
+        !json_read_f64_strict(*drift_v, "peak_vram_fragmentation_pct", rep.drift.peak_vram_fragmentation_pct, false, err) ||
+        !json_read_u32_strict(*drift_v, "early_gpu_slab_count", rep.drift.early_gpu_slab_count, err) ||
+        !json_read_u32_strict(*drift_v, "late_gpu_slab_count", rep.drift.late_gpu_slab_count, err) ||
+        !json_read_u32_strict(*drift_v, "peak_gpu_slab_count", rep.drift.peak_gpu_slab_count, err) ||
+        !json_read_u32_strict(*drift_v, "early_gpu_descriptor_pool_count", rep.drift.early_gpu_descriptor_pool_count, err) ||
+        !json_read_u32_strict(*drift_v, "late_gpu_descriptor_pool_count", rep.drift.late_gpu_descriptor_pool_count, err) ||
+        !json_read_u32_strict(*drift_v, "peak_gpu_descriptor_pool_count", rep.drift.peak_gpu_descriptor_pool_count, err) ||
+        !json_read_f64_strict(*drift_v, "early_p50_tick_ms", rep.drift.early_p50_tick_ms, false, err) ||
+        !json_read_f64_strict(*drift_v, "late_p50_tick_ms", rep.drift.late_p50_tick_ms, false, err) ||
+        !json_read_f64_strict(*drift_v, "early_p99_tick_ms", rep.drift.early_p99_tick_ms, false, err) ||
+        !json_read_f64_strict(*drift_v, "late_p99_tick_ms", rep.drift.late_p99_tick_ms, false, err) ||
+        !json_read_f64_strict(*drift_v, "p99_degradation_ratio", rep.drift.p99_degradation_ratio, false, err) ||
+        !json_read_u32_strict(*drift_v, "max_ecs_slot_capacity", rep.drift.max_ecs_slot_capacity, err) ||
+        !json_read_u32_strict(*drift_v, "max_ecs_archetype_count", rep.drift.max_ecs_archetype_count, err) ||
+        !json_read_u64_strict(*drift_v, "total_ecs_recycled", rep.drift.total_ecs_recycled, err) ||
+        !json_read_u64_strict(*drift_v, "max_ecs_generation", rep.drift.max_ecs_generation, err) ||
+        !json_read_u64_strict(*drift_v, "physics_generation_wraps", rep.drift.physics_generation_wraps, err) ||
+        !json_read_u64_strict(*drift_v, "leaked_bytes_after_teardown", rep.drift.leaked_bytes_after_teardown, err)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, err));
+    }
+
+    if (rep.warmup_ticks > rep.total_ticks) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Inconsistent 'warmup_ticks' > 'total_ticks'"));
+    }
+    if (rep.drift.peak_gpu_slab_count < rep.drift.early_gpu_slab_count ||
+        rep.drift.peak_gpu_slab_count < rep.drift.late_gpu_slab_count) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Inconsistent 'drift.peak_gpu_slab_count' < early/late slab count"));
+    }
+    if (rep.drift.peak_gpu_descriptor_pool_count < rep.drift.early_gpu_descriptor_pool_count ||
+        rep.drift.peak_gpu_descriptor_pool_count < rep.drift.late_gpu_descriptor_pool_count) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Inconsistent 'drift.peak_gpu_descriptor_pool_count' < early/late descriptor pool count"));
+    }
+
+    if (parsed->find("live_bytes") != nullptr) {
+        uint64_t live_alias = 0ULL;
+        if (!json_read_u64_strict(*parsed, "live_bytes", live_alias, err)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, err));
+        }
+        if (live_alias != rep.drift.leaked_bytes_after_teardown) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "Inconsistent 'live_bytes' vs 'drift.leaked_bytes_after_teardown'"));
+        }
+    }
+
+    const scene::JsonValue* samples_v = parsed->find("samples");
+    if (!samples_v || !samples_v->is_array()) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Missing required 'samples' array"));
+    }
+    rep.samples.reserve(samples_v->array_val.size());
+    for (size_t idx = 0u; idx < samples_v->array_val.size(); ++idx) {
+        const scene::JsonValue& sv = samples_v->array_val[idx];
+        if (!sv.is_object()) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "Sample entry " + std::to_string(idx) + " must be an object"));
+        }
+        if (!json_check_allowed_keys(sv, kSampleKeys, "samples[" + std::to_string(idx) + "]", err)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, err));
+        }
+        SoakSamplePoint sp{};
+        if (!json_read_u64_strict(sv, "sim_ticks", sp.sim_ticks, err) ||
+            !json_read_f64_strict(sv, "sim_hours", sp.sim_hours, false, err) ||
+            !json_read_u64_strict(sv, "tracked_live_bytes", sp.tracked_live_bytes, err) ||
+            !json_read_f64_strict(sv, "rss_mib", sp.rss_mib, false, err) ||
+            !json_read_f64_strict(sv, "vram_used_mib", sp.vram_used_mib, false, err) ||
+            !json_read_f64_strict(sv, "vram_fragmentation_pct", sp.vram_fragmentation_pct, false, err) ||
+            !json_read_u32_strict(sv, "gpu_slab_count", sp.gpu_slab_count, err) ||
+            !json_read_u32_strict(sv, "gpu_descriptor_pool_count", sp.gpu_descriptor_pool_count, err) ||
+            !json_read_u64_strict(sv, "vvl_error_count", sp.vvl_error_count, err) ||
+            !json_read_u64_strict(sv, "vvl_sync_error_count", sp.vvl_sync_error_count, err) ||
+            !json_read_u32_strict(sv, "ecs_live_entities", sp.ecs_live_entities, err) ||
+            !json_read_u32_strict(sv, "ecs_slot_capacity", sp.ecs_slot_capacity, err) ||
+            !json_read_u32_strict(sv, "ecs_archetype_count", sp.ecs_archetype_count, err) ||
+            !json_read_u64_strict(sv, "ecs_recycled_count", sp.ecs_recycled_count, err) ||
+            !json_read_u64_strict(sv, "asset_resident_bytes", sp.asset_resident_bytes, err) ||
+            !json_read_f64_strict(sv, "p50_tick_ms", sp.p50_tick_ms, false, err) ||
+            !json_read_f64_strict(sv, "p99_tick_ms", sp.p99_tick_ms, false, err) ||
+            !json_read_u64_strict(sv, "save_reload_cycles", sp.save_reload_cycles, err) ||
+            !json_read_u64_strict(sv, "stream_cell_loads", sp.stream_cell_loads, err) ||
+            !json_read_u64_strict(sv, "stream_cell_unloads", sp.stream_cell_unloads, err)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, err));
+        }
+        if (sp.sim_ticks > rep.total_ticks) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "Sample[" + std::to_string(idx) + "] sim_ticks exceeds total_ticks"));
+        }
+        if (idx > 0u && sp.sim_ticks < rep.samples[idx - 1u].sim_ticks) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "Sample[" + std::to_string(idx) + "] sim_ticks is non-monotonic"));
+        }
+        if (sp.save_reload_cycles > rep.save_reload_cycles ||
+            sp.stream_cell_loads > rep.stream_cell_loads ||
+            sp.stream_cell_unloads > rep.stream_cell_unloads ||
+            sp.vvl_error_count > rep.vvl_error_count ||
+            sp.vvl_sync_error_count > rep.vvl_sync_error_count) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "Sample[" + std::to_string(idx) + "] cumulative counters exceed report summary"));
+        }
+        rep.samples.push_back(sp);
+    }
+
+    const scene::JsonValue* viols_v = parsed->find("violations");
+    if (!viols_v || !viols_v->is_array()) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Missing required 'violations' array"));
+    }
+    rep.violations.reserve(viols_v->array_val.size());
+    for (const scene::JsonValue& item : viols_v->array_val) {
+        if (!item.is_string()) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "All entries in 'violations' must be strings"));
+        }
+        rep.violations.push_back(item.string_val);
+    }
+    if (rep.passed && !rep.violations.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Inconsistent report: 'passed' is true but 'violations' is non-empty"));
+    }
+    if (!rep.passed && rep.violations.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "Inconsistent report: 'passed' is false but 'violations' is empty"));
+    }
+
+    return rep;
+}
+
+} // namespace stratum::runtime

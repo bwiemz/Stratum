@@ -37,6 +37,7 @@ size_t GpuSkinningSystem::DescKeyHash::operator()(const DescKey& k) const noexce
     h = hash_combine(h, static_cast<uint64_t>(k.dst_bind_offset));
     h = hash_combine(h, std::bit_cast<uint64_t>(k.morph_buf));
     h = hash_combine(h, std::bit_cast<uint64_t>(k.morph_weight_buf));
+    h = hash_combine(h, k.dst_buf_generation);
     return static_cast<size_t>(h);
 }
 
@@ -184,8 +185,11 @@ void GpuSkinningSystem::shutdown() noexcept {
 
     rest_meshes_.clear();
     desc_cache_.clear();
+    free_desc_sets_.clear();
+    retired_desc_sets_.clear();
     desc_pools_.clear();
     current_pool_remaining_ = 0;
+    frame_counter_ = 0ULL;
     dummy_morph_buf_ = {};
     pipeline_ = VK_NULL_HANDLE;
     pipe_layout_ = VK_NULL_HANDLE;
@@ -228,6 +232,7 @@ Status GpuSkinningSystem::ensure_palette_capacity(uint32_t frame_slot, uint32_t 
         const VkBuffer old_buf = fp.palette_buf.buffer;
         for (auto it = desc_cache_.begin(); it != desc_cache_.end();) {
             if (it->first.palette_buf == old_buf) {
+                retired_desc_sets_.push_back(RetiredDescSet{it->second, frame_counter_ + kMaxFramesInFlight});
                 it = desc_cache_.erase(it);
             } else {
                 ++it;
@@ -264,6 +269,7 @@ Status GpuSkinningSystem::ensure_morph_weight_capacity(uint32_t frame_slot, uint
         const VkBuffer old_buf = fp.morph_weight_buf.buffer;
         for (auto it = desc_cache_.begin(); it != desc_cache_.end();) {
             if (it->first.morph_weight_buf == old_buf) {
+                retired_desc_sets_.push_back(RetiredDescSet{it->second, frame_counter_ + kMaxFramesInFlight});
                 it = desc_cache_.erase(it);
             } else {
                 ++it;
@@ -393,6 +399,7 @@ void GpuSkinningSystem::release_rest_mesh(uint64_t asset_id) noexcept {
     for (auto dit = desc_cache_.begin(); dit != desc_cache_.end();) {
         if (dit->first.rest_buf == old_buf ||
             (old_mbuf != VK_NULL_HANDLE && dit->first.morph_buf == old_mbuf)) {
+            retired_desc_sets_.push_back(RetiredDescSet{dit->second, frame_counter_ + kMaxFramesInFlight});
             dit = desc_cache_.erase(dit);
         } else {
             ++dit;
@@ -422,6 +429,23 @@ Status GpuSkinningSystem::begin_frame(uint32_t frame_slot,
                                       uint32_t min_morph_weights) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "GpuSkinningSystem not initialized"));
+    }
+    ++frame_counter_;
+    if (!retired_desc_sets_.empty()) {
+        size_t write = 0u;
+        for (size_t i = 0u; i < retired_desc_sets_.size(); ++i) {
+            if (retired_desc_sets_[i].retire_at_frame <= frame_counter_) {
+                if (retired_desc_sets_[i].set != VK_NULL_HANDLE) {
+                    free_desc_sets_.push_back(retired_desc_sets_[i].set);
+                }
+            } else {
+                if (write != i) {
+                    retired_desc_sets_[write] = retired_desc_sets_[i];
+                }
+                ++write;
+            }
+        }
+        retired_desc_sets_.resize(write);
     }
     const uint32_t slot = frame_slot % kMaxFramesInFlight;
     frames_[slot].cursor = 0;
@@ -493,22 +517,27 @@ Result<VkDescriptorSet> GpuSkinningSystem::acquire_descriptor_set(const DescKey&
     if (auto it = desc_cache_.find(key); it != desc_cache_.end()) {
         return it->second;
     }
-    if (desc_pools_.empty() || current_pool_remaining_ == 0) {
-        if (auto st = allocate_descriptor_pool(); !st) {
-            return std::unexpected(st.error());
-        }
-    }
-
     VkDescriptorSet set = VK_NULL_HANDLE;
-    VkDescriptorSetAllocateInfo dsai{};
-    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsai.descriptorPool = desc_pools_.back();
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &set_layout_;
-    if (ctx_->vk().allocate_descriptor_sets(ctx_->device(), &dsai, &set) != VK_SUCCESS) {
-        return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to allocate skinning descriptor set"));
+    if (!free_desc_sets_.empty()) {
+        set = free_desc_sets_.back();
+        free_desc_sets_.pop_back();
+    } else {
+        if (desc_pools_.empty() || current_pool_remaining_ == 0) {
+            if (auto st = allocate_descriptor_pool(); !st) {
+                return std::unexpected(st.error());
+            }
+        }
+
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = desc_pools_.back();
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &set_layout_;
+        if (ctx_->vk().allocate_descriptor_sets(ctx_->device(), &dsai, &set) != VK_SUCCESS) {
+            return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to allocate skinning descriptor set"));
+        }
+        --current_pool_remaining_;
     }
-    --current_pool_remaining_;
 
     const VkDescriptorBufferInfo rest_info{key.rest_buf, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo pal_info{key.palette_buf, 0, VK_WHOLE_SIZE};
@@ -528,15 +557,42 @@ Result<VkDescriptorSet> GpuSkinningSystem::acquire_descriptor_set(const DescKey&
     return set;
 }
 
+void GpuSkinningSystem::invalidate_dst_buffer(VkBuffer dst_buf) noexcept {
+    if (dst_buf == VK_NULL_HANDLE) {
+        return;
+    }
+    for (auto it = desc_cache_.begin(); it != desc_cache_.end();) {
+        if (it->first.dst_buf == dst_buf) {
+            retired_desc_sets_.push_back(RetiredDescSet{it->second, frame_counter_ + kMaxFramesInFlight});
+            it = desc_cache_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 Status GpuSkinningSystem::dispatch(VkCommandBuffer cmd,
                                    uint32_t frame_slot,
                                    uint64_t asset_id,
                                    std::span<const Mat4> skin_matrices,
                                    VkBuffer dst_buf,
                                    VkDeviceSize dst_byte_offset,
-                                   std::span<const float> morph_weights) {
+                                   std::span<const float> morph_weights,
+                                   uint64_t dst_buf_generation) {
     if (!initialized_ || cmd == VK_NULL_HANDLE || dst_buf == VK_NULL_HANDLE) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid GpuSkinningSystem::dispatch arguments"));
+    }
+    if (dst_buf_generation != 0ULL) {
+        for (auto dit = desc_cache_.begin(); dit != desc_cache_.end();) {
+            if (dit->first.dst_buf_generation != 0ULL &&
+                dit->first.dst_buf_generation != dst_buf_generation) {
+                retired_desc_sets_.push_back(
+                    RetiredDescSet{dit->second, frame_counter_ + kMaxFramesInFlight});
+                dit = desc_cache_.erase(dit);
+            } else {
+                ++dit;
+            }
+        }
     }
     auto it = rest_meshes_.find(asset_id);
     if (it == rest_meshes_.end()) {
@@ -579,7 +635,8 @@ Status GpuSkinningSystem::dispatch(VkCommandBuffer cmd,
         dst_buf,
         bind_offset,
         rm.morph_buf.is_valid() ? rm.morph_buf.buffer : dummy_morph_buf_.buffer,
-        frames_[slot].morph_weight_buf.buffer
+        frames_[slot].morph_weight_buf.buffer,
+        dst_buf_generation
     };
     auto set_res = acquire_descriptor_set(key);
     if (!set_res) {

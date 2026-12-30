@@ -31,6 +31,9 @@ public:
     void shutdown() noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
+    [[nodiscard]] uint32_t descriptor_pool_count() const noexcept {
+        return static_cast<uint32_t>(desc_pools_.size());
+    }
 
     // Uploads device-local rest-pose SkinnedVertex buffer and optional target-major MorphTargetData SSBO.
     [[nodiscard]] Status upload_rest_mesh(uint64_t asset_id,
@@ -45,15 +48,23 @@ public:
                                      uint32_t min_palette_matrices = 0,
                                      uint32_t min_morph_weights = 0);
 
+    // Retires any cached descriptor sets referencing a destroyed/reallocated destination buffer
+    // into the frame-fenced retirement queue so they are safely recycled after kMaxFramesInFlight
+    // frames (preventing both descriptor leaks and Vulkan VkBuffer handle-reuse hazards).
+    void invalidate_dst_buffer(VkBuffer dst_buf) noexcept;
+
     // Records skinning (+ optional weighted morph target) compute dispatch transforming rest vertices
     // into (dst_buf, dst_byte_offset) as PackedVertex elements.
+    // Pass a monotonically increasing non-zero `dst_buf_generation` whenever the caller reallocates
+    // `dst_buf` to automatically retire stale descriptor sets even across VkBuffer handle reuse.
     [[nodiscard]] Status dispatch(VkCommandBuffer cmd,
                                   uint32_t frame_slot,
                                   uint64_t asset_id,
                                   std::span<const Mat4> skin_matrices,
                                   VkBuffer dst_buf,
                                   VkDeviceSize dst_byte_offset = 0,
-                                  std::span<const float> morph_weights = {});
+                                  std::span<const float> morph_weights = {},
+                                  uint64_t dst_buf_generation = 0ULL);
 
     // Convenience barrier helper for standalone callers reading dst_buf after dispatch in the same cmd.
     void insert_post_skinning_barrier(VkCommandBuffer cmd,
@@ -89,6 +100,7 @@ private:
         VkDeviceSize dst_bind_offset = 0;
         VkBuffer morph_buf = VK_NULL_HANDLE;
         VkBuffer morph_weight_buf = VK_NULL_HANDLE;
+        uint64_t dst_buf_generation = 0ULL;
 
         bool operator==(const DescKey&) const = default;
     };
@@ -111,9 +123,17 @@ private:
 
     rhi::GpuBuffer dummy_morph_buf_{};
 
+    struct RetiredDescSet {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        uint64_t retire_at_frame = 0ULL;
+    };
+
     std::vector<VkDescriptorPool> desc_pools_;
     uint32_t current_pool_remaining_ = 0;
     std::unordered_map<DescKey, VkDescriptorSet, DescKeyHash> desc_cache_;
+    std::vector<VkDescriptorSet> free_desc_sets_;
+    std::vector<RetiredDescSet> retired_desc_sets_;
+    uint64_t frame_counter_ = 0ULL;
 
     std::unordered_map<uint64_t, RestMeshGpu> rest_meshes_;
     std::array<FramePalette, kMaxFramesInFlight> frames_{};

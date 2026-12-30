@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 namespace stratum::scene {
@@ -43,6 +44,10 @@ struct ResolvedEntityAssets {
 struct ReconcileOptions {
     bool preserve_cameras = true;
     bool update_lights = true;
+    // Optional set of live packed ecs::Entity IDs owned externally (e.g. by WorldStreamer)
+    // that must NOT be stripped of hierarchy, destroyed, or evicted from EntityMap during
+    // an in-place base-scene reconciliation.
+    const std::unordered_set<uint64_t>* protected_entities = nullptr;
 };
 
 // Move-only RAII two-phase transactional scene staging handle.

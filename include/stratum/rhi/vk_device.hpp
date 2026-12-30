@@ -111,6 +111,7 @@ public:
     [[nodiscard]] std::vector<core::GpuSlabDebugInfo> slab_snapshots() const;
     [[nodiscard]] std::vector<core::GpuMemoryCategoryStats> category_snapshots() const;
     [[nodiscard]] double overall_fragmentation_pct() const noexcept;
+    [[nodiscard]] uint32_t slab_count() const noexcept { return static_cast<uint32_t>(slabs_.size()); }
     [[nodiscard]] uint64_t used_bytes() const noexcept { return used_bytes_; }
     [[nodiscard]] uint64_t peak_used_bytes() const noexcept { return peak_used_bytes_; }
     [[nodiscard]] uint64_t allocated_bytes() const noexcept { return allocated_bytes_; }

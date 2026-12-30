@@ -5340,6 +5340,7 @@ Status Renderer::ensure_mesh_buffers(size_t vertex_count,
     if (vertex_count > gpu_vertex_capacity_) {
         const size_t new_cap = compute_grow_cap(vertex_count, gpu_vertex_capacity_, 65536u);
         ctx_.destroy_buffer(vertex_buf_);
+        ++vertex_buf_generation_;
         auto res = ctx_.create_buffer(
             new_cap * sizeof(assets::PackedVertex),
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -6663,6 +6664,7 @@ void Renderer::compact_and_shrink_mesh_pool(bool wait_all) {
 
     if (vres && ires && dres && lres && mres) {
         retire_buf(vertex_buf_);
+        ++vertex_buf_generation_;
         retire_buf(index_buf_);
         retire_buf(mesh_desc_buf_);
         retire_buf(mesh_lod_buf_);
@@ -7289,6 +7291,7 @@ Result<SkinnedTargetSlice> Renderer::allocate_skinned_mesh_instance(uint64_t ent
     slice.byte_offset = static_cast<VkDeviceSize>(vtx_offset) * sizeof(assets::PackedVertex);
     slice.vertex_offset = vtx_offset;
     slice.gpu_mesh_id = gpu_mesh_id;
+    slice.vertex_buffer_generation = vertex_buf_generation_;
     return slice;
 }
 
@@ -10514,6 +10517,38 @@ rhi::VramStats Renderer::vram_stats() const {
     return ctx_.allocator().query_vram_stats();
 }
 
+uint32_t Renderer::gpu_slab_count() const noexcept {
+    if (alt_backend_ || !ctx_.is_initialized()) {
+        return 0u;
+    }
+    return ctx_.allocator().slab_count();
+}
+
+double Renderer::gpu_fragmentation_pct() const noexcept {
+    if (alt_backend_ || !ctx_.is_initialized()) {
+        return 0.0;
+    }
+    return ctx_.allocator().overall_fragmentation_pct();
+}
+
+uint32_t Renderer::descriptor_pool_count() const noexcept {
+    if (alt_backend_ || !initialized_) {
+        return 0u;
+    }
+    uint32_t count = (desc_pool_ != VK_NULL_HANDLE) ? 1u : 0u;
+    count += terrain_renderer_.descriptor_pool_count();
+    if (particle_renderer_.is_initialized()) ++count;
+    if (foliage_renderer_.is_initialized()) ++count;
+    if (ddgi_renderer_.is_initialized()) ++count;
+    if (vgeo_renderer_.is_initialized()) ++count;
+    if (vt_renderer_.is_initialized()) ++count;
+    if (rt_renderer_.is_initialized()) ++count;
+    if (upscaler_manager_.is_initialized()) ++count;
+    if (cloth_hair_renderer_.is_initialized()) ++count;
+    if (atmosphere_renderer_.is_initialized()) ++count;
+    return count;
+}
+
 Status Renderer::ensure_custom_error_fallback_pipelines() {
     if (custom_error_opaque_pipeline_ != VK_NULL_HANDLE &&
         custom_error_blend_pipeline_ != VK_NULL_HANDLE) {
@@ -11091,6 +11126,7 @@ void Renderer::shutdown() noexcept {
 
     if (ctx_.is_initialized()) {
         ctx_.destroy_buffer(vertex_buf_);
+        ++vertex_buf_generation_;
         ctx_.destroy_buffer(index_buf_);
         ctx_.destroy_buffer(mesh_desc_buf_);
         ctx_.destroy_buffer(mesh_lod_buf_);

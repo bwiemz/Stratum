@@ -1,4 +1,5 @@
 #include "stratum/assets/asset_registry.hpp"
+#include "stratum/assets/mesh.hpp"
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/memory.hpp"
@@ -49,7 +50,9 @@ uint64_t estimate_texture_gpu_bytes(const TextureData& texture) noexcept {
 
 bool is_restreamable_uri(std::string_view uri, AssetKind kind) noexcept {
     if (uri.empty()) return false;
-    if (kind == AssetKind::Mesh && uri.starts_with("proc://")) return true;
+    if (kind == AssetKind::Mesh && uri.starts_with("proc://")) {
+        return is_supported_procedural_uri(uri);
+    }
     if (kind == AssetKind::Texture && uri.starts_with("tex://")) return true;
     if (uri.starts_with("asset://")) return true;
     if (const size_t scheme = uri.find("://"); scheme != std::string_view::npos) {

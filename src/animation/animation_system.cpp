@@ -157,7 +157,8 @@ void AnimationSystem::dispatch_skinning(const render::SkinningDispatchContext& c
             }
 
             if (auto dst = gpu_.dispatch(ctx.cmd, ctx.frame_slot, sm.skeleton_asset_id, mats,
-                                         slice_res->vertex_buffer, slice_res->byte_offset, mweights); !dst) {
+                                         slice_res->vertex_buffer, slice_res->byte_offset, mweights,
+                                         slice_res->vertex_buffer_generation); !dst) {
                 core::log_warn("Animation", "GPU skinning dispatch failed: {}", dst.error().message);
             }
         });

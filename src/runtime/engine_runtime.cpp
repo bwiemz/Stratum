@@ -1006,8 +1006,22 @@ Status EngineRuntime::load_scene_document_internal(const scene::SceneDocument& d
                 });
         }
 
+        std::unordered_set<uint64_t> merged_protected_ids;
+        scene::ReconcileOptions effective_reconcile_opts = reconcile_opts;
+        if (reconcile_opts.protected_entities) {
+            merged_protected_ids.insert(
+                reconcile_opts.protected_entities->begin(),
+                reconcile_opts.protected_entities->end());
+        }
+        if (sim_.world_streamer() && sim_.world_streamer()->is_initialized()) {
+            sim_.world_streamer()->collect_owned_entity_packed_ids(merged_protected_ids);
+        }
+        if (!merged_protected_ids.empty()) {
+            effective_reconcile_opts.protected_entities = &merged_protected_ids;
+        }
+
         if (auto st = staged_scene_res->commit_reconcile(
-                scene_doc_, world_, entity_map_, reconcile_opts); !st) {
+                scene_doc_, world_, entity_map_, effective_reconcile_opts); !st) {
             return st;
         }
 

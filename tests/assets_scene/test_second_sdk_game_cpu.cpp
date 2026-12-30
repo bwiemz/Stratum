@@ -577,6 +577,40 @@ STRATUM_TEST(relocated_cpu_sdk_second_standalone_game_e2e) {
         STRATUM_EXPECT_TRUE(pkg_out.find("victory=true") != std::string::npos);
         STRATUM_EXPECT_TRUE(pkg_out.find("mp_ok=true") != std::string::npos);
         STRATUM_EXPECT_TRUE(pkg_out.find("live_bytes=0") != std::string::npos);
+
+        // 8b. Multi-cycle sustained gameplay soak on relocated standalone Solaris Vanguard
+        const fs::path soak_rep = work.path / "solaris_soak_cpu.json";
+        std::vector<std::string> soak_args = {
+            "--headless",
+            "--backend", "software",
+            "--width", "160",
+            "--height", "90",
+            "--sim-ticks", "180",
+            "--soak-cycles", "2",
+            "--max-p99-ratio", "10",
+            "--json-report", soak_rep.string()
+        };
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+        soak_args.push_back("--max-rss-drift-mib");
+        soak_args.push_back("0");
+#endif
+        std::string soak_out;
+        auto soak_rc = core::os_run_process(pkg_dir / exe_name, soak_args, &soak_out, unrelated_cwd);
+        if (!soak_rc.has_value() || *soak_rc != 0) {
+            std::fprintf(stderr, "Standalone relocated Solaris Vanguard --soak-cycles 2 failed (rc=%d):\n%s\n",
+                         soak_rc.has_value() ? *soak_rc : -1, soak_out.c_str());
+        }
+        STRATUM_EXPECT_TRUE(soak_rc.has_value() && *soak_rc == 0);
+        STRATUM_EXPECT_TRUE(soak_out.find("SolarisVanguardSoak") != std::string::npos);
+        STRATUM_EXPECT_TRUE(soak_out.find("live_bytes=0") != std::string::npos);
+        auto srep = scene::parse_json(read_text_file(soak_rep));
+        STRATUM_EXPECT_TRUE(srep.has_value() && srep->is_object());
+        if (srep.has_value()) {
+            const auto* sc = srep->find("soak_cycles_completed");
+            const auto* sr = srep->find("soak_report");
+            STRATUM_EXPECT_TRUE(sc && sc->is_number() && sc->number_val == 2.0);
+            STRATUM_EXPECT_TRUE(sr && sr->is_object() && sr->find("passed") && sr->find("passed")->bool_val);
+        }
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

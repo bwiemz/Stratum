@@ -32,6 +32,7 @@
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/runtime/replay.hpp"
+#include "stratum/runtime/soak_harness.hpp"
 #include "stratum/runtime/world_streamer.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/save_game.hpp"
@@ -101,6 +102,12 @@ struct GameOptions {
     bool check_budget = false;
     std::filesystem::path budget_dir;
     std::filesystem::path budget_file;
+    uint32_t soak_cycles = 0u;
+    double soak_hours = 0.0;
+    double max_rss_drift_mib = 48.0;
+    double max_tracked_drift_mib = 2.0;
+    double max_vram_drift_mib = 24.0;
+    double max_p99_ratio = 3.0;
 };
 
 bool parse_u32(std::string_view sv, uint32_t& out) noexcept {
@@ -108,6 +115,16 @@ bool parse_u32(std::string_view sv, uint32_t& out) noexcept {
     uint32_t v = 0u;
     const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
     if (ec != std::errc{} || ptr != sv.data() + sv.size()) return false;
+    out = v;
+    return true;
+}
+
+bool parse_f64(std::string_view sv, double& out) noexcept {
+    if (sv.empty()) return false;
+    std::string tmp(sv);
+    char* endp = nullptr;
+    const double v = std::strtod(tmp.c_str(), &endp);
+    if (endp == tmp.c_str() || *endp != '\0' || !std::isfinite(v)) return false;
     out = v;
     return true;
 }
@@ -137,6 +154,12 @@ void print_usage(const char* argv0) {
         "  --check-budget          Enforce hardware-specific performance regression budget (non-zero on violation)\n"
         "  --budget-dir <dir>      Directory of hardware budget JSON profiles (implies --check-budget)\n"
         "  --budget-file <path>    Explicit hardware budget JSON profile file (implies --check-budget)\n"
+        "  --soak-cycles <N>       Run N continuous multi-cycle playthroughs with steady-state drift gating\n"
+        "  --soak-hours <H>        Run continuous multi-cycle playthroughs covering H simulated hours @ 60Hz\n"
+        "  --max-rss-drift-mib <M> Max steady-state RSS drift MiB during soak mode (default 48.0)\n"
+        "  --max-tracked-drift-mib <M> Max steady-state tracked memory drift MiB (default 2.0)\n"
+        "  --max-vram-drift-mib <M> Max steady-state VRAM drift MiB during GPU soak (default 24.0)\n"
+        "  --max-p99-ratio <R>     Max late/early P99 frame-time ratio during soak mode (default 3.0)\n"
         "  --json-report <path>    Write structured JSON completion telemetry report\n"
         "  --cpu-only              Force pure-CPU headless Software RHI mode\n"
         "  --no-level2             Stay on Level 1 (disable Level 2 portal transition)\n"
@@ -269,6 +292,22 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
         } else if (arg == "--budget-file" && i + 1 < argc) {
             opts.budget_file = argv[++i];
             opts.check_budget = true;
+        } else if (arg == "--soak-cycles" && i + 1 < argc) {
+            if (!parse_u32(argv[++i], opts.soak_cycles) || opts.soak_cycles == 0u) return false;
+            opts.headless = true;
+            opts.verify_save_reload = true;
+        } else if (arg == "--soak-hours" && i + 1 < argc) {
+            if (!parse_f64(argv[++i], opts.soak_hours) || opts.soak_hours <= 0.0) return false;
+            opts.headless = true;
+            opts.verify_save_reload = true;
+        } else if (arg == "--max-rss-drift-mib" && i + 1 < argc) {
+            if (!parse_f64(argv[++i], opts.max_rss_drift_mib) || opts.max_rss_drift_mib < 0.0) return false;
+        } else if (arg == "--max-tracked-drift-mib" && i + 1 < argc) {
+            if (!parse_f64(argv[++i], opts.max_tracked_drift_mib) || opts.max_tracked_drift_mib < 0.0) return false;
+        } else if (arg == "--max-vram-drift-mib" && i + 1 < argc) {
+            if (!parse_f64(argv[++i], opts.max_vram_drift_mib) || opts.max_vram_drift_mib < 0.0) return false;
+        } else if (arg == "--max-p99-ratio" && i + 1 < argc) {
+            if (!parse_f64(argv[++i], opts.max_p99_ratio) || opts.max_p99_ratio < 0.0) return false;
         } else {
             std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return false;
@@ -1030,6 +1069,15 @@ int main(int argc, char** argv) {
     double perf_peak_ram_mib = 0.0;
     double perf_peak_vram_mib = 0.0;
     uint32_t perf_max_draw_calls = 0u;
+    const bool soak_mode = (opts.soak_cycles > 0u || opts.soak_hours > 0.0);
+    uint32_t soak_cycles_completed = 0u;
+    uint64_t soak_cumulative_ticks = 0ULL;
+    uint64_t soak_save_cycles_total = 0ULL;
+    uint64_t soak_stream_loads_total = 0ULL;
+    uint64_t soak_stream_unloads_total = 0ULL;
+    bool soak_aborted_rss = false;
+    std::vector<runtime::SoakSamplePoint> soak_samples;
+    const auto soak_wall_t0 = std::chrono::steady_clock::now();
     std::string gpu_driver_str = "Stratum CPU Software RHI";
     uint64_t gpu_dedicated_vram_bytes = 0ULL;
     bool vk_validation_enabled = false;
@@ -3049,6 +3097,8 @@ int main(int argc, char** argv) {
                 stream_loaded = sst.loaded_cells;
                 stream_hlod = sst.hlod_cells;
                 stream_migrations = sst.total_migrations;
+                soak_stream_loads_total += sst.total_cells_committed;
+                soak_stream_unloads_total += sst.total_cells_unloaded;
             }
             {
                 const auto rstats = rt.assets().residency_stats();
@@ -3120,78 +3170,206 @@ int main(int argc, char** argv) {
         bool save_verified_done = false;
         bool pause_verified_done = false;
 
+        uint32_t soak_total_cycles = 1u;
+        if (soak_mode) {
+            soak_total_cycles = std::max(1u, opts.soak_cycles);
+            if (opts.soak_hours > 0.0) {
+                const uint64_t want_ticks = static_cast<uint64_t>(
+                    std::ceil(opts.soak_hours * runtime::kGameplaySoakTicksPerHour60Hz));
+                const uint32_t from_hours = std::max<uint32_t>(
+                    2u,
+                    static_cast<uint32_t>((want_ticks + target_ticks - 1ULL) /
+                                          std::max<uint64_t>(1ULL, target_ticks)));
+                soak_total_cycles = std::max(soak_total_cycles, from_hours);
+            }
+            soak_total_cycles = std::min<uint32_t>(soak_total_cycles, 5000u);
+        }
+
         if (runtime_ready && opts.headless) {
-            rt.set_target_tick(target_ticks);
-            uint32_t frames_run = 0u;
             perf_frame_times_ms.reserve(std::min<uint32_t>(max_frame_cap, 2048u));
             perf_gpu_times_ms.reserve(std::min<uint32_t>(max_frame_cap, 2048u));
-            while (!rt.target_tick_reached() && frames_run < max_frame_cap) {
-                const auto f_t0 = std::chrono::steady_clock::now();
-                if (auto st = rt.step_frame(frame_dt); !st) {
-                    runtime_error_msg = "Frame " + std::to_string(frames_run) + " failed: " + st.error().message;
-                    core::log_error("AetherCitadel", "{}", runtime_error_msg);
-                    if (is_replaying) {
-                        replay_ok = false;
-                    }
-                    break;
-                }
-                const auto f_t1 = std::chrono::steady_clock::now();
-                const double f_ms = std::chrono::duration<double, std::milli>(f_t1 - f_t0).count();
-                if (frames_run >= 4u) {
-                    perf_frame_times_ms.push_back(f_ms);
-                }
-#if !defined(STRATUM_NO_VULKAN)
-                if (rt.renderer().is_initialized()) {
-                    const auto& lfs = rt.renderer().last_frame_stats();
-                    if (frames_run >= 4u && lfs.total_gpu_ms > 0.0f) {
-                        perf_gpu_times_ms.push_back(static_cast<double>(lfs.total_gpu_ms));
-                    }
-                    perf_max_draw_calls = std::max(
-                        perf_max_draw_calls, lfs.main_visible_draws + lfs.shadow_visible_draws);
-                }
-#endif
-                ++frames_run;
+            std::vector<double> cycle_frame_ms;
 
-                // Mid-game Save/Reload + Corrupt Rejection + .bak Fallback (once Relic 2 is collected in Level 1)
-                // Works identically during live play AND during `--replay-in` via `seek_for_resumed_session()`!
-                if (opts.verify_save_reload && !save_verified_done &&
-                    current_level == 1u && relics_collected >= 2u) {
-                    bool checkpoint_ready = !is_replaying;
-                    if (is_replaying) {
-                        const uint64_t next_tick = rt.clock().fixed_tick() + 1ULL;
-                        for (const auto& cp : player.data().checkpoints) {
-                            if (cp.tick == next_tick) {
-                                checkpoint_ready = true;
-                                break;
+            for (uint32_t soak_cycle = 0u; soak_cycle < soak_total_cycles; ++soak_cycle) {
+                if (soak_cycle > 0u) {
+                    victory = false;
+                    relics_collected = 0u;
+                    current_level = 1u;
+                    collected_relic_names.clear();
+                    platform_phase_sec = 0.0f;
+                    hero_hp = 100.0f;
+                    hero_energy = 100.0f;
+                    game_score = 0;
+                    portal_triggered = false;
+                    ccd_orb_fired = false;
+                    save_verified_done = false;
+                    pause_verified_done = false;
+                    rt.detach_world_partition();
+                    rt.set_crowd_manager(nullptr);
+                    crowd.clear();
+                    nav_obstacles.clear();
+                    navmesh.clear();
+                    sentinel_bindings.clear();
+                    rt.clock().reset();
+                    rt.input_buffer().clear();
+                    rt.set_rng_seed(0xAE74E4C1ULL);
+                    if (auto rst = load_game_scene(rt, level1_path); !rst) {
+                        runtime_error_msg = "Soak cycle " + std::to_string(soak_cycle) +
+                            " Level 1 reload failed: " + rst.error().message;
+                        break;
+                    }
+                }
+
+                cycle_frame_ms.clear();
+                rt.set_target_tick(target_ticks);
+                uint32_t frames_run = 0u;
+                while (!rt.target_tick_reached() && frames_run < max_frame_cap) {
+                    const auto f_t0 = std::chrono::steady_clock::now();
+                    if (auto st = rt.step_frame(frame_dt); !st) {
+                        runtime_error_msg = "Frame " + std::to_string(frames_run) + " failed: " + st.error().message;
+                        core::log_error("AetherCitadel", "{}", runtime_error_msg);
+                        if (is_replaying) {
+                            replay_ok = false;
+                        }
+                        break;
+                    }
+                    const auto f_t1 = std::chrono::steady_clock::now();
+                    const double f_ms = std::chrono::duration<double, std::milli>(f_t1 - f_t0).count();
+                    cycle_frame_ms.push_back(f_ms);
+                    if (soak_cycle == 0u && frames_run >= 4u) {
+                        perf_frame_times_ms.push_back(f_ms);
+                    }
+#if !defined(STRATUM_NO_VULKAN)
+                    if (rt.renderer().is_initialized()) {
+                        const auto& lfs = rt.renderer().last_frame_stats();
+                        if (soak_cycle == 0u && frames_run >= 4u && lfs.total_gpu_ms > 0.0f) {
+                            perf_gpu_times_ms.push_back(static_cast<double>(lfs.total_gpu_ms));
+                        }
+                        perf_max_draw_calls = std::max(
+                            perf_max_draw_calls, lfs.main_visible_draws + lfs.shadow_visible_draws);
+                    }
+#endif
+                    ++frames_run;
+
+                    // Mid-game Save/Reload + Corrupt Rejection + .bak Fallback (once Relic 2 is collected in Level 1)
+                    // Works identically during live play AND during `--replay-in` via `seek_for_resumed_session()`!
+                    if (opts.verify_save_reload && !save_verified_done &&
+                        current_level == 1u && relics_collected >= 2u) {
+                        bool checkpoint_ready = !is_replaying;
+                        if (is_replaying) {
+                            const uint64_t next_tick = rt.clock().fixed_tick() + 1ULL;
+                            for (const auto& cp : player.data().checkpoints) {
+                                if (cp.tick == next_tick) {
+                                    checkpoint_ready = true;
+                                    break;
+                                }
                             }
                         }
+                        if (checkpoint_ready) {
+                            save_verified_done = true;
+                            save_ok = run_verify_save_and_bak();
+                            if (!save_ok) {
+                                runtime_error_msg = "Mid-game save/reload verification failed";
+                                break;
+                            }
+                            ++soak_save_cycles_total;
+                        }
                     }
-                    if (checkpoint_ready) {
-                        save_verified_done = true;
-                        save_ok = run_verify_save_and_bak();
-                        if (!save_ok) {
-                            runtime_error_msg = "Mid-game save/reload verification failed";
+
+                    // Interactive Pause Menu + Unscaled Tween + Controller Navigation Resume (also verified during replay!)
+                    if (opts.verify_pause_menu && !pause_verified_done &&
+                        current_level == 1u && relics_collected >= 2u) {
+                        pause_verified_done = true;
+                        pause_menu_ok = run_verify_pause_menu();
+                        if (!pause_menu_ok) {
+                            runtime_error_msg = "Pause menu verification failed";
+                            break;
+                        }
+                    }
+
+                    // Clean Level 1 -> Level 2 Sanctum transition when Hero enters SanctumPortal!
+                    if (portal_triggered && current_level == 1u && !opts.no_level2) {
+                        portal_triggered = false;
+                        if (!transition_to_level2()) {
+                            runtime_error_msg = "Level 1 -> Level 2 transition failed";
                             break;
                         }
                     }
                 }
 
-                // Interactive Pause Menu + Unscaled Tween + Controller Navigation Resume (also verified during replay!)
-                if (opts.verify_pause_menu && !pause_verified_done &&
-                    current_level == 1u && relics_collected >= 2u) {
-                    pause_verified_done = true;
-                    pause_menu_ok = run_verify_pause_menu();
-                    if (!pause_menu_ok) {
-                        runtime_error_msg = "Pause menu verification failed";
-                        break;
-                    }
+                if (!runtime_error_msg.empty()) {
+                    break;
+                }
+                if (soak_mode && !victory) {
+                    runtime_error_msg = "Soak cycle " + std::to_string(soak_cycle) +
+                        " failed to achieve Victory (level=" + std::to_string(current_level) +
+                        ", relics=" + std::to_string(relics_collected) + ")";
+                    break;
                 }
 
-                // Clean Level 1 -> Level 2 Sanctum transition when Hero enters SanctumPortal!
-                if (portal_triggered && current_level == 1u && !opts.no_level2) {
-                    portal_triggered = false;
-                    if (!transition_to_level2()) {
-                        runtime_error_msg = "Level 1 -> Level 2 transition failed";
+                soak_cumulative_ticks += rt.clock().fixed_tick();
+                ++soak_cycles_completed;
+
+                if (soak_mode) {
+                    if (rt.world_streamer() && rt.world_streamer()->is_initialized()) {
+                        const auto ws_st = rt.world_streamer()->stats();
+                        soak_stream_loads_total += ws_st.total_cells_committed;
+                        soak_stream_unloads_total += ws_st.total_cells_unloaded;
+                    }
+                    double cyc_p50 = 0.0;
+                    double cyc_p99 = 0.0;
+                    if (!cycle_frame_ms.empty()) {
+                        std::sort(cycle_frame_ms.begin(), cycle_frame_ms.end());
+                        const auto pct_at = [&](double p) -> double {
+                            const double idx = p * static_cast<double>(cycle_frame_ms.size() - 1u);
+                            const size_t lo = static_cast<size_t>(std::floor(idx));
+                            const size_t hi = std::min(cycle_frame_ms.size() - 1u, lo + 1u);
+                            const double frac = idx - static_cast<double>(lo);
+                            return cycle_frame_ms[lo] + (cycle_frame_ms[hi] - cycle_frame_ms[lo]) * frac;
+                        };
+                        cyc_p50 = pct_at(0.50);
+                        cyc_p99 = pct_at(0.99);
+                    }
+                    const platform::ProcessMemoryStats pm_cyc = platform::query_process_memory();
+                    runtime::SoakSamplePoint sp{};
+                    sp.sim_ticks = soak_cumulative_ticks;
+                    sp.sim_hours = static_cast<double>(soak_cumulative_ticks) /
+                                   runtime::kGameplaySoakTicksPerHour60Hz;
+                    sp.tracked_live_bytes = MemoryTracker::total_live_bytes();
+                    sp.rss_mib = static_cast<double>(pm_cyc.rss_bytes) / (1024.0 * 1024.0);
+                    sp.ecs_live_entities = rt.world().alive_count();
+                    sp.ecs_slot_capacity = rt.world().slot_capacity();
+                    sp.ecs_archetype_count = static_cast<uint32_t>(rt.world().archetype_count());
+                    sp.ecs_recycled_count = rt.world().recycled_count();
+                    sp.asset_resident_bytes = rt.assets().residency_stats().cpu_used_bytes;
+                    sp.p50_tick_ms = cyc_p50;
+                    sp.p99_tick_ms = cyc_p99;
+                    sp.save_reload_cycles = soak_save_cycles_total;
+                    sp.stream_cell_loads = soak_stream_loads_total;
+                    sp.stream_cell_unloads = soak_stream_unloads_total;
+#if !defined(STRATUM_NO_VULKAN)
+                    if (rt.renderer().is_initialized()) {
+                        render::FrameStats fs_cyc{};
+                        (void)rt.flush_and_readback_stats(fs_cyc);
+                        const rhi::VramStats vs_cyc = rt.renderer().vram_stats();
+                        sp.vram_used_mib = static_cast<double>(vs_cyc.tracked_used_bytes) / (1024.0 * 1024.0);
+                        sp.vram_fragmentation_pct = rt.renderer().gpu_fragmentation_pct();
+                        sp.gpu_slab_count = rt.renderer().gpu_slab_count();
+                        uint32_t desc_pools = rt.renderer().descriptor_pool_count();
+                        if (const auto* anim_gpu = dynamic_cast<const animation::AnimationSystem*>(rt.animation());
+                            anim_gpu && anim_gpu->gpu_skinning().is_initialized()) {
+                            desc_pools += anim_gpu->gpu_skinning().descriptor_pool_count();
+                        }
+                        sp.gpu_descriptor_pool_count = desc_pools;
+                        if (rt.renderer().context().is_initialized()) {
+                            sp.vvl_error_count = rt.renderer().context().validation_error_count();
+                            sp.vvl_sync_error_count = rt.renderer().context().validation_sync_error_count();
+                        }
+                    }
+#endif
+                    soak_samples.push_back(sp);
+                    if (pm_cyc.rss_bytes > 4096ULL * 1024ULL * 1024ULL) {
+                        soak_aborted_rss = true;
                         break;
                     }
                 }
@@ -3616,6 +3794,78 @@ int main(int argc, char** argv) {
         });
     }
 
+    std::optional<runtime::GameplaySoakReport> soak_report;
+    bool soak_passed = true;
+    if (soak_mode) {
+        const auto soak_wall_t1 = std::chrono::steady_clock::now();
+        runtime::GameplaySoakConfig scfg{};
+        scfg.backend = active_backend_name;
+        scfg.enable_gpu = (active_backend_name == "vulkan");
+        scfg.max_rss_drift_mib = opts.max_rss_drift_mib;
+        scfg.max_tracked_drift_mib = opts.max_tracked_drift_mib;
+        scfg.max_vram_drift_mib = opts.max_vram_drift_mib;
+        scfg.max_p99_ratio = opts.max_p99_ratio;
+        scfg.require_zero_teardown_leaks = true;
+        scfg.require_zero_vvl_errors = true;
+
+        runtime::GameplaySoakReport sr{};
+        sr.schema_version = runtime::kGameplaySoakReportSchemaVersion;
+        sr.backend = active_backend_name;
+        sr.gpu_device_name = gpu_device_name;
+        sr.gpu_enabled = (active_backend_name == "vulkan");
+        sr.total_ticks = soak_cumulative_ticks;
+        sr.simulated_hours = static_cast<double>(soak_cumulative_ticks) /
+                             runtime::kGameplaySoakTicksPerHour60Hz;
+        sr.requested_hours = (opts.soak_hours > 0.0) ? opts.soak_hours : sr.simulated_hours;
+        sr.warmup_ticks = (soak_samples.size() >= 3u)
+            ? soak_samples[1u].sim_ticks
+            : (soak_samples.empty() ? 0ULL : soak_samples.front().sim_ticks);
+        sr.wall_elapsed_sec = std::chrono::duration<double>(soak_wall_t1 - soak_wall_t0).count();
+        sr.save_reload_cycles = soak_save_cycles_total;
+        sr.stream_cell_loads = soak_stream_loads_total;
+        sr.stream_cell_unloads = soak_stream_unloads_total;
+        sr.vvl_error_count = vk_validation_errors;
+        sr.vvl_sync_error_count = vk_sync_errors;
+        sr.aborted_catastrophic_rss = soak_aborted_rss;
+        sr.samples = soak_samples;
+        sr.drift = runtime::compute_gameplay_soak_drift(
+            sr.samples, sr.warmup_ticks, live_bytes, sr.gpu_enabled, scfg.max_rss_drift_mib);
+        runtime::evaluate_gameplay_soak_gates(sr, scfg);
+        soak_passed = sr.passed;
+        std::printf(
+            "AetherCitadelSoak | cycles=%u | ticks=%llu (%.4fh, wall=%.2fs) | "
+            "rss_drift=%.2fMiB | tracked_drift=%.4fMiB | vram_drift=%.2fMiB (frag=%.2f%%) | "
+            "p99=%.3f->%.3fms (ratio=%.3fx) | saves=%llu stream=%llu/%llu | "
+            "vvl=%llu sync=%llu | live_bytes=%llu | status=%s\n",
+            soak_cycles_completed,
+            static_cast<unsigned long long>(sr.total_ticks),
+            sr.simulated_hours,
+            sr.wall_elapsed_sec,
+            sr.drift.rss_drift_mib,
+            sr.drift.tracked_drift_mib,
+            sr.drift.vram_drift_mib,
+            sr.drift.peak_vram_fragmentation_pct,
+            sr.drift.early_p99_tick_ms,
+            sr.drift.late_p99_tick_ms,
+            sr.drift.p99_degradation_ratio,
+            static_cast<unsigned long long>(sr.save_reload_cycles),
+            static_cast<unsigned long long>(sr.stream_cell_loads),
+            static_cast<unsigned long long>(sr.stream_cell_unloads),
+            static_cast<unsigned long long>(sr.vvl_error_count),
+            static_cast<unsigned long long>(sr.vvl_sync_error_count),
+            static_cast<unsigned long long>(live_bytes),
+            sr.passed ? "PASS" : "FAIL");
+        for (const std::string& v : sr.violations) {
+            std::fprintf(stderr, "  [SOAK FAIL] %s\n", v.c_str());
+        }
+        checks.push_back(CompletionCheck{
+            "soak_stability", true, sr.passed,
+            "cycles=" + std::to_string(soak_cycles_completed) +
+            " violations=" + std::to_string(sr.violations.size())
+        });
+        soak_report = std::move(sr);
+    }
+
     size_t failed_check_count = 0u;
     for (const CompletionCheck& c : checks) {
         if (c.enabled && !c.passed) {
@@ -3633,7 +3883,8 @@ int main(int argc, char** argv) {
         !mp_failed &&
         (!opts.verify_save_reload || (save_ok && bak_fallback_ok)) &&
         (!opts.verify_pause_menu || pause_menu_ok) &&
-        (!opts.check_budget || budget_passed);
+        (!opts.check_budget || budget_passed) &&
+        (!soak_mode || soak_passed);
     const bool overall_passed = opts.verify_completion ? all_completion_passed : base_checks_passed;
 
     std::printf(
@@ -3802,6 +4053,10 @@ int main(int argc, char** argv) {
             if (auto parsed_br = scene::parse_json(core::format_perf_budget_report_json(*budget_report))) {
                 root.set("hardware_budget", std::move(*parsed_br));
             }
+        }
+        if (soak_report) {
+            root.set("soak_cycles_completed", static_cast<uint64_t>(soak_cycles_completed));
+            root.set("soak_report", runtime::gameplay_soak_report_to_json(*soak_report));
         }
         root.set("gpu_driver", gpu_driver_str);
         root.set("dedicated_vram_bytes", gpu_dedicated_vram_bytes);

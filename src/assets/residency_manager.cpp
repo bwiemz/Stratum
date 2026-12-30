@@ -144,6 +144,9 @@ void AssetResidencyManager::on_load_failed(uint64_t id, AssetKind kind) {
     ResidencyRecord& rec = it->second;
     if (rec.state == ResidencyState::Queued || rec.state == ResidencyState::Streaming) {
         rec.state = ResidencyState::Unloaded;
+        if (!rec.source.restreamable && rec.pin_count == 0u) {
+            records_.erase(it);
+        }
     }
 }
 
@@ -243,6 +246,9 @@ void AssetResidencyManager::on_evict_aborted(uint64_t id, AssetKind kind, bool s
         rec.cpu_bytes = 0ULL;
         rec.gpu_bytes = 0ULL;
         rec.state = ResidencyState::Unloaded;
+        if (!rec.source.restreamable && rec.pin_count == 0u) {
+            records_.erase(it);
+        }
     }
 }
 
@@ -275,6 +281,9 @@ void AssetResidencyManager::on_evicted(uint64_t id, AssetKind kind, uint64_t fra
     rec.last_evicted_frame = current_frame_;
     ++rec.evict_count;
     ++evictions_total_;
+    if (!rec.source.restreamable && rec.pin_count == 0u) {
+        records_.erase(it);
+    }
 }
 
 void AssetResidencyManager::on_unloaded(uint64_t id, AssetKind kind) {
@@ -299,6 +308,9 @@ void AssetResidencyManager::on_unloaded(uint64_t id, AssetKind kind) {
     rec.gpu_bytes = 0ULL;
     rec.last_touched_frame = UINT64_MAX;
     rec.state = ResidencyState::Unloaded;
+    if (!rec.source.restreamable && rec.pin_count == 0u) {
+        records_.erase(it);
+    }
 }
 
 void AssetResidencyManager::set_gpu_bytes(uint64_t id, AssetKind kind, uint64_t gpu_bytes) {
@@ -363,8 +375,13 @@ void AssetResidencyManager::unpin(uint64_t id, std::optional<AssetKind> kind) {
             if (it->second.pin_count > 0u) {
                 --it->second.pin_count;
             }
-            if (it->second.pin_count == 0u && it->second.state == ResidencyState::Pinned) {
-                it->second.state = ResidencyState::Resident;
+            if (it->second.pin_count == 0u) {
+                if (it->second.state == ResidencyState::Pinned) {
+                    it->second.state = ResidencyState::Resident;
+                } else if (it->second.state == ResidencyState::Unloaded &&
+                           !it->second.source.restreamable) {
+                    records_.erase(it);
+                }
             }
         } else if (auto pit = pending_typed_pins_.find(key); pit != pending_typed_pins_.end()) {
             if (pit->second > 1u) {
@@ -383,8 +400,13 @@ void AssetResidencyManager::unpin(uint64_t id, std::optional<AssetKind> kind) {
             if (it->second.pin_count > 0u) {
                 --it->second.pin_count;
             }
-            if (it->second.pin_count == 0u && it->second.state == ResidencyState::Pinned) {
-                it->second.state = ResidencyState::Resident;
+            if (it->second.pin_count == 0u) {
+                if (it->second.state == ResidencyState::Pinned) {
+                    it->second.state = ResidencyState::Resident;
+                } else if (it->second.state == ResidencyState::Unloaded &&
+                           !it->second.source.restreamable) {
+                    records_.erase(it);
+                }
             }
             matched = true;
         }
