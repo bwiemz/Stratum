@@ -5,6 +5,7 @@
 #include "stratum/core/os.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/scene/scene_revision.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -573,6 +574,8 @@ struct PreparedImport {
     };
     std::vector<EmittedTexMeta> emitted_tex_metas;
     bool has_existing_doc = false;
+    bool target_existed_before_import = false;
+    std::optional<SceneRevision> existing_scene_rev;
 };
 
 Result<PreparedImport> run_gltf_import_pipeline(
@@ -629,12 +632,22 @@ Result<PreparedImport> run_gltf_import_pipeline(
         result.was_reimport = true;
     } else {
         std::error_code ec;
-        if (std::filesystem::exists(result.output_path, ec) &&
-            std::filesystem::is_regular_file(result.output_path, ec)) {
+        const auto sym_st = std::filesystem::symlink_status(result.output_path, ec);
+        const bool is_enoent =
+            (ec == std::errc::no_such_file_or_directory) ||
+            (!ec && sym_st.type() == std::filesystem::file_type::not_found);
+        if (ec && !is_enoent) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Failed inspecting glTF import target '" + result.output_path.string() + "': " + ec.message()));
+        }
+        if (!is_enoent) {
             result.was_reimport = true;
             prep.has_existing_doc = true;
+            prep.target_existed_before_import = true;
             if (options.target == GltfImportTarget::Scene) {
                 if (auto prev = load_stscene(result.output_path)) {
+                    prep.existing_scene_rev = compute_scene_revision(*prev);
                     existing_scene = std::move(*prev);
                 }
             } else {
@@ -1869,7 +1882,16 @@ Result<GltfImportResult> import_gltf_asset(const std::filesystem::path& input_pa
     }
 
     if (options.target == GltfImportTarget::Scene) {
-        if (auto wst = atomic_write_text(prep->result.output_path, format_stscene(prep->scene_doc)); !wst) {
+        if (prep->target_existed_before_import && !prep->existing_scene_rev.has_value()) {
+            return std::unexpected(make_error(
+                ErrorCode::Conflict,
+                "Refusing to overwrite existing unparseable scene file during glTF import: " +
+                    prep->result.output_path.string()));
+        }
+        const SceneWriteCondition write_cond = !prep->target_existed_before_import
+            ? SceneWriteCondition::must_be_absent()
+            : SceneWriteCondition::expected(prep->existing_scene_rev->token);
+        if (auto wst = save_stscene_atomic(prep->result.output_path, prep->scene_doc, write_cond); !wst) {
             return std::unexpected(wst.error());
         }
     } else {

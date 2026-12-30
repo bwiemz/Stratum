@@ -352,6 +352,58 @@ int run_worker_mode(int argc, char** argv) {
         return 0;
     }
 
+    if (mode == "first_save_race" && argc >= 7) {
+        const std::string entity_name(argv[4]);
+        const fs::path ready_file(argv[5]);
+        const fs::path go_file(argv[6]);
+        {
+            std::ofstream rfs(ready_file, std::ios::binary | std::ios::trunc);
+            rfs << core::os_pid() << "\n";
+            rfs.flush();
+        }
+        bool go_seen = false;
+        for (uint32_t iter = 0u; iter < 5000u; ++iter) {
+            std::error_code ec;
+            if (fs::exists(go_file, ec) && !ec) {
+                go_seen = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!go_seen) {
+            return 35;
+        }
+        SceneDocument doc{};
+        doc.name = "ConcurrentFirstSave";
+        doc.schema_version = kCurrentSceneSchemaVersion;
+        SceneEntity ent{};
+        ent.name = entity_name;
+        ent.pos = Float3{entity_name == "Arch" ? 1.0f : 5.0f, 1.0f, 0.0f};
+        ent.mesh = "proc://cube";
+        doc.entities.push_back(std::move(ent));
+
+        SceneRevision new_rev{};
+        SaveConflictInfo cinfo{};
+        SceneLockOptions lopts{};
+        lopts.timeout_ms = 10000u;
+        lopts.stale_age_ms = 60000u;
+        lopts.retry_sleep_ms = 1u;
+        Status st = save_stscene_atomic(
+            scene_path, doc, SceneWriteCondition::must_be_absent(), &new_rev, &cinfo, lopts);
+        if (st) {
+            return MemoryTracker::total_live_bytes() == 0ULL ? 0 : 36;
+        }
+        if (st.error().code == ErrorCode::Conflict &&
+            cinfo.target_already_exists &&
+            cinfo.expected_revision == "<absent>" &&
+            !cinfo.actual_revision.empty()) {
+            return MemoryTracker::total_live_bytes() == 0ULL ? 42 : 37;
+        }
+        std::fprintf(stderr, "first_save_race(%s) unexpected error: %s\n",
+                     entity_name.c_str(), st.error().message.c_str());
+        return 38;
+    }
+
     return 2;
 }
 
@@ -1482,6 +1534,227 @@ STRATUM_TEST(scene_revision_multiprocess_concurrent_lock_and_sigkill_recovery) {
             STRATUM_EXPECT_TRUE(race_doc.has_value());
             const float final_x = find_entity(*race_doc, "EntityA")->pos.x;
             STRATUM_EXPECT_TRUE(std::abs(final_x - 11.0f) < 1e-4f || std::abs(final_x - 22.0f) < 1e-4f);
+            STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+        }
+#endif
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(scene_write_condition_must_be_absent_expected_and_force) {
+    TempDirGuard tmp("r1_write_cond");
+    const fs::path scene_path = tmp.path / "first_save.stscene";
+    const fs::path corrupt_path = tmp.path / "corrupt_existing.stscene";
+    const fs::path init_dir = tmp.path / "init_proj";
+
+    {
+        // 1. MustBeAbsent succeeds when target does not exist on disk
+        SceneDocument doc_arch{};
+        doc_arch.name = "FirstSaveTest";
+        doc_arch.schema_version = kCurrentSceneSchemaVersion;
+        SceneEntity arch{};
+        arch.name = "Arch";
+        arch.pos = Float3{1.0f, 2.0f, 3.0f};
+        arch.mesh = "proc://cube";
+        doc_arch.entities.push_back(arch);
+
+        SceneRevision rev_arch{};
+        SaveConflictInfo cinfo{};
+        STRATUM_EXPECT_TRUE(save_stscene_atomic(
+            scene_path, doc_arch, SceneWriteCondition::must_be_absent(), &rev_arch, &cinfo).has_value());
+        STRATUM_EXPECT_TRUE(rev_arch.valid());
+        STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+
+        // 2. Second save with MustBeAbsent fails with ErrorCode::Conflict and preserves Arch intact!
+        SceneDocument doc_bridge{};
+        doc_bridge.name = "FirstSaveTest";
+        doc_bridge.schema_version = kCurrentSceneSchemaVersion;
+        SceneEntity bridge{};
+        bridge.name = "Bridge";
+        bridge.pos = Float3{8.0f, 1.0f, -2.0f};
+        bridge.mesh = "proc://sphere";
+        doc_bridge.entities.push_back(bridge);
+
+        SaveConflictInfo conflict_absent{};
+        Status st_absent = save_stscene_atomic(
+            scene_path, doc_bridge, SceneWriteCondition::must_be_absent(), nullptr, &conflict_absent);
+        STRATUM_EXPECT_FALSE(st_absent.has_value());
+        STRATUM_EXPECT_EQ(st_absent.error().code, ErrorCode::Conflict);
+        STRATUM_EXPECT_TRUE(conflict_absent.target_already_exists);
+        STRATUM_EXPECT_EQ(conflict_absent.expected_revision, std::string("<absent>"));
+        STRATUM_EXPECT_EQ(conflict_absent.actual_revision, rev_arch.token);
+        STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+
+        auto after_conflict = load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(after_conflict.has_value());
+        STRATUM_EXPECT_TRUE(find_entity(*after_conflict, "Arch") != nullptr);
+        STRATUM_EXPECT_TRUE(find_entity(*after_conflict, "Bridge") == nullptr);
+
+        // 3. MustBeAbsent against an unparseable existing file ALSO rejects with Conflict (never clobbers)
+        {
+            std::ofstream ofs(corrupt_path, std::ios::binary | std::ios::trunc);
+            ofs << "scene \"Corrupt\" { entity \"Broken";
+        }
+        SaveConflictInfo conflict_corrupt{};
+        Status st_corrupt = save_stscene_atomic(
+            corrupt_path, doc_bridge, SceneWriteCondition::must_be_absent(), nullptr, &conflict_corrupt);
+        STRATUM_EXPECT_FALSE(st_corrupt.has_value());
+        STRATUM_EXPECT_EQ(st_corrupt.error().code, ErrorCode::Conflict);
+        STRATUM_EXPECT_TRUE(conflict_corrupt.target_already_exists);
+        STRATUM_EXPECT_EQ(conflict_corrupt.expected_revision, std::string("<absent>"));
+        STRATUM_EXPECT_EQ(conflict_corrupt.actual_revision, std::string("<unparseable>"));
+
+        // 4. ExpectedRevision validation & negative paths
+        Status st_empty_exp = save_stscene_atomic(
+            scene_path, doc_bridge, SceneWriteCondition::expected(""));
+        STRATUM_EXPECT_FALSE(st_empty_exp.has_value());
+        STRATUM_EXPECT_EQ(st_empty_exp.error().code, ErrorCode::InvalidArgument);
+
+        SaveConflictInfo conflict_stale{};
+        Status st_stale = save_stscene_atomic(
+            scene_path, doc_bridge, SceneWriteCondition::expected("rev:0000000000000000"), nullptr, &conflict_stale);
+        STRATUM_EXPECT_FALSE(st_stale.has_value());
+        STRATUM_EXPECT_EQ(st_stale.error().code, ErrorCode::Conflict);
+        STRATUM_EXPECT_FALSE(conflict_stale.target_already_exists);
+        STRATUM_EXPECT_EQ(conflict_stale.actual_revision, rev_arch.token);
+
+        const fs::path missing_path = tmp.path / "never_created.stscene";
+        SaveConflictInfo conflict_missing{};
+        Status st_missing = save_stscene_atomic(
+            missing_path, doc_bridge, SceneWriteCondition::expected(rev_arch.token), nullptr, &conflict_missing);
+        STRATUM_EXPECT_FALSE(st_missing.has_value());
+        STRATUM_EXPECT_EQ(st_missing.error().code, ErrorCode::Conflict);
+        STRATUM_EXPECT_TRUE(conflict_missing.actual_revision.empty());
+        STRATUM_EXPECT_FALSE(fs::exists(missing_path));
+
+        // 5. ExpectedRevision with matching revision succeeds (preserving Arch + Bridge)
+        SceneDocument doc_both = doc_arch;
+        doc_both.entities.push_back(bridge);
+        SceneRevision rev_both{};
+        STRATUM_EXPECT_TRUE(save_stscene_atomic(
+            scene_path, doc_both, SceneWriteCondition::expected(rev_arch.token), &rev_both).has_value());
+        STRATUM_EXPECT_NE(rev_both.token, rev_arch.token);
+        auto after_both = load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(after_both.has_value());
+        STRATUM_EXPECT_TRUE(find_entity(*after_both, "Arch") != nullptr);
+        STRATUM_EXPECT_TRUE(find_entity(*after_both, "Bridge") != nullptr);
+
+        // 6. ForceReplace explicitly replaces existing scene
+        SceneRevision rev_forced{};
+        STRATUM_EXPECT_TRUE(save_stscene_atomic(
+            scene_path, doc_bridge, SceneWriteCondition::force_replace(), &rev_forced).has_value());
+        auto after_forced = load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(after_forced.has_value());
+        STRATUM_EXPECT_TRUE(find_entity(*after_forced, "Arch") == nullptr);
+        STRATUM_EXPECT_TRUE(find_entity(*after_forced, "Bridge") != nullptr);
+
+        // 7. CLI cmd_init enforces MustBeAbsent on scenes/main.stscene (refuses to overwrite existing project scene)
+        STRATUM_EXPECT_TRUE(cli::cmd_init(init_dir, "FirstInitProj").has_value());
+        cli::AddEntityOptions add_opt{};
+        add_opt.name = "PreservedInitArch";
+        add_opt.mesh = "proc://cube";
+        STRATUM_EXPECT_TRUE(cli::cmd_add(init_dir / "scenes" / "main.stscene", add_opt).has_value());
+        Status second_init = cli::cmd_init(init_dir, "OverwriteAttempt");
+        STRATUM_EXPECT_FALSE(second_init.has_value());
+        STRATUM_EXPECT_EQ(second_init.error().code, ErrorCode::Conflict);
+        auto init_scene = load_stscene(init_dir / "scenes" / "main.stscene");
+        STRATUM_EXPECT_TRUE(init_scene.has_value());
+        STRATUM_EXPECT_TRUE(find_entity(*init_scene, "PreservedInitArch") != nullptr);
+        STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(scene_write_condition_multiprocess_concurrent_first_save) {
+    TempDirGuard tmp("r1_mp_first_save");
+    const fs::path race_scene = tmp.path / "mp_first_save_race.stscene";
+    const fs::path self_exe = core::os_executable_path();
+    STRATUM_EXPECT_FALSE(self_exe.empty());
+    if (self_exe.empty()) {
+        return;
+    }
+
+    {
+        // Part A: 2 concurrent OS processes racing on save_stscene_atomic(..., MustBeAbsent)
+        // behind a synchronized barrier -> EXACTLY 1 succeeds (rc==0), EXACTLY 1 gets Conflict (rc==42)!
+        const fs::path ready_a = tmp.path / "ready_a.flag";
+        const fs::path ready_b = tmp.path / "ready_b.flag";
+        const fs::path go_file = tmp.path / "go.flag";
+
+        SpawnedProcess proc_a;
+        SpawnedProcess proc_b;
+        STRATUM_EXPECT_TRUE(SpawnedProcess::spawn(
+            self_exe,
+            {"--worker", "first_save_race", race_scene.string(), "Arch", ready_a.string(), go_file.string()},
+            proc_a));
+        STRATUM_EXPECT_TRUE(SpawnedProcess::spawn(
+            self_exe,
+            {"--worker", "first_save_race", race_scene.string(), "Bridge", ready_b.string(), go_file.string()},
+            proc_b));
+
+        bool both_ready = false;
+        for (uint32_t iter = 0u; iter < 5000u; ++iter) {
+            std::error_code ec_a;
+            std::error_code ec_b;
+            if (fs::exists(ready_a, ec_a) && !ec_a && fs::exists(ready_b, ec_b) && !ec_b) {
+                both_ready = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        STRATUM_EXPECT_TRUE(both_ready);
+        {
+            std::ofstream gfs(go_file, std::ios::binary | std::ios::trunc);
+            gfs << "go\n";
+            gfs.flush();
+        }
+
+        const int rc_a = proc_a.wait_exit();
+        const int rc_b = proc_b.wait_exit();
+        STRATUM_EXPECT_EQ((rc_a == 0 ? 1 : 0) + (rc_b == 0 ? 1 : 0), 1);
+        STRATUM_EXPECT_EQ((rc_a == 42 ? 1 : 0) + (rc_b == 42 ? 1 : 0), 1);
+
+        auto winner = load_stscene(race_scene);
+        STRATUM_EXPECT_TRUE(winner.has_value());
+        STRATUM_EXPECT_TRUE(validate_scene(*winner).has_value());
+        const bool has_arch = (find_entity(*winner, "Arch") != nullptr);
+        const bool has_bridge = (find_entity(*winner, "Bridge") != nullptr);
+        STRATUM_EXPECT_EQ((has_arch ? 1 : 0) + (has_bridge ? 1 : 0), 1);
+        if (rc_a == 0) {
+            STRATUM_EXPECT_TRUE(has_arch);
+        } else {
+            STRATUM_EXPECT_TRUE(has_bridge);
+        }
+        STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+
+        // Part B: Real concurrent `stratum tool scene.patch --allow-missing-scene` OS processes
+        // racing with `conflict_policy: "merge"` on an initially nonexistent scene -> BOTH Arch AND Bridge preserved!
+#ifdef STRATUM_CLI_BIN
+        const fs::path cli_bin(STRATUM_CLI_BIN);
+        if (fs::exists(cli_bin)) {
+            const fs::path cli_merge_scene = tmp.path / "cli_mp_first_merge.stscene";
+            SpawnedProcess cli_a;
+            SpawnedProcess cli_b;
+            STRATUM_EXPECT_TRUE(SpawnedProcess::spawn(
+                cli_bin,
+                {"tool", "scene.patch", "--scene", cli_merge_scene.string(), "--allow-missing-scene",
+                 "--args", R"({"save":true,"conflict_policy":"merge","ops":[{"op":"add","name":"Arch","pos":[1,2,0],"mesh":"proc://cube"}]})"},
+                cli_a));
+            STRATUM_EXPECT_TRUE(SpawnedProcess::spawn(
+                cli_bin,
+                {"tool", "scene.patch", "--scene", cli_merge_scene.string(), "--allow-missing-scene",
+                 "--args", R"({"save":true,"conflict_policy":"merge","ops":[{"op":"add","name":"Bridge","pos":[6,2,0],"mesh":"proc://sphere"}]})"},
+                cli_b));
+            STRATUM_EXPECT_EQ(cli_a.wait_exit(), 0);
+            STRATUM_EXPECT_EQ(cli_b.wait_exit(), 0);
+
+            auto merged_cli = load_stscene(cli_merge_scene);
+            STRATUM_EXPECT_TRUE(merged_cli.has_value());
+            STRATUM_EXPECT_TRUE(validate_scene(*merged_cli).has_value());
+            STRATUM_EXPECT_TRUE(find_entity(*merged_cli, "Arch") != nullptr);
+            STRATUM_EXPECT_TRUE(find_entity(*merged_cli, "Bridge") != nullptr);
             STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
         }
 #endif

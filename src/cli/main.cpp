@@ -92,10 +92,10 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  info [--backends] [--gpu <sel>] [--json]\n"
         "                                         Inspect host platform targets, Vulkan GPUs, & hardware features\n"
         "  editor [scene.stscene] [options]       Launch visual Vulkan+SDL3 scene editor\n"
-        "      [--headless] [--frames N] [--dump-ppm <path>] [--dump-png <path>] [--width W] [--height H]\n"
-        "      [--open-frame-debugger] [--open-memory] [--open-material-editor] [--open-material <file.stmat>]\n"
-        "      [--open-shader-debug] [--open-timeline] [--open-sequence <file.stseq>] [--open-curve-editor]\n"
-        "      [--timeline-time <sec>] [--nextgen] [--plugin <path>]\n"
+        "      [--allow-missing-scene] [--headless] [--frames N] [--dump-ppm <path>] [--dump-png <path>]\n"
+        "      [--width W] [--height H] [--open-frame-debugger] [--open-memory] [--open-material-editor]\n"
+        "      [--open-material <file.stmat>] [--open-shader-debug] [--open-timeline]\n"
+        "      [--open-sequence <file.stseq>] [--open-curve-editor] [--timeline-time <sec>] [--nextgen] [--plugin <path>]\n"
         "  render-sequence <scene.stscene> --sequence <file.stseq> --out-dir <dir> [options]\n"
         "                                         Deterministic offline frame-accurate cinematic PNG export + hash manifest\n"
         "      [--fps 24|30|60] [--start S] [--end E] [--width W] [--height H]\n"
@@ -117,9 +117,9 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "      [--case <name>] [--update-golden] [--diff-dir <dir>]\n"
         "      [--backend auto|vulkan|opengl|software] [--gpu <sel>] [--sync-validation] [--json <path|->]\n"
         "  mcp [options]                          Run stdio JSON-RPC 2.0 MCP server (14+ tools)\n"
-        "      [--project <dir>] [--scene <path>] [--headless] [--plugin <path>]\n"
+        "      [--project <dir>] [--scene <path>] [--allow-missing-scene] [--headless] [--plugin <path>]\n"
         "  tool <name> [options]                  Invoke a single structured authoring/debug tool\n"
-        "      [--args <json>] [--args-file <path>] [--project <dir>] [--scene <path>] [--plugin <path>]\n"
+        "      [--args <json>] [--args-file <path>] [--project <dir>] [--scene <path>] [--allow-missing-scene] [--plugin <path>]\n"
         "  server [options]                       Run headless multi-shard dedicated multiplayer server\n"
         "      [--port P] [--shards N] [--max-clients N] [--tick-rate Hz] [--ticks N]\n"
         "      [--scene <path>] [--loopback-bots N] [--budget-kbps K] [--packet-loss R]\n"
@@ -181,11 +181,12 @@ void print_editor_usage(FILE* stream, std::string_view argv0) {
         "  --open-sequence <p> Open a specific .stseq cinematic sequence in Timeline on startup\n"
         "  --open-curve-editor Open Timeline directly in Curve Editor mode\n"
         "  --timeline-time <s> Initial timeline scrub timestamp in seconds\n"
-        "  --width <W>         Window/render width in pixels (default 1280)\n"
-        "  --height <H>        Window/render height in pixels (default 720)\n"
-        "  --nextgen           Enable Next-Gen rendering inside the editor viewport\n"
-        "  --plugin <path>     Load a Stratum plugin shared library (repeatable)\n"
-        "  -h, --help          Show this help message\n",
+        "  --width <W>             Window/render width in pixels (default 1280)\n"
+        "  --height <H>            Window/render height in pixels (default 720)\n"
+        "  --allow-missing-scene   Allow opening an initially nonexistent scene path (enforces MustBeAbsent on first save)\n"
+        "  --nextgen               Enable Next-Gen rendering inside the editor viewport\n"
+        "  --plugin <path>         Load a Stratum plugin shared library (repeatable)\n"
+        "  -h, --help              Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
 
@@ -1241,6 +1242,7 @@ int cmd_frame_capture(int argc, char** argv, const std::vector<std::filesystem::
 int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
     std::filesystem::path scene_path;
+    bool allow_missing_scene = false;
     bool headless = false;
     bool frames_specified = false;
     bool nextgen = false;
@@ -1277,6 +1279,8 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
             return 0;
         } else if (arg == "--headless") {
             headless = true;
+        } else if (arg == "--allow-missing-scene") {
+            allow_missing_scene = true;
         } else if (arg == "--nextgen") {
             nextgen = true;
         } else if (arg == "--open-frame-debugger") {
@@ -1391,6 +1395,7 @@ int cmd_editor(int argc, char** argv, const std::vector<std::filesystem::path>& 
         ecfg.width = width;
         ecfg.height = height;
         ecfg.scene_path = scene_path;
+        ecfg.allow_missing_scene = allow_missing_scene;
         ecfg.nextgen_rendering = nextgen;
         ecfg.open_frame_debugger = open_frame_debugger;
         ecfg.open_memory_visualizer = open_memory;
@@ -1654,24 +1659,26 @@ int cmd_bench(int /*argc*/, char** /*argv*/) {
 void print_mcp_usage(FILE* stream, std::string_view argv0) {
     std::fprintf(stream,
         "Usage: %.*s mcp [options]\n"
-        "  --project <dir>     Project root directory\n"
-        "  --scene <path>      Initial .stscene file to load into the session\n"
-        "  --headless          Run in headless mode (default true)\n"
-        "  --plugin <path>     Load a Stratum plugin shared library (repeatable)\n"
-        "  -h, --help          Show this help message\n",
+        "  --project <dir>         Project root directory\n"
+        "  --scene <path>          Initial .stscene file to load into the session\n"
+        "  --allow-missing-scene   Allow opening an initially nonexistent --scene path (enforces MustBeAbsent on first save)\n"
+        "  --headless              Run in headless mode (default true)\n"
+        "  --plugin <path>         Load a Stratum plugin shared library (repeatable)\n"
+        "  -h, --help              Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
 
 void print_tool_usage(FILE* stream, std::string_view argv0) {
     std::fprintf(stream,
         "Usage: %.*s tool <tool_name> [options]\n"
-        "  --args <json>       JSON arguments object for the tool\n"
-        "  --args-file <path>  File containing JSON arguments object\n"
-        "  --project <dir>     Project root directory\n"
-        "  --scene <path>      Initial .stscene file to load into the session\n"
-        "  --list              List all available structured tools\n"
-        "  --plugin <path>     Load a Stratum plugin shared library (repeatable)\n"
-        "  -h, --help          Show this help message\n",
+        "  --args <json>           JSON arguments object for the tool\n"
+        "  --args-file <path>      File containing JSON arguments object\n"
+        "  --project <dir>         Project root directory\n"
+        "  --scene <path>          Initial .stscene file to load into the session\n"
+        "  --allow-missing-scene   Allow opening an initially nonexistent --scene path (enforces MustBeAbsent on first save)\n"
+        "  --list                  List all available structured tools\n"
+        "  --plugin <path>         Load a Stratum plugin shared library (repeatable)\n"
+        "  -h, --help              Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
 
@@ -1702,6 +1709,8 @@ int cmd_mcp(int argc, char** argv, const std::vector<std::filesystem::path>& glo
             const char* v = need_val(arg);
             if (!v) return 2;
             cfg.scene_path = v;
+        } else if (arg == "--allow-missing-scene") {
+            cfg.allow_missing_scene = true;
         } else if (arg == "--headless") {
             cfg.headless = true;
         } else if (arg == "--plugin") {
@@ -1800,6 +1809,8 @@ int cmd_tool(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             const char* v = need_val(arg);
             if (!v) return 2;
             cfg.scene_path = v;
+        } else if (arg == "--allow-missing-scene") {
+            cfg.allow_missing_scene = true;
         } else if (arg == "--plugin") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -1904,6 +1915,11 @@ int cmd_tool(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             const std::string out = stratum::scene::dump_json(*res, 2);
             std::fwrite(out.data(), 1, out.size(), stdout);
             std::fputc('\n', stdout);
+            if (res->is_object()) {
+                if (const auto* ok_val = res->find("ok"); ok_val && ok_val->is_bool() && !ok_val->bool_val) {
+                    exit_code = 1;
+                }
+            }
         }
         session.set_plugin_manager(nullptr);
         session.shutdown();

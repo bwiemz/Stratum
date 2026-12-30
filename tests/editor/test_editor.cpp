@@ -5005,6 +5005,197 @@ scene "Rank14EditorToolbar" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank1_editor_concurrent_first_save_conflict_and_merge) {
+    TempDirGuard tmp("r1_ed_first_save");
+
+    auto find_ent = [](const scene::SceneDocument& doc, std::string_view name) -> const scene::SceneEntity* {
+        for (const auto& e : doc.entities) {
+            if (e.name == name) return &e;
+        }
+        return nullptr;
+    };
+
+    // Part A: LiveSceneSync standalone concurrent first-save on initially nonexistent scene
+    {
+        const fs::path sync_scene = tmp.path / "sync_first_save.stscene";
+        scene::SceneDocument empty_doc{};
+        empty_doc.name = "EditorFirstSave";
+        empty_doc.schema_version = scene::kCurrentSceneSchemaVersion;
+
+        LiveSceneSync sync_a;
+        LiveSceneSync sync_b;
+        STRATUM_EXPECT_TRUE(sync_a.bind_new_file(sync_scene, empty_doc).has_value());
+        STRATUM_EXPECT_TRUE(sync_b.bind_new_file(sync_scene, empty_doc).has_value());
+        STRATUM_EXPECT_TRUE(sync_a.expect_disk_absent());
+        STRATUM_EXPECT_TRUE(sync_b.expect_disk_absent());
+
+        scene::SceneDocument doc_a = empty_doc;
+        scene::SceneEntity arch{};
+        arch.name = "Arch";
+        arch.pos = Float3{1.0f, 2.0f, 0.0f};
+        arch.mesh = "proc://cube";
+        doc_a.entities.push_back(arch);
+
+        scene::SceneDocument doc_b = empty_doc;
+        scene::SceneEntity bridge{};
+        bridge.name = "Bridge";
+        bridge.pos = Float3{6.0f, 2.0f, 0.0f};
+        bridge.mesh = "proc://sphere";
+        doc_b.entities.push_back(bridge);
+
+        STRATUM_EXPECT_TRUE(sync_a.save_cas(sync_scene, doc_a, false).has_value());
+        STRATUM_EXPECT_EQ(sync_a.disk_base_state(), SyncDiskBaseState::KnownRevision);
+
+        Status st_b = sync_b.save_cas(sync_scene, doc_b, false);
+        STRATUM_EXPECT_FALSE(st_b.has_value());
+        STRATUM_EXPECT_EQ(st_b.error().code, ErrorCode::Conflict);
+        STRATUM_EXPECT_TRUE(sync_b.has_conflict());
+        STRATUM_EXPECT_EQ(sync_b.conflict_state().base_revision, std::string("<absent>"));
+        STRATUM_EXPECT_TRUE(find_ent(sync_b.conflict_state().merged_doc, "Arch") != nullptr);
+        STRATUM_EXPECT_TRUE(find_ent(sync_b.conflict_state().merged_doc, "Bridge") != nullptr);
+
+        // Disk still contains ONLY Arch!
+        auto disk_only_arch = scene::load_stscene(sync_scene);
+        STRATUM_EXPECT_TRUE(disk_only_arch.has_value());
+        STRATUM_EXPECT_TRUE(find_ent(*disk_only_arch, "Arch") != nullptr);
+        STRATUM_EXPECT_TRUE(find_ent(*disk_only_arch, "Bridge") == nullptr);
+
+        // Unbound sync (after sync_base_snapshot) saving to existing target preserves BOTH Arch & Bridge in conflict merged_doc!
+        LiveSceneSync sync_unbound;
+        sync_unbound.sync_base_snapshot(doc_b);
+        STRATUM_EXPECT_EQ(sync_unbound.disk_base_state(), SyncDiskBaseState::Unbound);
+        Status st_unbound = sync_unbound.save_cas(sync_scene, doc_b, false);
+        STRATUM_EXPECT_FALSE(st_unbound.has_value());
+        STRATUM_EXPECT_EQ(st_unbound.error().code, ErrorCode::Conflict);
+        STRATUM_EXPECT_TRUE(sync_unbound.has_conflict());
+        STRATUM_EXPECT_TRUE(find_ent(sync_unbound.conflict_state().merged_doc, "Arch") != nullptr);
+        STRATUM_EXPECT_TRUE(find_ent(sync_unbound.conflict_state().merged_doc, "Bridge") != nullptr);
+
+        // Cross-path save_cas (bound to other_scene with Foo, saving to sync_scene with Arch) preserves Foo + Bridge + Arch!
+        const fs::path other_scene = tmp.path / "sync_other.stscene";
+        scene::SceneDocument doc_foo = empty_doc;
+        scene::SceneEntity foo{};
+        foo.name = "Foo";
+        foo.mesh = "proc://cube";
+        doc_foo.entities.push_back(foo);
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(
+            other_scene, doc_foo, scene::SceneWriteCondition::must_be_absent()).has_value());
+        LiveSceneSync sync_cross;
+        STRATUM_EXPECT_TRUE(sync_cross.bind_file(other_scene).has_value());
+        scene::SceneDocument doc_foo_bridge = doc_foo;
+        doc_foo_bridge.entities.push_back(bridge);
+        Status st_cross = sync_cross.save_cas(sync_scene, doc_foo_bridge, false);
+        STRATUM_EXPECT_FALSE(st_cross.has_value());
+        STRATUM_EXPECT_EQ(st_cross.error().code, ErrorCode::Conflict);
+        STRATUM_EXPECT_TRUE(sync_cross.has_conflict());
+        STRATUM_EXPECT_TRUE(find_ent(sync_cross.conflict_state().merged_doc, "Foo") != nullptr);
+        STRATUM_EXPECT_TRUE(find_ent(sync_cross.conflict_state().merged_doc, "Bridge") != nullptr);
+        STRATUM_EXPECT_TRUE(find_ent(sync_cross.conflict_state().merged_doc, "Arch") != nullptr);
+    }
+
+    // Part B: Two EditorApp instances opening the same nonexistent scene (allow_missing_scene=true)
+    {
+        const fs::path ed_scene = tmp.path / "editor_first_save.stscene";
+        EditorApp app_a;
+        EditorApp app_b;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 320;
+        cfg.height = 240;
+        cfg.scene_path = ed_scene;
+        cfg.allow_missing_scene = true;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+
+        STRATUM_EXPECT_TRUE(app_a.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(app_b.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(app_a.sync().expect_disk_absent());
+        STRATUM_EXPECT_TRUE(app_b.sync().expect_disk_absent());
+
+        scene::SceneEntity arch{};
+        arch.name = "Arch";
+        arch.pos = Float3{-3.0f, 1.0f, 0.0f};
+        arch.mesh = "proc://cube";
+        STRATUM_EXPECT_TRUE(app_a.add_entity(arch).has_value());
+        STRATUM_EXPECT_TRUE(app_a.save_scene(false).has_value());
+
+        scene::SceneEntity bridge{};
+        bridge.name = "Bridge";
+        bridge.pos = Float3{4.0f, 1.0f, 0.0f};
+        bridge.mesh = "proc://sphere";
+        STRATUM_EXPECT_TRUE(app_b.add_entity(bridge).has_value());
+        STRATUM_EXPECT_EQ(app_b.undo_stack().undo_count(), 1u);
+
+        // Non-force save_scene in Editor B MUST fail with Conflict and preserve Arch on disk + Bridge & undo in memory!
+        Status b_save = app_b.save_scene(false);
+        STRATUM_EXPECT_FALSE(b_save.has_value());
+        STRATUM_EXPECT_EQ(b_save.error().code, ErrorCode::Conflict);
+        STRATUM_EXPECT_TRUE(app_b.has_sync_conflict());
+        STRATUM_EXPECT_EQ(app_b.sync_conflict().base_revision, std::string("<absent>"));
+        STRATUM_EXPECT_EQ(app_b.undo_stack().undo_count(), 1u);
+        STRATUM_EXPECT_TRUE(find_ent(app_b.scene_doc(), "Bridge") != nullptr);
+
+        auto disk_arch = scene::load_stscene(ed_scene);
+        STRATUM_EXPECT_TRUE(disk_arch.has_value());
+        STRATUM_EXPECT_TRUE(find_ent(*disk_arch, "Arch") != nullptr);
+        STRATUM_EXPECT_TRUE(find_ent(*disk_arch, "Bridge") == nullptr);
+
+        // Resolving via ApplyMerged + save_scene(false) preserves BOTH Arch AND Bridge on disk!
+        STRATUM_EXPECT_TRUE(app_b.resolve_conflict(ConflictResolution::ApplyMerged).has_value());
+        STRATUM_EXPECT_TRUE(app_b.save_scene(false).has_value());
+        auto disk_merged = scene::load_stscene(ed_scene);
+        STRATUM_EXPECT_TRUE(disk_merged.has_value());
+        STRATUM_EXPECT_TRUE(find_ent(*disk_merged, "Arch") != nullptr);
+        STRATUM_EXPECT_TRUE(find_ent(*disk_merged, "Bridge") != nullptr);
+
+        app_a.shutdown();
+        app_b.shutdown();
+    }
+
+    // Part C: EditorApp with auto_save=true rolls back add_entity + undo stack cleanly on first-save conflict!
+    {
+        const fs::path auto_scene = tmp.path / "editor_autosave_first_conflict.stscene";
+        EditorApp app_a;
+        EditorApp app_b;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 320;
+        cfg.height = 240;
+        cfg.scene_path = auto_scene;
+        cfg.allow_missing_scene = true;
+        cfg.auto_save = true;
+        cfg.poll_disk = false;
+
+        STRATUM_EXPECT_TRUE(app_a.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(app_b.init(cfg).has_value());
+
+        scene::SceneEntity arch{};
+        arch.name = "Arch";
+        arch.mesh = "proc://cube";
+        STRATUM_EXPECT_TRUE(app_a.add_entity(arch).has_value());
+
+        scene::SceneEntity bridge{};
+        bridge.name = "Bridge";
+        bridge.mesh = "proc://sphere";
+        Status b_add = app_b.add_entity(bridge);
+        STRATUM_EXPECT_FALSE(b_add.has_value());
+        STRATUM_EXPECT_EQ(b_add.error().code, ErrorCode::Conflict);
+        STRATUM_EXPECT_EQ(app_b.undo_stack().undo_count(), 0u);
+        STRATUM_EXPECT_TRUE(find_ent(app_b.scene_doc(), "Bridge") == nullptr);
+        STRATUM_EXPECT_TRUE(app_b.sync().expect_disk_absent());
+
+        auto disk_check = scene::load_stscene(auto_scene);
+        STRATUM_EXPECT_TRUE(disk_check.has_value());
+        STRATUM_EXPECT_TRUE(find_ent(*disk_check, "Arch") != nullptr);
+        STRATUM_EXPECT_TRUE(find_ent(*disk_check, "Bridge") == nullptr);
+
+        app_a.shutdown();
+        app_b.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

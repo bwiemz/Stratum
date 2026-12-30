@@ -176,7 +176,23 @@ Status EditorApp::init(const EditorConfig& config) {
     rcfg.start_paused = true;
     rcfg.defer_input_begin_frame = true;
     rcfg.quit_on_escape = false;
-    rcfg.scene_path = config_.scene_path;
+    bool opening_missing_scene = false;
+    if (!config_.scene_path.empty() && config_.allow_missing_scene) {
+        std::error_code missing_ec;
+        const auto missing_sym = std::filesystem::symlink_status(config_.scene_path, missing_ec);
+        const bool is_enoent =
+            (missing_ec == std::errc::no_such_file_or_directory) ||
+            (!missing_ec && missing_sym.type() == std::filesystem::file_type::not_found);
+        if (missing_ec && !is_enoent) {
+            shutdown();
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Failed inspecting scene path '" + config_.scene_path.string() + "': " + missing_ec.message()));
+        }
+        opening_missing_scene = is_enoent;
+    }
+
+    rcfg.scene_path = opening_missing_scene ? std::filesystem::path{} : config_.scene_path;
     rcfg.plugin_paths = config_.plugin_paths;
 
     runtime::RuntimeHooks hooks{};
@@ -204,7 +220,7 @@ Status EditorApp::init(const EditorConfig& config) {
         return st;
     }
 
-    if (config_.scene_path.empty()) {
+    if (config_.scene_path.empty() || opening_missing_scene) {
         scene::SceneDocument default_doc{};
         default_doc.name = "EditorScene";
         scene::SceneCamera cam{};
@@ -248,7 +264,11 @@ Status EditorApp::init(const EditorConfig& config) {
 
     sync_.set_asset_database(&asset_db_);
     if (!config_.scene_path.empty()) {
-        (void)sync_.bind_loaded_document(config_.scene_path, runtime_.scene_doc());
+        if (opening_missing_scene) {
+            (void)sync_.bind_new_file(config_.scene_path, runtime_.scene_doc());
+        } else {
+            (void)sync_.bind_loaded_document(config_.scene_path, runtime_.scene_doc());
+        }
         if (auto rec = LiveSceneSync::detect_pending_autosave(config_.scene_path); rec && rec->has_value()) {
             pending_recovery_doc_ = std::move(**rec);
         }

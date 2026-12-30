@@ -599,9 +599,14 @@ int main(int argc, char** argv) {
 }
 )";
 
+    if (auto st = scene::save_stscene_atomic(
+            dir / "scenes" / "main.stscene",
+            *scene_res,
+            scene::SceneWriteCondition::must_be_absent()); !st) {
+        return st;
+    }
     if (auto st = write_text_file(dir / "CMakeLists.txt", cmake_txt); !st) return st;
     if (auto st = write_text_file(dir / "src" / "main.cpp", main_cpp); !st) return st;
-    if (auto st = scene::save_stscene(dir / "scenes" / "main.stscene", *scene_res); !st) return st;
     return {};
 }
 
@@ -698,8 +703,8 @@ Status cmd_add(const std::filesystem::path& scene_path, const AddEntityOptions& 
         return std::unexpected(doc_res.error());
     }
     scene::SceneDocument doc = std::move(*doc_res);
+    const scene::SceneRevision cur_rev = scene::compute_scene_revision(doc);
     if (!expected_norm.empty()) {
-        const scene::SceneRevision cur_rev = scene::compute_scene_revision(doc);
         if (cur_rev.token != expected_norm) {
             return std::unexpected(make_error(
                 ErrorCode::Conflict,
@@ -729,7 +734,8 @@ Status cmd_add(const std::filesystem::path& scene_path, const AddEntityOptions& 
         return st;
     }
     scene::SceneRevision new_rev{};
-    if (auto st = scene::save_stscene_atomic_locked(*lock_res, scene_path, doc, expected_norm, &new_rev); !st) {
+    if (auto st = scene::save_stscene_atomic_locked(
+            *lock_res, scene_path, doc, scene::SceneWriteCondition::expected(cur_rev.token), &new_rev); !st) {
         return st;
     }
     if (options.out_new_revision) {
@@ -768,8 +774,8 @@ Status cmd_set(const std::filesystem::path& scene_path,
         return std::unexpected(doc_res.error());
     }
     scene::SceneDocument doc = std::move(*doc_res);
+    const scene::SceneRevision cur_rev = scene::compute_scene_revision(doc);
     if (!expected_norm.empty()) {
-        const scene::SceneRevision cur_rev = scene::compute_scene_revision(doc);
         if (cur_rev.token != expected_norm) {
             return std::unexpected(make_error(
                 ErrorCode::Conflict,
@@ -880,7 +886,8 @@ Status cmd_set(const std::filesystem::path& scene_path,
         return st;
     }
     scene::SceneRevision new_rev{};
-    if (auto st = scene::save_stscene_atomic_locked(*lock_res, scene_path, doc, expected_norm, &new_rev); !st) {
+    if (auto st = scene::save_stscene_atomic_locked(
+            *lock_res, scene_path, doc, scene::SceneWriteCondition::expected(cur_rev.token), &new_rev); !st) {
         return st;
     }
     if (out_new_revision) {
@@ -917,8 +924,8 @@ Status cmd_remove(const std::filesystem::path& scene_path,
         return std::unexpected(doc_res.error());
     }
     scene::SceneDocument doc = std::move(*doc_res);
+    const scene::SceneRevision cur_rev = scene::compute_scene_revision(doc);
     if (!expected_norm.empty()) {
-        const scene::SceneRevision cur_rev = scene::compute_scene_revision(doc);
         if (cur_rev.token != expected_norm) {
             return std::unexpected(make_error(
                 ErrorCode::Conflict,
@@ -951,7 +958,8 @@ Status cmd_remove(const std::filesystem::path& scene_path,
         return st;
     }
     scene::SceneRevision new_rev{};
-    if (auto st = scene::save_stscene_atomic_locked(*lock_res, scene_path, doc, expected_norm, &new_rev); !st) {
+    if (auto st = scene::save_stscene_atomic_locked(
+            *lock_res, scene_path, doc, scene::SceneWriteCondition::expected(cur_rev.token), &new_rev); !st) {
         return st;
     }
     if (out_new_revision) {

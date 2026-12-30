@@ -4,6 +4,9 @@ add_executable(test_authoring_api
 
 target_compile_features(test_authoring_api PRIVATE cxx_std_23)
 target_link_libraries(test_authoring_api PRIVATE stratum_mcp_core)
+target_compile_definitions(test_authoring_api PRIVATE
+    STRATUM_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
 if(TARGET sample_plugin)
     target_compile_definitions(test_authoring_api PRIVATE
         STRATUM_SAMPLE_PLUGIN_PATH="$<TARGET_FILE:sample_plugin>"

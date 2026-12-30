@@ -62,6 +62,7 @@ struct EditorConfig {
     uint32_t width = 1280;
     uint32_t height = 720;
     std::filesystem::path scene_path;
+    bool allow_missing_scene = false;
     bool enable_validation = false;
     bool auto_save = true;
     bool poll_disk = true;

@@ -161,9 +161,23 @@ void LiveSceneSync::reset() noexcept {
     dirty_ = false;
     has_base_doc_ = false;
     last_poll_merged_ = false;
+    disk_base_state_ = SyncDiskBaseState::Unbound;
     base_doc_ = {};
     base_revision_ = {};
     conflict_.clear();
+}
+
+static bool sync_paths_match(const std::filesystem::path& a, const std::filesystem::path& b) {
+    if (a.empty() || b.empty()) return false;
+    if (a == b) return true;
+    std::error_code ec_a;
+    std::error_code ec_b;
+    const std::filesystem::path ca = std::filesystem::weakly_canonical(a, ec_a);
+    const std::filesystem::path cb = std::filesystem::weakly_canonical(b, ec_b);
+    if (!ec_a && !ec_b) {
+        return ca == cb;
+    }
+    return a.lexically_normal() == b.lexically_normal();
 }
 
 // Computes a composite content hash across a .stscene file, every transitively
@@ -286,7 +300,17 @@ Status LiveSceneSync::bind_file(const std::filesystem::path& path) {
     }
 
     std::error_code ec;
-    if (std::filesystem::exists(path, ec)) {
+    const auto sym_st = std::filesystem::symlink_status(path, ec);
+    const bool is_enoent =
+        (ec == std::errc::no_such_file_or_directory) ||
+        (!ec && sym_st.type() == std::filesystem::file_type::not_found);
+    if (ec && !is_enoent) {
+        return std::unexpected(make_error(
+            ErrorCode::IoError,
+            "Failed inspecting scene path '" + path.string() + "': " + ec.message()));
+    }
+    const bool exists = !is_enoent;
+    if (exists) {
         last_mtime_ = std::filesystem::last_write_time(path, ec);
         has_mtime_ = !ec;
         if (auto bytes = read_file_bytes(path)) {
@@ -298,10 +322,28 @@ Status LiveSceneSync::bind_file(const std::filesystem::path& path) {
                     base_revision_ = scene::compute_scene_revision(*parsed);
                     base_doc_ = std::move(*parsed);
                     has_base_doc_ = true;
+                    disk_base_state_ = SyncDiskBaseState::KnownRevision;
                 }
             }
         }
+    } else {
+        disk_base_state_ = SyncDiskBaseState::Absent;
     }
+    return {};
+}
+
+Status LiveSceneSync::bind_new_file(const std::filesystem::path& path,
+                                    const scene::SceneDocument& initial_doc) {
+    const assets::AssetDatabase* preserved_db = asset_db_;
+    const scene::SceneLockOptions preserved_opts = lock_options_;
+    reset();
+    asset_db_ = preserved_db;
+    lock_options_ = preserved_opts;
+    bound_path_ = path;
+    base_doc_ = initial_doc;
+    base_revision_ = scene::SceneRevision{};
+    has_base_doc_ = true;
+    disk_base_state_ = path.empty() ? SyncDiskBaseState::Unbound : SyncDiskBaseState::Absent;
     return {};
 }
 
@@ -316,6 +358,7 @@ Status LiveSceneSync::bind_loaded_document(const std::filesystem::path& path,
     base_doc_ = loaded_doc;
     base_revision_ = scene::compute_scene_revision(loaded_doc);
     has_base_doc_ = true;
+    disk_base_state_ = path.empty() ? SyncDiskBaseState::Unbound : SyncDiskBaseState::KnownRevision;
 
     if (path.empty()) {
         return {};
@@ -343,8 +386,12 @@ Status LiveSceneSync::bind_loaded_document(const std::filesystem::path& path,
 
 void LiveSceneSync::sync_base_snapshot(const scene::SceneDocument& doc) {
     base_doc_ = doc;
-    base_revision_ = scene::compute_scene_revision(doc);
     has_base_doc_ = true;
+    if (disk_base_state_ == SyncDiskBaseState::Absent) {
+        base_revision_ = scene::SceneRevision{};
+    } else {
+        base_revision_ = scene::compute_scene_revision(doc);
+    }
 }
 
 LiveSceneSync::StateSnapshot LiveSceneSync::snapshot_state() const {
@@ -360,6 +407,7 @@ LiveSceneSync::StateSnapshot LiveSceneSync::snapshot_state() const {
     snap.dirty = dirty_;
     snap.has_base_doc = has_base_doc_;
     snap.last_poll_merged = last_poll_merged_;
+    snap.disk_base_state = disk_base_state_;
     snap.base_doc = base_doc_;
     snap.base_revision = base_revision_;
     snap.conflict = conflict_;
@@ -378,6 +426,7 @@ void LiveSceneSync::restore_state(const StateSnapshot& snap) {
     dirty_ = snap.dirty;
     has_base_doc_ = snap.has_base_doc;
     last_poll_merged_ = snap.last_poll_merged;
+    disk_base_state_ = snap.disk_base_state;
     base_doc_ = snap.base_doc;
     base_revision_ = snap.base_revision;
     conflict_ = snap.conflict;
@@ -389,6 +438,7 @@ void LiveSceneSync::accept_disk_as_base(const scene::SceneDocument& disk_doc,
     base_doc_ = disk_doc;
     base_revision_ = scene::compute_scene_revision(disk_doc);
     has_base_doc_ = true;
+    disk_base_state_ = SyncDiskBaseState::KnownRevision;
     conflict_.clear();
     conflict_disk_hash_ = 0;
     last_failed_hash_ = 0;
@@ -431,12 +481,18 @@ Status LiveSceneSync::save_cas(const std::filesystem::path& path,
             "'; resolve conflict or save with force=true"));
     }
 
-    std::string_view expected_rev{};
-    if (!force && bound_path_ == path && base_revision_.valid()) {
-        expected_rev = base_revision_.token;
+    scene::SceneWriteCondition write_cond = scene::SceneWriteCondition::force_replace();
+    if (!force) {
+        if (sync_paths_match(bound_path_, path) &&
+            disk_base_state_ == SyncDiskBaseState::KnownRevision &&
+            base_revision_.valid()) {
+            write_cond = scene::SceneWriteCondition::expected(base_revision_.token);
+        } else {
+            write_cond = scene::SceneWriteCondition::must_be_absent();
+        }
     }
 
-    // Hold ONE SceneFileLock across CAS verification, conflict snapshot capture (on mismatch),
+    // Hold ONE SceneFileLock across precondition verification, conflict snapshot capture (on mismatch),
     // and durable atomic replace so no external write can slip in between conflict detection and load.
     auto lock_res = scene::SceneFileLock::acquire(path, lock_options_);
     if (!lock_res) {
@@ -448,21 +504,33 @@ Status LiveSceneSync::save_cas(const std::filesystem::path& path,
     scene::SaveConflictInfo conflict_info{};
     std::string written_text;
     if (auto st = scene::save_stscene_atomic_locked(
-            *lock_res, path, doc, expected_rev, &new_rev, &conflict_info, &written_text); !st) {
+            *lock_res, path, doc, write_cond, &new_rev, &conflict_info, &written_text); !st) {
         if (st.error().code == ErrorCode::Conflict) {
             const scene::SceneRevision local_rev = scene::compute_scene_revision(doc);
+            const std::string eff_base_rev = !conflict_info.expected_revision.empty()
+                ? conflict_info.expected_revision
+                : (disk_base_state_ == SyncDiskBaseState::Absent ? std::string("<absent>") : base_revision_.token);
             if (auto disk_doc = scene::load_stscene(path)) {
                 const scene::SceneRevision disk_rev = scene::compute_scene_revision(*disk_doc);
                 scene::SceneMergeResult merge{};
-                if (has_base_doc_) {
+                const bool base_matches_target =
+                    has_base_doc_ &&
+                    disk_base_state_ != SyncDiskBaseState::Unbound &&
+                    sync_paths_match(bound_path_, path);
+                if (base_matches_target) {
                     merge = scene::merge_scene_documents(base_doc_, doc, *disk_doc);
+                } else if (conflict_info.target_already_exists) {
+                    scene::SceneDocument empty_base{};
+                    empty_base.schema_version = scene::kCurrentSceneSchemaVersion;
+                    empty_base.name = (doc.name == disk_doc->name) ? doc.name : std::string("Untitled");
+                    merge = scene::merge_scene_documents(empty_base, doc, *disk_doc);
                 } else {
                     merge.merged_doc = doc;
                     merge.conflicts.push_back(scene::SceneMergeConflict{
-                        "<scene>", "revision", conflict_info.expected_revision, local_rev.token, disk_rev.token});
+                        "<scene>", "revision", eff_base_rev, local_rev.token, disk_rev.token});
                 }
                 conflict_.active = true;
-                conflict_.base_revision = base_revision_.token;
+                conflict_.base_revision = eff_base_rev;
                 conflict_.local_revision = local_rev.token;
                 conflict_.disk_revision = disk_rev.token;
                 conflict_.disk_doc = *disk_doc;
@@ -473,7 +541,7 @@ Status LiveSceneSync::save_cas(const std::filesystem::path& path,
                 }
             } else {
                 conflict_.active = true;
-                conflict_.base_revision = base_revision_.token;
+                conflict_.base_revision = eff_base_rev;
                 conflict_.local_revision = local_rev.token;
                 conflict_.disk_revision = conflict_info.actual_revision.empty()
                     ? std::string("<missing>")
@@ -481,7 +549,7 @@ Status LiveSceneSync::save_cas(const std::filesystem::path& path,
                 conflict_.disk_doc = {};
                 conflict_.merged_doc = doc;
                 conflict_.conflicts = {scene::SceneMergeConflict{
-                    "<scene>", "disk", conflict_info.expected_revision, local_rev.token, conflict_.disk_revision}};
+                    "<scene>", "disk", eff_base_rev, local_rev.token, conflict_.disk_revision}};
                 conflict_disk_hash_ = 0u;
             }
             last_error_ = st.error().message;
@@ -497,6 +565,7 @@ Status LiveSceneSync::save_cas(const std::filesystem::path& path,
     base_doc_ = doc;
     base_revision_ = new_rev;
     has_base_doc_ = true;
+    disk_base_state_ = SyncDiskBaseState::KnownRevision;
     last_written_hash_ = hash;
     last_loaded_hash_ = hash;
     last_failed_hash_ = 0;
@@ -887,6 +956,7 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
             base_doc_ = *parsed;
             base_revision_ = disk_rev;
             has_base_doc_ = true;
+            disk_base_state_ = SyncDiskBaseState::KnownRevision;
             last_loaded_hash_ = file_hash;
             last_failed_hash_ = 0;
             conflict_disk_hash_ = 0;
@@ -915,7 +985,9 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
 
         if (merge.has_conflicts()) {
             conflict_.active = true;
-            conflict_.base_revision = base_revision_.token;
+            conflict_.base_revision = (disk_base_state_ == SyncDiskBaseState::Absent)
+                ? std::string("<absent>")
+                : base_revision_.token;
             conflict_.local_revision = local_rev.token;
             conflict_.disk_revision = disk_rev.token;
             conflict_.disk_doc = *parsed;
@@ -969,6 +1041,7 @@ Result<bool> LiveSceneSync::poll_disk_changes(scene::SceneDocument& doc,
     base_doc_ = *parsed;
     base_revision_ = disk_rev;
     has_base_doc_ = true;
+    disk_base_state_ = SyncDiskBaseState::KnownRevision;
     last_loaded_hash_ = file_hash;
     last_failed_hash_ = 0;
     conflict_disk_hash_ = 0;
@@ -1047,6 +1120,7 @@ Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
             base_doc_ = *parsed;
             base_revision_ = disk_rev;
             has_base_doc_ = true;
+            disk_base_state_ = SyncDiskBaseState::KnownRevision;
             last_loaded_hash_ = file_hash;
             last_failed_hash_ = 0;
             conflict_disk_hash_ = 0;
@@ -1075,7 +1149,9 @@ Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
 
         if (merge.has_conflicts()) {
             conflict_.active = true;
-            conflict_.base_revision = base_revision_.token;
+            conflict_.base_revision = (disk_base_state_ == SyncDiskBaseState::Absent)
+                ? std::string("<absent>")
+                : base_revision_.token;
             conflict_.local_revision = local_rev.token;
             conflict_.disk_revision = disk_rev.token;
             conflict_.disk_doc = *parsed;
@@ -1230,6 +1306,7 @@ Result<bool> LiveSceneSync::poll_disk_changes(runtime::EngineRuntime& runtime,
     base_doc_ = *parsed;
     base_revision_ = disk_rev;
     has_base_doc_ = true;
+    disk_base_state_ = SyncDiskBaseState::KnownRevision;
     last_loaded_hash_ = file_hash;
     last_failed_hash_ = 0;
     conflict_disk_hash_ = 0;

@@ -28,6 +28,12 @@ enum class ConflictResolution : uint8_t {
     ApplyMerged = 2
 };
 
+enum class SyncDiskBaseState : uint8_t {
+    Unbound = 0,       // No bound scene path on disk
+    Absent = 1,        // Bound to a scene path that did not exist when opened -> MustBeAbsent
+    KnownRevision = 2  // Bound to an existing scene file with canonical base_revision_ -> ExpectedRevision
+};
+
 struct SyncConflictState {
     bool active = false;
     std::string base_revision;
@@ -57,6 +63,10 @@ public:
     [[nodiscard]] const scene::SceneLockOptions& lock_options() const noexcept { return lock_options_; }
 
     [[nodiscard]] Status bind_file(const std::filesystem::path& path);
+    // Binds to an initially nonexistent `path` using `initial_doc` as the 3-way merge base while
+    // enforcing SceneWritePrecondition::MustBeAbsent on first non-force save.
+    [[nodiscard]] Status bind_new_file(const std::filesystem::path& path,
+                                       const scene::SceneDocument& initial_doc);
     // Binds to `path` using the exact already-loaded `loaded_doc` as base_doc_/base_revision_,
     // preventing TOCTOU if an external process modified `path` between load and bind.
     [[nodiscard]] Status bind_loaded_document(const std::filesystem::path& path,
@@ -148,6 +158,10 @@ public:
     [[nodiscard]] const scene::SceneRevision& base_revision() const noexcept { return base_revision_; }
     [[nodiscard]] const scene::SceneDocument& base_document() const noexcept { return base_doc_; }
     [[nodiscard]] bool has_base_document() const noexcept { return has_base_doc_; }
+    [[nodiscard]] SyncDiskBaseState disk_base_state() const noexcept { return disk_base_state_; }
+    [[nodiscard]] bool expect_disk_absent() const noexcept {
+        return disk_base_state_ == SyncDiskBaseState::Absent;
+    }
     [[nodiscard]] bool has_conflict() const noexcept { return conflict_.active; }
     [[nodiscard]] const SyncConflictState& conflict_state() const noexcept { return conflict_; }
     [[nodiscard]] uint64_t conflict_disk_hash() const noexcept { return conflict_disk_hash_; }
@@ -163,6 +177,7 @@ public:
         bool dirty = false;
         bool has_base_doc = false;
         bool last_poll_merged = false;
+        SyncDiskBaseState disk_base_state = SyncDiskBaseState::Unbound;
         scene::SceneDocument base_doc{};
         scene::SceneRevision base_revision{};
         SyncConflictState conflict{};
@@ -195,6 +210,7 @@ private:
     bool dirty_ = false;
     bool has_base_doc_ = false;
     bool last_poll_merged_ = false;
+    SyncDiskBaseState disk_base_state_ = SyncDiskBaseState::Unbound;
     scene::SceneDocument base_doc_{};
     scene::SceneRevision base_revision_{};
     SyncConflictState conflict_{};

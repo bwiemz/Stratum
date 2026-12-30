@@ -2,6 +2,7 @@
 #include "stratum/core/os.hpp"
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/mcp/mcp_server.hpp"
+#include "stratum/scene/gltf_import.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/scene_revision.hpp"
@@ -22,6 +23,20 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+
+#if defined(_WIN32)
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
+#else
+    #include <cerrno>
+    #include <sys/wait.h>
+    #include <unistd.h>
+#endif
 
 using namespace stratum;
 using namespace stratum::mcp;
@@ -3110,7 +3125,874 @@ scene "McpReplayParity" {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
-int main() {
+namespace {
+
+struct McpSpawnedProcess {
+#if defined(_WIN32)
+    HANDLE process_handle = nullptr;
+    HANDLE thread_handle = nullptr;
+#else
+    pid_t child_pid = -1;
+#endif
+
+    McpSpawnedProcess() = default;
+    ~McpSpawnedProcess() { cleanup(); }
+    McpSpawnedProcess(const McpSpawnedProcess&) = delete;
+    McpSpawnedProcess& operator=(const McpSpawnedProcess&) = delete;
+
+    void cleanup() noexcept {
+#if defined(_WIN32)
+        if (thread_handle) { ::CloseHandle(thread_handle); thread_handle = nullptr; }
+        if (process_handle) { ::CloseHandle(process_handle); process_handle = nullptr; }
+#else
+        child_pid = -1;
+#endif
+    }
+
+    static bool spawn(const fs::path& exe,
+                      const std::vector<std::string>& args,
+                      McpSpawnedProcess& out) {
+#if defined(_WIN32)
+        auto quote_arg = [](const std::wstring& a) -> std::wstring {
+            if (!a.empty() && a.find_first_of(L" \t\n\v\"") == std::wstring::npos) return a;
+            std::wstring res = L"\"";
+            size_t bs = 0u;
+            for (wchar_t ch : a) {
+                if (ch == L'\\') {
+                    ++bs;
+                } else if (ch == L'"') {
+                    res.append(bs * 2u + 1u, L'\\');
+                    res.push_back(L'"');
+                    bs = 0u;
+                } else {
+                    res.append(bs, L'\\');
+                    res.push_back(ch);
+                    bs = 0u;
+                }
+            }
+            res.append(bs * 2u, L'\\');
+            res.push_back(L'"');
+            return res;
+        };
+        std::wstring cmdline = quote_arg(exe.wstring());
+        for (const std::string& a : args) {
+            cmdline.push_back(L' ');
+            cmdline += quote_arg(fs::path(a).wstring());
+        }
+        std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
+        mutable_cmd.push_back(L'\0');
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!::CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
+                              CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            return false;
+        }
+        out.process_handle = pi.hProcess;
+        out.thread_handle = pi.hThread;
+        return true;
+#else
+        const std::string exe_str = exe.string();
+        std::vector<std::string> argv_buf;
+        argv_buf.reserve(args.size() + 1u);
+        argv_buf.push_back(exe_str);
+        for (const std::string& a : args) argv_buf.push_back(a);
+        std::vector<char*> argv_ptrs;
+        argv_ptrs.reserve(argv_buf.size() + 1u);
+        for (std::string& s : argv_buf) argv_ptrs.push_back(s.data());
+        argv_ptrs.push_back(nullptr);
+
+        const pid_t p = ::fork();
+        if (p < 0) return false;
+        if (p == 0) {
+            ::execv(exe_str.c_str(), argv_ptrs.data());
+            ::_exit(127);
+        }
+        out.child_pid = p;
+        return true;
+#endif
+    }
+
+    int wait_exit() noexcept {
+#if defined(_WIN32)
+        if (!process_handle) return -1;
+        ::WaitForSingleObject(process_handle, INFINITE);
+        DWORD code = 1u;
+        (void)::GetExitCodeProcess(process_handle, &code);
+        cleanup();
+        return static_cast<int>(code);
+#else
+        if (child_pid <= 0) return -1;
+        int st = 0;
+        while (::waitpid(child_pid, &st, 0) < 0) {
+            if (errno != EINTR) {
+                child_pid = -1;
+                return -1;
+            }
+        }
+        child_pid = -1;
+        if (WIFEXITED(st)) return WEXITSTATUS(st);
+        if (WIFSIGNALED(st)) return 128 + WTERMSIG(st);
+        return -1;
+#endif
+    }
+};
+
+bool wait_for_flag_file(const fs::path& flag_path, uint32_t max_ms = 5000u) {
+    for (uint32_t i = 0u; i < max_ms; ++i) {
+        std::error_code ec;
+        if (fs::exists(flag_path, ec) && !ec) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
+
+bool has_entity_named(const scene::SceneDocument& doc, std::string_view name) {
+    return std::any_of(doc.entities.begin(), doc.entities.end(),
+                       [&](const scene::SceneEntity& e) { return e.name == name; });
+}
+
+int run_mcp_worker_mode(int argc, char** argv) {
+    if (argc < 4) return 2;
+    const std::string_view mode(argv[2]);
+    const fs::path scene_path(argv[3]);
+
+    auto parse_ok = [](std::string_view j) -> JsonValue {
+        auto r = scene::parse_json(j);
+        return r ? std::move(*r) : JsonValue::make_object();
+    };
+
+    if (mode == "first_save_session_a" && argc >= 7) {
+        const fs::path ready_a(argv[4]);
+        const fs::path go_a(argv[5]);
+        const fs::path done_a(argv[6]);
+        {
+            AuthoringSession sess;
+            AuthoringSessionConfig cfg{};
+            cfg.project_dir = scene_path.parent_path();
+            cfg.scene_path = scene_path;
+            cfg.allow_missing_scene = true;
+            if (!sess.init(cfg).has_value() || !sess.expect_disk_absent()) return 10;
+
+            write_text_file(ready_a, "ready_a\n");
+            if (!wait_for_flag_file(go_a)) return 11;
+
+            auto res = sess.call_tool("scene.patch", parse_ok(R"({
+                "label": "CreateArch",
+                "save": true,
+                "ops": [{"op": "add", "name": "Arch", "pos": [1, 2, 0], "mesh": "proc://cube"}]
+            })"));
+            if (!res || !res->find("ok") || !res->find("ok")->bool_val ||
+                !res->find("saved") || !res->find("saved")->bool_val) {
+                return 12;
+            }
+            sess.shutdown();
+            write_text_file(done_a, "done_a\n");
+        }
+        return MemoryTracker::total_live_bytes() == 0ULL ? 0 : 13;
+    }
+
+    if (mode == "first_save_session_b" && argc >= 6) {
+        const fs::path ready_b(argv[4]);
+        const fs::path done_a(argv[5]);
+        {
+            AuthoringSession sess;
+            AuthoringSessionConfig cfg{};
+            cfg.project_dir = scene_path.parent_path();
+            cfg.scene_path = scene_path;
+            cfg.allow_missing_scene = true;
+            if (!sess.init(cfg).has_value() || !sess.expect_disk_absent()) return 20;
+
+            write_text_file(ready_b, "ready_b\n");
+            if (!wait_for_flag_file(done_a)) return 21;
+
+            // Default fail policy MUST reject with structured creation conflict and leave Arch & undo intact!
+            auto fail_res = sess.call_tool("scene.patch", parse_ok(R"({
+                "label": "CreateBridgeFail",
+                "save": true,
+                "ops": [{"op": "add", "name": "Bridge", "pos": [6, 2, 0], "mesh": "proc://sphere"}]
+            })"));
+            if (!fail_res ||
+                !fail_res->find("ok") || fail_res->find("ok")->bool_val ||
+                !fail_res->find("conflict") || !fail_res->find("conflict")->bool_val ||
+                !fail_res->find("target_exists") || !fail_res->find("target_exists")->bool_val ||
+                !fail_res->find("expected_revision") || fail_res->find("expected_revision")->string_val != "<absent>") {
+                return 22;
+            }
+            if (sess.undo_stack().undo_count() != 0u || !sess.scene_doc().entities.empty()) {
+                return 23;
+            }
+            auto disk_after_fail = scene::load_stscene(scene_path);
+            if (!disk_after_fail || !has_entity_named(*disk_after_fail, "Arch") ||
+                has_entity_named(*disk_after_fail, "Bridge")) {
+                return 24;
+            }
+
+            // Explicit 3-way merge preserves BOTH Arch AND Bridge!
+            auto merge_res = sess.call_tool("scene.patch", parse_ok(R"({
+                "label": "CreateBridgeMerge",
+                "save": true,
+                "conflict_policy": "merge",
+                "ops": [{"op": "add", "name": "Bridge", "pos": [6, 2, 0], "mesh": "proc://sphere"}]
+            })"));
+            if (!merge_res ||
+                !merge_res->find("ok") || !merge_res->find("ok")->bool_val ||
+                !merge_res->find("merged") || !merge_res->find("merged")->bool_val ||
+                !merge_res->find("saved") || !merge_res->find("saved")->bool_val) {
+                return 25;
+            }
+            sess.shutdown();
+        }
+        return MemoryTracker::total_live_bytes() == 0ULL ? 0 : 26;
+    }
+
+    if (mode == "first_save_simultaneous_fail" && argc >= 7) {
+        const std::string entity_name(argv[4]);
+        const fs::path ready_flag(argv[5]);
+        const fs::path go_flag(argv[6]);
+        int exit_code = 39;
+        {
+            AuthoringSession sess;
+            AuthoringSessionConfig cfg{};
+            cfg.project_dir = scene_path.parent_path();
+            cfg.scene_path = scene_path;
+            cfg.allow_missing_scene = true;
+            if (!sess.init(cfg).has_value() || !sess.expect_disk_absent()) return 30;
+
+            write_text_file(ready_flag, "ready\n");
+            if (!wait_for_flag_file(go_flag)) return 31;
+
+            const std::string patch_str = std::format(
+                R"({{"save":true,"conflict_policy":"fail","ops":[{{"op":"add","name":"{}","pos":[2,1,0],"mesh":"proc://cube"}}]}})",
+                entity_name);
+            auto res = sess.call_tool("scene.patch", parse_ok(patch_str));
+            if (!res) return 32;
+            if (res->find("ok") && res->find("ok")->bool_val &&
+                res->find("saved") && res->find("saved")->bool_val) {
+                exit_code = 0;
+            } else if (res->find("conflict") && res->find("conflict")->bool_val &&
+                       res->find("target_exists") && res->find("target_exists")->bool_val &&
+                       sess.undo_stack().undo_count() == 0u &&
+                       sess.scene_doc().entities.empty()) {
+                exit_code = 42;
+            } else {
+                exit_code = 33;
+            }
+            sess.shutdown();
+        }
+        if (MemoryTracker::total_live_bytes() != 0ULL) return 34;
+        return exit_code;
+    }
+
+    return 2;
+}
+
+} // namespace
+
+STRATUM_TEST(rank1_concurrent_first_save_two_sessions_in_process) {
+    TempDir tmp("r1_first_save_mcp");
+
+    auto parse_ok = [](std::string_view j) -> JsonValue {
+        auto r = scene::parse_json(j);
+        STRATUM_EXPECT_TRUE(r.has_value());
+        return r ? std::move(*r) : JsonValue::make_object();
+    };
+
+    // --- 1. Exact Astra Repro: Session A (Arch) + Session B (Bridge) on initially nonexistent scene ---
+    {
+        const fs::path scene_path = tmp.path / "new_scene_repro.stscene";
+        STRATUM_EXPECT_FALSE(fs::exists(scene_path));
+
+        AuthoringSession sess_a;
+        AuthoringSession sess_b;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = scene_path;
+        cfg.allow_missing_scene = true;
+        cfg.auto_save = false;
+
+        STRATUM_EXPECT_TRUE(sess_a.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(sess_b.init(cfg).has_value());
+        STRATUM_EXPECT_EQ(sess_a.disk_base_state(), SessionDiskBaseState::Absent);
+        STRATUM_EXPECT_EQ(sess_b.disk_base_state(), SessionDiskBaseState::Absent);
+        STRATUM_EXPECT_TRUE(sess_a.expect_disk_absent());
+        STRATUM_EXPECT_TRUE(sess_b.expect_disk_absent());
+
+        // Session A creates Arch and saves -> succeeds!
+        auto res_a = sess_a.call_tool("scene.patch", parse_ok(R"({
+            "label": "AddArch",
+            "save": true,
+            "ops": [{"op": "add", "name": "Arch", "pos": [0, 2, -4], "mesh": "proc://cube"}]
+        })"));
+        STRATUM_EXPECT_TRUE(res_a.has_value());
+        STRATUM_EXPECT_TRUE(res_a->find("ok")->bool_val);
+        STRATUM_EXPECT_TRUE(res_a->find("saved")->bool_val);
+        STRATUM_EXPECT_EQ(sess_a.disk_base_state(), SessionDiskBaseState::KnownRevision);
+        const std::string rev_a = res_a->find("revision")->string_val;
+        STRATUM_EXPECT_EQ(scene::read_scene_revision(scene_path)->token, rev_a);
+
+        // Session B's scene.query reports disk_diverged=true with rev_a on disk
+        auto q_b = sess_b.call_tool("scene.query", JsonValue::make_object());
+        STRATUM_EXPECT_TRUE(q_b.has_value());
+        STRATUM_EXPECT_TRUE(q_b->find("disk_diverged")->bool_val);
+        STRATUM_EXPECT_EQ(q_b->find("disk_revision")->string_val, rev_a);
+
+        // Session B creates Bridge and saves (default conflict_policy="fail") -> MUST REJECT with conflict!
+        const JsonValue bridge_patch_fail = parse_ok(R"({
+            "label": "AddBridge",
+            "save": true,
+            "ops": [{"op": "add", "name": "Bridge", "pos": [6, 1, 0], "mesh": "proc://sphere"}]
+        })");
+        auto res_b_fail = sess_b.call_tool("scene.patch", bridge_patch_fail);
+        STRATUM_EXPECT_TRUE(res_b_fail.has_value());
+        STRATUM_EXPECT_FALSE(res_b_fail->find("ok")->bool_val);
+        STRATUM_EXPECT_FALSE(res_b_fail->find("applied")->bool_val);
+        STRATUM_EXPECT_TRUE(res_b_fail->find("conflict")->bool_val);
+        STRATUM_EXPECT_EQ(res_b_fail->find("code")->string_val, std::string("conflict"));
+        STRATUM_EXPECT_TRUE(res_b_fail->find("target_exists") && res_b_fail->find("target_exists")->bool_val);
+        STRATUM_EXPECT_EQ(res_b_fail->find("expected_revision")->string_val, std::string("<absent>"));
+        STRATUM_EXPECT_EQ(res_b_fail->find("disk_revision")->string_val, rev_a);
+
+        // Verify Arch is preserved intact on disk AND Session B state + undo history untouched!
+        auto disk_check = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(disk_check.has_value());
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_check, "Arch"));
+        STRATUM_EXPECT_FALSE(has_entity_named(*disk_check, "Bridge"));
+        STRATUM_EXPECT_EQ(scene::read_scene_revision(scene_path)->token, rev_a);
+        STRATUM_EXPECT_EQ(sess_b.scene_doc().entities.size(), 0u);
+        STRATUM_EXPECT_EQ(sess_b.undo_stack().undo_count(), 0u);
+        STRATUM_EXPECT_EQ(sess_b.undo_stack().redo_count(), 0u);
+        STRATUM_EXPECT_EQ(sess_b.disk_base_state(), SessionDiskBaseState::Absent);
+
+        // Also verify McpServer reports isError=true for creation conflict
+        {
+            McpServer server(sess_b);
+            JsonValue rpc = JsonValue::make_object();
+            rpc.set("jsonrpc", "2.0");
+            rpc.set("id", static_cast<int64_t>(901));
+            rpc.set("method", "tools/call");
+            JsonValue params = JsonValue::make_object();
+            params.set("name", "scene.patch");
+            params.set("arguments", bridge_patch_fail);
+            rpc.set("params", std::move(params));
+            auto resp = server.handle_message(rpc);
+            STRATUM_EXPECT_TRUE(resp.has_value());
+            const auto* r = resp->find("result");
+            STRATUM_EXPECT_TRUE(r && r->find("isError") && r->find("isError")->bool_val);
+            const auto* sc = r ? r->find("structuredContent") : nullptr;
+            STRATUM_EXPECT_TRUE(sc && sc->find("target_exists") && sc->find("target_exists")->bool_val);
+        }
+
+        // Session B resolves via explicit 3-way merge -> preserves BOTH Arch AND Bridge!
+        auto res_b_merge = sess_b.call_tool("scene.patch", parse_ok(R"({
+            "label": "AddBridgeMerged",
+            "save": true,
+            "conflict_policy": "merge",
+            "ops": [{"op": "add", "name": "Bridge", "pos": [6, 1, 0], "mesh": "proc://sphere"}]
+        })"));
+        STRATUM_EXPECT_TRUE(res_b_merge.has_value());
+        STRATUM_EXPECT_TRUE(res_b_merge->find("ok")->bool_val);
+        STRATUM_EXPECT_TRUE(res_b_merge->find("applied")->bool_val);
+        STRATUM_EXPECT_TRUE(res_b_merge->find("saved")->bool_val);
+        STRATUM_EXPECT_TRUE(res_b_merge->find("merged")->bool_val);
+        STRATUM_EXPECT_EQ(sess_b.disk_base_state(), SessionDiskBaseState::KnownRevision);
+
+        auto disk_merged = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(disk_merged.has_value());
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_merged, "Arch"));
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_merged, "Bridge"));
+        STRATUM_EXPECT_TRUE(has_entity_named(sess_b.scene_doc(), "Arch"));
+        STRATUM_EXPECT_TRUE(has_entity_named(sess_b.scene_doc(), "Bridge"));
+
+        sess_a.shutdown();
+        sess_b.shutdown();
+    }
+
+    // --- 2. Overlapping creation conflict under merge (same entity name, different pos) rejects cleanly ---
+    {
+        const fs::path overlap_path = tmp.path / "new_scene_overlap.stscene";
+        AuthoringSession s1, s2;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = overlap_path;
+        cfg.allow_missing_scene = true;
+        STRATUM_EXPECT_TRUE(s1.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(s2.init(cfg).has_value());
+
+        auto r1 = s1.call_tool("scene.patch", parse_ok(R"({
+            "save": true,
+            "ops": [{"op": "add", "name": "Arch", "pos": [1, 0, 0], "mesh": "proc://cube"}]
+        })"));
+        STRATUM_EXPECT_TRUE(r1.has_value() && r1->find("ok")->bool_val);
+
+        auto r2 = s2.call_tool("scene.patch", parse_ok(R"({
+            "save": true,
+            "conflict_policy": "merge",
+            "ops": [{"op": "add", "name": "Arch", "pos": [9, 0, 0], "mesh": "proc://cube"}]
+        })"));
+        STRATUM_EXPECT_TRUE(r2.has_value());
+        STRATUM_EXPECT_FALSE(r2->find("ok")->bool_val);
+        STRATUM_EXPECT_TRUE(r2->find("conflict")->bool_val);
+        STRATUM_EXPECT_TRUE(r2->find("target_exists") && r2->find("target_exists")->bool_val);
+        STRATUM_EXPECT_TRUE(r2->find("conflicts") && !r2->find("conflicts")->array_val.empty());
+        STRATUM_EXPECT_EQ(s2.undo_stack().undo_count(), 0u);
+
+        auto disk_overlap = scene::load_stscene(overlap_path);
+        STRATUM_EXPECT_TRUE(disk_overlap.has_value());
+        STRATUM_EXPECT_EQ(disk_overlap->entities.size(), 1u);
+        STRATUM_EXPECT_NEAR(disk_overlap->entities[0].pos.x, 1.0f, 1e-4f);
+        s1.shutdown();
+        s2.shutdown();
+    }
+
+    // --- 3. Split in-memory edits + save_scene() + undo/redo/rollback save conflicts + merge_with_disk_and_save() ---
+    {
+        const fs::path split_path = tmp.path / "new_scene_split.stscene";
+        AuthoringSession sa, sb;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = split_path;
+        cfg.allow_missing_scene = true;
+        STRATUM_EXPECT_TRUE(sa.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(sb.init(cfg).has_value());
+
+        // Session B builds local unsaved history with BOTH undo (1) and redo (1) + checkpoint!
+        STRATUM_EXPECT_TRUE(sb.call_tool("scene.patch", parse_ok(R"({
+            "label": "LocalBridge",
+            "save": false,
+            "ops": [{"op": "add", "name": "Bridge", "pos": [4, 1, 0], "mesh": "proc://sphere"}]
+        })")).has_value());
+        STRATUM_EXPECT_TRUE(sb.call_tool("scene.rollback", parse_ok(R"({"action":"create","checkpoint":"cp_bridge"})")).has_value());
+        STRATUM_EXPECT_TRUE(sb.call_tool("scene.patch", parse_ok(R"({
+            "label": "LocalLantern",
+            "save": false,
+            "ops": [{"op": "add", "name": "Lantern", "pos": [-2, 3, 0], "mesh": "proc://cube"}]
+        })")).has_value());
+        STRATUM_EXPECT_TRUE(sb.call_tool("editor.undo", parse_ok(R"({"direction":"undo","steps":1,"save":false})")).has_value());
+        STRATUM_EXPECT_EQ(sb.undo_stack().undo_count(), 1u);
+        STRATUM_EXPECT_EQ(sb.undo_stack().redo_count(), 1u);
+
+        // Session A adds Arch in memory and calls default save_scene() (force=false -> MustBeAbsent!) -> succeeds
+        STRATUM_EXPECT_TRUE(sa.call_tool("scene.patch", parse_ok(R"({
+            "save": false,
+            "ops": [{"op": "add", "name": "Arch", "pos": [0, 2, 0], "mesh": "proc://cube"}]
+        })")).has_value());
+        STRATUM_EXPECT_TRUE(sa.save_scene().has_value());
+
+        // Session B save_scene(), editor.undo(save:true), editor.redo(save:true), scene.rollback(save:true)
+        // MUST ALL reject with ErrorCode::Conflict and leave Arch on disk + Bridge & undo/redo intact!
+        Status sb_save = sb.save_scene();
+        STRATUM_EXPECT_FALSE(sb_save.has_value());
+        STRATUM_EXPECT_EQ(sb_save.error().code, ErrorCode::Conflict);
+
+        auto sb_undo_save = sb.call_tool("editor.undo", parse_ok(R"({"direction":"undo","steps":1,"save":true})"));
+        STRATUM_EXPECT_FALSE(sb_undo_save.has_value());
+        STRATUM_EXPECT_EQ(sb_undo_save.error().code, ErrorCode::Conflict);
+
+        auto sb_redo_save = sb.call_tool("editor.undo", parse_ok(R"({"direction":"redo","steps":1,"save":true})"));
+        STRATUM_EXPECT_FALSE(sb_redo_save.has_value());
+        STRATUM_EXPECT_EQ(sb_redo_save.error().code, ErrorCode::Conflict);
+
+        auto sb_rb_save = sb.call_tool("scene.rollback", parse_ok(R"({"action":"restore","checkpoint":"cp_bridge","save":true})"));
+        STRATUM_EXPECT_FALSE(sb_rb_save.has_value());
+        STRATUM_EXPECT_EQ(sb_rb_save.error().code, ErrorCode::Conflict);
+
+        STRATUM_EXPECT_EQ(sb.undo_stack().undo_count(), 1u);
+        STRATUM_EXPECT_EQ(sb.undo_stack().redo_count(), 1u);
+        STRATUM_EXPECT_TRUE(has_entity_named(sb.scene_doc(), "Bridge"));
+        auto disk_split = scene::load_stscene(split_path);
+        STRATUM_EXPECT_TRUE(disk_split.has_value());
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_split, "Arch"));
+        STRATUM_EXPECT_FALSE(has_entity_named(*disk_split, "Bridge"));
+
+        // Explicit atomic merge_with_disk_and_save() merges Bridge + Arch cleanly and clears stale pre-merge undo/redo!
+        auto merged_res = sb.merge_with_disk_and_save();
+        STRATUM_EXPECT_TRUE(merged_res.has_value());
+        STRATUM_EXPECT_FALSE(merged_res->has_conflicts());
+        STRATUM_EXPECT_EQ(sb.undo_stack().undo_count(), 0u);
+        STRATUM_EXPECT_EQ(sb.undo_stack().redo_count(), 0u);
+        auto disk_after_merge = scene::load_stscene(split_path);
+        STRATUM_EXPECT_TRUE(disk_after_merge.has_value());
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_after_merge, "Arch"));
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_after_merge, "Bridge"));
+
+        // Subsequent editor.undo / redo MUST NOT resurrect pre-merge snapshots or erase Arch!
+        auto post_merge_undo = sb.call_tool("editor.undo", parse_ok(R"({"direction":"undo","steps":1,"save":true})"));
+        STRATUM_EXPECT_TRUE(post_merge_undo.has_value());
+        STRATUM_EXPECT_EQ(post_merge_undo->find("executed_steps")->number_val, 0.0);
+        auto post_merge_redo = sb.call_tool("editor.undo", parse_ok(R"({"direction":"redo","steps":1,"save":true})"));
+        STRATUM_EXPECT_TRUE(post_merge_redo.has_value());
+        STRATUM_EXPECT_EQ(post_merge_redo->find("executed_steps")->number_val, 0.0);
+        auto disk_still_both = scene::load_stscene(split_path);
+        STRATUM_EXPECT_TRUE(disk_still_both.has_value());
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_still_both, "Arch"));
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_still_both, "Bridge"));
+
+        sa.shutdown();
+        sb.shutdown();
+    }
+
+    // --- 3B. Unbound & cross-path merge_with_disk_and_save preserve ALL local + remote entities ---
+    {
+        const fs::path shared_path = tmp.path / "unbound_merge_shared.stscene";
+        scene::SceneDocument arch_doc{};
+        arch_doc.name = "SharedScene";
+        arch_doc.schema_version = scene::kCurrentSceneSchemaVersion;
+        scene::SceneEntity arch{};
+        arch.name = "Arch";
+        arch.mesh = "proc://cube";
+        arch_doc.entities.push_back(arch);
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(
+            shared_path, arch_doc, scene::SceneWriteCondition::must_be_absent()).has_value());
+
+        // (i) Unbound session with load_scene_document(Bridge) -> merge_with_disk_and_save(shared_path) preserves Arch + Bridge!
+        AuthoringSession unbound;
+        STRATUM_EXPECT_TRUE(unbound.init(AuthoringSessionConfig{}).has_value());
+        scene::SceneDocument bridge_doc{};
+        bridge_doc.name = "SharedScene";
+        bridge_doc.schema_version = scene::kCurrentSceneSchemaVersion;
+        scene::SceneEntity bridge{};
+        bridge.name = "Bridge";
+        bridge.mesh = "proc://sphere";
+        bridge_doc.entities.push_back(bridge);
+        STRATUM_EXPECT_TRUE(unbound.load_scene_document(bridge_doc, tmp.path).has_value());
+        STRATUM_EXPECT_EQ(unbound.disk_base_state(), SessionDiskBaseState::Unbound);
+
+        Status unbound_save_conflict = unbound.save_scene(shared_path);
+        STRATUM_EXPECT_FALSE(unbound_save_conflict.has_value());
+        STRATUM_EXPECT_EQ(unbound_save_conflict.error().code, ErrorCode::Conflict);
+
+        auto unbound_merged = unbound.merge_with_disk_and_save(shared_path);
+        STRATUM_EXPECT_TRUE(unbound_merged.has_value());
+        STRATUM_EXPECT_FALSE(unbound_merged->has_conflicts());
+        auto disk_unbound_merged = scene::load_stscene(shared_path);
+        STRATUM_EXPECT_TRUE(disk_unbound_merged.has_value());
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_unbound_merged, "Arch"));
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_unbound_merged, "Bridge"));
+        unbound.shutdown();
+
+        // (ii) Bound session on a.stscene (Foo) + local Bridge -> merge_with_disk_and_save(b.stscene [Arch]) preserves Foo + Bridge + Arch!
+        const fs::path path_a = tmp.path / "cross_merge_a.stscene";
+        const fs::path path_b = tmp.path / "cross_merge_b.stscene";
+        scene::SceneDocument doc_a{};
+        doc_a.name = "SharedScene";
+        doc_a.schema_version = scene::kCurrentSceneSchemaVersion;
+        scene::SceneEntity foo{};
+        foo.name = "Foo";
+        foo.mesh = "proc://cube";
+        doc_a.entities.push_back(foo);
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(
+            path_a, doc_a, scene::SceneWriteCondition::must_be_absent()).has_value());
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(
+            path_b, arch_doc, scene::SceneWriteCondition::must_be_absent()).has_value());
+
+        AuthoringSession cross_sess;
+        AuthoringSessionConfig cross_cfg{};
+        cross_cfg.project_dir = tmp.path;
+        cross_cfg.scene_path = path_a;
+        STRATUM_EXPECT_TRUE(cross_sess.init(cross_cfg).has_value());
+        STRATUM_EXPECT_TRUE(cross_sess.call_tool("scene.patch", parse_ok(R"({
+            "save": false,
+            "ops": [{"op": "add", "name": "Bridge", "mesh": "proc://sphere"}]
+        })")).has_value());
+        auto cross_merged = cross_sess.merge_with_disk_and_save(path_b);
+        STRATUM_EXPECT_TRUE(cross_merged.has_value());
+        STRATUM_EXPECT_FALSE(cross_merged->has_conflicts());
+        auto disk_cross_merged = scene::load_stscene(path_b);
+        STRATUM_EXPECT_TRUE(disk_cross_merged.has_value());
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_cross_merged, "Foo"));
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_cross_merged, "Bridge"));
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_cross_merged, "Arch"));
+        cross_sess.shutdown();
+
+        // (ii-b) Divergent scene names across unrelated target files emit explicit <scene>.name conflict without losing entities
+        const fs::path path_div = tmp.path / "cross_merge_divergent_name.stscene";
+        scene::SceneDocument doc_div = doc_a;
+        doc_div.name = "DifferentSceneName";
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(
+            path_div, doc_div, scene::SceneWriteCondition::must_be_absent()).has_value());
+        AuthoringSession div_sess;
+        AuthoringSessionConfig div_cfg{};
+        div_cfg.project_dir = tmp.path;
+        div_cfg.scene_path = path_div;
+        STRATUM_EXPECT_TRUE(div_sess.init(div_cfg).has_value());
+        auto div_merged = div_sess.merge_with_disk_and_save(path_b);
+        STRATUM_EXPECT_TRUE(div_merged.has_value());
+        STRATUM_EXPECT_TRUE(div_merged->has_conflicts());
+        STRATUM_EXPECT_TRUE(has_entity_named(div_merged->merged_doc, "Foo"));
+        STRATUM_EXPECT_TRUE(has_entity_named(div_merged->merged_doc, "Arch"));
+        div_sess.shutdown();
+
+        // (iii) ENOTDIR path with allow_missing_scene=true MUST fail with IoError (never misclassified as Absent!)
+        const fs::path regular_file = tmp.path / "not_a_dir.txt";
+        write_text_file(regular_file, "file\n");
+        AuthoringSession bad_dir_sess;
+        AuthoringSessionConfig bad_dir_cfg{};
+        bad_dir_cfg.scene_path = regular_file / "child.stscene";
+        bad_dir_cfg.allow_missing_scene = true;
+        Status bad_init = bad_dir_sess.init(bad_dir_cfg);
+        STRATUM_EXPECT_FALSE(bad_init.has_value());
+        STRATUM_EXPECT_EQ(bad_init.error().code, ErrorCode::IoError);
+
+        // (iv) import_gltf_scene refuses to overwrite an existing unparseable target scene (Conflict, never ForceReplace)
+        const fs::path glb_src = tmp.path / "beacon.glb";
+        write_minimal_glb(glb_src);
+        const fs::path corrupt_scene_out = tmp.path / "corrupt_import_target.stscene";
+        const std::string corrupt_bytes = "scene \"Broken\" { entity ";
+        write_text_file(corrupt_scene_out, corrupt_bytes);
+        scene::GltfImportOptions imp_opts{};
+        imp_opts.target = scene::GltfImportTarget::Scene;
+        imp_opts.out_dir = tmp.path;
+        imp_opts.target_document_path = corrupt_scene_out;
+        auto imp_res = scene::import_gltf_scene(glb_src, imp_opts);
+        STRATUM_EXPECT_FALSE(imp_res.has_value());
+        STRATUM_EXPECT_EQ(imp_res.error().code, ErrorCode::Conflict);
+        {
+            std::ifstream ifs(corrupt_scene_out, std::ios::binary);
+            const std::string still_bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            STRATUM_EXPECT_EQ(still_bytes, corrupt_bytes);
+        }
+    }
+
+    // --- 4. ForceReplace explicitly overwrites; reload-and-merge flow preserves both; external deletion rejects ---
+    {
+        const fs::path force_path = tmp.path / "new_scene_force.stscene";
+        AuthoringSession s1, s2, s3;
+        AuthoringSessionConfig cfg{};
+        cfg.project_dir = tmp.path;
+        cfg.scene_path = force_path;
+        cfg.allow_missing_scene = true;
+        STRATUM_EXPECT_TRUE(s1.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(s2.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(s3.init(cfg).has_value());
+
+        STRATUM_EXPECT_TRUE(s1.call_tool("scene.patch", parse_ok(R"({
+            "save": true,
+            "ops": [{"op": "add", "name": "Arch", "mesh": "proc://cube"}]
+        })")).has_value());
+
+        // Reload-and-merge via scene.rollback(action="disk") + scene.patch(save=true)
+        STRATUM_EXPECT_TRUE(s3.call_tool("scene.rollback", parse_ok(R"({"action":"disk"})")).has_value());
+        STRATUM_EXPECT_EQ(s3.disk_base_state(), SessionDiskBaseState::KnownRevision);
+        auto r3 = s3.call_tool("scene.patch", parse_ok(R"({
+            "save": true,
+            "ops": [{"op": "add", "name": "Gatehouse", "mesh": "proc://cylinder"}]
+        })"));
+        STRATUM_EXPECT_TRUE(r3.has_value() && r3->find("ok")->bool_val && r3->find("saved")->bool_val);
+        auto disk_reloaded = scene::load_stscene(force_path);
+        STRATUM_EXPECT_TRUE(disk_reloaded.has_value());
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_reloaded, "Arch"));
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_reloaded, "Gatehouse"));
+
+        // Explicit ForceReplace via conflict_policy="force" replaces disk with Bridge only
+        auto r2_force = s2.call_tool("scene.patch", parse_ok(R"({
+            "save": true,
+            "conflict_policy": "force",
+            "ops": [{"op": "add", "name": "Bridge", "mesh": "proc://sphere"}]
+        })"));
+        STRATUM_EXPECT_TRUE(r2_force.has_value() && r2_force->find("ok")->bool_val && r2_force->find("forced")->bool_val);
+        auto disk_forced = scene::load_stscene(force_path);
+        STRATUM_EXPECT_TRUE(disk_forced.has_value());
+        STRATUM_EXPECT_FALSE(has_entity_named(*disk_forced, "Arch"));
+        STRATUM_EXPECT_TRUE(has_entity_named(*disk_forced, "Bridge"));
+
+        // External deletion of a KnownRevision file rejects non-force save (does NOT silently recreate!)
+        std::error_code rm_ec;
+        fs::remove(force_path, rm_ec);
+        STRATUM_EXPECT_FALSE(fs::exists(force_path));
+        auto del_conflict = s2.call_tool("scene.patch", parse_ok(R"({
+            "save": true,
+            "conflict_policy": "fail",
+            "ops": [{"op": "add", "name": "GhostAfterDelete", "mesh": "proc://cube"}]
+        })"));
+        STRATUM_EXPECT_TRUE(del_conflict.has_value());
+        STRATUM_EXPECT_FALSE(del_conflict->find("ok")->bool_val);
+        STRATUM_EXPECT_TRUE(del_conflict->find("conflict")->bool_val);
+        STRATUM_EXPECT_EQ(del_conflict->find("current_revision")->string_val, std::string("<missing>"));
+        STRATUM_EXPECT_FALSE(fs::exists(force_path));
+
+        s1.shutdown();
+        s2.shutdown();
+        s3.shutdown();
+    }
+
+    // --- 5. Real-Engine Demo Scene Variant (Aether Citadel courtyard variant + SimulationSession ticks!) ---
+#ifdef STRATUM_TEST_SOURCE_DIR
+    {
+        const fs::path citadel_src = fs::path(STRATUM_TEST_SOURCE_DIR) /
+            "samples" / "aether_citadel" / "scenes" / "level1_courtyard.stscene";
+        if (fs::exists(citadel_src)) {
+            auto citadel_doc = scene::load_stscene(citadel_src);
+            STRATUM_EXPECT_TRUE(citadel_doc.has_value());
+            if (citadel_doc) {
+                const fs::path variant_path = tmp.path / "aether_citadel_courtyard_variant.stscene";
+                AuthoringSession sa, sb;
+                AuthoringSessionConfig cfg{};
+                cfg.project_dir = tmp.path;
+                cfg.scene_path = variant_path;
+                cfg.allow_missing_scene = true;
+                STRATUM_EXPECT_TRUE(sa.init(cfg).has_value());
+                STRATUM_EXPECT_TRUE(sb.init(cfg).has_value());
+
+                // Session A creates AetherCitadelArch + ground floor & camera and saves
+                auto ra = sa.call_tool("scene.patch", parse_ok(R"({
+                    "label": "CitadelVariantArch",
+                    "save": true,
+                    "ops": [
+                        {"op": "add_camera", "name": "CitadelCam", "pos": [0, 6, 14], "look_at": [0, 1, 0], "primary": true},
+                        {"op": "add_light", "name": "CitadelSun", "type": "directional", "dir": [-0.4, -1.0, -0.3], "intensity": 3.0},
+                        {"op": "add", "name": "CitadelFloor", "pos": [0, -0.5, 0], "scale": [24, 1, 24], "mesh": "proc://cube",
+                         "physics": {"body": "static", "shape": "box", "half_extents": [12, 0.5, 12]}},
+                        {"op": "add", "name": "CitadelArch", "pos": [-3, 2, -6], "scale": [2, 4, 1], "mesh": "proc://cube",
+                         "physics": {"body": "static", "shape": "box", "half_extents": [1, 2, 0.5]}}
+                    ]
+                })"));
+                STRATUM_EXPECT_TRUE(ra.has_value() && ra->find("ok")->bool_val && ra->find("saved")->bool_val);
+
+                // Session B tries first-save with CitadelBridge -> clean conflict -> resolves via 3-way merge!
+                auto rb_fail = sb.call_tool("scene.patch", parse_ok(R"({
+                    "label": "CitadelVariantBridgeFail",
+                    "save": true,
+                    "ops": [
+                        {"op": "add", "name": "CitadelBridge", "pos": [4, 3, -2], "mesh": "proc://cube",
+                         "physics": {"body": "dynamic", "mass": 2.0, "shape": "box", "half_extents": [0.5, 0.5, 0.5]}}
+                    ]
+                })"));
+                STRATUM_EXPECT_TRUE(rb_fail.has_value() && !rb_fail->find("ok")->bool_val && rb_fail->find("conflict")->bool_val);
+
+                auto rb_merge = sb.call_tool("scene.patch", parse_ok(R"({
+                    "label": "CitadelVariantBridgeMerge",
+                    "save": true,
+                    "conflict_policy": "merge",
+                    "ops": [
+                        {"op": "add", "name": "CitadelBridge", "pos": [4, 3, -2], "mesh": "proc://cube",
+                         "physics": {"body": "dynamic", "mass": 2.0, "shape": "box", "half_extents": [0.5, 0.5, 0.5]}}
+                    ]
+                })"));
+                STRATUM_EXPECT_TRUE(rb_merge.has_value() && rb_merge->find("ok")->bool_val && rb_merge->find("merged")->bool_val);
+
+                sa.shutdown();
+                sb.shutdown();
+
+                // Load the authored variant scene in real SimulationSession and simulate 30 fixed ticks!
+                runtime::SimulationSession sim;
+                runtime::SimulationSessionConfig scfg{};
+                scfg.scene_path = variant_path;
+                scfg.enable_audio = false;
+                scfg.enable_ui = false;
+                scfg.enable_scripts = false;
+                STRATUM_EXPECT_TRUE(sim.init(scfg).has_value());
+                STRATUM_EXPECT_TRUE(sim.entity_map().entities.contains("CitadelArch"));
+                STRATUM_EXPECT_TRUE(sim.entity_map().entities.contains("CitadelBridge"));
+                const ecs::Entity bridge_ent = sim.entity_map().entities.at("CitadelBridge");
+                const float start_y = sim.world().get<ecs::TransformComponent>(bridge_ent)->position.y;
+                for (uint32_t t = 0u; t < 30u; ++t) {
+                    STRATUM_EXPECT_TRUE(sim.step_frame_simulation(1.0f / 60.0f).has_value());
+                }
+                const float end_y = sim.world().get<ecs::TransformComponent>(bridge_ent)->position.y;
+                STRATUM_EXPECT_TRUE(end_y < start_y); // Dynamic CitadelBridge fell under gravity onto CitadelFloor!
+                sim.shutdown();
+            }
+        }
+    }
+#endif
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank1_concurrent_first_save_multiprocess_sessions) {
+    TempDir tmp("r1_mp_mcp_first_save");
+    const fs::path self_exe = core::os_executable_path();
+    STRATUM_EXPECT_FALSE(self_exe.empty());
+    if (self_exe.empty()) {
+        return;
+    }
+
+    // --- Part A: Deterministic two-OS-process repro (both open absent -> A saves Arch -> B conflicts -> B merges Arch+Bridge) ---
+    {
+        const fs::path scene_path = tmp.path / "mp_two_sessions.stscene";
+        const fs::path ready_a = tmp.path / "ready_a.flag";
+        const fs::path ready_b = tmp.path / "ready_b.flag";
+        const fs::path go_a = tmp.path / "go_a.flag";
+        const fs::path done_a = tmp.path / "done_a.flag";
+
+        McpSpawnedProcess proc_a;
+        McpSpawnedProcess proc_b;
+        STRATUM_EXPECT_TRUE(McpSpawnedProcess::spawn(
+            self_exe,
+            {"--worker", "first_save_session_a", scene_path.string(), ready_a.string(), go_a.string(), done_a.string()},
+            proc_a));
+        STRATUM_EXPECT_TRUE(McpSpawnedProcess::spawn(
+            self_exe,
+            {"--worker", "first_save_session_b", scene_path.string(), ready_b.string(), done_a.string()},
+            proc_b));
+
+        // Ensure BOTH OS processes opened the initially nonexistent scene BEFORE either saves!
+        STRATUM_EXPECT_TRUE(wait_for_flag_file(ready_a));
+        STRATUM_EXPECT_TRUE(wait_for_flag_file(ready_b));
+        STRATUM_EXPECT_FALSE(fs::exists(scene_path));
+        write_text_file(go_a, "go\n");
+
+        STRATUM_EXPECT_EQ(proc_a.wait_exit(), 0);
+        STRATUM_EXPECT_EQ(proc_b.wait_exit(), 0);
+
+        auto final_doc = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(final_doc.has_value());
+        STRATUM_EXPECT_TRUE(scene::validate_scene(*final_doc).has_value());
+        STRATUM_EXPECT_TRUE(has_entity_named(*final_doc, "Arch"));
+        STRATUM_EXPECT_TRUE(has_entity_named(*final_doc, "Bridge"));
+    }
+
+    // --- Part B: Simultaneous uncoordinated race across 2 OS processes under conflict_policy="fail" ---
+    {
+        const fs::path race_path = tmp.path / "mp_race_fail.stscene";
+        const fs::path ready_a = tmp.path / "race_ready_a.flag";
+        const fs::path ready_b = tmp.path / "race_ready_b.flag";
+        const fs::path go_flag = tmp.path / "race_go.flag";
+
+        McpSpawnedProcess proc_a;
+        McpSpawnedProcess proc_b;
+        STRATUM_EXPECT_TRUE(McpSpawnedProcess::spawn(
+            self_exe,
+            {"--worker", "first_save_simultaneous_fail", race_path.string(), "Arch", ready_a.string(), go_flag.string()},
+            proc_a));
+        STRATUM_EXPECT_TRUE(McpSpawnedProcess::spawn(
+            self_exe,
+            {"--worker", "first_save_simultaneous_fail", race_path.string(), "Bridge", ready_b.string(), go_flag.string()},
+            proc_b));
+
+        STRATUM_EXPECT_TRUE(wait_for_flag_file(ready_a));
+        STRATUM_EXPECT_TRUE(wait_for_flag_file(ready_b));
+        write_text_file(go_flag, "go\n");
+
+        const int rc_a = proc_a.wait_exit();
+        const int rc_b = proc_b.wait_exit();
+        STRATUM_EXPECT_EQ((rc_a == 0 ? 1 : 0) + (rc_b == 0 ? 1 : 0), 1);
+        STRATUM_EXPECT_EQ((rc_a == 42 ? 1 : 0) + (rc_b == 42 ? 1 : 0), 1);
+
+        auto winner_doc = scene::load_stscene(race_path);
+        STRATUM_EXPECT_TRUE(winner_doc.has_value());
+        STRATUM_EXPECT_TRUE(scene::validate_scene(*winner_doc).has_value());
+        const bool has_arch = has_entity_named(*winner_doc, "Arch");
+        const bool has_bridge = has_entity_named(*winner_doc, "Bridge");
+        STRATUM_EXPECT_EQ((has_arch ? 1 : 0) + (has_bridge ? 1 : 0), 1);
+    }
+
+    for (const auto& entry : fs::directory_iterator(tmp.path)) {
+        const std::string fn = entry.path().filename().string();
+        STRATUM_EXPECT_TRUE(fn.find(".lock") == std::string::npos);
+        STRATUM_EXPECT_TRUE(fn.find(".tmp") == std::string::npos);
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--worker") == 0) {
+        return run_mcp_worker_mode(argc, argv);
+    }
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {
         std::fprintf(stderr, "Memory leak detected at teardown: %llu bytes live\n",

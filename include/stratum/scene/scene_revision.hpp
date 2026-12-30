@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace stratum::scene {
@@ -31,8 +32,36 @@ struct SceneLockOptions {
 };
 
 struct SaveConflictInfo {
-    std::string expected_revision;
-    std::string actual_revision;
+    std::string expected_revision; // Canonical "rev:<16-hex>", or "<absent>" when MustBeAbsent fails
+    std::string actual_revision;   // Canonical "rev:<16-hex>", "<unparseable>", or "" (when missing)
+    bool target_already_exists = false;
+};
+
+// Explicit atomic write precondition enforced while holding SceneFileLock.
+enum class SceneWritePrecondition : uint8_t {
+    MustBeAbsent = 0,     // Fail with ErrorCode::Conflict if target file exists on disk
+    ExpectedRevision = 1, // Fail with ErrorCode::Conflict unless disk exists & matches expected_revision
+    ForceReplace = 2      // Explicit caller-requested overwrite regardless of disk state
+};
+
+struct SceneWriteCondition {
+    SceneWritePrecondition precondition;
+    std::string expected_revision; // Required canonical "rev:<16-hex>" when precondition == ExpectedRevision
+
+    explicit SceneWriteCondition(SceneWritePrecondition p, std::string rev = {})
+        : precondition(p), expected_revision(std::move(rev)) {}
+
+    [[nodiscard]] static SceneWriteCondition must_be_absent() {
+        return SceneWriteCondition(SceneWritePrecondition::MustBeAbsent);
+    }
+    [[nodiscard]] static SceneWriteCondition expected(std::string_view rev) {
+        return SceneWriteCondition(SceneWritePrecondition::ExpectedRevision, std::string(rev));
+    }
+    [[nodiscard]] static SceneWriteCondition force_replace() {
+        return SceneWriteCondition(SceneWritePrecondition::ForceReplace);
+    }
+
+    bool operator==(const SceneWriteCondition& other) const noexcept = default;
 };
 
 struct SceneMergeConflict {
@@ -105,8 +134,17 @@ private:
 // `.lock.stale.<pid>.*`) belonging to `scene_path`. Safe to call while holding SceneFileLock.
 void cleanup_orphaned_scene_temps(const std::filesystem::path& scene_path) noexcept;
 
-// Performs a CAS-checked durable atomic save using a caller-held SceneFileLock covering a wider
-// read-modify-write critical section (eliminating TOCTOU between read/check/merge and save).
+// Performs a precondition-checked durable atomic save using a caller-held SceneFileLock covering
+// a wider read-modify-write critical section (eliminating TOCTOU between read/check/merge and save).
+[[nodiscard]] Status save_stscene_atomic_locked(const SceneFileLock& held_lock,
+                                                const std::filesystem::path& path,
+                                                const SceneDocument& doc,
+                                                const SceneWriteCondition& condition,
+                                                SceneRevision* out_new_rev = nullptr,
+                                                SaveConflictInfo* out_conflict = nullptr,
+                                                std::string* out_written_text = nullptr);
+
+// Legacy overload: empty `expected_disk_rev` maps to ForceReplace; non-empty maps to ExpectedRevision.
 [[nodiscard]] Status save_stscene_atomic_locked(const SceneFileLock& held_lock,
                                                 const std::filesystem::path& path,
                                                 const SceneDocument& doc,
@@ -115,9 +153,17 @@ void cleanup_orphaned_scene_temps(const std::filesystem::path& scene_path) noexc
                                                 SaveConflictInfo* out_conflict = nullptr,
                                                 std::string* out_written_text = nullptr);
 
-// Acquires advisory lock -> optionally verifies on-disk revision matches `expected_disk_rev` ->
-// writes collision-proof durable fsync'd temp file -> atomically replaces `path` (with parent dir fsync).
-// On revision mismatch, returns ErrorCode::Conflict without modifying disk.
+// Acquires advisory lock -> verifies `condition` (MustBeAbsent / ExpectedRevision / ForceReplace)
+// under the lock -> writes collision-proof durable fsync'd temp file -> atomically replaces `path`.
+// On precondition failure, returns ErrorCode::Conflict without modifying disk.
+[[nodiscard]] Status save_stscene_atomic(const std::filesystem::path& path,
+                                         const SceneDocument& doc,
+                                         const SceneWriteCondition& condition,
+                                         SceneRevision* out_new_rev = nullptr,
+                                         SaveConflictInfo* out_conflict = nullptr,
+                                         const SceneLockOptions& lock_opts = {});
+
+// Legacy overload: empty `expected_disk_rev` maps to ForceReplace; non-empty maps to ExpectedRevision.
 [[nodiscard]] Status save_stscene_atomic(const std::filesystem::path& path,
                                          const SceneDocument& doc,
                                          std::string_view expected_disk_rev = {},

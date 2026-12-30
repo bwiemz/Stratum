@@ -2218,7 +2218,7 @@ void cleanup_orphaned_scene_temps(const std::filesystem::path& scene_path) noexc
 Status save_stscene_atomic_locked(const SceneFileLock& held_lock,
                                   const std::filesystem::path& path,
                                   const SceneDocument& doc,
-                                  std::string_view expected_disk_rev,
+                                  const SceneWriteCondition& condition,
                                   SceneRevision* out_new_rev,
                                   SaveConflictInfo* out_conflict,
                                   std::string* out_written_text) {
@@ -2231,44 +2231,54 @@ Status save_stscene_atomic_locked(const SceneFileLock& held_lock,
             "save_stscene_atomic_locked requires an active SceneFileLock matching target path: " + path.string()));
     }
 
-    {
-        std::error_code pre_ec;
-        if (std::filesystem::exists(path, pre_ec) && !pre_ec) {
-            if (std::filesystem::is_directory(path, pre_ec) && !pre_ec) {
-                return std::unexpected(make_error(
-                    ErrorCode::IoError,
-                    "Target scene path is a directory: " + path.string()));
-            }
-            const auto perms = std::filesystem::status(path, pre_ec).permissions();
-            if (!pre_ec && (perms & (std::filesystem::perms::owner_write |
-                                     std::filesystem::perms::group_write |
-                                     std::filesystem::perms::others_write)) == std::filesystem::perms::none) {
-                return std::unexpected(make_error(
-                    ErrorCode::IoError,
-                    "Target scene file is read-only: " + path.string()));
-            }
-        }
-    }
-
     std::string expected_norm;
-    if (!expected_disk_rev.empty()) {
-        auto parsed_rev = parse_scene_revision(expected_disk_rev);
+    if (condition.precondition == SceneWritePrecondition::ExpectedRevision) {
+        if (condition.expected_revision.empty()) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                "SceneWritePrecondition::ExpectedRevision requires a non-empty expected_revision token"));
+        }
+        auto parsed_rev = parse_scene_revision(condition.expected_revision);
         if (!parsed_rev) {
             return std::unexpected(parsed_rev.error());
         }
         expected_norm = std::move(parsed_rev->token);
     }
 
-    if (!expected_norm.empty()) {
-        std::error_code ec;
-        const bool exists = std::filesystem::exists(path, ec);
-        if (ec) {
-            return std::unexpected(make_error(ErrorCode::IoError,
-                                              "Failed checking scene existence: " + ec.message()));
+    // Re-inspect exact on-disk state while holding SceneFileLock (eliminating TOCTOU).
+    std::error_code sym_ec;
+    const std::filesystem::file_status sym_st = std::filesystem::symlink_status(path, sym_ec);
+    const bool sym_not_found = (sym_st.type() == std::filesystem::file_type::not_found);
+    if (sym_ec && !sym_not_found) {
+        return std::unexpected(make_error(ErrorCode::IoError,
+                                          "Failed checking scene existence: " + sym_ec.message()));
+    }
+    const bool entry_exists = !sym_not_found;
+    if (entry_exists) {
+        std::error_code dir_ec;
+        if (std::filesystem::is_directory(path, dir_ec) && !dir_ec) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Target scene path is a directory: " + path.string()));
         }
-        if (!exists) {
+    }
+
+    if (condition.precondition == SceneWritePrecondition::MustBeAbsent) {
+        if (entry_exists) {
+            auto disk_rev_res = read_scene_revision(path);
+            const std::string actual_token = disk_rev_res ? disk_rev_res->token : std::string("<unparseable>");
             if (out_conflict) {
-                *out_conflict = SaveConflictInfo{expected_norm, ""};
+                *out_conflict = SaveConflictInfo{"<absent>", actual_token, true};
+            }
+            return std::unexpected(make_error(
+                ErrorCode::Conflict,
+                std::format("Scene creation conflict on '{}': file already exists on disk (expected <absent>, actual {})",
+                            path.filename().string(), actual_token)));
+        }
+    } else if (condition.precondition == SceneWritePrecondition::ExpectedRevision) {
+        if (!entry_exists) {
+            if (out_conflict) {
+                *out_conflict = SaveConflictInfo{expected_norm, "", false};
             }
             return std::unexpected(make_error(
                 ErrorCode::Conflict,
@@ -2287,12 +2297,24 @@ Status save_stscene_atomic_locked(const SceneFileLock& held_lock,
 
         if (actual_token != expected_norm) {
             if (out_conflict) {
-                *out_conflict = SaveConflictInfo{expected_norm, actual_token};
+                *out_conflict = SaveConflictInfo{expected_norm, actual_token, false};
             }
             return std::unexpected(make_error(
                 ErrorCode::Conflict,
                 std::format("Scene revision conflict on '{}': expected {}, actual {}",
                             path.filename().string(), expected_norm, actual_token)));
+        }
+    }
+
+    if (entry_exists) {
+        std::error_code perm_ec;
+        const auto perms = std::filesystem::status(path, perm_ec).permissions();
+        if (!perm_ec && (perms & (std::filesystem::perms::owner_write |
+                                  std::filesystem::perms::group_write |
+                                  std::filesystem::perms::others_write)) == std::filesystem::perms::none) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Target scene file is read-only: " + path.string()));
         }
     }
 
@@ -2316,9 +2338,23 @@ Status save_stscene_atomic_locked(const SceneFileLock& held_lock,
     return {};
 }
 
+Status save_stscene_atomic_locked(const SceneFileLock& held_lock,
+                                  const std::filesystem::path& path,
+                                  const SceneDocument& doc,
+                                  std::string_view expected_disk_rev,
+                                  SceneRevision* out_new_rev,
+                                  SaveConflictInfo* out_conflict,
+                                  std::string* out_written_text) {
+    const SceneWriteCondition condition = expected_disk_rev.empty()
+        ? SceneWriteCondition::force_replace()
+        : SceneWriteCondition::expected(expected_disk_rev);
+    return save_stscene_atomic_locked(
+        held_lock, path, doc, condition, out_new_rev, out_conflict, out_written_text);
+}
+
 Status save_stscene_atomic(const std::filesystem::path& path,
                            const SceneDocument& doc,
-                           std::string_view expected_disk_rev,
+                           const SceneWriteCondition& condition,
                            SceneRevision* out_new_rev,
                            SaveConflictInfo* out_conflict,
                            const SceneLockOptions& lock_opts) {
@@ -2327,6 +2363,17 @@ Status save_stscene_atomic(const std::filesystem::path& path,
     }
 
     // Fast-fail validation before creating directories or acquiring locks.
+    if (condition.precondition == SceneWritePrecondition::ExpectedRevision) {
+        if (condition.expected_revision.empty()) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                "SceneWritePrecondition::ExpectedRevision requires a non-empty expected_revision token"));
+        }
+        auto parsed_rev = parse_scene_revision(condition.expected_revision);
+        if (!parsed_rev) {
+            return std::unexpected(parsed_rev.error());
+        }
+    }
     {
         std::error_code pre_ec;
         if (std::filesystem::exists(path, pre_ec) && !pre_ec) {
@@ -2335,20 +2382,16 @@ Status save_stscene_atomic(const std::filesystem::path& path,
                     ErrorCode::IoError,
                     "Target scene path is a directory: " + path.string()));
             }
-            const auto perms = std::filesystem::status(path, pre_ec).permissions();
-            if (!pre_ec && (perms & (std::filesystem::perms::owner_write |
-                                     std::filesystem::perms::group_write |
-                                     std::filesystem::perms::others_write)) == std::filesystem::perms::none) {
-                return std::unexpected(make_error(
-                    ErrorCode::IoError,
-                    "Target scene file is read-only: " + path.string()));
+            if (condition.precondition == SceneWritePrecondition::ForceReplace) {
+                const auto perms = std::filesystem::status(path, pre_ec).permissions();
+                if (!pre_ec && (perms & (std::filesystem::perms::owner_write |
+                                         std::filesystem::perms::group_write |
+                                         std::filesystem::perms::others_write)) == std::filesystem::perms::none) {
+                    return std::unexpected(make_error(
+                        ErrorCode::IoError,
+                        "Target scene file is read-only: " + path.string()));
+                }
             }
-        }
-    }
-    if (!expected_disk_rev.empty()) {
-        auto parsed_rev = parse_scene_revision(expected_disk_rev);
-        if (!parsed_rev) {
-            return std::unexpected(parsed_rev.error());
         }
     }
 
@@ -2357,7 +2400,19 @@ Status save_stscene_atomic(const std::filesystem::path& path,
         return std::unexpected(lock_res.error());
     }
 
-    return save_stscene_atomic_locked(*lock_res, path, doc, expected_disk_rev, out_new_rev, out_conflict, nullptr);
+    return save_stscene_atomic_locked(*lock_res, path, doc, condition, out_new_rev, out_conflict, nullptr);
+}
+
+Status save_stscene_atomic(const std::filesystem::path& path,
+                           const SceneDocument& doc,
+                           std::string_view expected_disk_rev,
+                           SceneRevision* out_new_rev,
+                           SaveConflictInfo* out_conflict,
+                           const SceneLockOptions& lock_opts) {
+    const SceneWriteCondition condition = expected_disk_rev.empty()
+        ? SceneWriteCondition::force_replace()
+        : SceneWriteCondition::expected(expected_disk_rev);
+    return save_stscene_atomic(path, doc, condition, out_new_rev, out_conflict, lock_opts);
 }
 
 // ============================================================================

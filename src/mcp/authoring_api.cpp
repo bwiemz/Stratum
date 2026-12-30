@@ -100,6 +100,19 @@ Status verify_scene_target_parent_exists(const std::filesystem::path& target) {
     return {};
 }
 
+bool paths_match_scene_target(const std::filesystem::path& a, const std::filesystem::path& b) {
+    if (a.empty() || b.empty()) return false;
+    if (a == b) return true;
+    std::error_code ec_a;
+    std::error_code ec_b;
+    const std::filesystem::path ca = std::filesystem::weakly_canonical(a, ec_a);
+    const std::filesystem::path cb = std::filesystem::weakly_canonical(b, ec_b);
+    if (!ec_a && !ec_b) {
+        return ca == cb;
+    }
+    return a.lexically_normal() == b.lexically_normal();
+}
+
 // --- Safe JSON helpers (bounds + finiteness checked; zero float-cast-overflow UB) ---
 
 bool try_get_f64(const JsonValue* v, double& out) noexcept {
@@ -2695,6 +2708,7 @@ void AuthoringSession::reset_session_state() noexcept {
     active_sequence_doc_ = scene::SequenceDocument{};
     active_sequence_path_.clear();
     has_base_doc_ = false;
+    disk_base_state_ = SessionDiskBaseState::Unbound;
     edit_verify_external_deps_ = true;
     initialized_ = false;
 }
@@ -2715,7 +2729,19 @@ Status AuthoringSession::init(const AuthoringSessionConfig& cfg) {
         if (project_dir_.empty() && scene_path_.has_parent_path()) {
             project_dir_ = scene_path_.parent_path();
         }
-        if (std::filesystem::exists(scene_path_)) {
+        std::error_code ec;
+        const auto sym_st = std::filesystem::symlink_status(scene_path_, ec);
+        const bool is_enoent =
+            (ec == std::errc::no_such_file_or_directory) ||
+            (!ec && sym_st.type() == std::filesystem::file_type::not_found);
+        if (ec && !is_enoent) {
+            reset_session_state();
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Failed inspecting scene path '" + scene_path_.string() + "': " + ec.message()));
+        }
+        const bool exists = !is_enoent;
+        if (exists) {
             if (auto st = load_scene(scene_path_); !st) {
                 reset_session_state();
                 return st;
@@ -2724,6 +2750,13 @@ Status AuthoringSession::init(const AuthoringSessionConfig& cfg) {
             reset_session_state();
             return std::unexpected(make_error(ErrorCode::NotFound,
                                               "Scene file not found: " + scene_path_.string()));
+        } else {
+            // Session opened an initially nonexistent scene path: record the empty starting
+            // document as the 3-way merge base and enforce MustBeAbsent on first save.
+            base_doc_ = doc_;
+            base_revision_ = scene::SceneRevision{};
+            has_base_doc_ = true;
+            disk_base_state_ = SessionDiskBaseState::Absent;
         }
     }
 
@@ -2929,6 +2962,7 @@ Status AuthoringSession::load_scene(const std::filesystem::path& path) {
     base_doc_ = doc_;
     base_revision_ = scene::compute_scene_revision(doc_);
     has_base_doc_ = true;
+    disk_base_state_ = SessionDiskBaseState::KnownRevision;
     undo_stack_.clear();
     initialized_ = true;
     return {};
@@ -2945,11 +2979,51 @@ Status AuthoringSession::load_scene_document(const scene::SceneDocument& doc,
     if (auto st = rebuild_edit_world_from_doc(doc, true); !st) {
         return st;
     }
-    base_doc_ = doc_;
-    base_revision_ = scene::compute_scene_revision(doc_);
-    has_base_doc_ = true;
+    if (scene_path_.empty()) {
+        base_doc_ = doc_;
+        base_revision_ = scene::SceneRevision{};
+        has_base_doc_ = true;
+        disk_base_state_ = SessionDiskBaseState::Unbound;
+    }
     undo_stack_.clear();
     initialized_ = true;
+    return {};
+}
+
+scene::SceneWriteCondition AuthoringSession::default_write_condition_for_path(
+    const std::filesystem::path& target,
+    std::string_view explicit_expected_rev,
+    bool force) const {
+    if (force) {
+        return scene::SceneWriteCondition::force_replace();
+    }
+    if (!explicit_expected_rev.empty()) {
+        return scene::SceneWriteCondition::expected(explicit_expected_rev);
+    }
+    if (paths_match_scene_target(target, scene_path_) &&
+        disk_base_state_ == SessionDiskBaseState::KnownRevision &&
+        base_revision_.valid()) {
+        return scene::SceneWriteCondition::expected(base_revision_.token);
+    }
+    return scene::SceneWriteCondition::must_be_absent();
+}
+
+Status AuthoringSession::save_scene(const std::filesystem::path& path,
+                                    const scene::SceneWriteCondition& condition,
+                                    scene::SaveConflictInfo* out_conflict) {
+    const std::filesystem::path target = path.empty() ? scene_path_ : path;
+    if (auto pst = verify_scene_target_parent_exists(target); !pst) {
+        return pst;
+    }
+    scene::SceneRevision new_rev{};
+    if (auto st = scene::save_stscene_atomic(target, doc_, condition, &new_rev, out_conflict, lock_options_); !st) {
+        return st;
+    }
+    scene_path_ = target;
+    base_doc_ = doc_;
+    base_revision_ = new_rev;
+    has_base_doc_ = true;
+    disk_base_state_ = SessionDiskBaseState::KnownRevision;
     return {};
 }
 
@@ -2957,22 +3031,119 @@ Status AuthoringSession::save_scene(const std::filesystem::path& path,
                                     std::string_view expected_disk_rev,
                                     bool force) {
     const std::filesystem::path target = path.empty() ? scene_path_ : path;
+    const scene::SceneWriteCondition condition =
+        default_write_condition_for_path(target, expected_disk_rev, force);
+    return save_scene(target, condition, nullptr);
+}
+
+Result<scene::SceneMergeResult> AuthoringSession::merge_with_disk_and_save(
+    const std::filesystem::path& path) {
+    if (play_.active) {
+        return std::unexpected(make_error(
+            ErrorCode::EditorError,
+            "Cannot merge and save scene while in Play mode; stop Play mode first"));
+    }
+    const std::filesystem::path target = path.empty() ? scene_path_ : path;
     if (auto pst = verify_scene_target_parent_exists(target); !pst) {
-        return pst;
+        return std::unexpected(pst.error());
     }
-    std::string_view eff_expected = expected_disk_rev;
-    if (!force && eff_expected.empty() && target == scene_path_ && base_revision_.valid()) {
-        eff_expected = base_revision_.token;
+
+    auto lock_res = scene::SceneFileLock::acquire(target, lock_options_);
+    if (!lock_res) {
+        return std::unexpected(lock_res.error());
     }
-    scene::SceneRevision new_rev{};
-    if (auto st = scene::save_stscene_atomic(target, doc_, eff_expected, &new_rev, nullptr, lock_options_); !st) {
-        return st;
+
+    std::error_code sym_ec;
+    const auto sym_st = std::filesystem::symlink_status(target, sym_ec);
+    const bool sym_not_found = (sym_st.type() == std::filesystem::file_type::not_found);
+    if (sym_ec && !sym_not_found) {
+        return std::unexpected(make_error(ErrorCode::IoError,
+                                          "Failed checking scene existence: " + sym_ec.message()));
     }
+    const bool disk_exists = !sym_not_found;
+    if (disk_exists) {
+        std::error_code dir_ec;
+        if (std::filesystem::is_directory(target, dir_ec) && !dir_ec) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Target scene path is a directory: " + target.string()));
+        }
+    }
+
+    if (!disk_exists) {
+        scene::SceneRevision saved_rev{};
+        if (auto st = scene::save_stscene_atomic_locked(
+                *lock_res, target, doc_, scene::SceneWriteCondition::must_be_absent(), &saved_rev); !st) {
+            return std::unexpected(st.error());
+        }
+        scene_path_ = target;
+        base_doc_ = doc_;
+        base_revision_ = saved_rev;
+        has_base_doc_ = true;
+        disk_base_state_ = SessionDiskBaseState::KnownRevision;
+        scene::SceneMergeResult clean{};
+        clean.merged_doc = doc_;
+        return clean;
+    }
+
+    const DiskFileSnapshot prev_disk = capture_disk_file_snapshot(target);
+    auto disk_doc = scene::load_stscene(target);
+    if (!disk_doc) {
+        return std::unexpected(make_error(
+            ErrorCode::Conflict,
+            "Cannot 3-way merge against unparseable scene on disk: " + target.string()));
+    }
+    const scene::SceneRevision disk_rev = scene::compute_scene_revision(*disk_doc);
+
+    scene::SceneDocument empty_base{};
+    empty_base.schema_version = scene::kCurrentSceneSchemaVersion;
+    empty_base.name = (doc_.name == disk_doc->name) ? doc_.name : std::string("Untitled");
+    const bool base_matches_target =
+        has_base_doc_ &&
+        disk_base_state_ != SessionDiskBaseState::Unbound &&
+        paths_match_scene_target(target, scene_path_);
+    const scene::SceneDocument& merge_base = base_matches_target ? base_doc_ : empty_base;
+
+    scene::SceneMergeResult merge_res = scene::merge_scene_documents(merge_base, doc_, *disk_doc);
+    if (!merge_res.has_conflicts()) {
+        if (auto vst = scene::validate_scene(merge_res.merged_doc); !vst) {
+            merge_res.conflicts.push_back(scene::SceneMergeConflict{
+                "<scene>", "validation", "", vst.error().message, disk_rev.token});
+        }
+    }
+    if (merge_res.has_conflicts()) {
+        return merge_res;
+    }
+
+    ensure_asset_database();
+    auto staged = scene::StagedScene::stage_document(
+        merge_res.merged_doc, edit_assets_, resolve_base_dir(), edit_verify_external_deps_);
+    if (!staged) {
+        return std::unexpected(staged.error());
+    }
+    staged->rollback();
+
+    scene::SceneRevision saved_rev{};
+    if (auto st = scene::save_stscene_atomic_locked(
+            *lock_res, target, merge_res.merged_doc,
+            scene::SceneWriteCondition::expected(disk_rev.token), &saved_rev); !st) {
+        return std::unexpected(st.error());
+    }
+
+    if (auto st = rebuild_edit_world_from_doc(merge_res.merged_doc, edit_verify_external_deps_); !st) {
+        restore_disk_file_snapshot_locked(*lock_res, target, prev_disk);
+        return std::unexpected(st.error());
+    }
+
+    // Clear pre-merge undo/redo history so subsequent undo/redo cannot revert to a stale
+    // pre-merge snapshot and silently erase merged disk entities.
+    undo_stack_.clear();
     scene_path_ = target;
     base_doc_ = doc_;
-    base_revision_ = new_rev;
+    base_revision_ = saved_rev;
     has_base_doc_ = true;
-    return {};
+    disk_base_state_ = SessionDiskBaseState::KnownRevision;
+    return merge_res;
 }
 
 // ============================================================================
@@ -3395,15 +3566,19 @@ Result<JsonValue> AuthoringSession::tool_scene_query(const JsonValue& args) {
     std::string disk_rev;
     bool disk_diverged = false;
     if (!scene_path_.empty()) {
-        std::error_code ec;
-        if (std::filesystem::exists(scene_path_, ec) && !ec) {
+        std::error_code sym_ec;
+        const auto sym_st = std::filesystem::symlink_status(scene_path_, sym_ec);
+        const bool exists = (!sym_ec && sym_st.type() != std::filesystem::file_type::not_found);
+        if (exists) {
             if (auto drev = scene::read_scene_revision(scene_path_)) {
                 disk_rev = drev->token;
-                disk_diverged = (disk_rev != mem_rev);
+                disk_diverged = (disk_base_state_ == SessionDiskBaseState::Absent) || (disk_rev != mem_rev);
             } else {
                 disk_rev = "<unparseable>";
                 disk_diverged = true;
             }
+        } else if (disk_base_state_ == SessionDiskBaseState::KnownRevision && base_revision_.valid()) {
+            disk_diverged = true;
         }
     }
     res->set("disk_revision", disk_rev);
@@ -3480,12 +3655,16 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
                                      std::string_view disk_rev,
                                      const std::vector<scene::SceneMergeConflict>& conflicts,
                                      JsonValue diff_val,
-                                     std::string msg) -> JsonValue {
+                                     std::string msg,
+                                     bool target_exists = false) -> JsonValue {
         JsonValue out = JsonValue::make_object();
         out.set("ok", false);
         out.set("applied", false);
         out.set("conflict", true);
         out.set("code", "conflict");
+        if (target_exists) {
+            out.set("target_exists", true);
+        }
         out.set("expected_revision", expected_rev);
         out.set("current_revision", current_rev);
         if (!disk_rev.empty()) {
@@ -3535,10 +3714,20 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
     std::string disk_rev;
     DiskFileSnapshot prev_disk{};
     bool scene_path_is_dir = false;
+    bool disk_exists = false;
     if (!scene_path_.empty()) {
-        std::error_code ec;
-        if (std::filesystem::exists(scene_path_, ec) && !ec) {
-            if (std::filesystem::is_directory(scene_path_, ec) && !ec) {
+        std::error_code sym_ec;
+        const auto sym_st = std::filesystem::symlink_status(scene_path_, sym_ec);
+        const bool sym_not_found = (sym_st.type() == std::filesystem::file_type::not_found);
+        if (sym_ec && !sym_not_found) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Failed inspecting scene path '" + scene_path_.string() + "': " + sym_ec.message()));
+        }
+        if (!sym_not_found) {
+            disk_exists = true;
+            std::error_code dir_ec;
+            if (std::filesystem::is_directory(scene_path_, dir_ec) && !dir_ec) {
                 scene_path_is_dir = true;
             } else {
                 if (will_save) {
@@ -3562,14 +3751,22 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
 
     const bool mem_mismatch = (!expected_norm.empty() && expected_norm != mem_rev);
     const bool disk_unparseable = (disk_rev == "<unparseable>");
+    const bool target_created_externally =
+        (disk_base_state_ == SessionDiskBaseState::Absent) && disk_exists && !scene_path_is_dir;
+    const bool disk_missing_externally =
+        (disk_base_state_ == SessionDiskBaseState::KnownRevision) && base_revision_.valid() && !disk_exists;
     const bool external_disk_changed =
-        !disk_rev.empty() &&
-        (disk_unparseable ||
-         (base_revision_.valid()
-              ? (disk_rev != base_revision_.token)
-              : (!expected_norm.empty() && disk_rev != expected_norm)));
+        target_created_externally ||
+        disk_missing_externally ||
+        (disk_exists && !scene_path_is_dir &&
+         (disk_unparseable ||
+          (base_revision_.valid()
+               ? (disk_rev != base_revision_.token)
+               : (!expected_norm.empty() && disk_rev != expected_norm))));
     const std::string effective_expected_disk =
-        base_revision_.valid() ? base_revision_.token : expected_norm;
+        (disk_base_state_ == SessionDiskBaseState::Absent)
+            ? std::string("<absent>")
+            : (base_revision_.valid() ? base_revision_.token : expected_norm);
     const bool disk_diverged =
         external_disk_changed && (save || !expected_norm.empty());
 
@@ -3586,6 +3783,15 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
                 "Scene revision conflict: expected " + expected_norm + ", current " + mem_rev);
         }
         if (disk_diverged) {
+            if (disk_missing_externally) {
+                return make_conflict_response(
+                    effective_expected_disk,
+                    "<missing>",
+                    "",
+                    {scene::SceneMergeConflict{"<scene>", "disk", effective_expected_disk, mem_rev, "<missing>"}},
+                    JsonValue::make_object(),
+                    "Scene disk revision conflict: expected " + effective_expected_disk + ", actual <missing>");
+            }
             std::vector<scene::SceneMergeConflict> probe_conflicts;
             JsonValue diff_val = JsonValue::make_object();
             if (disk_doc) {
@@ -3599,13 +3805,17 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
                 probe_conflicts.push_back(scene::SceneMergeConflict{
                     "<scene>", "disk", effective_expected_disk, mem_rev, disk_rev});
             }
+            std::string conflict_msg = target_created_externally
+                ? ("Scene creation conflict: target file already exists on disk (expected <absent>, current " + disk_rev + ")")
+                : ("Scene disk revision conflict: expected " + effective_expected_disk + ", current " + disk_rev);
             return make_conflict_response(
                 effective_expected_disk,
                 disk_rev,
                 disk_rev,
                 probe_conflicts,
                 std::move(diff_val),
-                "Scene disk revision conflict: expected " + effective_expected_disk + ", current " + disk_rev);
+                std::move(conflict_msg),
+                target_created_externally);
         }
     }
 
@@ -3631,6 +3841,15 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
                     expected_norm + ", current " + mem_rev);
         }
         if (disk_diverged) {
+            if (disk_missing_externally) {
+                return make_conflict_response(
+                    effective_expected_disk,
+                    "<missing>",
+                    "",
+                    {scene::SceneMergeConflict{"<scene>", "disk", effective_expected_disk, mem_rev, "<missing>"}},
+                    JsonValue::make_object(),
+                    "Cannot 3-way merge against missing scene on disk");
+            }
             if (!disk_doc) {
                 return make_conflict_response(
                     effective_expected_disk,
@@ -3638,7 +3857,8 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
                     disk_rev,
                     {scene::SceneMergeConflict{"<scene>", "disk", effective_expected_disk, mem_rev, disk_rev}},
                     JsonValue::make_object(),
-                    "Cannot 3-way merge against unparseable scene on disk");
+                    "Cannot 3-way merge against unparseable scene on disk",
+                    target_created_externally);
             }
             const scene::SceneDocument& merge_base = has_base_doc_ ? base_doc_ : doc_;
             scene::SceneMergeResult merge_res = scene::merge_scene_documents(merge_base, built->candidate_doc, *disk_doc);
@@ -3655,7 +3875,8 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
                     disk_rev,
                     merge_res.conflicts,
                     diff_scene_documents(built->candidate_doc, *disk_doc),
-                    "3-way scene merge encountered overlapping conflicts");
+                    "3-way scene merge encountered overlapping conflicts",
+                    target_created_externally);
             }
             target_doc = std::move(merge_res.merged_doc);
             effective_diff = diff_scene_documents(doc_, target_doc);
@@ -3702,26 +3923,31 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
     scene::SceneRevision saved_rev{};
     bool did_save = false;
     if (will_save) {
-        std::string_view cas_expected{};
+        scene::SceneWriteCondition write_cond = scene::SceneWriteCondition::force_replace();
         if (conflict_policy != "force") {
-            if (!disk_rev.empty() && !disk_unparseable) {
-                cas_expected = disk_rev;
+            if (merged_with_disk) {
+                write_cond = scene::SceneWriteCondition::expected(disk_rev);
+            } else if (disk_base_state_ == SessionDiskBaseState::KnownRevision && base_revision_.valid()) {
+                write_cond = scene::SceneWriteCondition::expected(base_revision_.token);
+            } else if (disk_base_state_ == SessionDiskBaseState::Absent) {
+                write_cond = scene::SceneWriteCondition::must_be_absent();
             } else if (!expected_norm.empty()) {
-                cas_expected = expected_norm;
-            } else if (base_revision_.valid()) {
-                cas_expected = base_revision_.token;
+                write_cond = scene::SceneWriteCondition::expected(expected_norm);
+            } else {
+                write_cond = scene::SceneWriteCondition::must_be_absent();
             }
         }
         scene::SaveConflictInfo cinfo{};
-        if (auto st = scene::save_stscene_atomic_locked(*held_lock, scene_path_, target_doc, cas_expected, &saved_rev, &cinfo); !st) {
+        if (auto st = scene::save_stscene_atomic_locked(*held_lock, scene_path_, target_doc, write_cond, &saved_rev, &cinfo); !st) {
             if (st.error().code == ErrorCode::Conflict) {
                 return make_conflict_response(
                     cinfo.expected_revision,
-                    cinfo.actual_revision,
+                    cinfo.actual_revision.empty() ? std::string("<missing>") : cinfo.actual_revision,
                     cinfo.actual_revision,
                     {},
                     std::move(effective_diff),
-                    st.error().message);
+                    st.error().message,
+                    cinfo.target_already_exists);
             }
             return std::unexpected(st.error());
         }
@@ -3768,11 +3994,13 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
         base_doc_ = doc_;
         base_revision_ = saved_rev;
         has_base_doc_ = true;
+        disk_base_state_ = SessionDiskBaseState::KnownRevision;
         disk_rev = saved_rev.token;
     } else if (merged_with_disk && disk_doc) {
         base_doc_ = *disk_doc;
         base_revision_ = scene::compute_scene_revision(*disk_doc);
         has_base_doc_ = true;
+        disk_base_state_ = SessionDiskBaseState::KnownRevision;
     }
 
     JsonValue out = JsonValue::make_object();
@@ -3949,10 +4177,9 @@ Result<JsonValue> AuthoringSession::tool_scene_rollback(const JsonValue& args) {
             }
             held_lock.emplace(std::move(*lock_res));
             prev_disk = capture_disk_file_snapshot(scene_path_);
-            const std::string_view expected_disk = base_revision_.valid()
-                ? std::string_view(base_revision_.token)
-                : std::string_view{};
-            if (auto st = scene::save_stscene_atomic_locked(*held_lock, scene_path_, it->second.doc, expected_disk, &saved_rev); !st) {
+            const scene::SceneWriteCondition write_cond =
+                default_write_condition_for_path(scene_path_);
+            if (auto st = scene::save_stscene_atomic_locked(*held_lock, scene_path_, it->second.doc, write_cond, &saved_rev); !st) {
                 return std::unexpected(st.error());
             }
             did_save = true;
@@ -3974,6 +4201,7 @@ Result<JsonValue> AuthoringSession::tool_scene_rollback(const JsonValue& args) {
             base_doc_ = doc_;
             base_revision_ = saved_rev;
             has_base_doc_ = true;
+            disk_base_state_ = SessionDiskBaseState::KnownRevision;
         }
 
         JsonValue out = JsonValue::make_object();
@@ -4004,6 +4232,7 @@ Result<JsonValue> AuthoringSession::tool_scene_rollback(const JsonValue& args) {
         base_doc_ = doc_;
         base_revision_ = scene::compute_scene_revision(doc_);
         has_base_doc_ = true;
+        disk_base_state_ = SessionDiskBaseState::KnownRevision;
 
         JsonValue out = JsonValue::make_object();
         out.set("action", "disk");
@@ -6496,17 +6725,17 @@ Result<JsonValue> AuthoringSession::tool_editor_undo(const JsonValue& args) {
 
     bool did_save = false;
     if (executed > 0u && save && !scene_path_.empty()) {
-        const std::string_view expected_disk = base_revision_.valid()
-            ? std::string_view(base_revision_.token)
-            : std::string_view{};
+        const scene::SceneWriteCondition write_cond =
+            default_write_condition_for_path(scene_path_);
         scene::SceneRevision saved_rev{};
-        if (auto st = scene::save_stscene_atomic_locked(*held_lock, scene_path_, doc_, expected_disk, &saved_rev); !st) {
+        if (auto st = scene::save_stscene_atomic_locked(*held_lock, scene_path_, doc_, write_cond, &saved_rev); !st) {
             undo_tx.rollback();
             return std::unexpected(st.error());
         }
         base_doc_ = doc_;
         base_revision_ = saved_rev;
         has_base_doc_ = true;
+        disk_base_state_ = SessionDiskBaseState::KnownRevision;
         did_save = true;
     }
     undo_tx.commit();
@@ -7393,10 +7622,20 @@ Result<JsonValue> AuthoringSession::tool_asset_reimport_diff(const JsonValue& ar
         std::string disk_rev;
         DiskFileSnapshot prev_disk{};
         bool disk_unparseable = false;
+        bool disk_exists = false;
         if (!scene_path_.empty()) {
-            std::error_code ec;
-            if (std::filesystem::exists(scene_path_, ec) && !ec) {
-                if (std::filesystem::is_directory(scene_path_, ec) && !ec) {
+            std::error_code sym_ec;
+            const auto sym_st = std::filesystem::symlink_status(scene_path_, sym_ec);
+            const bool sym_not_found = (sym_st.type() == std::filesystem::file_type::not_found);
+            if (sym_ec && !sym_not_found) {
+                return std::unexpected(make_error(
+                    ErrorCode::IoError,
+                    "Failed inspecting scene path '" + scene_path_.string() + "': " + sym_ec.message()));
+            }
+            if (!sym_not_found) {
+                disk_exists = true;
+                std::error_code dir_ec;
+                if (std::filesystem::is_directory(scene_path_, dir_ec) && !dir_ec) {
                     if (will_save) {
                         return std::unexpected(make_error(
                             ErrorCode::IoError,
@@ -7422,13 +7661,29 @@ Result<JsonValue> AuthoringSession::tool_asset_reimport_diff(const JsonValue& ar
                     ErrorCode::Conflict,
                     "Scene revision conflict: expected " + expected_norm + ", current " + mem_rev));
             }
+            const bool target_created_externally =
+                (disk_base_state_ == SessionDiskBaseState::Absent) && disk_exists;
+            const bool disk_missing_externally =
+                (disk_base_state_ == SessionDiskBaseState::KnownRevision) && base_revision_.valid() && !disk_exists;
             const bool external_disk_changed =
-                !disk_rev.empty() &&
-                (disk_unparseable ||
-                 (base_revision_.valid()
-                      ? (disk_rev != base_revision_.token)
-                      : (!expected_norm.empty() && disk_rev != expected_norm)));
+                target_created_externally ||
+                disk_missing_externally ||
+                (disk_exists &&
+                 (disk_unparseable ||
+                  (base_revision_.valid()
+                       ? (disk_rev != base_revision_.token)
+                       : (!expected_norm.empty() && disk_rev != expected_norm))));
             if (external_disk_changed && (will_save || !expected_norm.empty())) {
+                if (target_created_externally) {
+                    return std::unexpected(make_error(
+                        ErrorCode::Conflict,
+                        "Scene creation conflict: target file already exists on disk (expected <absent>, current " + disk_rev + ")"));
+                }
+                if (disk_missing_externally) {
+                    return std::unexpected(make_error(
+                        ErrorCode::Conflict,
+                        "Scene disk revision conflict: expected " + base_revision_.token + ", actual <missing>"));
+                }
                 const std::string exp_tok = base_revision_.valid() ? base_revision_.token : expected_norm;
                 return std::unexpected(make_error(
                     ErrorCode::Conflict,
@@ -7494,23 +7749,25 @@ Result<JsonValue> AuthoringSession::tool_asset_reimport_diff(const JsonValue& ar
             staged->rollback();
         }
 
-        // Atomic locked CAS disk write BEFORE mutating live doc_/ECS/UndoStack
+        // Atomic locked precondition-checked disk write BEFORE mutating live doc_/ECS/UndoStack
         scene::SceneRevision saved_rev{};
         bool did_save = false;
         if (will_save) {
-            std::string_view cas_expected{};
+            scene::SceneWriteCondition write_cond = scene::SceneWriteCondition::force_replace();
             if (conflict_policy != "force") {
-                if (!disk_rev.empty() && !disk_unparseable) {
-                    cas_expected = disk_rev;
+                if (disk_base_state_ == SessionDiskBaseState::KnownRevision && base_revision_.valid()) {
+                    write_cond = scene::SceneWriteCondition::expected(base_revision_.token);
+                } else if (disk_base_state_ == SessionDiskBaseState::Absent) {
+                    write_cond = scene::SceneWriteCondition::must_be_absent();
                 } else if (!expected_norm.empty()) {
-                    cas_expected = expected_norm;
-                } else if (base_revision_.valid()) {
-                    cas_expected = base_revision_.token;
+                    write_cond = scene::SceneWriteCondition::expected(expected_norm);
+                } else {
+                    write_cond = scene::SceneWriteCondition::must_be_absent();
                 }
             }
             scene::SaveConflictInfo cinfo{};
             if (auto sst = scene::save_stscene_atomic_locked(
-                    *held_lock, scene_path_, merged->merged_doc, cas_expected, &saved_rev, &cinfo); !sst) {
+                    *held_lock, scene_path_, merged->merged_doc, write_cond, &saved_rev, &cinfo); !sst) {
                 return std::unexpected(sst.error());
             }
             did_save = true;
@@ -7555,6 +7812,7 @@ Result<JsonValue> AuthoringSession::tool_asset_reimport_diff(const JsonValue& ar
             base_doc_ = doc_;
             base_revision_ = saved_rev;
             has_base_doc_ = true;
+            disk_base_state_ = SessionDiskBaseState::KnownRevision;
             // Persist source GLB path & hash in .stmeta when saved
             const std::filesystem::path mp = assets::meta_path_for(scene_path_);
             assets::AssetMeta meta{};

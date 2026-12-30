@@ -259,6 +259,12 @@ public:
 
 // --- AuthoringSession (owns scene state, UndoStack, checkpoints, isolated Play mode, and all 14 tools) ---
 
+enum class SessionDiskBaseState : uint8_t {
+    Unbound = 0,       // No bound scene_path on disk
+    Absent = 1,        // Bound to a scene_path that did not exist when opened -> MustBeAbsent
+    KnownRevision = 2  // Bound to a scene_path with a known canonical base_revision_ -> ExpectedRevision
+};
+
 struct AuthoringSessionConfig {
     std::filesystem::path project_dir;
     std::filesystem::path scene_path;
@@ -316,7 +322,12 @@ public:
                                              const std::filesystem::path& base_dir = {});
     [[nodiscard]] Status save_scene(const std::filesystem::path& path = {},
                                     std::string_view expected_disk_rev = {},
-                                    bool force = true);
+                                    bool force = false);
+    [[nodiscard]] Status save_scene(const std::filesystem::path& path,
+                                    const scene::SceneWriteCondition& condition,
+                                    scene::SaveConflictInfo* out_conflict = nullptr);
+    [[nodiscard]] Result<scene::SceneMergeResult> merge_with_disk_and_save(
+        const std::filesystem::path& path = {});
 
     // Dispatches any of the 14 structured authoring & debugging tools.
     [[nodiscard]] Result<scene::JsonValue> call_tool(std::string_view tool_name,
@@ -334,6 +345,10 @@ public:
         return scene::compute_scene_revision(doc_);
     }
     [[nodiscard]] const scene::SceneRevision& base_revision() const noexcept { return base_revision_; }
+    [[nodiscard]] SessionDiskBaseState disk_base_state() const noexcept { return disk_base_state_; }
+    [[nodiscard]] bool expect_disk_absent() const noexcept {
+        return disk_base_state_ == SessionDiskBaseState::Absent;
+    }
     [[nodiscard]] const editor::UndoStack& undo_stack() const noexcept { return undo_stack_; }
     [[nodiscard]] const ui::UiContext& ui() const noexcept {
         return (play_.active && play_.session.ui_context() != nullptr) ? *play_.session.ui_context() : edit_ui_;
@@ -393,6 +408,10 @@ private:
     };
 
     [[nodiscard]] std::filesystem::path resolve_base_dir() const;
+    [[nodiscard]] scene::SceneWriteCondition default_write_condition_for_path(
+        const std::filesystem::path& target,
+        std::string_view explicit_expected_rev = {},
+        bool force = false) const;
     void ensure_asset_database();
     void reset_session_state() noexcept;
     [[nodiscard]] editor::EditorCommandContext make_command_context();
@@ -450,6 +469,7 @@ private:
     scene::SceneDocument base_doc_{};
     scene::SceneRevision base_revision_{};
     bool has_base_doc_ = false;
+    SessionDiskBaseState disk_base_state_ = SessionDiskBaseState::Unbound;
     ecs::World edit_world_{};
     assets::AssetDatabase asset_db_{};
     assets::AssetRegistry edit_assets_{};
