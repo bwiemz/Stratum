@@ -1,3 +1,4 @@
+#include "stratum/core/charconv.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/job_system.hpp"
@@ -312,6 +313,17 @@ STRATUM_TEST(job_system_parallel_and_nested) {
         STRATUM_EXPECT_EQ(counter.load(), 11);
     }
 
+    // Repeated rapid lifecycle create/dispatch/destroy cycles (explicit std::thread join)
+    for (int iter = 0; iter < 16; ++iter) {
+        JobSystem ephemeral(2);
+        std::atomic<uint32_t> done{0u};
+        JobHandle h = ephemeral.parallel_for(64u, 8u, [&](uint32_t b, uint32_t e) {
+            done.fetch_add(e - b, std::memory_order_relaxed);
+        });
+        ephemeral.wait(h);
+        STRATUM_EXPECT_EQ(done.load(std::memory_order_acquire), 64u);
+    }
+
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
@@ -485,6 +497,141 @@ STRATUM_TEST(os_abstraction_and_checked_math) {
         size_t sz = 0;
         STRATUM_EXPECT_FALSE(core::checked_add<size_t>(std::numeric_limits<size_t>::max(), 1u, sz));
         STRATUM_EXPECT_FALSE(core::checked_mul<size_t>(std::numeric_limits<size_t>::max(), 2u, sz));
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(portable_from_chars_fp_and_fallback_parity) {
+    // Valid numbers and partial-prefix tokens
+    struct Case {
+        const char* input;
+        double expected;
+        size_t expected_consumed;
+    };
+    const Case valid_cases[] = {
+        {"0", 0.0, 1u},
+        {"-0.0", -0.0, 4u},
+        {"42", 42.0, 2u},
+        {"-3.141592653589793", -3.141592653589793, 18u},
+        {".5", 0.5, 2u},
+        {"-.25", -0.25, 4u},
+        {"7.", 7.0, 2u},
+        {"1.5e-4", 1.5e-4, 6u},
+        {"2.25E+12", 2.25e12, 8u},
+        {"123.5abc", 123.5, 5u},
+        {"0x1p2", 0.0, 1u},
+        {"12e", 12.0, 2u},
+        {"12e+", 12.0, 2u},
+        {"12e-x", 12.0, 2u},
+        {"1e-310", 1e-310, 6u},
+    };
+
+    for (const Case& tc : valid_cases) {
+        const std::string_view sv(tc.input);
+        double v_api = -999.0;
+        const auto r_api = core::from_chars_fp(sv.data(), sv.data() + sv.size(), v_api);
+        STRATUM_EXPECT_EQ(r_api.ec, std::errc{});
+        STRATUM_EXPECT_EQ(static_cast<size_t>(r_api.ptr - sv.data()), tc.expected_consumed);
+        STRATUM_EXPECT_NEAR(v_api, tc.expected, std::abs(tc.expected) * 1e-12 + 1e-320);
+
+        double v_fb = -999.0;
+        const auto r_fb = core::detail::from_chars_fp_fallback(sv.data(), sv.data() + sv.size(), v_fb);
+        STRATUM_EXPECT_EQ(r_fb.ec, std::errc{});
+        STRATUM_EXPECT_EQ(static_cast<size_t>(r_fb.ptr - sv.data()), tc.expected_consumed);
+        STRATUM_EXPECT_EQ(v_fb, v_api);
+        if (tc.expected == 0.0) {
+            STRATUM_EXPECT_EQ(std::signbit(v_fb), std::signbit(tc.expected));
+        }
+    }
+
+    // Float overload (normal + subnormal + >128-char long literal)
+    {
+        const std::string_view fsv("0.125f");
+        float f_api = 0.0f;
+        float f_fb = 0.0f;
+        const auto ra = core::from_chars_fp(fsv.data(), fsv.data() + fsv.size(), f_api);
+        const auto rf = core::detail::from_chars_fp_fallback(fsv.data(), fsv.data() + fsv.size(), f_fb);
+        STRATUM_EXPECT_EQ(ra.ec, std::errc{});
+        STRATUM_EXPECT_EQ(rf.ec, std::errc{});
+        STRATUM_EXPECT_EQ(static_cast<size_t>(ra.ptr - fsv.data()), 5u);
+        STRATUM_EXPECT_EQ(static_cast<size_t>(rf.ptr - fsv.data()), 5u);
+        STRATUM_EXPECT_EQ(f_api, 0.125f);
+        STRATUM_EXPECT_EQ(f_fb, 0.125f);
+
+        const std::string long_num = "1." + std::string(150u, '0') + "5";
+        double l_api = 0.0;
+        double l_fb = 0.0;
+        const auto lra = core::from_chars_fp(long_num.data(), long_num.data() + long_num.size(), l_api);
+        const auto lrf = core::detail::from_chars_fp_fallback(long_num.data(), long_num.data() + long_num.size(), l_fb);
+        STRATUM_EXPECT_EQ(lra.ec, std::errc{});
+        STRATUM_EXPECT_EQ(lrf.ec, std::errc{});
+        STRATUM_EXPECT_EQ(l_api, 1.0);
+        STRATUM_EXPECT_EQ(l_fb, 1.0);
+    }
+
+    // Invalid inputs (must fail with invalid_argument and leave output untouched)
+    const char* invalid_cases[] = {"", " 1.0", "+1.0", "-", ".", "-.", "abc", "nan", "inf"};
+    for (const char* raw : invalid_cases) {
+        const std::string_view sv(raw);
+        double sentinel = 777.25;
+        const auto r_fb = core::detail::from_chars_fp_fallback(sv.data(), sv.data() + sv.size(), sentinel);
+        STRATUM_EXPECT_EQ(r_fb.ec, std::errc::invalid_argument);
+        STRATUM_EXPECT_EQ(r_fb.ptr, sv.data());
+        STRATUM_EXPECT_EQ(sentinel, 777.25);
+    }
+
+    // Overflow & complete underflow (must return result_out_of_range and leave output untouched)
+    {
+        const std::string_view ov("1e500");
+        double v = 33.5;
+        const auto r1 = core::detail::from_chars_fp_fallback(ov.data(), ov.data() + ov.size(), v);
+        STRATUM_EXPECT_EQ(r1.ec, std::errc::result_out_of_range);
+        STRATUM_EXPECT_EQ(v, 33.5);
+
+        const std::string_view uf("1e-500");
+        const auto r2 = core::detail::from_chars_fp_fallback(uf.data(), uf.data() + uf.size(), v);
+        STRATUM_EXPECT_EQ(r2.ec, std::errc::result_out_of_range);
+        STRATUM_EXPECT_EQ(v, 33.5);
+
+        const std::string_view fov("1e50");
+        float fv = 12.5f;
+        const auto r3 = core::detail::from_chars_fp_fallback(fov.data(), fov.data() + fov.size(), fv);
+        STRATUM_EXPECT_EQ(r3.ec, std::errc::result_out_of_range);
+        STRATUM_EXPECT_EQ(fv, 12.5f);
+    }
+
+    // long double overload (normal + extended-range on 80/128-bit long double + overflow)
+    {
+        const std::string_view lsv("-123.75e2");
+        long double ld_api = 0.0L;
+        long double ld_fb = 0.0L;
+        const auto ra = core::from_chars_fp(lsv.data(), lsv.data() + lsv.size(), ld_api);
+        const auto rf = core::detail::from_chars_fp_fallback(lsv.data(), lsv.data() + lsv.size(), ld_fb);
+        STRATUM_EXPECT_EQ(ra.ec, std::errc{});
+        STRATUM_EXPECT_EQ(rf.ec, std::errc{});
+        STRATUM_EXPECT_EQ(ld_api, -12375.0L);
+        STRATUM_EXPECT_EQ(ld_fb, -12375.0L);
+
+        if constexpr (std::numeric_limits<long double>::max_exponent10 >= 400) {
+            const std::string_view big("1e400");
+            long double big_api = 0.0L;
+            long double big_fb = 0.0L;
+            const auto bra = core::from_chars_fp(big.data(), big.data() + big.size(), big_api);
+            const auto brf = core::detail::from_chars_fp_fallback(big.data(), big.data() + big.size(), big_fb);
+            STRATUM_EXPECT_EQ(bra.ec, std::errc{});
+            STRATUM_EXPECT_EQ(brf.ec, std::errc{});
+            const long double dbl_max_ld = static_cast<long double>(std::numeric_limits<double>::max());
+            STRATUM_EXPECT_TRUE(std::isfinite(big_api) && big_api > dbl_max_ld);
+            STRATUM_EXPECT_TRUE(std::isfinite(big_fb) && big_fb > dbl_max_ld);
+            STRATUM_EXPECT_EQ(big_fb, big_api);
+        }
+
+        const std::string_view lov("1e50000");
+        long double lv = 9.5L;
+        const auto r4 = core::detail::from_chars_fp_fallback(lov.data(), lov.data() + lov.size(), lv);
+        STRATUM_EXPECT_EQ(r4.ec, std::errc::result_out_of_range);
+        STRATUM_EXPECT_EQ(lv, 9.5L);
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

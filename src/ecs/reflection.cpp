@@ -1,4 +1,5 @@
 #include "stratum/ecs/reflection.hpp"
+#include "stratum/core/charconv.hpp"
 
 #include <algorithm>
 #include <array>
@@ -322,7 +323,7 @@ private:
             }
         }
         double dv = 0.0;
-        const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), dv);
+        const auto [ptr, ec] = stratum::core::from_chars_fp(tok.data(), tok.data() + tok.size(), dv);
         if (ec != std::errc{} || ptr != tok.data() + tok.size() || !std::isfinite(dv)) {
             return std::unexpected(make_error(ErrorCode::ParseError, "Failed parsing JSON number: " + std::string(tok)));
         }

@@ -254,7 +254,7 @@
       "cacheVariables": {
         "CMAKE_SYSTEM_NAME": "iOS",
         "CMAKE_OSX_ARCHITECTURES": "arm64",
-        "CMAKE_OSX_DEPLOYMENT_TARGET": "16.0",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "16.3",
         "CMAKE_BUILD_TYPE": "Release",
         "STRATUM_TARGET_IOS": "ON",
         "STRATUM_ENABLE_METAL": "ON",

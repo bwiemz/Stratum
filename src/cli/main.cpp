@@ -4579,6 +4579,7 @@ void print_material_debug_usage(FILE* stream, std::string_view argv0) {
         "  --disasm               Include SPIR-V disassembly output\n"
         "  --complexity           Compile SPIR-V and report ALU/SFU/tex/branch/VGPR complexity\n"
         "  --target <lang>        Emit cross-compiled preview: glsl|hlsl|msl|wgsl|all\n"
+        "  --require-spirv        Fail with non-zero exit if SPIR-V compilation is unavailable\n"
         "  --non-bindless         Generate 64-slot non-bindless GLSL fallback variant\n"
         "  --json                 Emit structured JSON report to stdout\n"
         "  --plugin <path>        Load a Stratum plugin shared library (repeatable)\n"
@@ -4595,6 +4596,7 @@ int cmd_material_debug(int argc, char** argv, const std::vector<std::filesystem:
     std::filesystem::path dump_glsl_path;
     bool want_disasm = false;
     bool want_complexity = false;
+    bool require_spirv = false;
     std::string cross_target;
     bool bindless = true;
     bool json_out = false;
@@ -4635,6 +4637,8 @@ int cmd_material_debug(int argc, char** argv, const std::vector<std::filesystem:
             const char* v = need_val(arg);
             if (!v) return 2;
             cross_target = v;
+        } else if (arg == "--require-spirv") {
+            require_spirv = true;
         } else if (arg == "--non-bindless") {
             bindless = false;
         } else if (arg == "--json") {
@@ -4805,10 +4809,14 @@ int cmd_material_debug(int argc, char** argv, const std::vector<std::filesystem:
         std::string disasm_text;
         stratum::rhi::ShaderMultiTargetPreview multi{};
 
-        const bool need_spv = want_complexity || want_disasm || !cross_target.empty() ||
-                              !stratum::scene::find_glslc_executable().empty() ||
-                              stratum::scene::has_cached_material_spv(compiled->glsl_fragment_source);
-        if (need_spv) {
+        const bool glslc_available = !stratum::scene::find_glslc_executable().empty();
+        const bool has_cached_spv = stratum::scene::has_cached_material_spv(compiled->glsl_fragment_source);
+        const bool can_compile_spv = glslc_available || has_cached_spv;
+        const bool want_spv = require_spirv || want_complexity || want_disasm ||
+                              (!cross_target.empty() && cross_target != "glsl") || can_compile_spv;
+        std::string spirv_skipped_reason;
+
+        if (want_spv && can_compile_spv) {
             auto spv = stratum::scene::compile_material_glsl_to_spv_with_diagnostics(
                 compiled->glsl_fragment_source,
                 compiled->line_map,
@@ -4834,6 +4842,20 @@ int cmd_material_debug(int argc, char** argv, const std::vector<std::filesystem:
                     }
                 }
             } else {
+                if (diagnostics.empty()) {
+                    diagnostics.push_back(stratum::scene::MaterialCompileDiagnostic{
+                        0u, "", 0u, stratum::scene::MaterialDiagnosticSeverity::Error, spv.error().message
+                    });
+                }
+                exit_code = 1;
+            }
+        } else if (!can_compile_spv) {
+            spirv_skipped_reason = "glslc_unavailable";
+            if (require_spirv) {
+                diagnostics.push_back(stratum::scene::MaterialCompileDiagnostic{
+                    0u, "", 0u, stratum::scene::MaterialDiagnosticSeverity::Error,
+                    "SPIR-V compilation required (--require-spirv) but glslc compiler was not found on PATH"
+                });
                 exit_code = 1;
             }
         }
@@ -4841,6 +4863,7 @@ int cmd_material_debug(int argc, char** argv, const std::vector<std::filesystem:
         if (json_out) {
             stratum::scene::JsonValue root = stratum::scene::JsonValue::make_object();
             root.set("ok", exit_code == 0);
+            root.set("valid", exit_code == 0);
             root.set("path", stmat_path.string());
             root.set("name", graph.name);
             root.set("version", static_cast<uint64_t>(graph.version));
@@ -4850,7 +4873,9 @@ int cmd_material_debug(int argc, char** argv, const std::vector<std::filesystem:
             root.set("solo_node_id", static_cast<uint64_t>(compiled->solo_preview_node_id));
             root.set("solo_node_name", solo_node_name);
             root.set("solo_pin", compiled->solo_preview_pin);
+            root.set("glslc_available", glslc_available);
             root.set("spirv_compiled", spirv_compiled);
+            root.set("spirv_skipped_reason", spirv_skipped_reason);
             root.set("spirv_words", static_cast<uint64_t>(spv_words.size()));
             root.set("cache_hit", cache_hit);
             if (!dump_glsl_path.empty()) {
@@ -4950,6 +4975,8 @@ int cmd_material_debug(int argc, char** argv, const std::vector<std::filesystem:
                             cpx.normalized_heat, cpx.weighted_cost,
                             cpx.total_instructions, cpx.alu_ops, cpx.sfu_ops,
                             cpx.texture_fetches, cpx.branch_ops, cpx.estimated_vgprs);
+            } else if (!spirv_skipped_reason.empty()) {
+                std::printf("  SPIR-V: skipped (%s)\n", spirv_skipped_reason.c_str());
             }
             for (const auto& d : diagnostics) {
                 std::printf("  [%.*s] node=%u(%s) line=%u: %s\n",

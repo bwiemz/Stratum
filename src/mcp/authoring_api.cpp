@@ -3412,6 +3412,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("include_glsl", make_schema_prop("boolean", "Include generated line-mapped GLSL 460 fragment source (default false)"));
         p.set("include_line_map", make_schema_prop("boolean", "Include GLSL line -> graph node provenance map (default true)"));
         p.set("compile_spirv", make_schema_prop("boolean", "Compile generated GLSL via glslc to SPIR-V and run static complexity analysis (default true)"));
+        p.set("require_spirv", make_schema_prop("boolean", "Require SPIR-V compilation to succeed; return valid=false when glslc is unavailable and no cached SPIR-V exists (default false)"));
         p.set("include_disasm", make_schema_prop("boolean", "Include pure-CPU SPIR-V disassembly output (default false)"));
         p.set("cross_target", make_schema_prop("string", "Optional multi-target cross-compile preview: glsl|hlsl|msl|wgsl|all"));
         p.set("dump_glsl_path", make_schema_prop("string", "Optional output path to write generated GLSL source"));
@@ -8155,6 +8156,8 @@ Result<JsonValue> AuthoringSession::tool_material_debug(const JsonValue& args) {
                                     !args.find("include_line_map")->bool_val);
     const bool compile_spirv = !(args.find("compile_spirv") && args.find("compile_spirv")->is_bool() &&
                                  !args.find("compile_spirv")->bool_val);
+    const bool require_spirv = args.find("require_spirv") && args.find("require_spirv")->is_bool() &&
+                               args.find("require_spirv")->bool_val;
     const bool include_disasm = args.find("include_disasm") && args.find("include_disasm")->is_bool() &&
                                 args.find("include_disasm")->bool_val;
     std::string cross_target;
@@ -8198,9 +8201,16 @@ Result<JsonValue> AuthoringSession::tool_material_debug(const JsonValue& args) {
     std::string disasm_text;
     rhi::ShaderMultiTargetPreview multi{};
 
-    if (compile_spirv &&
-        (scene::has_cached_material_spv(compiled->glsl_fragment_source) ||
-         !scene::find_glslc_executable().empty())) {
+    const bool glslc_available = !scene::find_glslc_executable().empty();
+    const bool has_cached_spv = scene::has_cached_material_spv(compiled->glsl_fragment_source);
+    const bool attempt_spirv = compile_spirv || require_spirv;
+    bool spirv_attempted = false;
+    std::string spirv_skipped_reason;
+
+    if (!attempt_spirv) {
+        spirv_skipped_reason = "compile_spirv_disabled";
+    } else if (has_cached_spv || glslc_available) {
+        spirv_attempted = true;
         auto spv = scene::compile_material_glsl_to_spv_with_diagnostics(
             compiled->glsl_fragment_source,
             compiled->line_map,
@@ -8225,12 +8235,32 @@ Result<JsonValue> AuthoringSession::tool_material_debug(const JsonValue& args) {
                     multi = std::move(*mr);
                 }
             }
+        } else if (diagnostics.empty()) {
+            diagnostics.push_back(scene::MaterialCompileDiagnostic{
+                0u, "", 0u, scene::MaterialDiagnosticSeverity::Error, spv.error().message
+            });
+        }
+    } else {
+        spirv_skipped_reason = "glslc_unavailable";
+        if (require_spirv) {
+            diagnostics.push_back(scene::MaterialCompileDiagnostic{
+                0u, "", 0u, scene::MaterialDiagnosticSeverity::Error,
+                "SPIR-V compilation required (require_spirv=true) but glslc compiler was not found on PATH"
+            });
         }
     }
 
+    const bool has_error_diag = std::any_of(
+        diagnostics.begin(), diagnostics.end(),
+        [](const scene::MaterialCompileDiagnostic& d) {
+            return d.severity == scene::MaterialDiagnosticSeverity::Error;
+        });
+    const bool valid = !has_error_diag && (!spirv_attempted || spirv_compiled) &&
+                       (!require_spirv || spirv_compiled);
+
     JsonValue out = JsonValue::make_object();
-    out.set("ok", diagnostics.empty() || spirv_compiled);
-    out.set("valid", spirv_compiled || !compile_spirv);
+    out.set("ok", valid);
+    out.set("valid", valid);
     out.set("name", g.name);
     out.set("version", static_cast<uint64_t>(g.version));
     out.set("graph_hash", std::format("{:016x}", compiled->graph_hash));
@@ -8239,7 +8269,9 @@ Result<JsonValue> AuthoringSession::tool_material_debug(const JsonValue& args) {
     out.set("solo_pin", compiled->solo_preview_pin);
     out.set("glsl_line_count", static_cast<uint64_t>(glsl_line_count));
     out.set("parameter_slots", param_slots_to_json(compiled->parameter_slots));
+    out.set("glslc_available", glslc_available);
     out.set("spirv_compiled", spirv_compiled);
+    out.set("spirv_skipped_reason", spirv_skipped_reason);
     out.set("spirv_word_count", static_cast<uint64_t>(spv_words.size()));
     out.set("cache_hit", cache_hit);
 

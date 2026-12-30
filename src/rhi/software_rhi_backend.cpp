@@ -1534,10 +1534,10 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
             Float3 hdr = hdr_buf_[i];
             if (sw_dof) {
                 const float dist = linearize_ndc_depth(depth_buf_[i]);
-                const float focus = std::max(cinematic_post_.dof_focus_dist, 0.1f);
+                const float dof_focus = std::max(cinematic_post_.dof_focus_dist, 0.1f);
                 const float focal_m = std::clamp(cinematic_post_.dof_focal_length, 10.0f, 300.0f) * 0.001f;
                 const float coc = std::clamp(
-                    std::abs(dist - focus) / std::max(dist, 0.1f) *
+                    std::abs(dist - dof_focus) / std::max(dist, 0.1f) *
                     (focal_m * std::clamp(cinematic_post_.dof_aperture, 0.0f, 32.0f)) * 22.0f,
                     0.0f, 1.0f);
                 if (coc > 0.02f) {

@@ -21,15 +21,18 @@
 #include "stratum/test/test_harness.hpp"
 #if !defined(STRATUM_NO_VULKAN)
 #include "stratum/editor/editor_app.hpp"
+#include "stratum/rhi/vk_rhi_backend.hpp"
 #endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -973,6 +976,14 @@ scene "Workshop" {
 
 #if !defined(STRATUM_NO_VULKAN)
 STRATUM_TEST(editor_app_glb_roundtrip_diff_ui_and_full_undo_redo_rollback) {
+    const char* req_vk_env = std::getenv("STRATUM_REQUIRE_VK_VALIDATION");
+    const bool require_vk = (req_vk_env != nullptr && std::string_view(req_vk_env) == "1");
+    if (!require_vk && !stratum::rhi::probe_vulkan_backend().runtime_available) {
+        std::fprintf(stdout,
+                     "  [SKIP] Vulkan runtime unavailable on host; skipping EditorApp GPU roundtrip subtest\n");
+        return;
+    }
+
     NvmeTempDir tmp("editor_rt_gpu");
     const fs::path proj = tmp.path / "proj";
     const fs::path scene_path = proj / "editor_rt.stscene";

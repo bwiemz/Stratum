@@ -813,7 +813,7 @@ Result<BehaviorTreeAsset> parse_stbt(std::string_view src) {
                     node.children = std::move(*r);
                 } else if (*field == "child") {
                     auto r = lex.read_u32(); if (!r) return std::unexpected(r.error());
-                    node.children = {*r};
+                    node.children.assign(1u, *r);
                 } else if (*field == "policy") {
                     auto r = lex.read_ident(); if (!r) return std::unexpected(r.error());
                     if (!parse_bt_parallel_policy(*r, node.parallel_policy)) {

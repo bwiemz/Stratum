@@ -1,5 +1,6 @@
 #include "stratum/scene/sequence.hpp"
 
+#include "stratum/core/charconv.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
@@ -560,7 +561,7 @@ struct Lexer {
             }
             const std::string_view sv = src.substr(start, pos - start);
             double num = 0.0;
-            const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), num);
+            const auto [ptr, ec] = stratum::core::from_chars_fp(sv.data(), sv.data() + sv.size(), num);
             if (ec != std::errc{} || ptr != sv.data() + sv.size() || !std::isfinite(num)) {
                 return std::unexpected(make_error(
                     ErrorCode::ParseError,
@@ -649,7 +650,7 @@ struct Parser {
         float exact_f = static_cast<float>(d);
         if (!t.text.empty()) {
             float parsed_f = 0.0f;
-            const auto [ptr, ec] = std::from_chars(t.text.data(), t.text.data() + t.text.size(), parsed_f);
+            const auto [ptr, ec] = stratum::core::from_chars_fp(t.text.data(), t.text.data() + t.text.size(), parsed_f);
             if (ec == std::errc{} && ptr == t.text.data() + t.text.size() && std::isfinite(parsed_f)) {
                 exact_f = parsed_f;
             }

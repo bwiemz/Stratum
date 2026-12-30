@@ -152,12 +152,12 @@ private:
     void enqueue_node(JobNode* node, bool notify);
     void wake_one();
     void wake_all();
+    void shutdown_workers() noexcept;
     JobNode* try_acquire_job(uint32_t worker_idx);
     void worker_loop(uint32_t worker_idx);
     static void execute_job(JobNode* node);
 
     std::vector<std::unique_ptr<WorkStealingDeque>> deques_;
-    std::vector<std::jthread> workers_;
 
     std::mutex queue_mutex_;
     std::condition_variable cv_;
@@ -167,6 +167,7 @@ private:
     alignas(64) std::atomic<uint32_t> sleeping_workers_{0};
     std::atomic<bool> stop_{false};
     std::shared_ptr<std::atomic<bool>> alive_token_ = std::make_shared<std::atomic<bool>>(true);
+    std::vector<std::thread> workers_;
 };
 
 } // namespace stratum

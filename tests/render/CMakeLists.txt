@@ -121,7 +121,10 @@ target_link_libraries(test_material_shader_debug_cpu
 target_compile_definitions(test_material_shader_debug_cpu
     PRIVATE
         STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_CLI_PATH="$<TARGET_FILE:stratum_cli>"
 )
+
+add_dependencies(test_material_shader_debug_cpu stratum_cli)
 
 add_test(NAME test_material_shader_debug_cpu COMMAND test_material_shader_debug_cpu)
 

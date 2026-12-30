@@ -421,7 +421,7 @@ STRATUM_TEST(anim_graph_compiled_evaluation_blendspaces_ik_layers_root_motion_ev
     MorphTargetData morphs{};
     morphs.target_count = 1u;
     morphs.vertex_count = 1u;
-    morphs.default_weights = {0.0f};
+    morphs.default_weights.assign(1u, 0.0f);
     morphs.deltas.resize(1u);
 
     const AnimGraph g = make_all_nodes_anim_graph();

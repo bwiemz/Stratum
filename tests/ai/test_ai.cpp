@@ -64,7 +64,7 @@ BehaviorTreeAsset make_all_nodes_bt() {
 
     BtNode cond{};
     cond.id = 2u; cond.kind = BtNodeKind::Condition; cond.name = "ThreatCond";
-    cond.children = {3u};
+    cond.children.assign(1u, 3u);
     cond.bb_key = "threat_level";
     cond.compare_op = BtCompareOp::GreaterEqual;
     cond.value = BlackboardValue::make_float(0.25f);
@@ -80,17 +80,17 @@ BehaviorTreeAsset make_all_nodes_bt() {
 
     BtNode inv{};
     inv.id = 5u; inv.kind = BtNodeKind::Inverter; inv.name = "InvMissing";
-    inv.children = {16u};
+    inv.children.assign(1u, 16u);
 
     BtNode rep{};
     rep.id = 6u; rep.kind = BtNodeKind::Repeater; rep.name = "RepSet";
     rep.repeat_count = 2u; rep.stop_on_failure = true;
-    rep.children = {17u};
+    rep.children.assign(1u, 17u);
 
     BtNode cd{};
     cd.id = 7u; cd.kind = BtNodeKind::Cooldown; cd.name = "CalloutCd";
     cd.duration_sec = 1e-7f; // Also verifies tiny non-zero float precision roundtrip!
-    cd.children = {18u};
+    cd.children.assign(1u, 18u);
 
     BtNode move{};
     move.id = 8u; move.kind = BtNodeKind::MoveTo; move.name = "Approach";
@@ -136,7 +136,7 @@ BehaviorTreeAsset make_all_nodes_bt() {
     cond_not_set.id = 16u; cond_not_set.kind = BtNodeKind::Condition; cond_not_set.name = "NotSetCheck";
     cond_not_set.bb_key = "missing_key";
     cond_not_set.compare_op = BtCompareOp::NotSet;
-    cond_not_set.children = {19u};
+    cond_not_set.children.assign(1u, 19u);
 
     BtNode set_str{};
     set_str.id = 17u; set_str.kind = BtNodeKind::SetBlackboard; set_str.name = "SetTag";
@@ -270,17 +270,17 @@ STRATUM_TEST(stbt_dsl_and_json_roundtrip_all_nodes_and_validation) {
     {
         BehaviorTreeAsset bad{};
         bad.name = "SelfLoop"; bad.root_id = 1u;
-        BtNode n{}; n.id = 1u; n.kind = BtNodeKind::Sequence; n.name = "S"; n.children = {1u};
-        bad.nodes = {n};
+        BtNode n{}; n.id = 1u; n.kind = BtNodeKind::Sequence; n.name = "S"; n.children.assign(1u, 1u);
+        bad.nodes.assign(1u, n);
         STRATUM_EXPECT_FALSE(validate_behavior_tree(bad).has_value());
     }
     // 2-node cycle (root -> 2 -> 3 -> 2)
     {
         BehaviorTreeAsset bad{};
         bad.name = "Cycle"; bad.root_id = 1u;
-        BtNode n1{}; n1.id = 1u; n1.kind = BtNodeKind::Sequence; n1.name = "R"; n1.children = {2u};
-        BtNode n2{}; n2.id = 2u; n2.kind = BtNodeKind::Inverter; n2.name = "A"; n2.children = {3u};
-        BtNode n3{}; n3.id = 3u; n3.kind = BtNodeKind::Inverter; n3.name = "B"; n3.children = {2u};
+        BtNode n1{}; n1.id = 1u; n1.kind = BtNodeKind::Sequence; n1.name = "R"; n1.children.assign(1u, 2u);
+        BtNode n2{}; n2.id = 2u; n2.kind = BtNodeKind::Inverter; n2.name = "A"; n2.children.assign(1u, 3u);
+        BtNode n3{}; n3.id = 3u; n3.kind = BtNodeKind::Inverter; n3.name = "B"; n3.children.assign(1u, 2u);
         bad.nodes = {n1, n2, n3};
         STRATUM_EXPECT_FALSE(validate_behavior_tree(bad).has_value());
     }
@@ -289,8 +289,8 @@ STRATUM_TEST(stbt_dsl_and_json_roundtrip_all_nodes_and_validation) {
         BehaviorTreeAsset bad{};
         bad.name = "Diamond"; bad.root_id = 1u;
         BtNode n1{}; n1.id = 1u; n1.kind = BtNodeKind::Selector; n1.name = "R"; n1.children = {2u, 3u};
-        BtNode n2{}; n2.id = 2u; n2.kind = BtNodeKind::Inverter; n2.name = "A"; n2.children = {4u};
-        BtNode n3{}; n3.id = 3u; n3.kind = BtNodeKind::Inverter; n3.name = "B"; n3.children = {4u};
+        BtNode n2{}; n2.id = 2u; n2.kind = BtNodeKind::Inverter; n2.name = "A"; n2.children.assign(1u, 4u);
+        BtNode n3{}; n3.id = 3u; n3.kind = BtNodeKind::Inverter; n3.name = "B"; n3.children.assign(1u, 4u);
         BtNode n4{}; n4.id = 4u; n4.kind = BtNodeKind::Wait; n4.name = "Leaf";
         bad.nodes = {n1, n2, n3, n4};
         STRATUM_EXPECT_FALSE(validate_behavior_tree(bad).has_value());
@@ -309,7 +309,7 @@ STRATUM_TEST(stbt_dsl_and_json_roundtrip_all_nodes_and_validation) {
     {
         BehaviorTreeAsset bad{};
         bad.name = "LeafChild"; bad.root_id = 1u;
-        BtNode n1{}; n1.id = 1u; n1.kind = BtNodeKind::Wait; n1.name = "W1"; n1.children = {2u};
+        BtNode n1{}; n1.id = 1u; n1.kind = BtNodeKind::Wait; n1.name = "W1"; n1.children.assign(1u, 2u);
         BtNode n2{}; n2.id = 2u; n2.kind = BtNodeKind::Wait; n2.name = "W2";
         bad.nodes = {n1, n2};
         STRATUM_EXPECT_FALSE(validate_behavior_tree(bad).has_value());
@@ -342,10 +342,10 @@ STRATUM_TEST(behavior_tree_runtime_composites_decorators_leaves_and_custom_regis
 
         BtNode root{}; root.id = 1u; root.kind = BtNodeKind::Selector; root.name = "Root"; root.children = {2u, 10u};
         BtNode cond{}; cond.id = 2u; cond.kind = BtNodeKind::Condition; cond.name = "HasAlert";
-        cond.children = {3u}; cond.bb_key = "alert"; cond.compare_op = BtCompareOp::Equal; cond.value = BlackboardValue::make_bool(true);
+        cond.children.assign(1u, 3u); cond.bb_key = "alert"; cond.compare_op = BtCompareOp::Equal; cond.value = BlackboardValue::make_bool(true);
 
         BtNode seq{}; seq.id = 3u; seq.kind = BtNodeKind::Sequence; seq.name = "AlertSeq"; seq.children = {4u, 5u, 6u, 7u};
-        BtNode cd{}; cd.id = 4u; cd.kind = BtNodeKind::Cooldown; cd.name = "ShoutCd"; cd.duration_sec = 0.5f; cd.children = {8u};
+        BtNode cd{}; cd.id = 4u; cd.kind = BtNodeKind::Cooldown; cd.name = "ShoutCd"; cd.duration_sec = 0.5f; cd.children.assign(1u, 8u);
         BtNode emit{}; emit.id = 8u; emit.kind = BtNodeKind::EmitSound; emit.name = "Shout"; emit.sound_loudness = 2.0f; emit.sound_tag = "horn";
         BtNode anim{}; anim.id = 5u; anim.kind = BtNodeKind::SetAnimParam; anim.name = "AnimAlert";
         anim.anim_param_name = "speed"; anim.anim_param_type = animation::AnimGraphParamType::Float; anim.anim_float_val = 1.0f;
@@ -418,13 +418,13 @@ STRATUM_TEST(behavior_tree_runtime_composites_decorators_leaves_and_custom_regis
         BtNode p_root{}; p_root.id = 1u; p_root.kind = BtNodeKind::Parallel; p_root.name = "Par";
         p_root.parallel_policy = BtParallelPolicy::RequireAll; p_root.children = {2u, 3u};
         BtNode p_rep{}; p_rep.id = 2u; p_rep.kind = BtNodeKind::Repeater; p_rep.name = "Rep2";
-        p_rep.repeat_count = 2u; p_rep.children = {4u};
+        p_rep.repeat_count = 2u; p_rep.children.assign(1u, 4u);
         BtNode p_inc{}; p_inc.id = 4u; p_inc.kind = BtNodeKind::CustomLeaf; p_inc.name = "Inc";
         p_inc.custom_type = "plugin.counter"; p_inc.custom_args = {{"step", "1"}};
         BtNode p_inv{}; p_inv.id = 3u; p_inv.kind = BtNodeKind::Inverter; p_inv.name = "Inv";
-        p_inv.children = {5u};
+        p_inv.children.assign(1u, 5u);
         BtNode p_cond_fail{}; p_cond_fail.id = 5u; p_cond_fail.kind = BtNodeKind::Condition; p_cond_fail.name = "FailCond";
-        p_cond_fail.bb_key = "never_set"; p_cond_fail.compare_op = BtCompareOp::IsSet; p_cond_fail.children = {6u};
+        p_cond_fail.bb_key = "never_set"; p_cond_fail.compare_op = BtCompareOp::IsSet; p_cond_fail.children.assign(1u, 6u);
         BtNode p_clr{}; p_clr.id = 6u; p_clr.kind = BtNodeKind::ClearBlackboard; p_clr.name = "Clr"; p_clr.bb_key = "counter";
         par_bt.nodes = {p_root, p_rep, p_inc, p_inv, p_cond_fail, p_clr};
 
@@ -545,7 +545,7 @@ STRATUM_TEST(ai_moveto_crowd_character_controller_stsave_replay_determinism_and_
     guard_bt.root_id = 1u;
     BtNode n1{}; n1.id = 1u; n1.kind = BtNodeKind::Selector; n1.name = "Root"; n1.children = {2u, 6u};
     BtNode n2{}; n2.id = 2u; n2.kind = BtNodeKind::Condition; n2.name = "IfThreat";
-    n2.children = {3u}; n2.bb_key = "has_target"; n2.compare_op = BtCompareOp::Equal; n2.value = BlackboardValue::make_bool(true);
+    n2.children.assign(1u, 3u); n2.bb_key = "has_target"; n2.compare_op = BtCompareOp::Equal; n2.value = BlackboardValue::make_bool(true);
     BtNode n3{}; n3.id = 3u; n3.kind = BtNodeKind::Sequence; n3.name = "Chase"; n3.children = {4u, 5u};
     BtNode n4{}; n4.id = 4u; n4.kind = BtNodeKind::SetBlackboard; n4.name = "MarkChase";
     n4.bb_key = "mode"; n4.value = BlackboardValue::make_string("chase");
@@ -841,7 +841,7 @@ STRATUM_TEST(rank22_adversarial_edge_cases_ub_parallel_cooldown_threat_and_save_
         BtNode r{}; r.id = 1u; r.kind = BtNodeKind::Parallel; r.name = "Par";
         r.parallel_policy = BtParallelPolicy::RequireAll; r.children = {2u, 4u};
         BtNode cd{}; cd.id = 2u; cd.kind = BtNodeKind::Cooldown; cd.name = "Cd5";
-        cd.duration_sec = 5.0f; cd.children = {3u};
+        cd.duration_sec = 5.0f; cd.children.assign(1u, 3u);
         BtNode em{}; em.id = 3u; em.kind = BtNodeKind::EmitSound; em.name = "Ping";
         em.sound_loudness = 1.0f; em.sound_tag = "ping";
         BtNode wt{}; wt.id = 4u; wt.kind = BtNodeKind::Wait; wt.name = "W03";
@@ -899,7 +899,7 @@ STRATUM_TEST(rank22_adversarial_edge_cases_ub_parallel_cooldown_threat_and_save_
         bt.name = "CdDrift";
         bt.root_id = 1u;
         BtNode cd{}; cd.id = 1u; cd.kind = BtNodeKind::Cooldown; cd.name = "Cd03";
-        cd.duration_sec = 0.3f; cd.children = {2u};
+        cd.duration_sec = 0.3f; cd.children.assign(1u, 2u);
         BtNode noop{}; noop.id = 2u; noop.kind = BtNodeKind::Wait; noop.name = "Zero"; noop.duration_sec = 0.0f;
         bt.nodes = {cd, noop};
 
@@ -971,7 +971,7 @@ STRATUM_TEST(rank22_adversarial_edge_cases_ub_parallel_cooldown_threat_and_save_
         trivial_bt.name = "Trivial";
         trivial_bt.root_id = 1u;
         BtNode wn{}; wn.id = 1u; wn.kind = BtNodeKind::Wait; wn.name = "W"; wn.duration_sec = 1.0f;
-        trivial_bt.nodes = {wn};
+        trivial_bt.nodes.assign(1u, wn);
 
         AiSystem ai;
         // Sound queued before any agent is bound is drained on empty update()

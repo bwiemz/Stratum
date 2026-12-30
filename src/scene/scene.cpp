@@ -7,6 +7,7 @@
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_transaction.hpp"
 #include "stratum/terrain/foliage.hpp"
+#include "stratum/core/charconv.hpp"
 #include "stratum/core/hash.hpp"
 
 #include <algorithm>
@@ -441,7 +442,7 @@ private:
         double val = 0.0;
         const char* first = src_.data() + start;
         const char* last = src_.data() + pos_;
-        auto [ptr, ec] = std::from_chars(first, last, val);
+        auto [ptr, ec] = stratum::core::from_chars_fp(first, last, val);
         if (ec != std::errc{} || ptr != last || !std::isfinite(val)) {
             return fail("Malformed numeric literal");
         }
@@ -5579,7 +5580,7 @@ Status validate_scene(const SceneDocument& doc) {
                 auto valid_freq_arg = [](std::string_view arg) -> bool {
                     if (arg.empty()) return false;
                     float f = 0.0f;
-                    const auto [ptr, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), f);
+                    const auto [ptr, ec] = stratum::core::from_chars_fp(arg.data(), arg.data() + arg.size(), f);
                     return ec == std::errc{} && ptr == arg.data() + arg.size() &&
                            std::isfinite(f) && f > 0.0f;
                 };

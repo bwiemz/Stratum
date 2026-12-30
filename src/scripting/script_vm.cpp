@@ -1,5 +1,6 @@
 #include "stratum/scripting/script_vm.hpp"
 
+#include "stratum/core/charconv.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/scripting/blueprint_compiler.hpp"
 #include "stratum/scripting/blueprint_debugger.hpp"
@@ -154,7 +155,7 @@ public:
                 double val = 0.0;
                 const char* begin_p = src_.data() + pos_;
                 const char* end_p = src_.data() + src_.size();
-                auto fc = std::from_chars(begin_p, end_p, val);
+                auto fc = stratum::core::from_chars_fp(begin_p, end_p, val);
                 if (fc.ec != std::errc{} || !std::isfinite(val)) {
                     return std::unexpected(make_error(ErrorCode::ParseError,
                         "Invalid numeric literal on line " + std::to_string(line_)));
@@ -1076,7 +1077,7 @@ private:
             double num = 0.0;
             const char* b = src_.data() + pos_;
             const char* e = src_.data() + src_.size();
-            auto res = std::from_chars(b, e, num);
+            auto res = stratum::core::from_chars_fp(b, e, num);
             if (res.ec != std::errc{} || !std::isfinite(num)) {
                 return std::unexpected(make_error(ErrorCode::ParseError, "Invalid JSON number"));
             }

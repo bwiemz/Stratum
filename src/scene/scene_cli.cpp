@@ -6,6 +6,7 @@
 #include "stratum/assets/mesh.hpp"
 #include "stratum/assets/texture.hpp"
 #include "stratum/assets/texture_compress.hpp"
+#include "stratum/core/charconv.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/job_system.hpp"
 #include "stratum/core/log.hpp"
@@ -75,7 +76,7 @@ Result<float> parse_float_str(std::string_view sv) {
     while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
     while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
     float v = 0.0f;
-    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+    auto [ptr, ec] = stratum::core::from_chars_fp(sv.data(), sv.data() + sv.size(), v);
     if (ec != std::errc{} || ptr != sv.data() + sv.size() || !std::isfinite(v)) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                           "Invalid float value: '" + std::string(sv) + "'"));

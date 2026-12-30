@@ -604,7 +604,7 @@ STRATUM_TEST(anim_events_crossing_and_layered_masked_additive_stack) {
         MorphTargetData md{};
         md.target_count = 1;
         md.vertex_count = 1;
-        md.default_weights = {0.0f};
+        md.default_weights.assign(1u, 0.0f);
         md.deltas.resize(1);
 
         std::array<AnimLayer, 2> layers{};

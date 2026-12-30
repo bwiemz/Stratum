@@ -1,4 +1,5 @@
 #include "stratum/scripting/blueprint_graph.hpp"
+#include "stratum/core/charconv.hpp"
 #include "stratum/core/os.hpp"
 
 #include <algorithm>
@@ -882,7 +883,7 @@ Result<std::vector<BpTok>> lex_stbp(std::string_view src) {
                 }
             }
             double v = 0.0;
-            const auto fc = std::from_chars(src.data() + start, src.data() + end, v);
+            const auto fc = stratum::core::from_chars_fp(src.data() + start, src.data() + end, v);
             if (fc.ec != std::errc{} || fc.ptr != src.data() + end || !std::isfinite(v)) {
                 return std::unexpected(make_error(ErrorCode::ParseError,
                     "Invalid number in .stbp on line " + std::to_string(line)));

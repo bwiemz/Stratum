@@ -1,4 +1,5 @@
 #include "stratum/scene/json.hpp"
+#include "stratum/core/charconv.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -244,7 +245,7 @@ private:
         double val = 0.0;
         const char* first = src_.data() + start;
         const char* last = src_.data() + pos_;
-        auto [ptr, ec] = std::from_chars(first, last, val);
+        auto [ptr, ec] = stratum::core::from_chars_fp(first, last, val);
         if (ec != std::errc{} || ptr != last || !std::isfinite(val)) {
             return fail("Failed to parse numeric literal");
         }

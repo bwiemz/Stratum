@@ -1,4 +1,5 @@
 #include "stratum/assets/mesh.hpp"
+#include "stratum/core/charconv.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/assets/gltf_scene.hpp"
 
@@ -323,7 +324,7 @@ private:
         const char* begin = src_.data() + pos_;
         const char* end = src_.data() + src_.size();
         double val = 0.0;
-        auto [ptr, ec] = std::from_chars(begin, end, val);
+        auto [ptr, ec] = stratum::core::from_chars_fp(begin, end, val);
         if (ec != std::errc{} || ptr == begin) {
             return std::unexpected(make_error(ErrorCode::ParseError, "Invalid number in glTF JSON"));
         }

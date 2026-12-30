@@ -1,4 +1,5 @@
 #include "stratum/assets/gltf_scene.hpp"
+#include "stratum/core/charconv.hpp"
 
 #include <algorithm>
 #include <array>
@@ -430,7 +431,7 @@ private:
         }
         const std::string_view tok = src_.substr(start, pos_ - start);
         double val = 0.0;
-        const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), val);
+        const auto [ptr, ec] = stratum::core::from_chars_fp(tok.data(), tok.data() + tok.size(), val);
         if (ec != std::errc{} || ptr != tok.data() + tok.size() || !std::isfinite(val)) {
             return std::unexpected(make_error(ErrorCode::ParseError, "Invalid number in glTF JSON"));
         }

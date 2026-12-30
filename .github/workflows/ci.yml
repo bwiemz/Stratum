@@ -227,7 +227,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/sdl3-release-3.2.16
-          key: sdl3-ubuntu-24.04-release-3.2.16-v3
+          key: sdl3-ubuntu-24.04-release-3.2.16-v4
 
       - name: Build SDL3 from source on cache miss
         if: steps.cache-sdl3.outputs.cache-hit != 'true'
@@ -242,6 +242,7 @@ jobs:
             -DSDL_TESTS=OFF \
             -DSDL_EXAMPLES=OFF \
             -DSDL_TEST_LIBRARY=OFF \
+            -DSDL_UNIX_CONSOLE_BUILD=ON \
             -DSDL_X11=OFF \
             -DSDL_WAYLAND=OFF \
             -DSDL_ALSA=OFF \
@@ -441,7 +442,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/sdl3-release-3.2.16
-          key: sdl3-ubuntu-24.04-release-3.2.16-v3
+          key: sdl3-ubuntu-24.04-release-3.2.16-v4
 
       - name: Build SDL3 from source on cache miss
         if: steps.cache-sdl3-san.outputs.cache-hit != 'true'
@@ -456,6 +457,7 @@ jobs:
             -DSDL_TESTS=OFF \
             -DSDL_EXAMPLES=OFF \
             -DSDL_TEST_LIBRARY=OFF \
+            -DSDL_UNIX_CONSOLE_BUILD=ON \
             -DSDL_X11=OFF \
             -DSDL_WAYLAND=OFF \
             -DSDL_ALSA=OFF \
@@ -596,6 +598,7 @@ jobs:
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_frame_debugger_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_material_shader_debug_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_cinematic_sequencer_cpu" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_upscaler_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_motion_matching_and_ik" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_multiplayer_impairment" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_plugin" || exit /b 1
@@ -639,15 +642,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install macOS build dependencies (Ninja, SDL3, glslc/shaderc)
+      - name: Install macOS build dependencies (Ninja, SDL3, shaderc, spirv-tools, glslang)
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
-          brew install ninja sdl3 shaderc
+          brew install ninja sdl3 shaderc spirv-tools glslang
           cmake --version
           ninja --version
           clang++ --version
           glslc --version
+          spirv-val --version
+          glslangValidator --version
 
       - name: Configure macos-release (STRATUM_ENABLE_METAL=ON, WERROR=ON)
         run: |
@@ -672,6 +677,7 @@ jobs:
           ctest --preset macos-release -N | grep -q "test_frame_debugger_cpu"
           ctest --preset macos-release -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset macos-release -N | grep -q "test_cinematic_sequencer_cpu"
+          ctest --preset macos-release -N | grep -q "test_upscaler_cpu"
           ctest --preset macos-release -N | grep -q "test_motion_matching_and_ik"
           ctest --preset macos-release -N | grep -q "test_multiplayer_impairment"
           ctest --preset macos-release -N | grep -q "test_crash_reporter"
@@ -688,7 +694,7 @@ jobs:
             ctest --preset macos-release --output-on-failure -j1 --timeout 240
           else
             ctest --preset macos-release --output-on-failure -j1 --timeout 240 \
-              -E '^(test_render|test_animation|test_runtime|test_editor|test_mcp_server|test_integration|test_soak_gpu|test_streaming_stress_gpu|test_visual_regression_gpu|test_backend_maturity_gpu|test_frame_debugger_gpu|test_material_shader_debug_gpu|test_cinematic_sequencer_gpu|test_sdk_relocation|test_second_sdk_game|aether_citadel_completion)$'
+              -E '^(test_render|test_animation|test_runtime|test_editor|test_mcp_server|test_integration|test_soak_gpu|test_streaming_stress_gpu|test_visual_regression_gpu|test_vulkan_hardware_validation|test_backend_maturity_gpu|test_frame_debugger_gpu|test_material_shader_debug_gpu|test_cinematic_sequencer_gpu|test_upscaler_gpu|test_sdk_relocation|test_second_sdk_game|aether_citadel_completion)$'
             ./build-macos-release/samples/aether_citadel/aether_citadel \
               --headless --backend software --width 320 --height 180 --sim-ticks 180 \
               --verify-completion --verify-save-reload --verify-pause-menu --multiplayer-test

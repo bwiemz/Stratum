@@ -414,7 +414,7 @@ STRATUM_TEST(save_game_entity_id_snapshot_restore_spawns_despawns_and_hooks) {
                 out.is_native_module = false;
                 out.vm_initialized = true;
                 out.vm_vars.push_back(SaveScriptVmVar{fnv1a_64("energy"), 0u, mock_vm_energy[e.packed()]});
-                out.vm_registers = {mock_vm_energy[e.packed()]};
+                out.vm_registers.assign(1u, mock_vm_energy[e.packed()]);
             } else if (e == drone) {
                 out.script_uri = "drone_native.so";
                 out.is_native_module = true;
@@ -1536,7 +1536,7 @@ STRATUM_TEST(rank2_corrupt_det2_particles_crowd_and_script_pass4) {
         ent_a.script->script_id = 42ULL;
         ent_a.script->enabled = true;
         ent_a.script->has_extended_vm_state = true;
-        ent_a.script->vm_entity_regs = {id_b};
+        ent_a.script->vm_entity_regs.assign(1u, id_b);
         ent_a.script->last_event_entity = id_b;
 
         SaveEntitySnapshot ent_b{};

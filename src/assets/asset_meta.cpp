@@ -1,5 +1,6 @@
 #include "stratum/assets/asset_meta.hpp"
 
+#include "stratum/core/charconv.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/os.hpp"
 
@@ -219,7 +220,7 @@ private:
         }
         double val = 0.0;
         const std::string_view tok = src_.substr(start, pos_ - start);
-        const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), val);
+        const auto [ptr, ec] = stratum::core::from_chars_fp(tok.data(), tok.data() + tok.size(), val);
         if (ec != std::errc{} || ptr != tok.data() + tok.size()) {
             return std::unexpected(make_error(ErrorCode::ParseError, "Invalid number in .stmeta JSON"));
         }

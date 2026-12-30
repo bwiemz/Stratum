@@ -882,7 +882,7 @@ STRATUM_TEST(rank12_adversarial_audit_regressions) {
         ppk.bloom_intensity = qnan;
         ppk.letterbox_aspect = qnan;
         ppk.fade_rgba = Float4{qnan, pinf, -pinf, qnan};
-        nan_doc.post_process_keys = {ppk};
+        nan_doc.post_process_keys.assign(1u, ppk);
         const auto ep = scene::evaluate_post_process_track(nan_doc, 0.5f);
         STRATUM_EXPECT_TRUE(std::isfinite(ep.exposure) && std::isfinite(ep.dof_focus_dist) &&
                             std::isfinite(ep.dof_aperture) && std::isfinite(ep.dof_focal_length) &&
@@ -898,7 +898,7 @@ STRATUM_TEST(rank12_adversarial_audit_regressions) {
         rk.roll_deg = qnan;
         rk.crane_roll_deg = pinf;
         rk.look_at_entity = "MissingEntity";
-        nan_doc.camera_rig = {rk};
+        nan_doc.camera_rig.assign(1u, rk);
         const auto ec = scene::evaluate_sequence_camera_resolved(nan_doc, 0.5f, {}, {});
         STRATUM_EXPECT_TRUE(std::isfinite(ec.pos.x) && std::isfinite(ec.fov_deg) &&
                             std::isfinite(ec.roll_deg) && std::isfinite(ec.rotation.w));

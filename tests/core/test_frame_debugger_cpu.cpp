@@ -286,7 +286,7 @@ STRATUM_TEST(frame_capture_json_and_chrome_trace_export) {
     p1.declaration_index = 1u;
     p1.name = "PBR";
     p1.stage = "Graphics";
-    p1.depends_on = {0u};
+    p1.depends_on.assign(1u, 0u);
     p1.reads = {"ShadowMap"};
     p1.writes = {"HDR", "Depth"};
     p1.draw_calls = 24u;

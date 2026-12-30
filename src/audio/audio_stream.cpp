@@ -1,4 +1,5 @@
 #include "stratum/audio/audio_stream.hpp"
+#include "stratum/core/charconv.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/core/rng.hpp"
 
@@ -197,7 +198,7 @@ inline void decode_samples(const uint8_t* src,
             return fallback;
         }
         float val = fallback;
-        const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+        const auto [ptr, ec] = stratum::core::from_chars_fp(s.data(), s.data() + s.size(), val);
         if (ec != std::errc{} || ptr != s.data() + s.size() || !std::isfinite(val)) {
             return -1.0f;
         }

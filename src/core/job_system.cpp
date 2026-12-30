@@ -92,21 +92,35 @@ JobSystem::JobSystem(uint32_t worker_count) {
     }
 
     workers_.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        workers_.emplace_back([this, i]() { worker_loop(i); });
+    try {
+        for (uint32_t i = 0; i < count; ++i) {
+            workers_.emplace_back([this, i]() { worker_loop(i); });
+        }
+    } catch (...) {
+        shutdown_workers();
+        throw;
     }
+}
+
+void JobSystem::shutdown_workers() noexcept {
+    {
+        std::scoped_lock lock(queue_mutex_);
+        stop_.store(true, std::memory_order_release);
+    }
+    cv_.notify_all();
+    for (std::thread& w : workers_) {
+        if (w.joinable()) {
+            w.join();
+        }
+    }
+    workers_.clear();
 }
 
 JobSystem::~JobSystem() {
     if (alive_token_) {
         alive_token_->store(false, std::memory_order_release);
     }
-    {
-        std::scoped_lock lock(queue_mutex_);
-        stop_.store(true, std::memory_order_release);
-    }
-    cv_.notify_all();
-    workers_.clear();
+    shutdown_workers();
 
     // Drain any residual jobs
     while (true) {

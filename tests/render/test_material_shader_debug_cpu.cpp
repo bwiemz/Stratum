@@ -4,6 +4,7 @@
 #include "stratum/rhi/debug_view.hpp"
 #include "stratum/rhi/shader_cache.hpp"
 #include "stratum/rhi/shader_inspector.hpp"
+#include "stratum/scene/json.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/test/test_harness.hpp"
 
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -645,17 +647,24 @@ STRATUM_TEST(mcp_material_inspect_and_debug_cpu) {
     auto dres = sess.call_tool("material.debug", dargs);
     STRATUM_EXPECT_TRUE(dres.has_value());
     if (dres) {
+        STRATUM_EXPECT_TRUE(dres->find("ok")->bool_val);
         STRATUM_EXPECT_TRUE(dres->find("valid")->bool_val);
+        STRATUM_EXPECT_TRUE(dres->find("glslc_available") != nullptr);
+        STRATUM_EXPECT_TRUE(dres->find("spirv_skipped_reason") != nullptr);
         STRATUM_EXPECT_EQ(dres->find("solo_node_id")->number_val, 6.0);
         STRATUM_EXPECT_EQ(dres->find("solo_node_name")->string_val, std::string("Voronoi"));
         STRATUM_EXPECT_TRUE(dres->find("line_map")->array_val.size() >= g.nodes.size());
         STRATUM_EXPECT_TRUE(dres->find("glsl_source")->string_val.find("mg_false_color") != std::string::npos);
         if (dres->find("spirv_compiled")->bool_val) {
+            STRATUM_EXPECT_EQ(dres->find("spirv_skipped_reason")->string_val, std::string(""));
             const auto* cpx = dres->find("complexity");
             STRATUM_EXPECT_TRUE(cpx && cpx->find("alu_ops")->number_val > 0.0);
             STRATUM_EXPECT_TRUE(dres->find("cross_compiled")->find("hlsl_sm6") != nullptr);
             STRATUM_EXPECT_TRUE(dres->find("cross_compiled")->find("msl23") != nullptr);
             STRATUM_EXPECT_TRUE(dres->find("cross_compiled")->find("wgsl") != nullptr);
+        } else {
+            STRATUM_EXPECT_FALSE(dres->find("glslc_available")->bool_val);
+            STRATUM_EXPECT_EQ(dres->find("spirv_skipped_reason")->string_val, std::string("glslc_unavailable"));
         }
     }
 
@@ -795,6 +804,230 @@ material "NodeDefaults" {
             }
         }
     }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(material_debug_missing_glslc_and_compiler_failure_gates) {
+    struct ScopedEnvVar {
+        std::string key;
+        bool had_prev = false;
+        std::string prev_val;
+
+        ScopedEnvVar(std::string k, const char* new_val) : key(std::move(k)) {
+            if (const char* cur = std::getenv(key.c_str()); cur != nullptr) {
+                had_prev = true;
+                prev_val = cur;
+            }
+            apply(new_val);
+        }
+        ~ScopedEnvVar() noexcept {
+            apply(had_prev ? prev_val.c_str() : nullptr);
+        }
+        void apply(const char* val) const noexcept {
+#if defined(_WIN32)
+            (void)::_putenv_s(key.c_str(), val ? val : "");
+#else
+            if (val != nullptr) {
+                (void)::setenv(key.c_str(), val, 1);
+            } else {
+                (void)::unsetenv(key.c_str());
+            }
+#endif
+        }
+    };
+
+    TempDirGuard tmp("mat_dbg_no_glslc");
+    const fs::path cache_dir = tmp.path / "isolated_cache";
+    const fs::path mat_missing_path = tmp.path / "materials" / "unique_missing_glslc.stmat";
+    const fs::path mat_bad_graph_path = tmp.path / "materials" / "invalid_graph.stmat";
+
+    // Unique material graph so it is guaranteed NOT to exist in any prior process/disk SPV cache
+    MaterialGraph unique_g = make_full_v2_material_graph();
+    unique_g.name = "UniqueMissingGlslcCheck_" + std::to_string(core::os_pid());
+    unique_g.nodes[0].name = "UniqueTimeNode_" + std::to_string(core::os_pid());
+    STRATUM_EXPECT_TRUE(save_stmat(mat_missing_path, unique_g).has_value());
+
+    // Invalid material graph (missing MasterPBR node)
+    {
+        std::error_code ec;
+        fs::create_directories(mat_bad_graph_path.parent_path(), ec);
+        std::ofstream ofs(mat_bad_graph_path, std::ios::binary | std::ios::trunc);
+        ofs << "material \"InvalidNoMaster\" {\n  version: 2\n  node 1 \"F\" { kind: ConstantFloat, value: 0.5 }\n}\n";
+    }
+
+    // 1. Missing glslc (`STRATUM_GLSLC=/nonexistent`): valid graph + valid GLSL passes cleanly,
+    //    while explicit `require_spirv=true` / `--require-spirv` fails with valid=false!
+    {
+        ScopedEnvVar env_cache("STRATUM_CACHE_DIR", cache_dir.string().c_str());
+        ScopedEnvVar env_glslc("STRATUM_GLSLC", "/nonexistent_stratum_glslc_for_ci_test");
+
+        STRATUM_EXPECT_TRUE(find_glslc_executable().empty());
+
+        mcp::AuthoringSession sess;
+        mcp::AuthoringSessionConfig scfg{};
+        scfg.project_dir = tmp.path;
+        scfg.allow_missing_scene = true;
+        STRATUM_EXPECT_TRUE(sess.init(scfg).has_value());
+
+        // 1a. Default compile_spirv=true, require_spirv=false -> valid=true, ok=true, spirv_compiled=false, glslc_available=false
+        JsonValue dargs = JsonValue::make_object();
+        dargs.set("path", mat_missing_path.string());
+        dargs.set("include_glsl", true);
+        dargs.set("include_disasm", true);
+        dargs.set("cross_target", "all");
+        auto dres = sess.call_tool("material.debug", dargs);
+        STRATUM_EXPECT_TRUE(dres.has_value());
+        if (dres) {
+            STRATUM_EXPECT_TRUE(dres->find("ok")->bool_val);
+            STRATUM_EXPECT_TRUE(dres->find("valid")->bool_val);
+            STRATUM_EXPECT_FALSE(dres->find("glslc_available")->bool_val);
+            STRATUM_EXPECT_FALSE(dres->find("spirv_compiled")->bool_val);
+            STRATUM_EXPECT_EQ(dres->find("spirv_skipped_reason")->string_val, std::string("glslc_unavailable"));
+            STRATUM_EXPECT_TRUE(dres->find("diagnostics")->array_val.empty());
+            STRATUM_EXPECT_TRUE(dres->find("line_map")->array_val.size() >= unique_g.nodes.size());
+            STRATUM_EXPECT_FALSE(dres->find("glsl_source")->string_val.empty());
+        }
+
+        // 1b. Strict require_spirv=true without glslc -> valid=false, ok=false, non-empty error diagnostic
+        JsonValue strict_args = JsonValue::make_object();
+        strict_args.set("path", mat_missing_path.string());
+        strict_args.set("require_spirv", true);
+        auto strict_res = sess.call_tool("material.debug", strict_args);
+        STRATUM_EXPECT_TRUE(strict_res.has_value());
+        if (strict_res) {
+            STRATUM_EXPECT_FALSE(strict_res->find("ok")->bool_val);
+            STRATUM_EXPECT_FALSE(strict_res->find("valid")->bool_val);
+            STRATUM_EXPECT_FALSE(strict_res->find("glslc_available")->bool_val);
+            STRATUM_EXPECT_FALSE(strict_res->find("spirv_compiled")->bool_val);
+            STRATUM_EXPECT_EQ(strict_res->find("spirv_skipped_reason")->string_val, std::string("glslc_unavailable"));
+            STRATUM_EXPECT_FALSE(strict_res->find("diagnostics")->array_val.empty());
+        }
+
+        // 1c. compile_spirv=false -> explicit compile_spirv_disabled skip reason
+        JsonValue nospv_args = JsonValue::make_object();
+        nospv_args.set("path", mat_missing_path.string());
+        nospv_args.set("compile_spirv", false);
+        auto nospv_res = sess.call_tool("material.debug", nospv_args);
+        STRATUM_EXPECT_TRUE(nospv_res.has_value());
+        if (nospv_res) {
+            STRATUM_EXPECT_TRUE(nospv_res->find("ok")->bool_val);
+            STRATUM_EXPECT_TRUE(nospv_res->find("valid")->bool_val);
+            STRATUM_EXPECT_FALSE(nospv_res->find("spirv_compiled")->bool_val);
+            STRATUM_EXPECT_EQ(nospv_res->find("spirv_skipped_reason")->string_val, std::string("compile_spirv_disabled"));
+        }
+
+        // 1d. Invalid material graph MUST still fail even when glslc is unavailable
+        JsonValue bad_args = JsonValue::make_object();
+        bad_args.set("path", mat_bad_graph_path.string());
+        STRATUM_EXPECT_FALSE(sess.call_tool("material.debug", bad_args).has_value());
+
+        sess.shutdown();
+
+        // 1e. Live CLI `stratum material-debug` without glslc: default passes (exit 0), --require-spirv fails (exit 1)
+#if defined(STRATUM_CLI_PATH)
+        {
+            std::string cli_out;
+            auto rc = core::os_run_process(STRATUM_CLI_PATH, {
+                "material-debug", mat_missing_path.string(),
+                "--complexity", "--disasm", "--target", "all", "--json"
+            }, &cli_out);
+            STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+            auto parsed = parse_json(cli_out);
+            STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_object());
+            if (parsed) {
+                STRATUM_EXPECT_TRUE(parsed->find("ok")->bool_val);
+                STRATUM_EXPECT_TRUE(parsed->find("valid")->bool_val);
+                STRATUM_EXPECT_FALSE(parsed->find("glslc_available")->bool_val);
+                STRATUM_EXPECT_FALSE(parsed->find("spirv_compiled")->bool_val);
+                STRATUM_EXPECT_EQ(parsed->find("spirv_skipped_reason")->string_val, std::string("glslc_unavailable"));
+                STRATUM_EXPECT_TRUE(parsed->find("diagnostics")->array_val.empty());
+            }
+
+            std::string strict_cli_out;
+            auto strict_rc = core::os_run_process(STRATUM_CLI_PATH, {
+                "material-debug", mat_missing_path.string(), "--require-spirv", "--json"
+            }, &strict_cli_out);
+            STRATUM_EXPECT_TRUE(strict_rc.has_value() && *strict_rc != 0);
+            auto strict_j = parse_json(strict_cli_out);
+            STRATUM_EXPECT_TRUE(strict_j.has_value() && strict_j->is_object());
+            if (strict_j) {
+                STRATUM_EXPECT_FALSE(strict_j->find("ok")->bool_val);
+                STRATUM_EXPECT_FALSE(strict_j->find("valid")->bool_val);
+                STRATUM_EXPECT_FALSE(strict_j->find("glslc_available")->bool_val);
+                STRATUM_EXPECT_FALSE(strict_j->find("spirv_compiled")->bool_val);
+            }
+
+            std::string bad_cli_out;
+            auto bad_rc = core::os_run_process(STRATUM_CLI_PATH, {
+                "material-debug", mat_bad_graph_path.string(), "--json"
+            }, &bad_cli_out);
+            STRATUM_EXPECT_TRUE(bad_rc.has_value() && *bad_rc != 0);
+            auto bad_j = parse_json(bad_cli_out);
+            STRATUM_EXPECT_TRUE(bad_j.has_value() && bad_j->is_object() && !bad_j->find("ok")->bool_val);
+        }
+#endif
+    }
+
+    // 2. Failing compiler (glslc present, exits non-zero with GLSL error) MUST return valid=false & ok=false!
+#if !defined(_WIN32)
+    {
+        const fs::path fail_mat_path = tmp.path / "materials" / "fail_compiler_mat.stmat";
+        MaterialGraph fail_g = make_default_material_graph("FailCompilerMat_" + std::to_string(core::os_pid()));
+        fail_g.nodes[0].name = "UniqueFailCompilerNode_" + std::to_string(core::os_pid());
+        STRATUM_EXPECT_TRUE(save_stmat(fail_mat_path, fail_g).has_value());
+
+        const fs::path fake_glslc = tmp.path / "fake_fail_glslc.sh";
+        {
+            std::ofstream ofs(fake_glslc, std::ios::binary | std::ios::trunc);
+            ofs << "#!/bin/sh\n";
+            ofs << "echo \"broken.frag:1: error: 'mock_bad_symbol' : undeclared identifier\" >&2\n";
+            ofs << "exit 1\n";
+        }
+        STRATUM_EXPECT_TRUE(core::os_set_executable_permission(fake_glslc).has_value());
+
+        ScopedEnvVar env_cache("STRATUM_CACHE_DIR", cache_dir.string().c_str());
+        ScopedEnvVar env_glslc("STRATUM_GLSLC", fake_glslc.string().c_str());
+        STRATUM_EXPECT_FALSE(find_glslc_executable().empty());
+
+        mcp::AuthoringSession sess;
+        mcp::AuthoringSessionConfig scfg{};
+        scfg.project_dir = tmp.path;
+        scfg.allow_missing_scene = true;
+        STRATUM_EXPECT_TRUE(sess.init(scfg).has_value());
+
+        JsonValue dargs = JsonValue::make_object();
+        dargs.set("path", fail_mat_path.string());
+        auto dres = sess.call_tool("material.debug", dargs);
+        STRATUM_EXPECT_TRUE(dres.has_value());
+        if (dres) {
+            STRATUM_EXPECT_FALSE(dres->find("ok")->bool_val);
+            STRATUM_EXPECT_FALSE(dres->find("valid")->bool_val);
+            STRATUM_EXPECT_TRUE(dres->find("glslc_available")->bool_val);
+            STRATUM_EXPECT_FALSE(dres->find("spirv_compiled")->bool_val);
+            STRATUM_EXPECT_EQ(dres->find("spirv_skipped_reason")->string_val, std::string(""));
+            STRATUM_EXPECT_FALSE(dres->find("diagnostics")->array_val.empty());
+        }
+        sess.shutdown();
+
+#if defined(STRATUM_CLI_PATH)
+        std::string fail_cli_out;
+        auto fail_rc = core::os_run_process(STRATUM_CLI_PATH, {
+            "material-debug", fail_mat_path.string(), "--complexity", "--json"
+        }, &fail_cli_out);
+        STRATUM_EXPECT_TRUE(fail_rc.has_value() && *fail_rc != 0);
+        auto fail_j = parse_json(fail_cli_out);
+        STRATUM_EXPECT_TRUE(fail_j.has_value() && fail_j->is_object());
+        if (fail_j) {
+            STRATUM_EXPECT_FALSE(fail_j->find("ok")->bool_val);
+            STRATUM_EXPECT_FALSE(fail_j->find("valid")->bool_val);
+            STRATUM_EXPECT_TRUE(fail_j->find("glslc_available")->bool_val);
+            STRATUM_EXPECT_FALSE(fail_j->find("spirv_compiled")->bool_val);
+            STRATUM_EXPECT_FALSE(fail_j->find("diagnostics")->array_val.empty());
+        }
+#endif
+    }
+#endif
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

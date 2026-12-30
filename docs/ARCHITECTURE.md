@@ -58,7 +58,7 @@ stratum_core
 - `Frustum::from_view_proj` implements Gribb-Hartmann plane extraction for `[0, 1]` clip depth.
 
 ### Work-Stealing `JobSystem` (`include/stratum/core/job_system.hpp`)
-- Lock-free **Chase-Lev** `WorkStealingDeque` (`4096`-slot ring per `std::jthread` worker) + inline `48`-byte small-functor optimization in `JobNode` (avoids heap allocations for small lambdas).
+- Lock-free **Chase-Lev** `WorkStealingDeque` (`4096`-slot ring per `std::thread` worker) + inline `48`-byte small-functor optimization in `JobNode` (avoids heap allocations for small lambdas).
 - `parallel_for(count, grain, fn)` and `wait(JobHandle)`: calling threads participate in job stealing while waiting, preventing thread-pool starvation deadlocks.
 
 ---

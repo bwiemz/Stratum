@@ -4438,10 +4438,7 @@ constexpr uint64_t kMaterialSpvCompileOptionsHash =
 
 std::filesystem::path find_glslc_executable() {
     if (const char* env_p = std::getenv("STRATUM_GLSLC"); env_p != nullptr && env_p[0] != '\0') {
-        std::filesystem::path cand = core::os_find_executable(env_p);
-        if (!cand.empty()) {
-            return cand;
-        }
+        return core::os_find_executable(env_p);
     }
     return core::os_find_executable("glslc");
 }
