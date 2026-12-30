@@ -5,10 +5,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <unordered_set>
 
 namespace stratum::network {
 
 namespace {
+
+constexpr uint32_t kResyncRequestMagic = 0x5253594Eu; // "RSYN"
 
 bool is_seq_acked(uint16_t seq, uint16_t ack, uint32_t ack_bits) noexcept {
     if (seq == ack) {
@@ -86,12 +89,19 @@ Status read_input_cmd(ByteReader& r, ClientInputCmd& out) noexcept {
         !r.read_u8(has_view)) {
         return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated ClientInputCmd"));
     }
+    if (!std::isfinite(out.move_x) || !std::isfinite(out.move_y) || !std::isfinite(out.move_z) ||
+        !std::isfinite(out.dt) || out.dt < 0.0f || out.dt > 1.0f) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Non-finite or out-of-range float in ClientInputCmd"));
+    }
     out.has_view_pos = (has_view != 0u);
     if (out.has_view_pos) {
         if (!r.read_f32_le(out.view_pos.x) ||
             !r.read_f32_le(out.view_pos.y) ||
             !r.read_f32_le(out.view_pos.z)) {
             return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated ClientInputCmd view_pos"));
+        }
+        if (!std::isfinite(out.view_pos.x) || !std::isfinite(out.view_pos.y) || !std::isfinite(out.view_pos.z)) {
+            return std::unexpected(make_error(ErrorCode::NetworkError, "Non-finite view_pos in ClientInputCmd"));
         }
     }
     return {};
@@ -227,6 +237,7 @@ void ReplicationServer::clear() noexcept {
     next_client_id_ = 1;
     last_snapshot_bytes_sent_ = 0;
     last_snapshot_entities_sent_ = 0;
+    resync_requests_handled_ = 0;
 }
 
 bool ReplicationServer::has_client(uint32_t client_id) const noexcept {
@@ -247,6 +258,16 @@ void ReplicationServer::set_client_view(uint32_t client_id, Float3 view_pos, flo
         it->second.view_position = view_pos;
         it->second.view_radius = std::max(0.0f, view_radius);
     }
+}
+
+void ReplicationServer::drain_inputs(uint32_t client_id, std::vector<ClientInputCmd>& out) {
+    out.clear();
+    auto it = clients_.find(client_id);
+    if (it == clients_.end()) {
+        return;
+    }
+    out.assign(it->second.received_inputs.begin(), it->second.received_inputs.end());
+    it->second.received_inputs.clear();
 }
 
 void ReplicationServer::remove_client(uint32_t client_id) noexcept {
@@ -288,10 +309,14 @@ void ReplicationServer::process_ack_for_snapshots(ClientSession& client,
     }
 
     if (newest_idx < client.sent_snapshots.size()) {
+        const auto& acked_rec = client.sent_snapshots[newest_idx];
         client.acked_tick = newest_acked_tick;
         client.acked_states.clear();
-        for (const NetEntityState& s : client.sent_snapshots[newest_idx].full_view) {
+        for (const NetEntityState& s : acked_rec.full_view) {
             client.acked_states.insert_or_assign(s.net_id, s);
+        }
+        if (client.force_full_resync && newest_acked_tick >= client.resync_min_tick) {
+            client.force_full_resync = false;
         }
     }
 }
@@ -334,11 +359,19 @@ void ReplicationServer::receive_packets(double now_sec, ITransport& transport) {
             if (payload.size() >= 20) {
                 ByteReader r(payload);
                 uint32_t nonce = 0;
+                float raw_radius = init_radius;
+                Float3 raw_pos = init_pos;
                 (void)r.read_u32_le(nonce);
-                (void)r.read_f32_le(init_radius);
-                (void)r.read_f32_le(init_pos.x);
-                (void)r.read_f32_le(init_pos.y);
-                (void)r.read_f32_le(init_pos.z);
+                (void)r.read_f32_le(raw_radius);
+                (void)r.read_f32_le(raw_pos.x);
+                (void)r.read_f32_le(raw_pos.y);
+                (void)r.read_f32_le(raw_pos.z);
+                if (std::isfinite(raw_radius) && raw_radius >= 0.0f) {
+                    init_radius = raw_radius;
+                }
+                if (std::isfinite(raw_pos.x) && std::isfinite(raw_pos.y) && std::isfinite(raw_pos.z)) {
+                    init_pos = raw_pos;
+                }
             }
 
             auto existing_it = addr_to_client_.find(src);
@@ -395,18 +428,46 @@ void ReplicationServer::receive_packets(double now_sec, ITransport& transport) {
             continue;
         }
 
+        if (hdr.type == PacketType::Heartbeat && payload.size() >= 12u) {
+            ByteReader r(payload);
+            uint32_t magic = 0;
+            uint32_t client_last_tick = 0;
+            uint32_t missing_baseline = 0;
+            if (r.read_u32_le(magic) &&
+                r.read_u32_le(client_last_tick) &&
+                r.read_u32_le(missing_baseline) &&
+                magic == kResyncRequestMagic) {
+                (void)client_last_tick;
+                (void)missing_baseline;
+                client.acked_tick = 0;
+                client.acked_states.clear();
+                client.sent_snapshots.clear();
+                client.force_full_resync = true;
+                client.resync_min_tick = server_tick_ + 1u;
+                ++resync_requests_handled_;
+            }
+            continue;
+        }
+
         if (hdr.type == PacketType::Input) {
             ByteReader r(payload);
-            ClientInputCmd cmd{};
-            if (read_input_cmd(r, cmd)) {
+            while (r.remaining() > 0u) {
+                ClientInputCmd cmd{};
+                if (!read_input_cmd(r, cmd)) {
+                    break;
+                }
                 if (!client.has_input_seq || seq_greater_than(cmd.input_seq, client.last_input_seq)) {
                     client.last_input_seq = cmd.input_seq;
                     client.last_input = cmd;
                     client.has_input_seq = true;
                     client.input_ack_dirty = true;
-                }
-                if (cmd.has_view_pos) {
-                    client.view_position = cmd.view_pos;
+                    if (client.received_inputs.size() >= 64u) {
+                        client.received_inputs.erase(client.received_inputs.begin());
+                    }
+                    client.received_inputs.push_back(cmd);
+                    if (cmd.has_view_pos) {
+                        client.view_position = cmd.view_pos;
+                    }
                 }
             }
         }
@@ -512,21 +573,81 @@ void ReplicationServer::send_snapshots(double now_sec,
         const InterestClient ic{cid, client.view_position, client.view_radius};
         interest_.query_relevant(ic, entity_budget, relevant_ids, NetEntityState::kWireSize);
 
-        NetworkVector<NetEntityState> full_view;
-        full_view.reserve(relevant_ids.size());
-        NetworkVector<NetEntityState> delta_entities;
-        NetworkVector<uint32_t> removed_ids;
+        // Force full resync if requested or if acked baseline fell beyond client's 32-tick history window
+        const bool baseline_expired =
+            (client.acked_tick != 0u &&
+             server_tick_ > client.acked_tick &&
+             (server_tick_ - client.acked_tick) >= kMaxSentHistory);
+        const bool use_full_snapshot =
+            client.force_full_resync || client.acked_tick == 0u || baseline_expired;
+        if (baseline_expired && !client.force_full_resync) {
+            client.force_full_resync = true;
+            client.resync_min_tick = server_tick_;
+        }
 
-        for (uint32_t net_id : relevant_ids) {
+        using IdSet = std::unordered_set<
+            uint32_t,
+            std::hash<uint32_t>,
+            std::equal_to<uint32_t>,
+            NetworkAllocator<uint32_t>>;
+        IdSet relevant_set;
+        relevant_set.reserve(relevant_ids.size());
+        for (uint32_t nid : relevant_ids) {
+            relevant_set.insert(nid);
+        }
+
+        NetworkVector<uint32_t> removed_ids;
+        NetworkVector<uint32_t> hysteresis_keep_ids;
+        if (!use_full_snapshot && client.acked_tick != 0u) {
+            const float exit_mult = 1.0f + std::max(0.0f, config_.aoi_exit_hysteresis);
+            for (const auto& [acked_id, acked_state] : client.acked_states) {
+                (void)acked_state;
+                auto idx_it = id_to_idx.find(acked_id);
+                if (idx_it == id_to_idx.end()) {
+                    // Entity despawned on server
+                    removed_ids.push_back(acked_id);
+                    continue;
+                }
+                if (relevant_set.find(acked_id) != relevant_set.end()) {
+                    continue;
+                }
+                // Entity exists in world but not in enter-AOI query: check AOI exit hysteresis
+                const InterestEntity& ie = interest_entities[idx_it->second];
+                const float max_enter = std::max(0.0f, ie.interest_radius) + std::max(0.0f, client.view_radius);
+                const float max_exit = max_enter * exit_mult;
+                const float dx = ie.position.x - client.view_position.x;
+                const float dy = ie.position.y - client.view_position.y;
+                const float dz = ie.position.z - client.view_position.z;
+                const float dist_sq = dx * dx + dy * dy + dz * dz;
+                if (dist_sq > max_exit * max_exit) {
+                    removed_ids.push_back(acked_id);
+                } else {
+                    hysteresis_keep_ids.push_back(acked_id);
+                }
+            }
+            std::sort(removed_ids.begin(), removed_ids.end());
+            std::sort(hysteresis_keep_ids.begin(), hysteresis_keep_ids.end());
+        }
+
+        NetworkVector<NetEntityState> delta_entities;
+        NetworkVector<uint32_t> view_ids;
+        view_ids.reserve(relevant_ids.size() + hysteresis_keep_ids.size());
+        for (uint32_t nid : relevant_ids) {
+            view_ids.push_back(nid);
+        }
+        for (uint32_t nid : hysteresis_keep_ids) {
+            view_ids.push_back(nid);
+        }
+
+        for (uint32_t net_id : view_ids) {
             auto idx_it = id_to_idx.find(net_id);
             if (idx_it == id_to_idx.end()) {
                 continue;
             }
             const NetEntityState& cur = world_states[idx_it->second];
-            full_view.push_back(cur);
 
             bool changed = true;
-            if (client.acked_tick != 0) {
+            if (!use_full_snapshot && client.acked_tick != 0u) {
                 auto prev_it = client.acked_states.find(net_id);
                 if (prev_it != client.acked_states.end() && prev_it->second.wire_equals(cur)) {
                     changed = false;
@@ -537,33 +658,51 @@ void ReplicationServer::send_snapshots(double now_sec,
             }
         }
 
-        if (client.acked_tick != 0) {
-            for (const auto& [acked_id, acked_state] : client.acked_states) {
-                (void)acked_state;
-                if (id_to_idx.find(acked_id) == id_to_idx.end()) {
-                    removed_ids.push_back(acked_id);
-                }
-            }
-            std::sort(removed_ids.begin(), removed_ids.end());
+        // Enforce strict MTU budget across delta_entities + removed_ids without starving removals
+        size_t reserved_removed_bytes = 0u;
+        if (!removed_ids.empty() && entity_budget >= sizeof(uint32_t)) {
+            const size_t wanted_rem_bytes = removed_ids.size() * sizeof(uint32_t);
+            const size_t max_reserved = std::max(sizeof(uint32_t), entity_budget / 4u);
+            reserved_removed_bytes = std::min(wanted_rem_bytes, max_reserved);
         }
-
-        // Enforce strict MTU budget across delta_entities + removed_ids
-        size_t max_entities = entity_budget / NetEntityState::kWireSize;
+        const size_t max_entities = (entity_budget > reserved_removed_bytes)
+                                        ? ((entity_budget - reserved_removed_bytes) / NetEntityState::kWireSize)
+                                        : 0u;
         if (delta_entities.size() > max_entities) {
             delta_entities.resize(max_entities);
         }
         const size_t used_by_entities = delta_entities.size() * NetEntityState::kWireSize;
-        const size_t rem_bytes = (entity_budget > used_by_entities) ? (entity_budget - used_by_entities) : 0;
+        const size_t rem_bytes = (entity_budget > used_by_entities) ? (entity_budget - used_by_entities) : 0u;
         const size_t max_removed = rem_bytes / sizeof(uint32_t);
         if (removed_ids.size() > max_removed) {
             removed_ids.resize(max_removed);
         }
 
+        // Build exact reconstructed full_view matching what the client will produce upon receiving this snapshot
+        StateMap next_view_map;
+        if (!use_full_snapshot && client.acked_tick != 0u) {
+            next_view_map = client.acked_states;
+            for (uint32_t rid : removed_ids) {
+                next_view_map.erase(rid);
+            }
+        }
+        for (const NetEntityState& s : delta_entities) {
+            next_view_map.insert_or_assign(s.net_id, s);
+        }
+        NetworkVector<NetEntityState> full_view;
+        full_view.reserve(next_view_map.size());
+        for (const auto& [nid, st] : next_view_map) {
+            (void)nid;
+            full_view.push_back(st);
+        }
+        std::sort(full_view.begin(), full_view.end(),
+                  [](const NetEntityState& a, const NetEntityState& b) { return a.net_id < b.net_id; });
+
         std::array<uint8_t, kMaxPacketPayload> payload_buf{};
         SpanWriter w(std::span<uint8_t>(payload_buf.data(), max_payload));
         SnapshotHeader sh;
         sh.server_tick = server_tick_;
-        sh.baseline_tick = client.acked_tick;
+        sh.baseline_tick = use_full_snapshot ? 0u : client.acked_tick;
         sh.ack_input_seq = client.last_input_seq;
         sh.entity_count = static_cast<uint16_t>(delta_entities.size());
         sh.removed_count = static_cast<uint16_t>(removed_ids.size());
@@ -595,6 +734,7 @@ void ReplicationServer::send_snapshots(double now_sec,
         SentSnapshotRecord rec;
         rec.packet_seq = pkt_seq;
         rec.server_tick = server_tick_;
+        rec.is_full_resync = use_full_snapshot;
         rec.full_view = std::move(full_view);
         client.sent_snapshots.push_back(std::move(rec));
     }
@@ -621,9 +761,15 @@ void ReplicationClient::clear() noexcept {
     server_addr_ = NetAddress{};
     connecting_ = false;
     connected_ = false;
+    resync_requested_ = false;
     client_id_ = 0;
     last_server_tick_ = 0;
     last_ack_input_seq_ = 0;
+    last_resync_req_sec_ = -1e9;
+    stale_snapshots_dropped_ = 0;
+    baseline_misses_ = 0;
+    resync_requests_sent_ = 0;
+    full_resyncs_received_ = 0;
     reliable_tx_.clear();
     ack_rx_.reset();
     interpolator_.clear();
@@ -634,6 +780,8 @@ void ReplicationClient::clear() noexcept {
     reliable_inbox_.shrink_to_fit();
     pending_removals_.clear();
     pending_removals_.shrink_to_fit();
+    recent_inputs_.clear();
+    recent_inputs_.shrink_to_fit();
 }
 
 void ReplicationClient::flush_reliable(double now_sec, ITransport& transport) {
@@ -648,6 +796,26 @@ void ReplicationClient::flush_reliable(double now_sec, ITransport& transport) {
             hdr.ack_bits = ack_rx_.ack_bits();
             (void)send_encoded_packet(transport, server_addr_, hdr, entry.payload);
         });
+}
+
+void ReplicationClient::send_resync_request(uint32_t missing_baseline_tick,
+                                            double now_sec,
+                                            ITransport& transport) {
+    std::array<uint8_t, 12> payload{};
+    SpanWriter w(payload);
+    (void)w.write_u32_le(kResyncRequestMagic);
+    (void)w.write_u32_le(last_server_tick_);
+    (void)w.write_u32_le(missing_baseline_tick);
+
+    PacketHeader hdr{};
+    hdr.type = PacketType::Heartbeat;
+    hdr.sequence = reliable_tx_.allocate_sequence();
+    hdr.ack = ack_rx_.ack();
+    hdr.ack_bits = ack_rx_.ack_bits();
+    if (send_encoded_packet(transport, server_addr_, hdr, w.written()).has_value()) {
+        ++resync_requests_sent_;
+        last_resync_req_sec_ = now_sec;
+    }
 }
 
 const ReplicationClient::ReconstructedTick* ReplicationClient::find_baseline(uint32_t tick) const noexcept {
@@ -699,6 +867,22 @@ Status ReplicationClient::disconnect(double now_sec, ITransport& transport) {
     return st;
 }
 
+Status ReplicationClient::send_reliable(std::span<const uint8_t> payload,
+                                        double now_sec,
+                                        ITransport& transport) {
+    if (!connected_ && !connecting_) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "ReplicationClient is not connected"));
+    }
+    auto seq_res = reliable_tx_.enqueue(PacketType::Reliable, payload, now_sec);
+    if (!seq_res) {
+        return std::unexpected(seq_res.error());
+    }
+    if (connected_) {
+        flush_reliable(now_sec, transport);
+    }
+    return {};
+}
+
 Status ReplicationClient::send_input(const ClientInputCmd& cmd,
                                      double now_sec,
                                      ITransport& transport) {
@@ -706,10 +890,34 @@ Status ReplicationClient::send_input(const ClientInputCmd& cmd,
         return std::unexpected(make_error(ErrorCode::NetworkError, "ReplicationClient is not connected"));
     }
     (void)now_sec;
-    std::array<uint8_t, 64> payload{};
+
+    // Maintain redundant unacked input history so single/burst drops rarely lose inputs
+    bool updated_existing = false;
+    for (ClientInputCmd& existing : recent_inputs_) {
+        if (existing.input_seq == cmd.input_seq) {
+            existing = cmd;
+            updated_existing = true;
+            break;
+        }
+    }
+    if (!updated_existing) {
+        if (recent_inputs_.size() >= kMaxRedundantInputs) {
+            recent_inputs_.erase(recent_inputs_.begin());
+        }
+        recent_inputs_.push_back(cmd);
+    }
+
+    std::array<uint8_t, 512> payload{};
     SpanWriter w(payload);
-    if (auto st = write_input_cmd(w, cmd); !st) {
-        return st;
+    for (const ClientInputCmd& c : recent_inputs_) {
+        if (auto st = write_input_cmd(w, c); !st) {
+            break;
+        }
+    }
+    if (w.offset() == 0u) {
+        if (auto st = write_input_cmd(w, cmd); !st) {
+            return st;
+        }
     }
 
     PacketHeader hdr;
@@ -723,6 +931,9 @@ Status ReplicationClient::send_input(const ClientInputCmd& cmd,
 void ReplicationClient::poll(double now_sec, ITransport& transport) {
     if (connecting_ || connected_) {
         flush_reliable(now_sec, transport);
+    }
+    if (connected_ && resync_requested_ && (now_sec - last_resync_req_sec_) >= rtt_resend_sec_) {
+        send_resync_request(0u, now_sec, transport);
     }
 
     std::array<uint8_t, 2048> rx_buf{};
@@ -740,30 +951,36 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
             continue;
         }
 
-        const bool newly_seen = ack_rx_.record_received(hdr.sequence);
-        reliable_tx_.on_ack(hdr.ack, hdr.ack_bits);
-
         if (hdr.type == PacketType::Accept) {
             ByteReader r(payload);
             uint32_t assigned_id = 0;
             uint32_t srv_tick = 0;
             if (r.read_u32_le(assigned_id) && r.read_u32_le(srv_tick)) {
-                client_id_ = assigned_id;
-                connected_ = true;
-                connecting_ = false;
-                reliable_tx_.clear(); // Connect accepted
-                // Send immediate lightweight ACK input/keepalive so server knows Accept arrived
+                (void)srv_tick;
+                (void)ack_rx_.record_received(hdr.sequence);
+                reliable_tx_.on_ack(hdr.ack, hdr.ack_bits);
+                if (!connected_) {
+                    client_id_ = assigned_id;
+                    connected_ = true;
+                    connecting_ = false;
+                }
+                // Remove only Connect entries without wiping queued reliables or resetting next_seq_
+                reliable_tx_.remove_by_type(PacketType::Connect);
+                // Send immediate lightweight ACK so server knows Accept arrived
                 PacketHeader ack_hdr;
                 ack_hdr.type = PacketType::Reliable;
                 ack_hdr.sequence = reliable_tx_.allocate_sequence();
                 ack_hdr.ack = ack_rx_.ack();
                 ack_hdr.ack_bits = ack_rx_.ack_bits();
                 (void)send_encoded_packet(transport, server_addr_, ack_hdr, {});
+                flush_reliable(now_sec, transport);
             }
             continue;
         }
 
         if (hdr.type == PacketType::Reliable) {
+            const bool newly_seen = ack_rx_.record_received(hdr.sequence);
+            reliable_tx_.on_ack(hdr.ack, hdr.ack_bits);
             if (newly_seen && !payload.empty()) {
                 NetworkVector<uint8_t> msg;
                 msg.assign(payload.begin(), payload.end());
@@ -779,6 +996,7 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
                 continue;
             }
             if (sh.server_tick <= last_server_tick_) {
+                ++stale_snapshots_dropped_;
                 continue;
             }
 
@@ -826,24 +1044,53 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
                 continue;
             }
 
-            // Reconstruct full world view from baseline_tick + delta_states - removed_ids
+            // Reconstruct full world view from baseline_tick + delta_states - removed_ids.
+            // If baseline_tick is missing (window overrun / blackout), do NOT corrupt latest_auth_states_
+            // and do NOT ACK this snapshot — explicitly request a full resync instead!
             NetworkVector<NetEntityState> full_states;
-            if (sh.baseline_tick != 0) {
-                if (const ReconstructedTick* base = find_baseline(sh.baseline_tick)) {
-                    full_states.assign(base->states.begin(), base->states.end());
-                } else {
-                    for (const auto& [nid, st] : latest_auth_states_) {
-                        (void)nid;
-                        full_states.push_back(st);
+            if (sh.baseline_tick != 0u) {
+                const ReconstructedTick* base = find_baseline(sh.baseline_tick);
+                if (!base) {
+                    ++baseline_misses_;
+                    resync_requested_ = true;
+                    send_resync_request(sh.baseline_tick, now_sec, transport);
+                    continue;
+                }
+                full_states.assign(base->states.begin(), base->states.end());
+            }
+
+            // Snapshot is valid, fresh, and reconstructable — NOW record received sequence & process ACKs!
+            (void)ack_rx_.record_received(hdr.sequence);
+            reliable_tx_.on_ack(hdr.ack, hdr.ack_bits);
+
+            if (sh.baseline_tick == 0u) {
+                resync_requested_ = false;
+                ++full_resyncs_received_;
+                using IdSet = std::unordered_set<
+                    uint32_t,
+                    std::hash<uint32_t>,
+                    std::equal_to<uint32_t>,
+                    NetworkAllocator<uint32_t>>;
+                IdSet present;
+                present.reserve(delta_states.size());
+                for (const NetEntityState& d : delta_states) {
+                    present.insert(d.net_id);
+                }
+                NetworkVector<uint32_t> obsolete_ids;
+                for (const auto& [nid, st] : latest_auth_states_) {
+                    (void)st;
+                    if (present.find(nid) == present.end()) {
+                        obsolete_ids.push_back(nid);
                     }
-                    std::sort(full_states.begin(), full_states.end(),
-                              [](const NetEntityState& a, const NetEntityState& b) {
-                                  return a.net_id < b.net_id;
-                              });
+                }
+                for (uint32_t oid : obsolete_ids) {
+                    latest_auth_states_.erase(oid);
+                    pending_removals_.push_back(oid);
+                    removed_ids.push_back(oid);
                 }
             }
 
-            // Remove destroyed IDs
+            // Remove destroyed or AOI-exited IDs
             for (uint32_t rid : removed_ids) {
                 std::erase_if(full_states, [rid](const NetEntityState& s) { return s.net_id == rid; });
                 latest_auth_states_.erase(rid);
@@ -864,6 +1111,12 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
 
             last_server_tick_ = sh.server_tick;
             last_ack_input_seq_ = sh.ack_input_seq;
+
+            // Prune acknowledged redundant inputs (wrap-safe)
+            std::erase_if(recent_inputs_, [&](const ClientInputCmd& c) {
+                const int32_t d = seq_diff(last_ack_input_seq_, c.input_seq);
+                return d >= 0 && d < 256;
+            });
 
             if (baseline_history_.size() >= kMaxBaselineHistory) {
                 baseline_history_.erase(baseline_history_.begin());
@@ -940,6 +1193,34 @@ void ReplicationClient::apply_to_world(double render_time_sec,
         if (it != net_to_entity.end() && world.is_alive(it->second)) {
             world.destroy_entity(it->second);
             net_to_entity.erase(it);
+        }
+    }
+
+    // Reconcile against sampled AOI view so skipped snapshots or full resyncs never leave frozen ghosts
+    if (interpolator_.snapshot_count() > 0u) {
+        using IdSet = std::unordered_set<
+            uint32_t,
+            std::hash<uint32_t>,
+            std::equal_to<uint32_t>,
+            NetworkAllocator<uint32_t>>;
+        IdSet sampled_ids;
+        sampled_ids.reserve(sampled.size());
+        for (const NetEntityState& s : sampled) {
+            sampled_ids.insert(s.net_id);
+        }
+        NetworkVector<uint32_t> ghost_ids;
+        for (const auto& [nid, ent] : net_to_entity) {
+            (void)ent;
+            if (nid != skip_predicted_net_id && sampled_ids.find(nid) == sampled_ids.end()) {
+                ghost_ids.push_back(nid);
+            }
+        }
+        for (uint32_t gid : ghost_ids) {
+            auto it = net_to_entity.find(gid);
+            if (it != net_to_entity.end() && world.is_alive(it->second)) {
+                world.destroy_entity(it->second);
+                net_to_entity.erase(it);
+            }
         }
     }
 

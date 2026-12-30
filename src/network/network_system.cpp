@@ -94,11 +94,15 @@ Status NetworkSystem::submit_local_input(ClientInputCmd& cmd, ecs::World& world)
     }
     if (predicted_net_id_ != 0 && world.is_alive(predicted_entity_)) {
         PredictionState cur{};
-        if (const auto* xf = world.get<ecs::TransformComponent>(predicted_entity_)) {
-            cur.position = Vec3(xf->position);
-        }
-        if (const auto* rb = world.get<ecs::RigidBodyDescComponent>(predicted_entity_)) {
-            cur.velocity = Vec3(rb->linear_velocity);
+        if (prediction_.has_history()) {
+            cur = prediction_.latest_state();
+        } else {
+            if (const auto* xf = world.get<ecs::TransformComponent>(predicted_entity_)) {
+                cur.position = Vec3(xf->position);
+            }
+            if (const auto* rb = world.get<ecs::RigidBodyDescComponent>(predicted_entity_)) {
+                cur.velocity = Vec3(rb->linear_velocity);
+            }
         }
         const PredictionState next = prediction_step_fn_
                                          ? prediction_step_fn_(cur, cmd)
@@ -106,7 +110,7 @@ Status NetworkSystem::submit_local_input(ClientInputCmd& cmd, ecs::World& world)
         prediction_.record_input(cmd.input_seq, cmd, next);
 
         if (auto* xf = world.get<ecs::TransformComponent>(predicted_entity_)) {
-            xf->position = next.position.to_float3();
+            xf->position = prediction_.smoothed_position().to_float3();
             xf->dirty = true;
         }
         if (auto* rb = world.get<ecs::RigidBodyDescComponent>(predicted_entity_)) {
@@ -146,25 +150,33 @@ void NetworkSystem::update(ecs::World& world, physics::PhysicsWorld* physics, fl
         client_->poll(now_sec_, *transport_);
         client_->apply_to_world(now_sec_, world, predicted_net_id_);
 
-        if (predicted_net_id_ != 0 &&
-            world.is_alive(predicted_entity_) &&
-            client_->last_server_tick() > last_reconciled_server_tick_) {
-            last_reconciled_server_tick_ = client_->last_server_tick();
-            if (const NetEntityState* auth = client_->latest_authoritative_state(predicted_net_id_)) {
-                ServerSnapshot snap;
-                snap.ack_input_seq = client_->last_ack_input_seq();
-                snap.auth_position = Vec3(auth->position);
-                snap.auth_velocity = Vec3(auth->velocity);
+        if (predicted_net_id_ != 0 && world.is_alive(predicted_entity_)) {
+            const bool had_visual_err = length_sq(prediction_.visual_error_offset()) > 1e-10f;
+            prediction_.decay_visual_error(static_cast<float>(safe_dt));
 
-                const ReconcileResult rec = prediction_.reconcile(snap, prediction_step_fn_);
-                if (rec.accepted && rec.mispredicted) {
-                    if (auto* xf = world.get<ecs::TransformComponent>(predicted_entity_)) {
-                        xf->position = rec.final_state.position.to_float3();
-                        xf->dirty = true;
+            bool reconciled_mispred = false;
+            if (client_->last_server_tick() > last_reconciled_server_tick_) {
+                last_reconciled_server_tick_ = client_->last_server_tick();
+                if (const NetEntityState* auth = client_->latest_authoritative_state(predicted_net_id_)) {
+                    ServerSnapshot snap;
+                    snap.ack_input_seq = client_->last_ack_input_seq();
+                    snap.auth_position = Vec3(auth->position);
+                    snap.auth_velocity = Vec3(auth->velocity);
+
+                    const ReconcileResult rec = prediction_.reconcile(snap, prediction_step_fn_);
+                    if (rec.accepted && rec.mispredicted) {
+                        reconciled_mispred = true;
+                        if (auto* rb = world.get<ecs::RigidBodyDescComponent>(predicted_entity_)) {
+                            rb->linear_velocity = rec.final_state.velocity.to_float3();
+                        }
                     }
-                    if (auto* rb = world.get<ecs::RigidBodyDescComponent>(predicted_entity_)) {
-                        rb->linear_velocity = rec.final_state.velocity.to_float3();
-                    }
+                }
+            }
+
+            if (reconciled_mispred || had_visual_err) {
+                if (auto* xf = world.get<ecs::TransformComponent>(predicted_entity_)) {
+                    xf->position = prediction_.smoothed_position().to_float3();
+                    xf->dirty = true;
                 }
             }
         }

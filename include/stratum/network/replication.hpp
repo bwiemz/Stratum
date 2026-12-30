@@ -91,6 +91,7 @@ public:
         float idle_timeout_sec = 5.0f;
         double rtt_resend_sec = 0.05;
         float default_view_radius = 100.0f;
+        float aoi_exit_hysteresis = 0.10f; // Relative exit margin to prevent AOI boundary thrashing
         size_t mtu_bytes = kMaxPacketPayload;
     };
 
@@ -122,6 +123,7 @@ public:
                                        ITransport& transport);
 
     void set_client_view(uint32_t client_id, Float3 view_pos, float view_radius);
+    void drain_inputs(uint32_t client_id, std::vector<ClientInputCmd>& out);
 
     [[nodiscard]] size_t client_count() const noexcept { return clients_.size(); }
     [[nodiscard]] bool has_client(uint32_t client_id) const noexcept;
@@ -129,6 +131,7 @@ public:
     [[nodiscard]] uint32_t server_tick() const noexcept { return server_tick_; }
     [[nodiscard]] size_t last_snapshot_bytes_sent() const noexcept { return last_snapshot_bytes_sent_; }
     [[nodiscard]] size_t last_snapshot_entities_sent() const noexcept { return last_snapshot_entities_sent_; }
+    [[nodiscard]] uint64_t resync_requests_handled() const noexcept { return resync_requests_handled_; }
 
     void clear() noexcept;
 
@@ -138,6 +141,7 @@ private:
     struct SentSnapshotRecord {
         uint16_t packet_seq = 0;
         uint32_t server_tick = 0;
+        bool is_full_resync = false;
         NetworkVector<NetEntityState> full_view;
     };
 
@@ -155,10 +159,13 @@ private:
         float view_radius = 100.0f;
         double last_heard_sec = 0.0;
         uint32_t acked_tick = 0;
+        uint32_t resync_min_tick = 0;
+        bool force_full_resync = false;
         uint16_t last_input_seq = 0;
         bool has_input_seq = false;
         bool input_ack_dirty = false;
         ClientInputCmd last_input{};
+        NetworkVector<ClientInputCmd> received_inputs;
         ReliableChannel reliable_tx;
         AckTracker ack_rx;
         StateMap acked_states;
@@ -188,6 +195,7 @@ private:
     uint32_t next_client_id_ = 1;
     size_t last_snapshot_bytes_sent_ = 0;
     size_t last_snapshot_entities_sent_ = 0;
+    uint64_t resync_requests_handled_ = 0;
 
     InterestManager interest_;
     ClientMap clients_;
@@ -196,6 +204,8 @@ private:
 
 class ReplicationClient {
 public:
+    static constexpr size_t kMaxRedundantInputs = 6u;
+
     explicit ReplicationClient(double jitter_buffer_sec = 0.05);
     ~ReplicationClient();
 
@@ -216,6 +226,10 @@ public:
                                     double now_sec,
                                     ITransport& transport);
 
+    [[nodiscard]] Status send_reliable(std::span<const uint8_t> payload,
+                                       double now_sec,
+                                       ITransport& transport);
+
     void poll(double now_sec, ITransport& transport);
 
     void apply_to_world(double render_time_sec,
@@ -227,6 +241,12 @@ public:
     [[nodiscard]] uint16_t last_ack_input_seq() const noexcept { return last_ack_input_seq_; }
     [[nodiscard]] uint32_t last_server_tick() const noexcept { return last_server_tick_; }
     [[nodiscard]] bool has_received_snapshot() const noexcept { return last_server_tick_ > 0; }
+    [[nodiscard]] uint64_t stale_snapshots_dropped() const noexcept { return stale_snapshots_dropped_; }
+    [[nodiscard]] uint64_t baseline_misses() const noexcept { return baseline_misses_; }
+    [[nodiscard]] uint64_t resync_requests_sent() const noexcept { return resync_requests_sent_; }
+    [[nodiscard]] uint64_t full_resyncs_received() const noexcept { return full_resyncs_received_; }
+    [[nodiscard]] size_t reliable_in_flight_count() const noexcept { return reliable_tx_.in_flight_count(); }
+    [[nodiscard]] uint16_t last_acked_packet_seq() const noexcept { return ack_rx_.ack(); }
     [[nodiscard]] const NetEntityState* latest_authoritative_state(uint32_t net_id) const noexcept;
     [[nodiscard]] bool pop_reliable_message(std::vector<uint8_t>& out_payload);
     [[nodiscard]] const SnapshotInterpolator& interpolator() const noexcept { return interpolator_; }
@@ -250,15 +270,22 @@ private:
         NetworkAllocator<std::pair<const uint32_t, NetEntityState>>>;
 
     void flush_reliable(double now_sec, ITransport& transport);
+    void send_resync_request(uint32_t missing_baseline_tick, double now_sec, ITransport& transport);
     const ReconstructedTick* find_baseline(uint32_t tick) const noexcept;
 
     NetAddress server_addr_{};
     bool connecting_ = false;
     bool connected_ = false;
+    bool resync_requested_ = false;
     uint32_t client_id_ = 0;
     uint32_t last_server_tick_ = 0;
     uint16_t last_ack_input_seq_ = 0;
     double rtt_resend_sec_ = 0.05;
+    double last_resync_req_sec_ = -1e9;
+    uint64_t stale_snapshots_dropped_ = 0;
+    uint64_t baseline_misses_ = 0;
+    uint64_t resync_requests_sent_ = 0;
+    uint64_t full_resyncs_received_ = 0;
 
     ReliableChannel reliable_tx_;
     AckTracker ack_rx_;
@@ -267,6 +294,7 @@ private:
     NetworkVector<ReconstructedTick> baseline_history_;
     NetworkVector<NetworkVector<uint8_t>> reliable_inbox_;
     NetworkVector<uint32_t> pending_removals_;
+    NetworkVector<ClientInputCmd> recent_inputs_;
 };
 
 } // namespace stratum::network

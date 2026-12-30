@@ -175,6 +175,7 @@ STRATUM_TEST(relocated_cpu_sdk_second_standalone_game_e2e) {
         std::error_code ec;
         STRATUM_EXPECT_TRUE(fs::is_directory(cmake_dir, ec));
         STRATUM_EXPECT_TRUE(fs::is_regular_file(sdk_moved / "include" / "stratum" / "runtime" / "engine_runtime.hpp", ec));
+        STRATUM_EXPECT_TRUE(fs::is_regular_file(sdk_moved / "include" / "stratum" / "network" / "impairment.hpp", ec));
         const fs::path installed_cli =
             sdk_moved / "bin" / (std::string("stratum") + std::string(core::os_executable_extension()));
         STRATUM_EXPECT_TRUE(fs::is_regular_file(installed_cli, ec));
@@ -562,6 +563,8 @@ STRATUM_TEST(relocated_cpu_sdk_second_standalone_game_e2e) {
                 "--width", "160",
                 "--height", "90",
                 "--sim-ticks", "180",
+                "--multiplayer-test",
+                "--net-profile", "hostile",
                 "--verify-completion"
             },
             &pkg_out,
@@ -572,6 +575,7 @@ STRATUM_TEST(relocated_cpu_sdk_second_standalone_game_e2e) {
         }
         STRATUM_EXPECT_TRUE(pkg_rc.has_value() && *pkg_rc == 0);
         STRATUM_EXPECT_TRUE(pkg_out.find("victory=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(pkg_out.find("mp_ok=true") != std::string::npos);
         STRATUM_EXPECT_TRUE(pkg_out.find("live_bytes=0") != std::string::npos);
     }
 

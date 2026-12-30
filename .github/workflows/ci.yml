@@ -83,6 +83,7 @@ jobs:
           ctest --test-dir build-cpu -N | grep -q "test_material_shader_debug_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_motion_matching_and_ik"
+          ctest --test-dir build-cpu -N | grep -q "test_multiplayer_impairment"
           ctest --test-dir build-cpu -N | grep -q "test_plugin"
           ctest --test-dir build-cpu -N | grep -q "test_soak_stability"
           ctest --test-dir build-cpu -N | grep -q "test_streaming_stress_cpu"
@@ -170,6 +171,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_motion_matching_and_ik"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_multiplayer_impairment"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_stability"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_streaming_stress_cpu"
@@ -304,6 +306,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_material_shader_debug_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_cinematic_sequencer_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_motion_matching_and_ik"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_multiplayer_impairment"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_streaming_stress_cpu"
@@ -520,6 +523,7 @@ jobs:
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_cinematic_sequencer_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_motion_matching_and_ik"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_multiplayer_impairment"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_runtime"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_editor"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_mcp_server"
@@ -577,6 +581,7 @@ jobs:
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_material_shader_debug_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_cinematic_sequencer_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_motion_matching_and_ik" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_multiplayer_impairment" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_plugin" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_crash_reporter" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_soak_stability" || exit /b 1
@@ -650,6 +655,7 @@ jobs:
           ctest --preset macos-release -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset macos-release -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset macos-release -N | grep -q "test_motion_matching_and_ik"
+          ctest --preset macos-release -N | grep -q "test_multiplayer_impairment"
           ctest --preset macos-release -N | grep -q "test_crash_reporter"
           ctest --preset macos-release -N | grep -q "test_rhi_backends_cpu"
           ctest --preset macos-release -N | grep -q "test_plugin"

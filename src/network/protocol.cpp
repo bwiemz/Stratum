@@ -456,6 +456,9 @@ Status read_entity_state(ByteReader& r, NetEntityState& out) noexcept {
         !r.read_u16_le(out.flags)) {
         return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated NetEntityState in packet"));
     }
+    if (!std::isfinite(out.velocity.x) || !std::isfinite(out.velocity.y) || !std::isfinite(out.velocity.z)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Non-finite velocity in NetEntityState"));
+    }
     out.position = Float3{dequantize_coord(qx), dequantize_coord(qy), dequantize_coord(qz)};
     out.rotation = unpack_quat_smallest3(rot_packed);
     return {};
@@ -761,6 +764,19 @@ void ReliableChannel::on_ack(uint16_t ack, uint32_t ack_bits) noexcept {
             }
         }
         if (!acked) {
+            if (write_idx != i) {
+                in_flight_[write_idx] = std::move(in_flight_[i]);
+            }
+            ++write_idx;
+        }
+    }
+    in_flight_.resize(write_idx);
+}
+
+void ReliableChannel::remove_by_type(PacketType type) noexcept {
+    size_t write_idx = 0;
+    for (size_t i = 0; i < in_flight_.size(); ++i) {
+        if (in_flight_[i].packet_type != type) {
             if (write_idx != i) {
                 in_flight_[write_idx] = std::move(in_flight_[i]);
             }

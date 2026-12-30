@@ -40,9 +40,12 @@ void DedicatedServerClient::clear_local_state() noexcept {
     current_shard_id_ = 0;
     last_server_tick_ = 0;
     last_baseline_tick_ = 0;
+    last_ack_input_seq_ = 0;
     last_full_resync_ = false;
     ack_rx_.reset();
     known_entities_.clear();
+    recent_inputs_.clear();
+    recent_inputs_.shrink_to_fit();
 }
 
 Status DedicatedServerClient::connect_with_token(const MatchToken& token,
@@ -89,12 +92,57 @@ Status DedicatedServerClient::send_heartbeat(ITransport& transport, double now_s
     return send_packet_datagram(transport, server_addr_, hdr, sw.written());
 }
 
-Status DedicatedServerClient::send_input(const ClientInputCmd& cmd, ITransport& transport) {
-    std::array<uint8_t, 64> payload{};
+Status DedicatedServerClient::request_resync(ITransport& transport, double now_sec) {
+    std::array<uint8_t, HeartbeatPayload::kWireSize> payload{};
     SpanWriter sw(payload);
-    if (auto st = write_input_cmd(sw, cmd); !st) {
+    HeartbeatPayload hb{};
+    hb.client_id = client_id_;
+    hb.sequence_token = hb_seq_++;
+    hb.client_time_sec = now_sec;
+    hb.server_time_sec = 0.0;
+    hb.shard_id = current_shard_id_;
+    hb.rtt_ms_estimate = static_cast<uint16_t>(std::clamp(measured_rtt_sec_ * 1000.0, 0.0, 65000.0));
+    hb.is_reply = 2u; // Request explicit full resync
+    if (auto st = write_heartbeat(sw, hb); !st) {
         return st;
     }
+    PacketHeader hdr{};
+    hdr.type = PacketType::Heartbeat;
+    hdr.sequence = tx_seq_++;
+    hdr.ack = ack_rx_.ack();
+    hdr.ack_bits = ack_rx_.ack_bits();
+    return send_packet_datagram(transport, server_addr_, hdr, sw.written());
+}
+
+Status DedicatedServerClient::send_input(const ClientInputCmd& cmd, ITransport& transport) {
+    bool updated_existing = false;
+    for (ClientInputCmd& existing : recent_inputs_) {
+        if (existing.input_seq == cmd.input_seq) {
+            existing = cmd;
+            updated_existing = true;
+            break;
+        }
+    }
+    if (!updated_existing) {
+        if (recent_inputs_.size() >= kMaxRedundantInputs) {
+            recent_inputs_.erase(recent_inputs_.begin());
+        }
+        recent_inputs_.push_back(cmd);
+    }
+
+    std::array<uint8_t, 512> payload{};
+    SpanWriter sw(payload);
+    for (const ClientInputCmd& c : recent_inputs_) {
+        if (!write_input_cmd(sw, c).has_value()) {
+            break;
+        }
+    }
+    if (sw.offset() == 0u) {
+        if (auto st = write_input_cmd(sw, cmd); !st) {
+            return st;
+        }
+    }
+
     PacketHeader hdr{};
     hdr.type = PacketType::Input;
     hdr.sequence = tx_seq_++;
@@ -129,11 +177,6 @@ void DedicatedServerClient::poll(ITransport& transport, double now_sec) {
         if (!decode_packet(std::span<const uint8_t>(buf.data(), *rres), hdr, pl)) {
             continue;
         }
-        // Track only Snapshot sequences in ack_rx_ so control packets (Accept/Heartbeat/ClientRedirect)
-        // never collide with ScalableInterestManager's snapshot sequence space.
-        if (hdr.type == PacketType::Snapshot) {
-            (void)ack_rx_.record_received(hdr.sequence);
-        }
         ByteReader br(pl);
 
         switch (hdr.type) {
@@ -151,11 +194,18 @@ void DedicatedServerClient::poll(ITransport& transport, double now_sec) {
             case PacketType::Heartbeat: {
                 HeartbeatPayload hb{};
                 if (read_heartbeat(br, hb).has_value() && hb.is_reply != 0u) {
-                    const double rtt = std::max(0.0, now_sec - hb.client_time_sec);
-                    measured_rtt_sec_ = (heartbeats_acked_ == 0u)
-                                            ? rtt
-                                            : (measured_rtt_sec_ * 0.75 + rtt * 0.25);
-                    ++heartbeats_acked_;
+                    if (std::isfinite(hb.client_time_sec) &&
+                        std::isfinite(hb.server_time_sec) &&
+                        hb.client_time_sec >= 0.0 &&
+                        hb.client_time_sec <= now_sec + 1e-6) {
+                        const double rtt = std::max(0.0, now_sec - hb.client_time_sec);
+                        if (std::isfinite(rtt)) {
+                            measured_rtt_sec_ = (heartbeats_acked_ == 0u)
+                                                    ? rtt
+                                                    : (measured_rtt_sec_ * 0.75 + rtt * 0.25);
+                            ++heartbeats_acked_;
+                        }
+                    }
                 }
                 break;
             }
@@ -164,17 +214,59 @@ void DedicatedServerClient::poll(ITransport& transport, double now_sec) {
                 if (!read_delta_snapshot_header(br, dsh)) {
                     break;
                 }
+                // Guard against stale / reordered snapshots overwriting newer state backwards!
+                if (dsh.server_tick <= last_server_tick_) {
+                    ++stale_snapshots_dropped_;
+                    break;
+                }
+                // Validate integrity of all entity records and removed IDs BEFORE recording ACK or mutating state
+                NetworkVector<DeltaEntityRecord> parsed_records;
+                parsed_records.reserve(std::min<size_t>(dsh.entity_count, 128u));
+                bool parse_ok = true;
+                for (uint16_t i = 0; i < dsh.entity_count; ++i) {
+                    DeltaEntityRecord rec{};
+                    if (!read_delta_entity(br, rec)) {
+                        parse_ok = false;
+                        break;
+                    }
+                    parsed_records.push_back(rec);
+                }
+                if (!parse_ok) {
+                    break;
+                }
+                if (static_cast<size_t>(dsh.removed_count) > br.remaining() / sizeof(uint32_t)) {
+                    break;
+                }
+                NetworkVector<uint32_t> removed_ids;
+                removed_ids.reserve(dsh.removed_count);
+                for (uint16_t i = 0; i < dsh.removed_count; ++i) {
+                    uint32_t rid = 0;
+                    if (!br.read_u32_le(rid)) {
+                        parse_ok = false;
+                        break;
+                    }
+                    removed_ids.push_back(rid);
+                }
+                if (!parse_ok || br.remaining() != 0u) {
+                    break;
+                }
+
+                // Track only valid, fresh Snapshot sequences in ack_rx_
+                (void)ack_rx_.record_received(hdr.sequence);
+
                 last_server_tick_ = dsh.server_tick;
                 last_baseline_tick_ = dsh.baseline_tick;
+                last_ack_input_seq_ = dsh.ack_input_seq;
                 last_full_resync_ = (dsh.flags & DeltaSnapshotHeader::kFlagFullResync) != 0u;
                 if (last_full_resync_) {
                     known_entities_.clear();
                 }
-                for (uint16_t i = 0; i < dsh.entity_count; ++i) {
-                    DeltaEntityRecord rec{};
-                    if (!read_delta_entity(br, rec)) {
-                        break;
+                for (uint32_t rid : removed_ids) {
+                    if (known_entities_.erase(rid) > 0u) {
+                        ++entities_removed_;
                     }
+                }
+                for (const DeltaEntityRecord& rec : parsed_records) {
                     DeltaEntityRecord& dst = known_entities_[rec.net_id];
                     dst.net_id = rec.net_id;
                     dst.tier = rec.tier;
@@ -185,6 +277,10 @@ void DedicatedServerClient::poll(ITransport& transport, double now_sec) {
                     if ((rec.group_mask & ComponentGroupMask::kFlags) != 0u) dst.flags = rec.flags;
                     if ((rec.group_mask & ComponentGroupMask::kCustom) != 0u) dst.custom_state = rec.custom_state;
                 }
+                std::erase_if(recent_inputs_, [&](const ClientInputCmd& c) {
+                    const int32_t d = seq_diff(last_ack_input_seq_, c.input_seq);
+                    return d >= 0 && d < 256;
+                });
                 ++snapshots_received_;
                 break;
             }
@@ -258,17 +354,36 @@ Status DedicatedServer::init(const DedicatedServerConfig& cfg,
         jobs_ = std::make_unique<core::JobSystem>(config_.worker_threads);
     }
 
+    const bool use_impairment = config_.impairment_profile.is_active();
     if (config_.use_udp) {
         auto udp = std::make_unique<UdpTransport>();
         if (auto st = udp->bind(NetAddress::loopback_v4(config_.port)); !st) {
             shutdown();
             return st;
         }
-        transport_ = std::move(udp);
+        if (use_impairment) {
+            auto imp = std::make_unique<ImpairedTransport>(
+                std::move(udp), config_.impairment_profile, ImpairmentClockMode::WallClock);
+            impaired_transport_ = imp.get();
+            transport_ = std::move(imp);
+        } else {
+            transport_ = std::move(udp);
+        }
     } else {
         loopback_hub_ = external_hub ? std::move(external_hub) : std::make_shared<LoopbackHub>();
         const uint16_t srv_port = (config_.port != 0u) ? config_.port : 7777u;
-        transport_ = loopback_hub_->create_endpoint(NetAddress::loopback_v4(srv_port), config_.loopback_config);
+        // When universal ImpairedTransport is active, keep LoopbackHub clean so impairment is not double-applied
+        const LoopbackConfig hub_cfg = use_impairment ? LoopbackConfig{} : config_.loopback_config;
+        auto lb = loopback_hub_->create_endpoint(NetAddress::loopback_v4(srv_port), hub_cfg);
+        if (use_impairment) {
+            auto imp = std::make_unique<ImpairedTransport>(
+                std::move(lb), config_.impairment_profile, ImpairmentClockMode::Simulated);
+            imp->set_time(now_sec_);
+            impaired_transport_ = imp.get();
+            transport_ = std::move(imp);
+        } else {
+            transport_ = std::move(lb);
+        }
     }
 
     SessionInfo sinfo{};
@@ -333,10 +448,22 @@ Status DedicatedServer::init(const DedicatedServerConfig& cfg,
             }
             bot->token = assign->token;
 
-            LoopbackConfig bcfg = config_.loopback_config;
+            LoopbackConfig bcfg = use_impairment ? LoopbackConfig{} : config_.loopback_config;
             bcfg.seed = config_.loopback_config.seed ^ (static_cast<uint64_t>(i + 1u) * 0x9e3779b97f4a7c15ULL);
             const uint16_t bot_port = static_cast<uint16_t>(20000u + (i % 40000u));
-            bot->transport = loopback_hub_->create_endpoint(NetAddress::loopback_v4(bot_port), bcfg);
+            auto bot_lb = loopback_hub_->create_endpoint(NetAddress::loopback_v4(bot_port), bcfg);
+            if (use_impairment) {
+                NetworkImpairmentProfile bprof = config_.impairment_profile;
+                bprof.seed = config_.impairment_profile.seed ^
+                             (static_cast<uint64_t>(i + 1u) * 0x9e3779b97f4a7c15ULL);
+                auto bot_imp = std::make_unique<ImpairedTransport>(
+                    std::move(bot_lb), bprof, ImpairmentClockMode::Simulated);
+                bot_imp->set_time(now_sec_);
+                bot->impaired_transport = bot_imp.get();
+                bot->transport = std::move(bot_imp);
+            } else {
+                bot->transport = std::move(bot_lb);
+            }
 
             // Place bots near shard seams so movement produces deterministic cross-shard handoffs.
             const float sign_x = ((i & 1u) == 0u) ? -1.0f : 1.0f;
@@ -357,6 +484,7 @@ Status DedicatedServer::init(const DedicatedServerConfig& cfg,
 void DedicatedServer::shutdown() noexcept {
     initialized_ = false;
     bots_.clear();
+    impaired_transport_ = nullptr;
     if (transport_) {
         transport_->close();
         transport_.reset();
@@ -368,6 +496,8 @@ void DedicatedServer::shutdown() noexcept {
     addr_to_client_.clear();
     player_owned_entity_.clear();
     entity_physics_bodies_.clear();
+    disconnected_grace_.clear();
+    disconnected_grace_.shrink_to_fit();
     scratch_entities_.clear();
     scratch_entities_.shrink_to_fit();
     scratch_snapshots_.clear();
@@ -487,6 +617,9 @@ void DedicatedServer::accept_client_connection(const NetAddress& src,
         } else {
             owned_net_id = 0;
         }
+        std::erase_if(disconnected_grace_, [player_id](const DisconnectedEntityGrace& g) {
+            return g.player_id == player_id;
+        });
         ++stats_.reconnect_resyncs;
     }
 
@@ -518,6 +651,7 @@ void DedicatedServer::accept_client_connection(const NetAddress& src,
     cc.address = src;
     cc.view_position = spawn_pos;
     cc.last_heard_sec = now_sec_;
+    cc.interp_delay_sec = std::max(0.0, config_.default_interp_delay_sec);
     (void)cc.ack_rx.record_received(rx_hdr.sequence);
 
     clients_[cid] = cc;
@@ -608,8 +742,25 @@ void DedicatedServer::handle_packet(const NetAddress& src,
                 return;
             }
             ++stats_.heartbeats_received;
+            if (hb.is_reply == 2u) {
+                interest_.reset_client_baseline(client.client_id);
+                ++stats_.reconnect_resyncs;
+            }
             if (hb.rtt_ms_estimate > 0u) {
-                client.last_rtt_sec = static_cast<double>(hb.rtt_ms_estimate) * 0.001;
+                const double sample = static_cast<double>(hb.rtt_ms_estimate) * 0.001;
+                if (!client.has_rtt_sample) {
+                    client.srtt_sec = sample;
+                    client.rttvar_sec = sample * 0.5;
+                    client.has_rtt_sample = true;
+                } else {
+                    // RFC 6298 EWMA SRTT + RTTVAR estimator
+                    constexpr double kAlpha = 0.125;
+                    constexpr double kBeta = 0.25;
+                    client.rttvar_sec = (1.0 - kBeta) * client.rttvar_sec +
+                                        kBeta * std::abs(client.srtt_sec - sample);
+                    client.srtt_sec = (1.0 - kAlpha) * client.srtt_sec + kAlpha * sample;
+                }
+                client.last_rtt_sec = client.srtt_sec;
             }
             HeartbeatPayload reply = hb;
             reply.client_id = client.client_id;
@@ -629,28 +780,45 @@ void DedicatedServer::handle_packet(const NetAddress& src,
             break;
         }
         case PacketType::Input: {
-            ClientInputCmd cmd{};
-            if (!read_input_cmd(br, cmd)) {
-                return;
+            bool applied_any = false;
+            bool saw_any = false;
+            while (br.remaining() > 0u) {
+                ClientInputCmd cmd{};
+                if (!read_input_cmd(br, cmd)) {
+                    break;
+                }
+                saw_any = true;
+                // Guard against stale / reordered inputs driving entity backwards!
+                if (!client.has_input_seq || seq_greater_than(cmd.input_seq, client.last_input_seq)) {
+                    client.last_input_seq = cmd.input_seq;
+                    client.has_input_seq = true;
+                    applied_any = true;
+                    if (cmd.has_view_pos) {
+                        client.view_position = cmd.view_pos;
+                    }
+                    if (client.owned_net_id != 0u) {
+                        (void)shards_.apply_entity_input(client.owned_net_id, cmd.input_seq,
+                                                         Float3{cmd.move_x, cmd.move_y, cmd.move_z});
+                    }
+                }
             }
-            client.last_input_seq = cmd.input_seq;
-            if (cmd.has_view_pos) {
-                client.view_position = cmd.view_pos;
-            }
-            if (client.owned_net_id != 0u) {
-                (void)shards_.apply_entity_input(client.owned_net_id, cmd.input_seq,
-                                                 Float3{cmd.move_x, cmd.move_y, cmd.move_z});
+            if (saw_any && !applied_any) {
+                ++stats_.stale_inputs_dropped;
             }
             break;
         }
         case PacketType::Disconnect: {
             const uint32_t cid = client.client_id;
             const uint32_t pid = client.player_id;
+            const uint32_t owned = client.owned_net_id;
             addr_to_client_.erase(src);
             clients_.erase(cid);
             interest_.remove_client(cid);
             if (pid != 0u) {
                 (void)directory_.release_slot(session_id_, pid);
+            }
+            if (owned != 0u) {
+                destroy_owned_entity(owned, pid);
             }
             break;
         }
@@ -681,6 +849,29 @@ void DedicatedServer::poll_incoming_packets() {
     }
 }
 
+void DedicatedServer::destroy_owned_entity(uint32_t net_id, uint32_t player_id) {
+    if (net_id != 0u) {
+        (void)shards_.remove_entity(net_id);
+        auto bit = entity_physics_bodies_.find(net_id);
+        if (bit != entity_physics_bodies_.end()) {
+            if (physics_.is_valid_body(bit->second)) {
+                physics_.destroy_body(bit->second);
+            }
+            entity_physics_bodies_.erase(bit);
+        }
+        lag_comp_.remove_entity(net_id);
+    }
+    if (player_id != 0u) {
+        auto pit = player_owned_entity_.find(player_id);
+        if (pit != player_owned_entity_.end() && (net_id == 0u || pit->second == net_id)) {
+            player_owned_entity_.erase(pit);
+        }
+    }
+    std::erase_if(disconnected_grace_, [&](const DisconnectedEntityGrace& g) {
+        return g.net_id == net_id || (player_id != 0u && g.player_id == player_id);
+    });
+}
+
 void DedicatedServer::evict_timed_out_clients() {
     NetworkVector<uint32_t> expired;
     for (const auto& kv : clients_) {
@@ -694,13 +885,40 @@ void DedicatedServer::evict_timed_out_clients() {
         if (it == clients_.end()) {
             continue;
         }
+        const uint32_t pid = it->second.player_id;
+        const uint32_t owned = it->second.owned_net_id;
         addr_to_client_.erase(it->second.address);
-        if (it->second.player_id != 0u) {
-            (void)directory_.release_slot(session_id_, it->second.player_id);
+        if (pid != 0u) {
+            (void)directory_.release_slot(session_id_, pid);
         }
         clients_.erase(it);
         interest_.remove_client(cid);
         ++stats_.heartbeat_evictions;
+
+        if (owned != 0u) {
+            if (pid == 0u || config_.reconnect_grace_sec <= 0.0) {
+                destroy_owned_entity(owned, pid);
+                ++stats_.orphaned_entities_reclaimed;
+            } else {
+                disconnected_grace_.push_back(DisconnectedEntityGrace{pid, owned, now_sec_});
+            }
+        }
+    }
+}
+
+void DedicatedServer::reap_expired_disconnected_entities() {
+    if (disconnected_grace_.empty()) {
+        return;
+    }
+    NetworkVector<DisconnectedEntityGrace> to_reap;
+    for (const DisconnectedEntityGrace& g : disconnected_grace_) {
+        if ((now_sec_ - g.evicted_at_sec) >= config_.reconnect_grace_sec) {
+            to_reap.push_back(g);
+        }
+    }
+    for (const DisconnectedEntityGrace& g : to_reap) {
+        destroy_owned_entity(g.net_id, g.player_id);
+        ++stats_.orphaned_entities_reclaimed;
     }
 }
 
@@ -711,6 +929,9 @@ void DedicatedServer::step_loopback_bots(double dt_sec) {
     const NetAddress srv_addr = transport_->local_address();
     for (size_t i = 0; i < bots_.size(); ++i) {
         LoopbackBot& bot = *bots_[i];
+        if (bot.impaired_transport != nullptr) {
+            bot.impaired_transport->pump(now_sec_);
+        }
         bot.client.poll(*bot.transport, now_sec_);
 
         if (!bot.client.is_connected()) {
@@ -736,22 +957,39 @@ void DedicatedServer::step_loopback_bots(double dt_sec) {
         cmd.move_z = bot.move_dir.z * bot.speed * dir_sign;
         cmd.dt = static_cast<float>(dt_sec);
         (void)bot.client.send_input(cmd, *bot.transport);
+        if (bot.impaired_transport != nullptr) {
+            bot.impaired_transport->pump(now_sec_);
+        }
     }
 
-    // Periodically validate lag-compensated raycasts at 100ms RTT against moving entities.
+    // Periodically validate lag-compensated raycasts using measured/smoothed RTT + client interp delay
     if (current_tick_ >= 6u && (current_tick_ % 4u) == 0u && !bots_.empty()) {
         const size_t target_bot_idx = (current_tick_ / 4u) % bots_.size();
-        const uint32_t target_pid = bots_[target_bot_idx]->player_id;
+        const LoopbackBot& target_bot = *bots_[target_bot_idx];
+        const uint32_t target_pid = target_bot.player_id;
         auto pit = player_owned_entity_.find(target_pid);
         if (pit != player_owned_entity_.end()) {
             const uint32_t target_net_id = pit->second;
-            constexpr double kSimulatedRtt = 0.100;
+            double bot_rtt = target_bot.client.measured_rtt_sec();
+            if (bot_rtt <= 1e-4) {
+                const uint32_t cid = target_bot.client.client_id();
+                if (cid != 0u) {
+                    bot_rtt = client_smoothed_rtt_sec(cid);
+                }
+            }
+            if (bot_rtt <= 1e-4) {
+                bot_rtt = config_.impairment_profile.is_active()
+                              ? (config_.impairment_profile.base_latency_ms * 0.002)
+                              : std::max(0.02, config_.loopback_config.base_latency_sec * 2.0);
+            }
+            const double interp_delay = std::max(0.0, config_.default_interp_delay_sec);
+            const double total_rewind = std::clamp(bot_rtt * 0.5 + interp_delay, 0.0, config_.max_lag_comp_rewind_sec);
             HistoricalPose hist{};
-            if (lag_comp_.sample_pose(target_net_id, now_sec_ - kSimulatedRtt * 0.5, hist)) {
+            if (lag_comp_.sample_pose(target_net_id, now_sec_ - total_rewind, hist)) {
                 const Vec3 aim_target(hist.position);
                 const Vec3 ray_origin = aim_target + Vec3(0.0f, 0.0f, -12.0f);
                 const Vec3 ray_dir = normalize(aim_target - ray_origin);
-                (void)validate_hit_raycast(ray_origin, ray_dir, 40.0f, kSimulatedRtt, 0u);
+                (void)validate_hit_raycast(ray_origin, ray_dir, 40.0f, bot_rtt, 0u, interp_delay);
             }
         }
     }
@@ -876,6 +1114,13 @@ void DedicatedServer::tick(double dt_sec) {
     if (loopback_hub_) {
         loopback_hub_->set_time(now_sec_);
     }
+    if (impaired_transport_ != nullptr) {
+        if (!config_.use_udp) {
+            impaired_transport_->pump(now_sec_);
+        } else {
+            impaired_transport_->pump();
+        }
+    }
 
     // 1. Bots send inputs/heartbeats & consume previous server responses
     step_loopback_bots(step_dt);
@@ -883,8 +1128,9 @@ void DedicatedServer::tick(double dt_sec) {
     // 2. Server ingests incoming packets
     poll_incoming_packets();
 
-    // 3. Evict silent clients past heartbeat timeout
+    // 3. Evict silent clients past heartbeat timeout & reap expired orphaned entities
     evict_timed_out_clients();
+    reap_expired_disconnected_entities();
 
     // 4. Advance all spatial shards + 4-phase border handoffs + ghost borders
     shards_.step_tick(current_tick_, static_cast<float>(step_dt));
@@ -897,6 +1143,13 @@ void DedicatedServer::tick(double dt_sec) {
 
     // 7. Parallel per-client multi-tier snapshot encode & transmit
     broadcast_snapshots(step_dt);
+    if (impaired_transport_ != nullptr) {
+        if (!config_.use_udp) {
+            impaired_transport_->pump(now_sec_);
+        } else {
+            impaired_transport_->pump();
+        }
+    }
 
     // 8. Refresh stats snapshot
     stats_.ticks_executed = current_tick_;
@@ -915,16 +1168,24 @@ void DedicatedServer::tick(double dt_sec) {
         }
         std::sort(sorted_cids.begin(), sorted_cids.end());
         double sum_scale = 0.0;
+        double sum_srtt = 0.0;
         size_t counted = 0;
+        size_t rtt_counted = 0;
         for (uint32_t cid : sorted_cids) {
             if (const ClientBandwidthBudget* b = interest_.client_budget(cid)) {
                 sum_scale += b->congestion_scale();
                 ++counted;
             }
+            if (auto cit = clients_.find(cid); cit != clients_.end() && cit->second.has_rtt_sample) {
+                sum_srtt += cit->second.srtt_sec * 1000.0;
+                ++rtt_counted;
+            }
         }
         stats_.avg_congestion_scale = (counted > 0u) ? (sum_scale / static_cast<double>(counted)) : 1.0;
+        stats_.avg_srtt_ms = (rtt_counted > 0u) ? (sum_srtt / static_cast<double>(rtt_counted)) : 0.0;
     } else {
         stats_.avg_congestion_scale = 1.0;
+        stats_.avg_srtt_ms = 0.0;
     }
     (void)directory_.update_heartbeat(session_id_, now_sec_, stats_.active_clients);
 }
@@ -940,10 +1201,12 @@ LagCompRaycastResult DedicatedServer::validate_hit_raycast(Vec3 origin,
                                                            Vec3 direction,
                                                            float max_dist,
                                                            double client_rtt_sec,
-                                                           uint32_t shooter_net_id) {
+                                                           uint32_t shooter_net_id,
+                                                           double interp_delay_sec) {
     ++stats_.lag_comp_queries;
     const LagCompRaycastResult res = lag_comp_.rewind_and_raycast(
-        origin, direction, max_dist, now_sec_, client_rtt_sec, &physics_, shooter_net_id);
+        origin, direction, max_dist, now_sec_, client_rtt_sec, &physics_, shooter_net_id,
+        physics::QueryFilter{}, interp_delay_sec);
     if (res.hit && !res.hit_world_geometry) {
         ++stats_.lag_comp_hits;
     }
@@ -952,6 +1215,35 @@ LagCompRaycastResult DedicatedServer::validate_hit_raycast(Vec3 origin,
 
 DedicatedServerStats DedicatedServer::stats() const noexcept {
     return stats_;
+}
+
+ImpairmentTelemetry DedicatedServer::impairment_telemetry() const {
+    ImpairmentTelemetry agg{};
+    if (impaired_transport_ != nullptr) {
+        agg.merge_from(impaired_transport_->telemetry());
+    }
+    for (const auto& bot : bots_) {
+        if (bot && bot->impaired_transport != nullptr) {
+            agg.merge_from(bot->impaired_transport->telemetry());
+        }
+    }
+    return agg;
+}
+
+double DedicatedServer::client_smoothed_rtt_sec(uint32_t client_id) const noexcept {
+    auto it = clients_.find(client_id);
+    if (it == clients_.end()) {
+        return 0.0;
+    }
+    return it->second.srtt_sec;
+}
+
+double DedicatedServer::client_rtt_var_sec(uint32_t client_id) const noexcept {
+    auto it = clients_.find(client_id);
+    if (it == clients_.end()) {
+        return 0.0;
+    }
+    return it->second.rttvar_sec;
 }
 
 } // namespace stratum::network

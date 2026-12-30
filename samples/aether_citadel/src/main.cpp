@@ -23,6 +23,7 @@
 #include "stratum/nav/navmesh.hpp"
 #include "stratum/nav/pathfinder.hpp"
 #include "stratum/network/dedicated_server.hpp"
+#include "stratum/network/impairment.hpp"
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/joints.hpp"
 #include "stratum/platform/input.hpp"
@@ -61,6 +62,8 @@ struct GameOptions {
     bool nextgen = false;
     bool p3_all = false;
     bool multiplayer_test = false;
+    network::NetworkImpairmentPreset net_profile = network::NetworkImpairmentPreset::None;
+    bool net_profile_specified = false;
     bool no_plugin = false;
     bool no_intro = false;
     bool no_level2 = false;
@@ -121,7 +124,8 @@ void print_usage(const char* argv0) {
         "  --no-intro              Skip opening cinematic sequence\n"
         "  --nextgen               Enable Next-Gen PBR rendering stack\n"
         "  --p3-all                Enable ALL P3 features (DDGI+VGeo+8K VT+RT+Upscale+Cloth/Hair+Clouds+Blueprint)\n"
-        "  --multiplayer-test      Run live sharded DedicatedServer + 100ms RTT lag-comp & handoff verification\n"
+        "  --multiplayer-test      Run live sharded DedicatedServer + RTT lag-comp & handoff verification\n"
+        "  --net-profile <name>    Impairment profile for --multiplayer-test: none|lan|wifi|mobile_4g|hostile|blackout_3s\n"
         "  -h, --help              Show this help\n",
         argv0 ? argv0 : "aether_citadel");
 }
@@ -148,6 +152,12 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             opts.nextgen = true;
         } else if (arg == "--multiplayer-test") {
             opts.multiplayer_test = true;
+        } else if ((arg == "--net-profile" || arg == "--profile") && i + 1 < argc) {
+            if (!network::parse_impairment_preset(argv[++i], opts.net_profile)) {
+                std::fprintf(stderr, "Invalid --net-profile value (expected none|lan|wifi|mobile_4g|hostile|blackout_3s)\n");
+                return false;
+            }
+            opts.net_profile_specified = true;
         } else if (arg == "--no-plugin") {
             opts.no_plugin = true;
         } else if (arg == "--no-intro") {
@@ -878,6 +888,7 @@ int main(int argc, char** argv) {
     bool atmo_on = false;
     bool clouds_on = false;
     network::DedicatedServerStats mp_final_stats{};
+    network::ImpairmentTelemetry mp_impair_telem{};
     uint64_t mp_dropped_ticks = 0ULL;
     size_t bp_scripts = 0u;
     float bp_charge = 0.0f;
@@ -1338,10 +1349,18 @@ int main(int argc, char** argv) {
                 mcfg.loopback_bot_count = 16u;
                 mcfg.extra_world_entities = 112u;
                 mcfg.worker_threads = 2u;
+                mcfg.heartbeat_timeout_sec = 6.0;
                 mcfg.loopback_config.base_latency_sec = 0.050; // 100ms RTT lag compensation
                 mcfg.loopback_config.jitter_sec = 0.010;
                 mcfg.loopback_config.drop_rate = 0.03f;
                 mcfg.loopback_config.seed = 0xAE74E233ULL;
+                if (opts.net_profile_specified && opts.net_profile != network::NetworkImpairmentPreset::None) {
+                    mcfg.impairment_profile = network::make_impairment_profile(opts.net_profile, 0xAE74E233ULL);
+                    if (mcfg.impairment_profile.blackout_duration_sec > 0.0) {
+                        mcfg.heartbeat_timeout_sec = std::max(mcfg.heartbeat_timeout_sec,
+                                                              mcfg.impairment_profile.blackout_duration_sec + 3.0);
+                    }
+                }
                 if (auto mst = mp_server.init(mcfg); mst.has_value()) {
                     mp_server.run_ticks(12u);
                     mp_initialized = true;
@@ -3112,6 +3131,7 @@ int main(int argc, char** argv) {
         }
         if (opts.multiplayer_test && mp_server.is_running()) {
             mp_final_stats = mp_server.stats();
+            mp_impair_telem = mp_server.impairment_telemetry();
             mp_dropped_ticks = mp_server.shards().total_dropped_tick_errors();
             mp_server.shutdown();
         }
@@ -3137,12 +3157,18 @@ int main(int argc, char** argv) {
     }
 
     const uint64_t live_bytes = MemoryTracker::total_live_bytes();
+    const bool mp_impair_ok = !opts.net_profile_specified ||
+        opts.net_profile == network::NetworkImpairmentPreset::None ||
+        (mp_impair_telem.packets_sent > 0ULL &&
+         (opts.net_profile != network::NetworkImpairmentPreset::Hostile ||
+          (mp_impair_telem.dropped_loss > 0ULL && mp_impair_telem.reordered > 0ULL)));
     const bool mp_ok = opts.multiplayer_test &&
         mp_final_stats.shard_count > 0u &&
         mp_final_stats.handoffs_completed > 0ULL &&
         mp_dropped_ticks == 0ULL &&
         mp_final_stats.lag_comp_hits > 0ULL &&
-        mp_final_stats.budget_compliant;
+        mp_final_stats.budget_compliant &&
+        mp_impair_ok;
     const bool mp_failed = opts.multiplayer_test && !mp_ok;
 
     // Build structured Rank 7 completion check list
@@ -3312,8 +3338,8 @@ int main(int argc, char** argv) {
         "plugin_score=%llu | ddgi=%s | ddgi_probes=%u | vgeo=%s | vgeo_path=%s | vgeo_clusters=%u | "
         "vt=%s | vt_res=%u | vt_vram=%.2fMiB | rt=%s | rt_blas=%u | rt_tlas=%u | rt_refits=%u | rt_gi=%s | "
         "upscale=%s | upscale_backend=%s | up_res=%ux%u->%ux%u | cloth_hair=%s | cloth_verts=%u | hair_strands=%u | "
-        "clouds_atmo=%s | clouds=%s | mp_test=%s | mp_shards=%u | mp_handoffs=%llu | mp_dropped=%llu | "
-        "mp_lag_hits=%llu/%llu | mp_ok=%s | bp_scripts=%zu | bp_charge=%.2f | bp_unlocked=%s | "
+        "clouds_atmo=%s | clouds=%s | mp_test=%s | mp_profile=%.*s | mp_shards=%u | mp_handoffs=%llu | mp_dropped=%llu | "
+        "mp_lag_hits=%llu/%llu | mp_loss=%llu | mp_reorder=%llu | mp_ok=%s | bp_scripts=%zu | bp_charge=%.2f | bp_unlocked=%s | "
         "backend=%s | completion_verified=%s | live_bytes=%llu\n",
         victory ? "true" : "false",
         relics_collected,
@@ -3405,11 +3431,15 @@ int main(int argc, char** argv) {
         atmo_on ? "true" : "false",
         clouds_on ? "true" : "false",
         opts.multiplayer_test ? "true" : "false",
+        static_cast<int>(network::to_string(opts.net_profile).size()),
+        network::to_string(opts.net_profile).data(),
         mp_final_stats.shard_count,
         static_cast<unsigned long long>(mp_final_stats.handoffs_completed),
         static_cast<unsigned long long>(mp_dropped_ticks),
         static_cast<unsigned long long>(mp_final_stats.lag_comp_hits),
         static_cast<unsigned long long>(mp_final_stats.lag_comp_queries),
+        static_cast<unsigned long long>(mp_impair_telem.dropped_loss),
+        static_cast<unsigned long long>(mp_impair_telem.reordered),
         mp_ok ? "true" : "false",
         bp_scripts,
         static_cast<double>(bp_charge),
@@ -3488,7 +3518,12 @@ int main(int argc, char** argv) {
         metrics.set("pause_menu_ok", pause_menu_ok);
         metrics.set("replay_ok", replay_ok);
         metrics.set("mp_test", opts.multiplayer_test);
+        metrics.set("mp_profile", std::string(network::to_string(opts.net_profile)));
         metrics.set("mp_ok", mp_ok);
+        metrics.set("mp_dropped_loss", mp_impair_telem.dropped_loss);
+        metrics.set("mp_reordered", mp_impair_telem.reordered);
+        metrics.set("mp_duplicated", mp_impair_telem.duplicated);
+        metrics.set("mp_avg_delay_ms", mp_impair_telem.avg_added_delay_ms);
         metrics.set("shader_dir", shader_dir_str);
         metrics.set("shader_dir_source", shader_dir_source);
         metrics.set("external_shaders_loaded", static_cast<uint64_t>(external_shaders_loaded));

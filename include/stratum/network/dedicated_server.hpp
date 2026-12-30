@@ -3,6 +3,7 @@
 #include "stratum/core/error.hpp"
 #include "stratum/core/job_system.hpp"
 #include "stratum/core/math.hpp"
+#include "stratum/network/impairment.hpp"
 #include "stratum/network/lag_compensation.hpp"
 #include "stratum/network/matchmaking.hpp"
 #include "stratum/network/protocol.hpp"
@@ -30,6 +31,8 @@ struct DedicatedServerConfig {
     float tick_rate_hz = 20.0f;
     double client_budget_kbps = 64.0;
     double heartbeat_timeout_sec = 2.0;
+    double reconnect_grace_sec = 2.0;
+    double default_interp_delay_sec = 0.05;
     double max_lag_comp_rewind_sec = 0.5;
     Float3 world_min{-160.0f, -50.0f, -160.0f};
     Float3 world_max{160.0f, 50.0f, 160.0f};
@@ -41,6 +44,7 @@ struct DedicatedServerConfig {
     uint32_t extra_world_entities = 0;
     uint32_t loopback_bot_count = 0;
     LoopbackConfig loopback_config{};
+    NetworkImpairmentProfile impairment_profile{};
 };
 
 struct DedicatedServerStats {
@@ -60,6 +64,8 @@ struct DedicatedServerStats {
     uint64_t heartbeats_received = 0;
     uint64_t heartbeat_evictions = 0;
     uint64_t reconnect_resyncs = 0;
+    uint64_t orphaned_entities_reclaimed = 0;
+    uint64_t stale_inputs_dropped = 0;
     uint64_t tokens_accepted = 0;
     uint64_t tokens_rejected = 0;
     uint64_t lag_comp_queries = 0;
@@ -70,6 +76,7 @@ struct DedicatedServerStats {
     uint64_t snapshot_acks_received = 0;
     uint64_t snapshot_losses_detected = 0;
     double avg_congestion_scale = 1.0;
+    double avg_srtt_ms = 0.0;
     double avg_client_kbps = 0.0;
     double peak_client_kbps = 0.0;
     double budget_kbps_cap = 64.0;
@@ -81,6 +88,8 @@ struct DedicatedServerStats {
 // Lightweight client speaking Rank 33 MatchToken / Heartbeat / Input / DeltaSnapshot / ClientRedirect.
 class DedicatedServerClient {
 public:
+    static constexpr size_t kMaxRedundantInputs = 6u;
+
     DedicatedServerClient() = default;
     ~DedicatedServerClient();
 
@@ -93,6 +102,7 @@ public:
                                             double now_sec);
 
     [[nodiscard]] Status send_heartbeat(ITransport& transport, double now_sec);
+    [[nodiscard]] Status request_resync(ITransport& transport, double now_sec);
     [[nodiscard]] Status send_input(const ClientInputCmd& cmd, ITransport& transport);
     [[nodiscard]] Status disconnect(ITransport& transport);
 
@@ -103,8 +113,11 @@ public:
     [[nodiscard]] uint32_t current_shard_id() const noexcept { return current_shard_id_; }
     [[nodiscard]] uint32_t last_server_tick() const noexcept { return last_server_tick_; }
     [[nodiscard]] uint32_t last_baseline_tick() const noexcept { return last_baseline_tick_; }
+    [[nodiscard]] uint16_t last_ack_input_seq() const noexcept { return last_ack_input_seq_; }
     [[nodiscard]] bool last_snapshot_was_full_resync() const noexcept { return last_full_resync_; }
     [[nodiscard]] uint64_t snapshots_received() const noexcept { return snapshots_received_; }
+    [[nodiscard]] uint64_t stale_snapshots_dropped() const noexcept { return stale_snapshots_dropped_; }
+    [[nodiscard]] uint64_t entities_removed() const noexcept { return entities_removed_; }
     [[nodiscard]] uint64_t heartbeats_acked() const noexcept { return heartbeats_acked_; }
     [[nodiscard]] uint64_t redirects_received() const noexcept { return redirects_received_; }
     [[nodiscard]] double measured_rtt_sec() const noexcept { return measured_rtt_sec_; }
@@ -128,13 +141,17 @@ private:
     uint32_t hb_seq_ = 1;
     uint32_t last_server_tick_ = 0;
     uint32_t last_baseline_tick_ = 0;
+    uint16_t last_ack_input_seq_ = 0;
     bool last_full_resync_ = false;
     uint64_t snapshots_received_ = 0;
+    uint64_t stale_snapshots_dropped_ = 0;
+    uint64_t entities_removed_ = 0;
     uint64_t heartbeats_acked_ = 0;
     uint64_t redirects_received_ = 0;
     double measured_rtt_sec_ = 0.0;
     AckTracker ack_rx_;
     EntityMap known_entities_;
+    NetworkVector<ClientInputCmd> recent_inputs_;
 };
 
 class DedicatedServer {
@@ -168,7 +185,8 @@ public:
                                                             Vec3 direction,
                                                             float max_dist,
                                                             double client_rtt_sec,
-                                                            uint32_t shooter_net_id = 0);
+                                                            uint32_t shooter_net_id = 0,
+                                                            double interp_delay_sec = 0.0);
 
     [[nodiscard]] bool is_running() const noexcept { return initialized_; }
     [[nodiscard]] NetAddress server_address() const noexcept;
@@ -177,6 +195,11 @@ public:
     [[nodiscard]] uint32_t current_tick() const noexcept { return current_tick_; }
     [[nodiscard]] uint64_t session_id() const noexcept { return session_id_; }
     [[nodiscard]] DedicatedServerStats stats() const noexcept;
+    [[nodiscard]] ImpairmentTelemetry impairment_telemetry() const;
+    [[nodiscard]] double client_smoothed_rtt_sec(uint32_t client_id) const noexcept;
+    [[nodiscard]] double client_rtt_var_sec(uint32_t client_id) const noexcept;
+    [[nodiscard]] size_t physics_body_count() const noexcept { return entity_physics_bodies_.size(); }
+    [[nodiscard]] ImpairedTransport* impaired_transport() noexcept { return impaired_transport_; }
 
     [[nodiscard]] ShardCoordinator& shards() noexcept { return shards_; }
     [[nodiscard]] const ShardCoordinator& shards() const noexcept { return shards_; }
@@ -199,14 +222,26 @@ private:
         Float3 view_position{0.0f, 0.0f, 0.0f};
         double last_heard_sec = 0.0;
         double last_rtt_sec = 0.05;
+        double srtt_sec = 0.05;
+        double rttvar_sec = 0.025;
+        bool has_rtt_sample = false;
+        double interp_delay_sec = 0.05;
         uint16_t last_input_seq = 0;
+        bool has_input_seq = false;
         uint16_t tx_seq = 1;
         AckTracker ack_rx;
     };
 
+    struct DisconnectedEntityGrace {
+        uint32_t player_id = 0;
+        uint32_t net_id = 0;
+        double evicted_at_sec = 0.0;
+    };
+
     struct LoopbackBot {
         uint32_t player_id = 0;
-        std::unique_ptr<LoopbackTransport> transport;
+        std::unique_ptr<ITransport> transport;
+        ImpairedTransport* impaired_transport = nullptr;
         DedicatedServerClient client;
         MatchToken token{};
         Float3 home_pos{0.0f, 1.0f, 0.0f};
@@ -250,6 +285,8 @@ private:
                                   uint32_t requested_shard,
                                   const PacketHeader& rx_hdr);
     void evict_timed_out_clients();
+    void reap_expired_disconnected_entities();
+    void destroy_owned_entity(uint32_t net_id, uint32_t player_id);
     void step_loopback_bots(double dt_sec);
     void sync_physics_and_record_history();
     void broadcast_snapshots(double dt_sec);
@@ -267,6 +304,7 @@ private:
     std::unique_ptr<core::JobSystem> jobs_;
     std::shared_ptr<LoopbackHub> loopback_hub_;
     std::unique_ptr<ITransport> transport_;
+    ImpairedTransport* impaired_transport_ = nullptr;
 
     ShardCoordinator shards_;
     ScalableInterestManager interest_;
@@ -279,6 +317,7 @@ private:
     AddrMap addr_to_client_;
     PlayerToNetIdMap player_owned_entity_;
     NetToBodyMap entity_physics_bodies_;
+    NetworkVector<DisconnectedEntityGrace> disconnected_grace_;
     std::vector<std::unique_ptr<LoopbackBot>> bots_;
 
     NetworkVector<ScalableEntityState> scratch_entities_;

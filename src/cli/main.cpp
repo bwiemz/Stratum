@@ -17,6 +17,8 @@
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/mcp/mcp_server.hpp"
 #include "stratum/network/dedicated_server.hpp"
+#include "stratum/network/impairment.hpp"
+#include "stratum/network/matchmaking.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/platform/platform_caps.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
@@ -49,6 +51,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -118,7 +121,12 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "      [--args <json>] [--args-file <path>] [--project <dir>] [--scene <path>] [--plugin <path>]\n"
         "  server [options]                       Run headless multi-shard dedicated multiplayer server\n"
         "      [--port P] [--shards N] [--max-clients N] [--tick-rate Hz] [--ticks N]\n"
-        "      [--scene <path>] [--loopback-bots N] [--budget-kbps K] [--packet-loss R] [--json]\n"
+        "      [--scene <path>] [--loopback-bots N] [--budget-kbps K] [--packet-loss R]\n"
+        "      [--net-profile none|lan|wifi|mobile_4g|hostile|blackout_3s] [--json]\n"
+        "  net-test [options]                     Run live UDP impaired multiplayer recovery verification\n"
+        "      [--profile none|lan|wifi|mobile_4g|hostile|blackout_3s] [--clients N]\n"
+        "      [--latency-ms M] [--jitter-ms J] [--burst-loss R] [--reorder-rate R]\n"
+        "      [--dup-rate R] [--bw-kbps K] [--blackout-ms M] [--duration-ms M] [--json]\n"
         "  crash-dump [options]                   Capture atomic .stcrash.json diagnostic snapshot or test crash handler\n"
         "      [--out <path>] [--crash-dir <dir>] [--reason <text>] [--test-signal abort|segv] [--json]\n\n"
         "Global Options:\n"
@@ -258,8 +266,39 @@ void print_server_usage(FILE* stream, std::string_view argv0) {
         "  --scene <path>         Optional .stscene file to seed replicated world entities\n"
         "  --loopback-bots <N>    Spawn N simulated loopback clients exercising handoffs & lag-comp\n"
         "  --budget-kbps <K>      Per-client bandwidth budget cap in kbps (default: 64)\n"
-        "  --packet-loss <R>      Simulated loopback packet loss ratio in [0..0.5] (default: 0)\n"
+        "  --packet-loss <R>      Simulated packet loss ratio in [0..0.5] (default: 0)\n"
+        "  --net-profile <name>   Network impairment preset: none|lan|wifi|mobile_4g|hostile|blackout_3s\n"
+        "  --latency-ms <M>       One-way base latency in ms\n"
+        "  --jitter-ms <J>        Jitter scale/stddev in ms\n"
+        "  --burst-loss <R>       Gilbert-Elliott steady-state burst loss ratio [0..0.5]\n"
+        "  --reorder-rate <R>     Packet reorder probability [0..0.5]\n"
+        "  --dup-rate <R>         Packet duplication probability [0..0.5]\n"
+        "  --bw-kbps <K>          Token-bucket link bandwidth cap in kbps (0 = unlimited)\n"
+        "  --mtu <bytes>          MTU drop guard in bytes (0 = unlimited)\n"
+        "  --blackout-ms <M>      Scheduled blackout duration in ms\n"
+        "  --seed <u64>           Deterministic RNG seed for network impairment\n"
         "  --json                 Output structured JSON summary to stdout\n"
+        "  -h, --help             Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+void print_net_test_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s net-test [options]\n"
+        "  --profile <name>       Impairment preset: none|lan|wifi|mobile_4g|hostile|blackout_3s (default: hostile)\n"
+        "  --net-profile <name>   Alias for --profile\n"
+        "  --clients <N>          Number of live UDP clients (1..16, default: 3)\n"
+        "  --duration-ms <M>      Test duration in ms (default: 1800, or blackout + 2000)\n"
+        "  --latency-ms <M>       Override one-way base latency in ms\n"
+        "  --jitter-ms <J>        Override jitter scale/stddev in ms\n"
+        "  --burst-loss <R>       Override Gilbert-Elliott burst loss ratio [0..0.5]\n"
+        "  --reorder-rate <R>     Override reorder probability [0..0.5]\n"
+        "  --dup-rate <R>         Override duplication probability [0..0.5]\n"
+        "  --bw-kbps <K>          Override token-bucket link bandwidth cap in kbps\n"
+        "  --mtu <bytes>          Override MTU drop guard in bytes\n"
+        "  --blackout-ms <M>      Override scheduled blackout duration in ms\n"
+        "  --seed <u64>           Deterministic RNG seed\n"
+        "  --json                 Output structured JSON report to stdout\n"
         "  -h, --help             Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
@@ -269,6 +308,19 @@ bool parse_u32(std::string_view sv, uint32_t& out) noexcept {
         return false;
     }
     uint32_t val = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+bool parse_u64(std::string_view sv, uint64_t& out) noexcept {
+    if (sv.empty()) {
+        return false;
+    }
+    uint64_t val = 0;
     const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
     if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
         return false;
@@ -1801,6 +1853,189 @@ int cmd_tool(int argc, char** argv, const std::vector<std::filesystem::path>& gl
     return exit_code;
 }
 
+struct CliImpairmentArgs {
+    stratum::network::NetworkImpairmentPreset preset = stratum::network::NetworkImpairmentPreset::None;
+    bool preset_set = false;
+    bool has_latency = false;
+    double latency_ms = 0.0;
+    bool has_jitter = false;
+    double jitter_ms = 0.0;
+    bool has_burst_loss = false;
+    double burst_loss = 0.0;
+    bool has_reorder = false;
+    double reorder_rate = 0.0;
+    bool has_dup = false;
+    double dup_rate = 0.0;
+    bool has_bw = false;
+    double bw_kbps = 0.0;
+    bool has_mtu = false;
+    uint32_t mtu_bytes = 0u;
+    bool has_blackout = false;
+    double blackout_ms = 0.0;
+    bool has_seed = false;
+    uint64_t seed = 0x517cc1b727220a95ULL;
+
+    [[nodiscard]] bool any_override() const noexcept {
+        return preset_set || has_latency || has_jitter || has_burst_loss ||
+               has_reorder || has_dup || has_bw || has_mtu || has_blackout;
+    }
+
+    [[nodiscard]] stratum::network::NetworkImpairmentProfile build_profile(
+        stratum::network::NetworkImpairmentPreset default_preset) const noexcept {
+        const auto p = preset_set ? preset : default_preset;
+        auto prof = stratum::network::make_impairment_profile(p, has_seed ? seed : 0x517cc1b727220a95ULL);
+        if (has_latency) prof.base_latency_ms = latency_ms;
+        if (has_jitter) prof.jitter_ms = jitter_ms;
+        if (has_burst_loss) prof.set_burst_loss(burst_loss);
+        if (has_reorder) {
+            prof.reorder_rate = reorder_rate;
+            if (prof.reorder_delay_ms <= 0.0 && reorder_rate > 0.0) {
+                prof.reorder_delay_ms = 35.0;
+            }
+        }
+        if (has_dup) prof.duplicate_rate = dup_rate;
+        if (has_bw) prof.bandwidth_kbps = bw_kbps;
+        if (has_mtu) prof.mtu_bytes = static_cast<size_t>(mtu_bytes);
+        if (has_blackout) {
+            if (blackout_ms > 0.0) {
+                if (prof.blackout_start_sec < 0.0) prof.blackout_start_sec = 0.6;
+                prof.blackout_duration_sec = blackout_ms * 0.001;
+            } else {
+                prof.blackout_start_sec = -1.0;
+                prof.blackout_duration_sec = 0.0;
+            }
+        }
+        return prof;
+    }
+};
+
+// Returns 1 if consumed, 0 if unrecognized, -1 on validation error
+int try_parse_impairment_arg(std::string_view arg,
+                             int& i,
+                             int argc,
+                             char** argv,
+                             CliImpairmentArgs& out) {
+    auto need_val = [&](std::string_view flag) -> const char* {
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "Missing value for %.*s\n",
+                         static_cast<int>(flag.size()), flag.data());
+            return nullptr;
+        }
+        return argv[++i];
+    };
+
+    if (arg == "--net-profile" || arg == "--profile") {
+        const char* v = need_val(arg);
+        if (!v || !stratum::network::parse_impairment_preset(v, out.preset)) {
+            std::fprintf(stderr, "Invalid %.*s value (expected none|lan|wifi|mobile_4g|hostile|blackout_3s)\n",
+                         static_cast<int>(arg.size()), arg.data());
+            return -1;
+        }
+        out.preset_set = true;
+        return 1;
+    }
+    if (arg == "--latency-ms") {
+        const char* v = need_val(arg);
+        if (!v || !parse_f64(v, out.latency_ms) || out.latency_ms < 0.0 || out.latency_ms > 5000.0) {
+            std::fprintf(stderr, "Invalid --latency-ms value (expected 0..5000)\n");
+            return -1;
+        }
+        out.has_latency = true;
+        return 1;
+    }
+    if (arg == "--jitter-ms") {
+        const char* v = need_val(arg);
+        if (!v || !parse_f64(v, out.jitter_ms) || out.jitter_ms < 0.0 || out.jitter_ms > 2000.0) {
+            std::fprintf(stderr, "Invalid --jitter-ms value (expected 0..2000)\n");
+            return -1;
+        }
+        out.has_jitter = true;
+        return 1;
+    }
+    if (arg == "--burst-loss") {
+        const char* v = need_val(arg);
+        if (!v || !parse_f64(v, out.burst_loss) || out.burst_loss < 0.0 || out.burst_loss > 0.5) {
+            std::fprintf(stderr, "Invalid --burst-loss value (expected 0..0.5)\n");
+            return -1;
+        }
+        out.has_burst_loss = true;
+        return 1;
+    }
+    if (arg == "--reorder-rate") {
+        const char* v = need_val(arg);
+        if (!v || !parse_f64(v, out.reorder_rate) || out.reorder_rate < 0.0 || out.reorder_rate > 0.5) {
+            std::fprintf(stderr, "Invalid --reorder-rate value (expected 0..0.5)\n");
+            return -1;
+        }
+        out.has_reorder = true;
+        return 1;
+    }
+    if (arg == "--dup-rate") {
+        const char* v = need_val(arg);
+        if (!v || !parse_f64(v, out.dup_rate) || out.dup_rate < 0.0 || out.dup_rate > 0.5) {
+            std::fprintf(stderr, "Invalid --dup-rate value (expected 0..0.5)\n");
+            return -1;
+        }
+        out.has_dup = true;
+        return 1;
+    }
+    if (arg == "--bw-kbps") {
+        const char* v = need_val(arg);
+        if (!v || !parse_f64(v, out.bw_kbps) || out.bw_kbps < 0.0 || out.bw_kbps > 1000000.0) {
+            std::fprintf(stderr, "Invalid --bw-kbps value\n");
+            return -1;
+        }
+        out.has_bw = true;
+        return 1;
+    }
+    if (arg == "--mtu") {
+        const char* v = need_val(arg);
+        if (!v || !parse_u32(v, out.mtu_bytes) || out.mtu_bytes > 65535u) {
+            std::fprintf(stderr, "Invalid --mtu value\n");
+            return -1;
+        }
+        out.has_mtu = true;
+        return 1;
+    }
+    if (arg == "--blackout-ms") {
+        const char* v = need_val(arg);
+        if (!v || !parse_f64(v, out.blackout_ms) || out.blackout_ms < 0.0 || out.blackout_ms > 30000.0) {
+            std::fprintf(stderr, "Invalid --blackout-ms value (expected 0..30000)\n");
+            return -1;
+        }
+        out.has_blackout = true;
+        return 1;
+    }
+    if (arg == "--seed") {
+        const char* v = need_val(arg);
+        if (!v || !parse_u64(v, out.seed)) {
+            std::fprintf(stderr, "Invalid --seed value\n");
+            return -1;
+        }
+        out.has_seed = true;
+        return 1;
+    }
+    return 0;
+}
+
+stratum::scene::JsonValue impairment_telemetry_to_json(const stratum::network::ImpairmentTelemetry& t) {
+    stratum::scene::JsonValue j = stratum::scene::JsonValue::make_object();
+    j.set("packets_sent", stratum::scene::JsonValue(t.packets_sent));
+    j.set("packets_delivered", stratum::scene::JsonValue(t.packets_delivered));
+    j.set("packets_received", stratum::scene::JsonValue(t.packets_received));
+    j.set("dropped_loss", stratum::scene::JsonValue(t.dropped_loss));
+    j.set("dropped_blackout", stratum::scene::JsonValue(t.dropped_blackout));
+    j.set("dropped_mtu", stratum::scene::JsonValue(t.dropped_mtu));
+    j.set("dropped_bw", stratum::scene::JsonValue(t.dropped_bw));
+    j.set("duplicated", stratum::scene::JsonValue(t.duplicated));
+    j.set("reordered", stratum::scene::JsonValue(t.reordered));
+    j.set("min_added_delay_ms", stratum::scene::JsonValue(t.min_added_delay_ms));
+    j.set("avg_added_delay_ms", stratum::scene::JsonValue(t.avg_added_delay_ms));
+    j.set("max_added_delay_ms", stratum::scene::JsonValue(t.max_added_delay_ms));
+    j.set("p95_added_delay_ms", stratum::scene::JsonValue(t.p95_added_delay_ms));
+    return j;
+}
+
 int cmd_server(int argc, char** argv) {
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
 
@@ -1819,6 +2054,7 @@ int cmd_server(int argc, char** argv) {
     bool udp_forced = false;
     bool emit_json = false;
     std::filesystem::path scene_path;
+    CliImpairmentArgs imp_args{};
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -1900,10 +2136,22 @@ int cmd_server(int argc, char** argv) {
             }
             cfg.loopback_config.drop_rate = static_cast<float>(loss);
         } else {
-            std::fprintf(stderr, "Unknown option for server: %.*s\n",
-                         static_cast<int>(arg.size()), arg.data());
-            print_server_usage(stderr, argv0);
-            return 2;
+            const int rc_imp = try_parse_impairment_arg(arg, i, argc, argv, imp_args);
+            if (rc_imp < 0) return 2;
+            if (rc_imp == 0) {
+                std::fprintf(stderr, "Unknown option for server: %.*s\n",
+                             static_cast<int>(arg.size()), arg.data());
+                print_server_usage(stderr, argv0);
+                return 2;
+            }
+        }
+    }
+
+    if (imp_args.any_override()) {
+        cfg.impairment_profile = imp_args.build_profile(stratum::network::NetworkImpairmentPreset::None);
+        if (cfg.impairment_profile.blackout_duration_sec > 0.0) {
+            cfg.heartbeat_timeout_sec = std::max(cfg.heartbeat_timeout_sec,
+                                                 cfg.impairment_profile.blackout_duration_sec + 2.0);
         }
     }
 
@@ -1912,6 +2160,7 @@ int cmd_server(int argc, char** argv) {
     }
 
     stratum::network::DedicatedServerStats stats{};
+    stratum::network::ImpairmentTelemetry imp_telem{};
     uint32_t scene_entities_loaded = 0u;
     {
         stratum::network::DedicatedServer srv;
@@ -1937,6 +2186,7 @@ int cmd_server(int argc, char** argv) {
 
         srv.run_ticks(ticks);
         stats = srv.stats();
+        imp_telem = srv.impairment_telemetry();
         srv.shutdown();
     }
 
@@ -1946,6 +2196,7 @@ int cmd_server(int argc, char** argv) {
         stratum::scene::JsonValue root = stratum::scene::JsonValue::make_object();
         root.set("status", stratum::scene::JsonValue(live_bytes == 0ULL ? "ok" : "leak"));
         root.set("transport", stratum::scene::JsonValue(cfg.use_udp ? "udp" : "loopback"));
+        root.set("net_profile", stratum::scene::JsonValue(std::string(stratum::network::to_string(imp_args.preset))));
         root.set("bound_port", stratum::scene::JsonValue(static_cast<uint32_t>(stats.bound_port)));
         root.set("shards", stratum::scene::JsonValue(stats.shard_count));
         root.set("max_clients", stratum::scene::JsonValue(cfg.max_clients));
@@ -1967,6 +2218,8 @@ int cmd_server(int argc, char** argv) {
         root.set("heartbeats_received", stratum::scene::JsonValue(stats.heartbeats_received));
         root.set("heartbeat_evictions", stratum::scene::JsonValue(stats.heartbeat_evictions));
         root.set("reconnect_resyncs", stratum::scene::JsonValue(stats.reconnect_resyncs));
+        root.set("orphaned_entities_reclaimed", stratum::scene::JsonValue(stats.orphaned_entities_reclaimed));
+        root.set("stale_inputs_dropped", stratum::scene::JsonValue(stats.stale_inputs_dropped));
         root.set("tokens_accepted", stratum::scene::JsonValue(stats.tokens_accepted));
         root.set("tokens_rejected", stratum::scene::JsonValue(stats.tokens_rejected));
         root.set("lag_comp_queries", stratum::scene::JsonValue(stats.lag_comp_queries));
@@ -1977,10 +2230,12 @@ int cmd_server(int argc, char** argv) {
         root.set("snapshot_acks", stratum::scene::JsonValue(stats.snapshot_acks_received));
         root.set("snapshot_losses", stratum::scene::JsonValue(stats.snapshot_losses_detected));
         root.set("avg_congestion_scale", stratum::scene::JsonValue(stats.avg_congestion_scale));
+        root.set("avg_srtt_ms", stratum::scene::JsonValue(stats.avg_srtt_ms));
         root.set("avg_client_kbps", stratum::scene::JsonValue(stats.avg_client_kbps));
         root.set("peak_client_kbps", stratum::scene::JsonValue(stats.peak_client_kbps));
         root.set("budget_kbps_cap", stratum::scene::JsonValue(stats.budget_kbps_cap));
         root.set("budget_compliant", stratum::scene::JsonValue(stats.budget_compliant));
+        root.set("impairment_telemetry", impairment_telemetry_to_json(imp_telem));
         root.set("live_bytes", stratum::scene::JsonValue(live_bytes));
 
         const std::string out = stratum::scene::dump_json(root, 2);
@@ -1988,10 +2243,12 @@ int cmd_server(int argc, char** argv) {
         std::fputc('\n', stdout);
     } else {
         std::printf(
-            "StratumServer | transport=%s | port=%u | shards=%u | clients=%u/%u | entities=%u | "
+            "StratumServer | transport=%s | profile=%.*s | port=%u | shards=%u | clients=%u/%u | entities=%u | "
             "ticks=%u | handoffs=%llu | redirects=%llu | lag_hits=%llu/%llu | "
-            "bw=%.2f/%.2f<=%.2fkbps | compliant=%s | live_bytes=%llu\n",
+            "loss=%llu | reorder=%llu | dup=%llu | bw=%.2f/%.2f<=%.2fkbps | compliant=%s | live_bytes=%llu\n",
             cfg.use_udp ? "udp" : "loopback",
+            static_cast<int>(stratum::network::to_string(imp_args.preset).size()),
+            stratum::network::to_string(imp_args.preset).data(),
             static_cast<unsigned>(stats.bound_port),
             stats.shard_count,
             stats.active_clients,
@@ -2002,6 +2259,9 @@ int cmd_server(int argc, char** argv) {
             static_cast<unsigned long long>(stats.client_redirects_sent),
             static_cast<unsigned long long>(stats.lag_comp_hits),
             static_cast<unsigned long long>(stats.lag_comp_queries),
+            static_cast<unsigned long long>(imp_telem.dropped_loss),
+            static_cast<unsigned long long>(imp_telem.reordered),
+            static_cast<unsigned long long>(imp_telem.duplicated),
             stats.avg_client_kbps,
             stats.peak_client_kbps,
             stats.budget_kbps_cap,
@@ -2015,6 +2275,309 @@ int cmd_server(int argc, char** argv) {
         return 1;
     }
     return 0;
+}
+
+int cmd_net_test(int argc, char** argv) {
+    const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
+    CliImpairmentArgs imp_args{};
+    uint32_t client_count = 3u;
+    uint32_t duration_ms = 0u;
+    bool emit_json = false;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto need_val = [&](std::string_view flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %.*s\n",
+                             static_cast<int>(flag.size()), flag.data());
+                return nullptr;
+            }
+            return argv[++i];
+        };
+
+        if (arg == "--help" || arg == "-h") {
+            print_net_test_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--json") {
+            emit_json = true;
+        } else if (arg == "--clients") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, client_count) || client_count == 0u || client_count > 16u) {
+                std::fprintf(stderr, "Invalid --clients value (expected 1..16)\n");
+                return 2;
+            }
+        } else if (arg == "--duration-ms") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, duration_ms) || duration_ms < 200u || duration_ms > 60000u) {
+                std::fprintf(stderr, "Invalid --duration-ms value (expected 200..60000)\n");
+                return 2;
+            }
+        } else {
+            const int rc_imp = try_parse_impairment_arg(arg, i, argc, argv, imp_args);
+            if (rc_imp < 0) return 2;
+            if (rc_imp == 0) {
+                std::fprintf(stderr, "Unknown option for net-test: %.*s\n",
+                             static_cast<int>(arg.size()), arg.data());
+                print_net_test_usage(stderr, argv0);
+                return 2;
+            }
+        }
+    }
+
+    const auto active_preset = imp_args.preset_set
+                                   ? imp_args.preset
+                                   : stratum::network::NetworkImpairmentPreset::Hostile;
+    const auto prof = imp_args.build_profile(active_preset);
+    if (duration_ms == 0u) {
+        duration_ms = (prof.blackout_duration_sec > 0.0)
+                          ? static_cast<uint32_t>((prof.blackout_start_sec + prof.blackout_duration_sec + 1.5) * 1000.0)
+                          : 1800u;
+    }
+
+    stratum::network::DedicatedServerStats srv_stats{};
+    stratum::network::ImpairmentTelemetry total_telem{};
+    uint32_t connected_clients = 0u;
+    uint64_t total_snapshots_rx = 0ULL;
+    uint64_t total_backward_snaps = 0ULL;
+    uint64_t lag_comp_hits = 0ULL;
+    uint64_t lag_comp_queries = 0ULL;
+    uint32_t remaining_entities = 0u;
+    size_t remaining_phys_bodies = 0u;
+    size_t remaining_lag_tracks = 0u;
+    bool passed = false;
+
+    {
+        stratum::network::DedicatedServerConfig scfg{};
+        scfg.use_udp = true;
+        scfg.port = 0u;
+        scfg.shard_count = 2u;
+        scfg.max_clients = std::max(16u, client_count + 4u);
+        scfg.tick_rate_hz = 20.0f;
+        scfg.client_budget_kbps = 96.0;
+        scfg.heartbeat_timeout_sec = std::max(4.0, prof.blackout_duration_sec + 2.0);
+        scfg.reconnect_grace_sec = 0.5;
+        scfg.worker_threads = 2u;
+        scfg.require_match_token = true;
+        scfg.token_secret = "stratum-net-test-secret";
+        scfg.impairment_profile = prof;
+
+        stratum::network::DedicatedServer srv;
+        if (auto st = srv.init(scfg); !st) {
+            std::fprintf(stderr, "net-test server init failed: %s\n", st.error().message.c_str());
+            return 1;
+        }
+
+        uint32_t target_net_id = 0u;
+        if (auto r = srv.spawn_world_entity(8801u, stratum::Float3{8.0f, 1.0f, 0.0f},
+                                            stratum::Float3{6.0f, 0.0f, 0.0f}, 1.0f, 0u)) {
+            target_net_id = *r;
+        }
+
+        struct LiveUdpClient {
+            std::unique_ptr<stratum::network::ImpairedTransport> transport;
+            stratum::network::DedicatedServerClient client;
+            stratum::network::MatchToken token{};
+            uint16_t input_seq = 1u;
+            uint32_t max_tick = 0u;
+            bool ever_connected = false;
+        };
+
+        std::vector<std::unique_ptr<LiveUdpClient>> clients;
+        clients.reserve(client_count);
+        stratum::network::MatchTokenSigner signer(scfg.token_secret);
+        const auto srv_addr = srv.server_address();
+
+        for (uint32_t i = 0u; i < client_count; ++i) {
+            auto c = std::make_unique<LiveUdpClient>();
+            auto udp = std::make_unique<stratum::network::UdpTransport>();
+            if (!udp->bind(stratum::network::NetAddress::loopback_v4(0u)).has_value()) {
+                srv.shutdown();
+                return 1;
+            }
+            auto cprof = prof;
+            cprof.seed = prof.seed ^ (static_cast<uint64_t>(i + 1u) * 0x9e3779b97f4a7c15ULL);
+            c->transport = std::make_unique<stratum::network::ImpairedTransport>(
+                std::move(udp), cprof, stratum::network::ImpairmentClockMode::WallClock);
+            c->token.session_id = srv.session_id();
+            c->token.issued_at_ms = 1000ULL;
+            c->token.expires_at_ms = 600000ULL;
+            c->token.player_id = 3000u + i;
+            c->token.shard_id = i % scfg.shard_count;
+            c->token.skill_rating = 1200u;
+            c->token.region = scfg.region;
+            signer.sign(c->token);
+            (void)c->client.connect_with_token(c->token, srv_addr, *c->transport, 0.0);
+            clients.push_back(std::move(c));
+        }
+
+        const auto t_start = std::chrono::steady_clock::now();
+        auto next_tick = t_start;
+        constexpr auto kTickMs = std::chrono::milliseconds(50);
+        uint32_t tick_idx = 0u;
+
+        while (true) {
+            const auto now = std::chrono::steady_clock::now();
+            const double elapsed = std::chrono::duration<double>(now - t_start).count();
+            if (elapsed * 1000.0 >= static_cast<double>(duration_ms)) {
+                break;
+            }
+            if (srv.impaired_transport() != nullptr) {
+                srv.impaired_transport()->pump();
+            }
+            for (auto& c : clients) {
+                c->transport->pump();
+                const uint64_t prev_rx = c->client.snapshots_received();
+                c->client.poll(*c->transport, elapsed);
+                if (c->client.is_connected()) c->ever_connected = true;
+                if (c->client.snapshots_received() > prev_rx) {
+                    if (c->client.last_server_tick() < c->max_tick) {
+                        ++total_backward_snaps;
+                    } else {
+                        c->max_tick = c->client.last_server_tick();
+                    }
+                }
+            }
+            if (now >= next_tick) {
+                next_tick += kTickMs;
+                ++tick_idx;
+                for (uint32_t i = 0u; i < clients.size(); ++i) {
+                    auto& c = clients[i];
+                    if (!c->client.is_connected()) {
+                        if ((tick_idx % 2u) == 0u) {
+                            (void)c->client.connect_with_token(c->token, srv_addr, *c->transport, elapsed);
+                        }
+                    } else {
+                        if ((tick_idx % 4u) == 0u) {
+                            (void)c->client.send_heartbeat(*c->transport, elapsed);
+                        }
+                        stratum::network::ClientInputCmd cmd{};
+                        cmd.input_seq = c->input_seq++;
+                        cmd.client_tick = tick_idx;
+                        cmd.move_x = 5.0f * std::cos(static_cast<float>(elapsed) + static_cast<float>(i));
+                        cmd.move_z = 5.0f * std::sin(static_cast<float>(elapsed) + static_cast<float>(i));
+                        cmd.dt = 0.05f;
+                        (void)c->client.send_input(cmd, *c->transport);
+                    }
+                    c->transport->pump();
+                }
+
+                srv.tick(0.05);
+
+                if (target_net_id != 0u && tick_idx >= 6u && (tick_idx % 3u) == 0u) {
+                    const double sim_rtt = std::max(0.04, prof.base_latency_ms * 0.002);
+                    const double interp_d = 0.05;
+                    const double rewind = std::clamp(sim_rtt * 0.5 + interp_d, 0.0, 0.5);
+                    stratum::network::HistoricalPose hp{};
+                    if (srv.lag_comp().sample_pose(target_net_id, srv.now_sec() - rewind, hp)) {
+                        const stratum::Vec3 tp(hp.position);
+                        const stratum::Vec3 orig = tp + stratum::Vec3(0.0f, 0.0f, -10.0f);
+                        const stratum::Vec3 dir = stratum::normalize(tp - orig);
+                        const auto hit = srv.validate_hit_raycast(orig, dir, 30.0f, sim_rtt, 0u, interp_d);
+                        ++lag_comp_queries;
+                        if (hit.hit && !hit.hit_world_geometry && hit.net_id == target_net_id) {
+                            ++lag_comp_hits;
+                        }
+                    }
+                }
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            }
+        }
+
+        // Snapshot live SRTT while clients are still active, then cleanly disconnect all clients
+        const double active_avg_srtt_ms = srv.stats().avg_srtt_ms;
+        for (auto& c : clients) {
+            if (c->ever_connected) ++connected_clients;
+            total_snapshots_rx += c->client.snapshots_received();
+            total_telem.merge_from(c->transport->telemetry());
+            c->transport->set_profile(stratum::network::NetworkImpairmentProfile{});
+            if (c->client.is_connected()) {
+                (void)c->client.disconnect(*c->transport);
+                c->transport->pump();
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        srv.tick(0.05);
+
+        // Remove ambient target to verify 0 leaked player entities
+        if (target_net_id != 0u) {
+            (void)srv.shards().remove_entity(target_net_id);
+            srv.lag_comp().remove_entity(target_net_id);
+        }
+
+        srv_stats = srv.stats();
+        srv_stats.avg_srtt_ms = active_avg_srtt_ms;
+        total_telem.merge_from(srv.impairment_telemetry());
+        remaining_entities = srv.shards().total_authoritative_count();
+        remaining_phys_bodies = srv.physics_body_count() > 0u ? (srv.physics_body_count() - (target_net_id != 0u ? 1u : 0u)) : 0u;
+        remaining_lag_tracks = srv.lag_comp().tracked_entity_count();
+
+        for (auto& c : clients) {
+            c->transport->close();
+        }
+        clients.clear();
+        srv.shutdown();
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+    passed = (live_bytes == 0ULL) &&
+             (connected_clients == client_count) &&
+             (total_snapshots_rx >= client_count) &&
+             (total_backward_snaps == 0ULL) &&
+             (lag_comp_hits > 0ULL) &&
+             (remaining_entities == 0u) &&
+             (remaining_phys_bodies == 0u) &&
+             (remaining_lag_tracks == 0u);
+
+    if (emit_json) {
+        stratum::scene::JsonValue root = stratum::scene::JsonValue::make_object();
+        root.set("status", stratum::scene::JsonValue(passed ? "ok" : "fail"));
+        root.set("passed", stratum::scene::JsonValue(passed));
+        root.set("transport", stratum::scene::JsonValue("udp"));
+        root.set("profile", stratum::scene::JsonValue(std::string(stratum::network::to_string(active_preset))));
+        root.set("clients_expected", stratum::scene::JsonValue(client_count));
+        root.set("clients_connected", stratum::scene::JsonValue(connected_clients));
+        root.set("ticks", stratum::scene::JsonValue(srv_stats.ticks_executed));
+        root.set("snapshots_received", stratum::scene::JsonValue(total_snapshots_rx));
+        root.set("backward_snaps", stratum::scene::JsonValue(total_backward_snaps));
+        root.set("lag_comp_queries", stratum::scene::JsonValue(lag_comp_queries));
+        root.set("lag_comp_hits", stratum::scene::JsonValue(lag_comp_hits));
+        root.set("remaining_player_entities", stratum::scene::JsonValue(remaining_entities));
+        root.set("remaining_physics_bodies", stratum::scene::JsonValue(static_cast<uint64_t>(remaining_phys_bodies)));
+        root.set("remaining_lag_comp_tracks", stratum::scene::JsonValue(static_cast<uint64_t>(remaining_lag_tracks)));
+        root.set("avg_srtt_ms", stratum::scene::JsonValue(srv_stats.avg_srtt_ms));
+        root.set("impairment_telemetry", impairment_telemetry_to_json(total_telem));
+        root.set("live_bytes", stratum::scene::JsonValue(live_bytes));
+
+        const std::string out = stratum::scene::dump_json(root, 2);
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        std::fputc('\n', stdout);
+    } else {
+        std::printf(
+            "StratumNetTest | status=%s | profile=%.*s | transport=udp | clients=%u/%u | "
+            "snaps=%llu | backward=%llu | lag_hits=%llu/%llu | loss=%llu | blackout=%llu | "
+            "reorder=%llu | dup=%llu | avg_delay=%.1fms | p95_delay=%.1fms | "
+            "leaked_ents=%u | live_bytes=%llu\n",
+            passed ? "ok" : "fail",
+            static_cast<int>(stratum::network::to_string(active_preset).size()),
+            stratum::network::to_string(active_preset).data(),
+            connected_clients,
+            client_count,
+            static_cast<unsigned long long>(total_snapshots_rx),
+            static_cast<unsigned long long>(total_backward_snaps),
+            static_cast<unsigned long long>(lag_comp_hits),
+            static_cast<unsigned long long>(lag_comp_queries),
+            static_cast<unsigned long long>(total_telem.dropped_loss),
+            static_cast<unsigned long long>(total_telem.dropped_blackout),
+            static_cast<unsigned long long>(total_telem.reordered),
+            static_cast<unsigned long long>(total_telem.duplicated),
+            total_telem.avg_added_delay_ms,
+            total_telem.p95_added_delay_ms,
+            remaining_entities,
+            static_cast<unsigned long long>(live_bytes));
+    }
+
+    return passed ? 0 : 1;
 }
 
 std::vector<std::filesystem::path> discover_soak_project_plugins(const std::filesystem::path& scene_path) {
@@ -4516,6 +5079,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "server") {
         return cmd_server(sub_argc, sub_argv);
+    }
+
+    if (cmd == "net-test") {
+        return cmd_net_test(sub_argc, sub_argv);
     }
 
     if (cmd == "crash-dump") {

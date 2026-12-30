@@ -74,6 +74,7 @@ Status write_delta_snapshot_header(SpanWriter& w, const DeltaSnapshotHeader& hdr
         !w.write_u32_le(hdr.baseline_tick) ||
         !w.write_u16_le(hdr.ack_input_seq) ||
         !w.write_u16_le(hdr.entity_count) ||
+        !w.write_u16_le(hdr.removed_count) ||
         !w.write_u16_le(hdr.flags)) {
         return std::unexpected(make_error(ErrorCode::NetworkError, "Buffer too small for DeltaSnapshotHeader"));
     }
@@ -85,6 +86,7 @@ Status read_delta_snapshot_header(ByteReader& r, DeltaSnapshotHeader& out) noexc
         !r.read_u32_le(out.baseline_tick) ||
         !r.read_u16_le(out.ack_input_seq) ||
         !r.read_u16_le(out.entity_count) ||
+        !r.read_u16_le(out.removed_count) ||
         !r.read_u16_le(out.flags)) {
         return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated DeltaSnapshotHeader"));
     }
@@ -159,6 +161,9 @@ Status read_delta_entity(ByteReader& r, DeltaEntityRecord& out) noexcept {
             !r.read_f32_le(out.velocity.y) ||
             !r.read_f32_le(out.velocity.z)) {
             return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated delta velocity"));
+        }
+        if (!std::isfinite(out.velocity.x) || !std::isfinite(out.velocity.y) || !std::isfinite(out.velocity.z)) {
+            return std::unexpected(make_error(ErrorCode::NetworkError, "Non-finite delta velocity"));
         }
     }
     if ((out.group_mask & ComponentGroupMask::kFlags) != 0u) {
@@ -299,6 +304,7 @@ ScalableInterestManager::CellCoord ScalableInterestManager::to_cell(Float3 p) co
 void ScalableInterestManager::clear() noexcept {
     entities_.clear();
     entities_.shrink_to_fit();
+    entity_id_to_idx_.clear();
     global_indices_.clear();
     global_indices_.shrink_to_fit();
     cell_entity_indices_.clear();
@@ -355,11 +361,64 @@ void ScalableInterestManager::reset_client_baseline(uint32_t client_id) {
     }
     ClientSlot& slot = clients_[it->second];
     slot.baselines.clear();
+    slot.ever_replicated_ids.clear();
     slot.pending_packets.clear();
     slot.acked_baseline_tick = 0;
     slot.unique_entities_replicated = 0;
     slot.has_received_any_ack = false;
+    slot.resync_in_flight = false;
+    slot.resync_in_flight_seq = 0;
+    slot.resync_sent_tick = 0;
+    slot.has_highest_acked = false;
+    slot.highest_acked_seq = 0;
+    slot.prev_ack_bits = 0;
+    slot.adaptive_reorder_window = 3;
+    slot.clean_ack_streak = 0;
     slot.view.force_full_resync = true;
+}
+
+void ScalableInterestManager::revert_lost_packet_baselines(ClientSlot& slot,
+                                                           const SentPacketRecord& pkt) noexcept {
+    const uint32_t lost_tick = pkt.server_tick;
+    for (const ScalableEntityState& lost_st : pkt.sent_states) {
+        auto bit = slot.baselines.find(lost_st.net_id);
+        if (bit != slot.baselines.end() && bit->second.last_sent_tick == lost_tick) {
+            bit->second.ever_sent = false;
+            bit->second.last_sent_tick = 0;
+            bit->second.priority_accum += 4.0f;
+        }
+    }
+    for (uint32_t rid : pkt.sent_removed_ids) {
+        auto bit = slot.baselines.find(rid);
+        if (bit != slot.baselines.end() &&
+            bit->second.pending_removal &&
+            bit->second.removal_sent_tick == lost_tick) {
+            bit->second.pending_removal = false;
+            bit->second.removal_sent_tick = 0;
+        }
+    }
+    if (pkt.is_full_resync) {
+        // Resync packet was lost: keep force_full_resync armed and allow immediate retry!
+        slot.resync_in_flight = false;
+        slot.view.force_full_resync = true;
+    }
+}
+
+void ScalableInterestManager::confirm_acked_packet(ClientSlot& slot,
+                                                   const SentPacketRecord& pkt) noexcept {
+    slot.acked_baseline_tick = std::max(slot.acked_baseline_tick, pkt.server_tick);
+    if (pkt.is_full_resync) {
+        slot.view.force_full_resync = false;
+        slot.resync_in_flight = false;
+    }
+    for (uint32_t rid : pkt.sent_removed_ids) {
+        auto bit = slot.baselines.find(rid);
+        if (bit != slot.baselines.end() &&
+            bit->second.pending_removal &&
+            pkt.server_tick >= bit->second.last_sent_tick) {
+            slot.baselines.erase(bit);
+        }
+    }
 }
 
 void ScalableInterestManager::notify_client_packet_delivery(uint32_t client_id,
@@ -377,18 +436,9 @@ void ScalableInterestManager::notify_client_packet_delivery(uint32_t client_id,
             continue;
         }
         if (delivered) {
-            slot.acked_baseline_tick = std::max(slot.acked_baseline_tick, slot.pending_packets[i].server_tick);
+            confirm_acked_packet(slot, slot.pending_packets[i]);
         } else {
-            // Re-mark affected entities as needing fresh baseline sync if no newer packet overwrote them.
-            const uint32_t lost_tick = slot.pending_packets[i].server_tick;
-            for (const ScalableEntityState& lost_st : slot.pending_packets[i].sent_states) {
-                auto bit = slot.baselines.find(lost_st.net_id);
-                if (bit != slot.baselines.end() && bit->second.last_sent_tick == lost_tick) {
-                    bit->second.ever_sent = false;
-                    bit->second.last_sent_tick = 0;
-                    bit->second.priority_accum += 4.0f;
-                }
-            }
+            revert_lost_packet_baselines(slot, slot.pending_packets[i]);
         }
         slot.pending_packets.erase(slot.pending_packets.begin() + static_cast<std::ptrdiff_t>(i));
         break;
@@ -419,23 +469,62 @@ void ScalableInterestManager::process_client_acks(uint32_t client_id,
             const SentPacketRecord lost_pkt = std::move(slot.pending_packets.front());
             slot.pending_packets.erase(slot.pending_packets.begin());
             slot.budget.on_delivery_feedback(true);
-            for (const ScalableEntityState& lost_st : lost_pkt.sent_states) {
-                auto bit = slot.baselines.find(lost_st.net_id);
-                if (bit != slot.baselines.end() && bit->second.last_sent_tick == lost_pkt.server_tick) {
-                    bit->second.ever_sent = false;
-                    bit->second.last_sent_tick = 0;
-                    bit->second.priority_accum += 4.0f;
-                }
-            }
+            revert_lost_packet_baselines(slot, lost_pkt);
             if (out_lost) *out_lost = 1u;
         }
         return;
     }
     slot.has_received_any_ack = true;
 
-    constexpr int32_t kLossReorderWindow = 3;
+    const bool had_highest_before = slot.has_highest_acked;
+    const uint16_t prev_highest_acked = slot.highest_acked_seq;
+    const uint32_t prev_bits = slot.prev_ack_bits;
+
     uint32_t acked_count = 0;
     uint32_t lost_count = 0;
+    bool observed_reorder = false;
+
+    // First pass: detect late out-of-order arrivals (including spurious-loss packets already evicted
+    // from pending_packets!) by inspecting newly-set bits in ack_bits older than prev_highest_acked.
+    if (had_highest_before) {
+        for (uint32_t bit_idx = 0u; bit_idx < 32u; ++bit_idx) {
+            if ((ack_bits & (1u << bit_idx)) == 0u) {
+                continue;
+            }
+            const uint16_t acked_seq = static_cast<uint16_t>(ack - static_cast<uint16_t>(bit_idx + 1u));
+            if (seq_greater_than(prev_highest_acked, acked_seq)) {
+                const int32_t prev_d = seq_diff(prev_highest_acked, acked_seq);
+                if (prev_d >= 1 && prev_d <= 32) {
+                    const bool was_previously_acked =
+                        (prev_bits & (1u << static_cast<uint32_t>(prev_d - 1))) != 0u;
+                    if (!was_previously_acked) {
+                        slot.adaptive_reorder_window = std::clamp(
+                            std::max(slot.adaptive_reorder_window, prev_d + 2), 3, 16);
+                        slot.clean_ack_streak = 0u;
+                        observed_reorder = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < slot.pending_packets.size(); ++i) {
+        const SentPacketRecord& pkt = slot.pending_packets[i];
+        const int32_t d = seq_diff(ack, pkt.packet_seq);
+        bool is_acked = (pkt.packet_seq == ack);
+        if (!is_acked && d >= 1 && d <= 32) {
+            is_acked = (ack_bits & (1u << static_cast<uint32_t>(d - 1))) != 0u;
+        }
+        if (is_acked && had_highest_before && seq_greater_than(prev_highest_acked, pkt.packet_seq)) {
+            const int32_t reorder_depth = seq_diff(prev_highest_acked, pkt.packet_seq);
+            slot.adaptive_reorder_window = std::clamp(
+                std::max(slot.adaptive_reorder_window, reorder_depth + 2), 3, 16);
+            slot.clean_ack_streak = 0u;
+            observed_reorder = true;
+        }
+    }
+
+    const int32_t reorder_window = std::clamp(slot.adaptive_reorder_window, 3, 16);
 
     size_t write_idx = 0;
     for (size_t i = 0; i < slot.pending_packets.size(); ++i) {
@@ -447,23 +536,23 @@ void ScalableInterestManager::process_client_acks(uint32_t client_id,
         }
 
         if (is_acked) {
-            slot.acked_baseline_tick = std::max(slot.acked_baseline_tick, pkt.server_tick);
+            confirm_acked_packet(slot, pkt);
             slot.budget.on_delivery_feedback(false);
             ++acked_count;
+            if (!observed_reorder) {
+                ++slot.clean_ack_streak;
+                if (slot.clean_ack_streak >= 32u && slot.adaptive_reorder_window > 3) {
+                    --slot.adaptive_reorder_window;
+                    slot.clean_ack_streak = 0u;
+                }
+            }
             continue;
         }
 
-        const bool is_lost = (d >= kLossReorderWindow);
+        const bool is_lost = (d >= reorder_window);
         if (is_lost) {
             slot.budget.on_delivery_feedback(true);
-            for (const ScalableEntityState& lost_st : pkt.sent_states) {
-                auto bit = slot.baselines.find(lost_st.net_id);
-                if (bit != slot.baselines.end() && bit->second.last_sent_tick == pkt.server_tick) {
-                    bit->second.ever_sent = false;
-                    bit->second.last_sent_tick = 0;
-                    bit->second.priority_accum += 4.0f;
-                }
-            }
+            revert_lost_packet_baselines(slot, pkt);
             ++lost_count;
             continue;
         }
@@ -474,6 +563,14 @@ void ScalableInterestManager::process_client_acks(uint32_t client_id,
         ++write_idx;
     }
     slot.pending_packets.resize(write_idx);
+
+    if (!slot.has_highest_acked || seq_greater_than(ack, slot.highest_acked_seq)) {
+        slot.highest_acked_seq = ack;
+        slot.prev_ack_bits = ack_bits;
+        slot.has_highest_acked = true;
+    } else if (ack == slot.highest_acked_seq) {
+        slot.prev_ack_bits |= ack_bits;
+    }
 
     if (out_acked) *out_acked = acked_count;
     if (out_lost) *out_lost = lost_count;
@@ -495,8 +592,25 @@ uint32_t ScalableInterestManager::client_unique_entities_sent(uint32_t client_id
     return clients_[it->second].unique_entities_replicated;
 }
 
+int32_t ScalableInterestManager::client_reorder_window(uint32_t client_id) const noexcept {
+    auto it = client_id_to_slot_.find(client_id);
+    if (it == client_id_to_slot_.end()) {
+        return 3;
+    }
+    return clients_[it->second].adaptive_reorder_window;
+}
+
+bool ScalableInterestManager::client_needs_full_resync(uint32_t client_id) const noexcept {
+    auto it = client_id_to_slot_.find(client_id);
+    if (it == client_id_to_slot_.end()) {
+        return false;
+    }
+    return clients_[it->second].view.force_full_resync;
+}
+
 void ScalableInterestManager::rebuild_entities(std::span<const ScalableEntityState> entities) {
     entities_.assign(entities.begin(), entities.end());
+    entity_id_to_idx_.clear();
     global_indices_.clear();
     cell_entity_indices_.clear();
     cell_buckets_.clear();
@@ -505,6 +619,11 @@ void ScalableInterestManager::rebuild_entities(std::span<const ScalableEntitySta
 
     if (entities_.empty()) {
         return;
+    }
+
+    entity_id_to_idx_.reserve(entities_.size());
+    for (uint32_t i = 0; i < static_cast<uint32_t>(entities_.size()); ++i) {
+        entity_id_to_idx_.emplace(entities_[i].net_id, i);
     }
 
     struct CellEntry {
@@ -580,18 +699,37 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
                                                    double dt_sec,
                                                    EncodedClientSnapshot& out) const {
     ClientSlot& slot = clients_[client_slot_idx];
+
+    // Keep force_full_resync armed until ACKed; retry if an in-flight resync went unacked past timeout
+    bool emit_full_resync = false;
+    if (slot.view.force_full_resync) {
+        if (!slot.resync_in_flight) {
+            emit_full_resync = true;
+        } else if (server_tick >= slot.resync_sent_tick + 6u) {
+            slot.resync_in_flight = false;
+            emit_full_resync = true;
+            for (auto& [nid, base] : slot.baselines) {
+                (void)nid;
+                base.ever_sent = false;
+                base.pending_removal = false;
+                base.last_sent_tick = 0;
+            }
+        }
+    }
+
     out.client_id = slot.view.client_id;
     out.server_tick = server_tick;
-    out.baseline_tick = slot.view.force_full_resync ? 0u : slot.acked_baseline_tick;
+    out.baseline_tick = emit_full_resync ? 0u : slot.acked_baseline_tick;
     out.packet_seq = 0;
     out.entity_count = 0;
+    out.removed_count = 0;
     out.near_count = 0;
     out.mid_count = 0;
     out.far_count = 0;
     out.deferred_count = 0;
     out.payload_bytes = 0;
     out.datagram_bytes = 0;
-    out.full_resync = slot.view.force_full_resync;
+    out.full_resync = emit_full_resync;
     out.datagram.clear();
 
     const size_t max_datagram_bytes = slot.budget.begin_tick(dt_sec);
@@ -603,9 +741,52 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
 
     auto& candidates = slot.scratch_candidates;
     candidates.clear();
+    auto& removed_ids = slot.scratch_removed;
+    removed_ids.clear();
 
     const float view_r = std::min(config_.far_radius, std::max(0.0f, slot.view.view_radius));
     const float view_r_sq = view_r * view_r;
+
+    // Identify despawned or AOI-exited entities (with hysteresis) so client known_entities_ never leaks ghosts.
+    // Also prune dead !ever_sent entries and retry unacked pending_removal packets after timeout (quiet-world recovery).
+    constexpr uint32_t kRemovalRetryTicks = 6u;
+    {
+        NetworkVector<uint32_t> dead_unsent;
+        const float exit_mult = 1.0f + std::max(0.0f, config_.aoi_exit_hysteresis);
+        for (const auto& [nid, base] : slot.baselines) {
+            auto eit = entity_id_to_idx_.find(nid);
+            if (!base.ever_sent) {
+                if (eit == entity_id_to_idx_.end()) {
+                    dead_unsent.push_back(nid);
+                }
+                continue;
+            }
+            if (emit_full_resync) {
+                continue;
+            }
+            if (base.pending_removal && server_tick < base.removal_sent_tick + kRemovalRetryTicks) {
+                continue;
+            }
+            if (eit == entity_id_to_idx_.end()) {
+                removed_ids.push_back(nid);
+                continue;
+            }
+            const ScalableEntityState& ent = entities_[eit->second];
+            const float dx = ent.position.x - slot.view.view_position.x;
+            const float dy = ent.position.y - slot.view.view_position.y;
+            const float dz = ent.position.z - slot.view.view_position.z;
+            const float dist_sq = dx * dx + dy * dy + dz * dz;
+            const float max_r = std::min(view_r, std::max(0.0f, ent.interest_radius));
+            const float exit_r = max_r * exit_mult;
+            if (dist_sq > exit_r * exit_r) {
+                removed_ids.push_back(nid);
+            }
+        }
+        for (uint32_t dead_id : dead_unsent) {
+            slot.baselines.erase(dead_id);
+        }
+        std::sort(removed_ids.begin(), removed_ids.end());
+    }
 
     auto consider_entity = [&](uint32_t entity_idx) {
         const ScalableEntityState& ent = entities_[entity_idx];
@@ -628,10 +809,11 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
         const uint32_t interval = tier_interval_ticks(tier);
 
         auto bit = slot.baselines.find(ent.net_id);
-        const bool has_baseline = (bit != slot.baselines.end() && bit->second.ever_sent);
+        const bool has_baseline =
+            (bit != slot.baselines.end() && bit->second.ever_sent && !bit->second.pending_removal);
         const float accum = (bit != slot.baselines.end()) ? bit->second.priority_accum : 0.0f;
 
-        if (has_baseline && !slot.view.force_full_resync) {
+        if (has_baseline && !emit_full_resync) {
             const uint32_t elapsed = (server_tick >= bit->second.last_sent_tick)
                                          ? (server_tick - bit->second.last_sent_tick)
                                          : interval;
@@ -640,7 +822,7 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
             }
         }
 
-        const uint8_t delta_mask = (!has_baseline || slot.view.force_full_resync)
+        const uint8_t delta_mask = (!has_baseline || emit_full_resync)
                                        ? ComponentGroupMask::kAll
                                        : compute_component_delta_mask(ent, bit->second.state);
         if (delta_mask == ComponentGroupMask::kNone) {
@@ -706,7 +888,7 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
         }
     }
 
-    if (candidates.empty() && !slot.view.force_full_resync) {
+    if (candidates.empty() && removed_ids.empty() && !emit_full_resync) {
         out.observed_kbps = slot.budget.observed_kbps();
         return;
     }
@@ -721,13 +903,22 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
     std::array<uint8_t, kMaxPacketPayload> payload_buf{};
     size_t used_payload = DeltaSnapshotHeader::kWireSize;
 
+    // Reserve a modest slice for removals when present so ghost cleanup is never starved
+    size_t reserved_removed_bytes = 0u;
+    if (!removed_ids.empty() && max_payload_bytes > used_payload + sizeof(uint32_t)) {
+        const size_t avail = max_payload_bytes - used_payload;
+        const size_t wanted = removed_ids.size() * sizeof(uint32_t);
+        reserved_removed_bytes = std::min(wanted, std::max(sizeof(uint32_t), avail / 4u));
+    }
+    const size_t entity_payload_limit = max_payload_bytes - reserved_removed_bytes;
+
     NetworkVector<uint32_t> selected_indices;
     selected_indices.reserve(std::min<size_t>(candidates.size(), 64u));
 
     for (uint32_t ci = 0; ci < static_cast<uint32_t>(candidates.size()); ++ci) {
         const CandidateItem& cand = candidates[ci];
         const size_t rec_size = delta_record_wire_size(cand.delta_mask);
-        if (used_payload + rec_size <= max_payload_bytes) {
+        if (used_payload + rec_size <= entity_payload_limit) {
             used_payload += rec_size;
             selected_indices.push_back(ci);
         } else {
@@ -741,17 +932,22 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
         }
     }
 
-    if (selected_indices.empty() && !slot.view.force_full_resync) {
+    const size_t rem_payload_avail = (max_payload_bytes > used_payload) ? (max_payload_bytes - used_payload) : 0u;
+    const size_t max_removed_fit = rem_payload_avail / sizeof(uint32_t);
+    const size_t removed_to_emit = std::min(removed_ids.size(), max_removed_fit);
+
+    if (selected_indices.empty() && removed_to_emit == 0u && !emit_full_resync) {
         out.observed_kbps = slot.budget.observed_kbps();
         return;
     }
 
     DeltaSnapshotHeader dsh{};
     dsh.server_tick = server_tick;
-    dsh.baseline_tick = slot.view.force_full_resync ? 0u : slot.acked_baseline_tick;
+    dsh.baseline_tick = emit_full_resync ? 0u : slot.acked_baseline_tick;
     dsh.ack_input_seq = slot.view.ack_input_seq;
     dsh.entity_count = static_cast<uint16_t>(selected_indices.size());
-    dsh.flags = slot.view.force_full_resync ? DeltaSnapshotHeader::kFlagFullResync : 0u;
+    dsh.removed_count = static_cast<uint16_t>(removed_to_emit);
+    dsh.flags = emit_full_resync ? DeltaSnapshotHeader::kFlagFullResync : 0u;
 
     SpanWriter sw(std::span<uint8_t>(payload_buf.data(), max_payload_bytes));
     if (!write_delta_snapshot_header(sw, dsh)) {
@@ -768,7 +964,9 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
         slot.next_packet_seq = 1u;
     }
     sent_rec.server_tick = server_tick;
+    sent_rec.is_full_resync = emit_full_resync;
     sent_rec.sent_states.reserve(selected_indices.size());
+    sent_rec.sent_removed_ids.reserve(removed_to_emit);
 
     for (uint32_t ci : selected_indices) {
         const CandidateItem& cand = candidates[ci];
@@ -789,11 +987,13 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
         }
 
         EntityBaseline& base = slot.baselines[ent.net_id];
-        if (!base.ever_counted) {
+        if (slot.ever_replicated_ids.insert(ent.net_id).second) {
             base.ever_counted = true;
             ++slot.unique_entities_replicated;
         }
         base.ever_sent = true;
+        base.pending_removal = false;
+        base.removal_sent_tick = 0;
         base.state = ent;
         base.last_sent_tick = server_tick;
         base.priority_accum = 0.0f;
@@ -808,9 +1008,27 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
         }
     }
 
+    for (size_t ri = 0; ri < removed_to_emit; ++ri) {
+        const uint32_t rid = removed_ids[ri];
+        if (!sw.write_u32_le(rid)) {
+            break;
+        }
+        auto bit = slot.baselines.find(rid);
+        if (bit != slot.baselines.end()) {
+            bit->second.pending_removal = true;
+            bit->second.removal_sent_tick = server_tick;
+        }
+        sent_rec.sent_removed_ids.push_back(rid);
+        ++out.removed_count;
+    }
+
     if (out.entity_count != dsh.entity_count) {
         dsh.entity_count = out.entity_count;
         write_u16_le(payload_buf.data() + 10u, dsh.entity_count);
+    }
+    if (out.removed_count != dsh.removed_count) {
+        dsh.removed_count = out.removed_count;
+        write_u16_le(payload_buf.data() + 12u, dsh.removed_count);
     }
 
     PacketHeader ph{};
@@ -824,10 +1042,35 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
         out.payload_bytes = sw.offset();
         out.datagram_bytes = out.datagram.size();
         slot.budget.record_bytes_sent(out.datagram_bytes);
-        slot.view.force_full_resync = false;
+
+        if (emit_full_resync) {
+            // Keep slot.view.force_full_resync armed until an ACK confirms delivery!
+            slot.resync_in_flight = true;
+            slot.resync_in_flight_seq = sent_rec.packet_seq;
+            slot.resync_sent_tick = server_tick;
+        }
 
         if (slot.pending_packets.size() >= kMaxPendingPacketRecords) {
+            // Ring overflow (e.g. prolonged blackout): revert evicted baselines, prune despawned, & force full resync!
+            const SentPacketRecord evicted = std::move(slot.pending_packets.front());
             slot.pending_packets.erase(slot.pending_packets.begin());
+            revert_lost_packet_baselines(slot, evicted);
+            NetworkVector<uint32_t> dead_ids;
+            for (auto& [nid, base] : slot.baselines) {
+                if (entity_id_to_idx_.find(nid) == entity_id_to_idx_.end()) {
+                    dead_ids.push_back(nid);
+                } else {
+                    base.ever_sent = false;
+                    base.pending_removal = false;
+                    base.last_sent_tick = 0;
+                    base.removal_sent_tick = 0;
+                }
+            }
+            for (uint32_t dead_id : dead_ids) {
+                slot.baselines.erase(dead_id);
+            }
+            slot.view.force_full_resync = true;
+            slot.resync_in_flight = false;
         }
         slot.pending_packets.push_back(std::move(sent_rec));
     }

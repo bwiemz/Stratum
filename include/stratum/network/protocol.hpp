@@ -402,6 +402,7 @@ public:
 
     [[nodiscard]] size_t in_flight_count() const noexcept { return in_flight_.size(); }
     [[nodiscard]] uint16_t next_sequence() const noexcept { return next_seq_; }
+    void remove_by_type(PacketType type) noexcept;
     void clear() noexcept;
 
 private:

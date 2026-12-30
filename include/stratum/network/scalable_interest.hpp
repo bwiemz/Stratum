@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace stratum::network {
@@ -58,12 +59,13 @@ struct DeltaEntityRecord {
 };
 
 struct DeltaSnapshotHeader {
-    static constexpr size_t kWireSize = 14u;
+    static constexpr size_t kWireSize = 16u;
 
     uint32_t server_tick = 0;
     uint32_t baseline_tick = 0;
     uint16_t ack_input_seq = 0;
     uint16_t entity_count = 0;
+    uint16_t removed_count = 0;
     uint16_t flags = 0; // bit 0 = full resync
     static constexpr uint16_t kFlagFullResync = 1u << 0;
 };
@@ -88,6 +90,7 @@ struct ScalableInterestConfig {
     float default_client_kbps = 64.0f;
     size_t mtu_bytes = kMaxPacketPayload;
     float priority_accum_rate = 1.25f;
+    float aoi_exit_hysteresis = 0.10f;
     bool strict_kbps_cap = true;
 };
 
@@ -149,6 +152,7 @@ struct EncodedClientSnapshot {
     uint32_t baseline_tick = 0;
     uint16_t packet_seq = 0;
     uint16_t entity_count = 0;
+    uint16_t removed_count = 0;
     uint32_t near_count = 0;
     uint32_t mid_count = 0;
     uint32_t far_count = 0;
@@ -204,6 +208,8 @@ public:
     [[nodiscard]] size_t client_count() const noexcept { return clients_.size(); }
     [[nodiscard]] const ClientBandwidthBudget* client_budget(uint32_t client_id) const noexcept;
     [[nodiscard]] uint32_t client_unique_entities_sent(uint32_t client_id) const noexcept;
+    [[nodiscard]] int32_t client_reorder_window(uint32_t client_id) const noexcept;
+    [[nodiscard]] bool client_needs_full_resync(uint32_t client_id) const noexcept;
 
     // Rebuilds immutable CSR spatial hash over entities (main thread).
     void rebuild_entities(std::span<const ScalableEntityState> entities);
@@ -235,15 +241,19 @@ private:
     struct EntityBaseline {
         ScalableEntityState state{};
         uint32_t last_sent_tick = 0;
+        uint32_t removal_sent_tick = 0;
         float priority_accum = 0.0f;
         bool ever_sent = false;
         bool ever_counted = false;
+        bool pending_removal = false;
     };
 
     struct SentPacketRecord {
         uint16_t packet_seq = 0;
         uint32_t server_tick = 0;
+        bool is_full_resync = false;
         NetworkVector<ScalableEntityState> sent_states;
+        NetworkVector<uint32_t> sent_removed_ids;
     };
 
     using BaselineMap = std::unordered_map<
@@ -252,6 +262,19 @@ private:
         std::hash<uint32_t>,
         std::equal_to<uint32_t>,
         NetworkAllocator<std::pair<const uint32_t, EntityBaseline>>>;
+
+    using EntityIndexMap = std::unordered_map<
+        uint32_t,
+        uint32_t,
+        std::hash<uint32_t>,
+        std::equal_to<uint32_t>,
+        NetworkAllocator<std::pair<const uint32_t, uint32_t>>>;
+
+    using IdSet = std::unordered_set<
+        uint32_t,
+        std::hash<uint32_t>,
+        std::equal_to<uint32_t>,
+        NetworkAllocator<uint32_t>>;
 
     struct CandidateItem {
         uint32_t entity_idx = 0;
@@ -270,9 +293,19 @@ private:
         uint32_t acked_baseline_tick = 0;
         uint32_t unique_entities_replicated = 0;
         bool has_received_any_ack = false;
+        bool resync_in_flight = false;
+        uint16_t resync_in_flight_seq = 0;
+        uint32_t resync_sent_tick = 0;
+        uint16_t highest_acked_seq = 0;
+        uint32_t prev_ack_bits = 0;
+        bool has_highest_acked = false;
+        int32_t adaptive_reorder_window = 3;
+        uint32_t clean_ack_streak = 0;
         BaselineMap baselines;
+        IdSet ever_replicated_ids;
         NetworkVector<SentPacketRecord> pending_packets;
         NetworkVector<CandidateItem> scratch_candidates;
+        NetworkVector<uint32_t> scratch_removed;
     };
 
     struct CellBucket {
@@ -296,6 +329,8 @@ private:
         NetworkAllocator<std::pair<const uint32_t, uint32_t>>>;
 
     [[nodiscard]] CellCoord to_cell(Float3 p) const noexcept;
+    static void revert_lost_packet_baselines(ClientSlot& slot, const SentPacketRecord& pkt) noexcept;
+    static void confirm_acked_packet(ClientSlot& slot, const SentPacketRecord& pkt) noexcept;
     void encode_single_client(uint32_t client_slot_idx,
                               uint32_t server_tick,
                               double dt_sec,
@@ -307,6 +342,7 @@ private:
 
     // Immutable spatial index during parallel encode
     NetworkVector<ScalableEntityState> entities_;
+    EntityIndexMap entity_id_to_idx_;
     NetworkVector<uint32_t> global_indices_;
     NetworkVector<uint32_t> cell_entity_indices_;
     NetworkVector<CellBucket> cell_buckets_;

@@ -373,11 +373,17 @@ LagCompRaycastResult LagCompensationHistory::rewind_and_raycast(
     double client_rtt_sec,
     const physics::PhysicsWorld* physics,
     uint32_t ignore_net_id,
-    const physics::QueryFilter& filter) const {
+    const physics::QueryFilter& filter,
+    double interp_delay_sec) const {
     LagCompRaycastResult res{};
     res.requested_time_sec = server_time_sec;
-    res.clamped_rtt_sec = std::clamp(client_rtt_sec, 0.0, max_rewind_sec_ * 2.0);
-    res.rewound_time_sec = server_time_sec - (res.clamped_rtt_sec * 0.5);
+    const double safe_rtt = std::max(0.0, client_rtt_sec);
+    const double safe_interp = std::max(0.0, interp_delay_sec);
+    res.clamped_rtt_sec = std::clamp(safe_rtt, 0.0, max_rewind_sec_ * 2.0);
+    const double half_rtt = res.clamped_rtt_sec * 0.5;
+    const double total_rewind = std::clamp(half_rtt + safe_interp, 0.0, max_rewind_sec_);
+    res.clamped_interp_delay_sec = std::max(0.0, total_rewind - half_rtt);
+    res.rewound_time_sec = server_time_sec - total_rewind;
 
     const float dir_len_sq = length_sq(direction);
     if (dir_len_sq <= 1e-12f || max_dist <= 0.0f) {

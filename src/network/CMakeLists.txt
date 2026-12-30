@@ -1,6 +1,7 @@
 add_library(stratum_network STATIC
     protocol.cpp
     transport.cpp
+    impairment.cpp
     interest.cpp
     replication.cpp
     prediction.cpp

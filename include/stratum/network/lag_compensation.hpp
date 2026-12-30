@@ -43,6 +43,7 @@ struct LagCompRaycastResult {
     double requested_time_sec = 0.0;
     double rewound_time_sec = 0.0;
     double clamped_rtt_sec = 0.0;
+    double clamped_interp_delay_sec = 0.0;
     Float3 target_rewound_position{0.0f, 0.0f, 0.0f};
     Quat target_rewound_rotation{Quat::identity()};
 };
@@ -88,7 +89,7 @@ public:
                                    double target_time_sec,
                                    HistoricalPose& out_pose) const noexcept;
 
-    // Rewinds historical poses to (server_time_sec - clamp(client_rtt_sec, 0, 2*max_rewind_sec)/2)
+    // Rewinds historical poses to (server_time_sec - clamp(client_rtt_sec*0.5 + interp_delay_sec, 0, max_rewind_sec))
     // and executes a deterministic raycast against historical collider shapes + optional static
     // world occlusion in PhysicsWorld without mutating live world state.
     [[nodiscard]] LagCompRaycastResult rewind_and_raycast(
@@ -99,7 +100,8 @@ public:
         double client_rtt_sec,
         const physics::PhysicsWorld* physics = nullptr,
         uint32_t ignore_net_id = 0,
-        const physics::QueryFilter& filter = {}) const;
+        const physics::QueryFilter& filter = {},
+        double interp_delay_sec = 0.0) const;
 
 private:
     struct EntityHistoryRing {

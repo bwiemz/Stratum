@@ -10,6 +10,8 @@
 #include "stratum/nav/nav_obstacle.hpp"
 #include "stratum/nav/navmesh.hpp"
 #include "stratum/nav/pathfinder.hpp"
+#include "stratum/network/dedicated_server.hpp"
+#include "stratum/network/impairment.hpp"
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/joints.hpp"
 #include "stratum/platform/input.hpp"
@@ -108,6 +110,8 @@ struct GameOptions {
     bool cpu_only = false;
     bool verify_completion = false;
     bool p3_all = false;
+    bool multiplayer_test = false;
+    network::NetworkImpairmentPreset net_profile = network::NetworkImpairmentPreset::Hostile;
     bool no_plugin = false;
     bool verify_save_reload = false;
     bool verify_pause_menu = false;
@@ -198,6 +202,8 @@ void print_usage(const char* argv0) {
         "  --json-report <path>    Write structured JSON completion & HardwareFeatureReport telemetry\n"
         "  --no-plugin             Disable dynamic solaris_vanguard_plugin loading\n"
         "  --p3-all                Enable P3 rendering suite (DDGI+VGeo+VT+RT+Upscale+Cloth+Atmosphere/Clouds)\n"
+        "  --multiplayer-test      Run live sharded DedicatedServer + impaired multiplayer recovery verification\n"
+        "  --net-profile <name>    Impairment profile for --multiplayer-test: none|lan|wifi|mobile_4g|hostile|blackout_3s\n"
         "  -h, --help              Show this help\n",
         argv0 ? argv0 : "solaris_vanguard");
 }
@@ -219,6 +225,13 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             opts.verify_completion = true;
         } else if (arg == "--p3-all") {
             opts.p3_all = true;
+        } else if (arg == "--multiplayer-test") {
+            opts.multiplayer_test = true;
+        } else if ((arg == "--net-profile" || arg == "--profile") && i + 1 < argc) {
+            if (!network::parse_impairment_preset(argv[++i], opts.net_profile)) {
+                std::fprintf(stderr, "Invalid --net-profile value (expected none|lan|wifi|mobile_4g|hostile|blackout_3s)\n");
+                return false;
+            }
         } else if (arg == "--no-plugin") {
             opts.no_plugin = true;
         } else if (arg == "--verify-save-reload") {
@@ -432,6 +445,9 @@ int main(int argc, char** argv) {
     uint64_t vk_sync_errors = 0ULL;
     rhi::HardwareFeatureReport hw_feature_report =
         rhi::make_non_vulkan_feature_report("software");
+    network::DedicatedServerStats mp_final_stats{};
+    network::ImpairmentTelemetry mp_impair_telem{};
+    uint64_t mp_dropped_ticks = 0ULL;
     std::string runtime_error_msg;
 
     {
@@ -548,6 +564,9 @@ int main(int argc, char** argv) {
         nav::NavMesh navmesh;
         nav::NavObstacleManager nav_obstacles;
         nav::CrowdManager crowd;
+        network::DedicatedServer mp_server;
+        bool mp_initialized = false;
+        float mp_tick_accum = 0.0f;
 
         auto update_hud_widgets = [&](runtime::EngineRuntime& r) {
             if (r.ui_context() == nullptr) return;
@@ -1205,6 +1224,43 @@ int main(int argc, char** argv) {
 
         hooks.on_fixed_update = [&](runtime::EngineRuntime& r, float fixed_dt) {
             const uint64_t tick = r.clock().fixed_tick();
+
+            // 0. Step sharded DedicatedServer (--multiplayer-test) under network impairment profile at 20 Hz
+            if (opts.multiplayer_test) {
+                if (!mp_initialized) {
+                    network::DedicatedServerConfig mcfg{};
+                    mcfg.use_udp = false;
+                    mcfg.shard_count = 4u;
+                    mcfg.max_clients = 32u;
+                    mcfg.tick_rate_hz = 20.0f;
+                    mcfg.client_budget_kbps = 64.0;
+                    mcfg.loopback_bot_count = 12u;
+                    mcfg.extra_world_entities = 48u;
+                    mcfg.worker_threads = 2u;
+                    mcfg.heartbeat_timeout_sec = 6.0;
+                    if (opts.net_profile != network::NetworkImpairmentPreset::None) {
+                        mcfg.impairment_profile =
+                            network::make_impairment_profile(opts.net_profile, 0x501A2157ULL);
+                        if (mcfg.impairment_profile.blackout_duration_sec > 0.0) {
+                            mcfg.heartbeat_timeout_sec = std::max(
+                                mcfg.heartbeat_timeout_sec,
+                                mcfg.impairment_profile.blackout_duration_sec + 3.0);
+                        }
+                    }
+                    if (mp_server.init(mcfg).has_value()) {
+                        mp_server.run_ticks(12u);
+                        mp_initialized = true;
+                    }
+                }
+                if (mp_server.is_running()) {
+                    mp_tick_accum += fixed_dt;
+                    constexpr float kMpStep = 0.05f;
+                    while (mp_tick_accum >= kMpStep) {
+                        mp_server.tick(static_cast<double>(kMpStep));
+                        mp_tick_accum -= kMpStep;
+                    }
+                }
+            }
 
             // 1. Rotate central ReactorShieldRing smoothly
             if (shield_ring_ent.is_valid() && r.world().is_alive(shield_ring_ent)) {
@@ -2107,6 +2163,13 @@ int main(int argc, char** argv) {
 #endif
         }
 
+        if (opts.multiplayer_test && mp_server.is_running()) {
+            mp_final_stats = mp_server.stats();
+            mp_impair_telem = mp_server.impairment_telemetry();
+            mp_dropped_ticks = mp_server.shards().total_dropped_tick_errors();
+            mp_server.shutdown();
+        }
+
         rt.set_crowd_manager(nullptr);
         crowd.clear();
         nav_obstacles.clear();
@@ -2115,6 +2178,18 @@ int main(int argc, char** argv) {
     }
 
     const uint64_t live_bytes = MemoryTracker::total_live_bytes();
+    const bool mp_impair_ok = (opts.net_profile == network::NetworkImpairmentPreset::None) ||
+        (mp_impair_telem.packets_sent > 0ULL &&
+         (opts.net_profile != network::NetworkImpairmentPreset::Hostile ||
+          (mp_impair_telem.dropped_loss > 0ULL && mp_impair_telem.reordered > 0ULL)));
+    const bool mp_ok = opts.multiplayer_test &&
+        mp_final_stats.shard_count > 0u &&
+        mp_final_stats.handoffs_completed > 0ULL &&
+        mp_dropped_ticks == 0ULL &&
+        mp_final_stats.lag_comp_hits > 0ULL &&
+        mp_final_stats.budget_compliant &&
+        mp_impair_ok;
+    const bool mp_failed = opts.multiplayer_test && !mp_ok;
 
     // Strict Completion Gate Criteria
     std::vector<CompletionCheck> checks;
@@ -2225,6 +2300,19 @@ int main(int argc, char** argv) {
         has_replay_in ? (std::string("replay_ok=") + (replay_ok ? "true" : "false")) : "skipped"
     });
     checks.push_back(CompletionCheck{
+        "multiplayer", opts.multiplayer_test, !opts.multiplayer_test || mp_ok,
+        opts.multiplayer_test
+            ? ("mp_ok=" + std::string(mp_ok ? "true" : "false") +
+               " profile=" + std::string(network::to_string(opts.net_profile)) +
+               " shards=" + std::to_string(mp_final_stats.shard_count) +
+               " handoffs=" + std::to_string(mp_final_stats.handoffs_completed) +
+               " dropped=" + std::to_string(mp_dropped_ticks) +
+               " lag_hits=" + std::to_string(mp_final_stats.lag_comp_hits) +
+               " loss=" + std::to_string(mp_impair_telem.dropped_loss) +
+               " reorder=" + std::to_string(mp_impair_telem.reordered))
+            : "skipped"
+    });
+    checks.push_back(CompletionCheck{
         "vk_validation", vk_validation_enabled,
         !vk_validation_enabled || (vk_validation_errors == 0ULL && vk_sync_errors == 0ULL),
         vk_validation_enabled
@@ -2248,6 +2336,7 @@ int main(int argc, char** argv) {
         vk_validation_errors == 0ULL &&
         vk_sync_errors == 0ULL &&
         replay_ok &&
+        !mp_failed &&
         (!opts.verify_save_reload || (save_ok && bak_fallback_ok)) &&
         (!opts.verify_pause_menu || pause_menu_ok);
     const bool overall_passed = opts.verify_completion ? all_completion_passed : base_passed;
@@ -2258,6 +2347,7 @@ int main(int argc, char** argv) {
         "sched_exec=%llu | parallel_w=%u | refl=%u | plugins=%zu | plugin_ticks=%llu | plugin_bt=%llu | plugin_imp=%llu | "
         "ai=%zu | nav_polys=%u | nav_detour=%s | crowd=%u | particles=%u | ribbon=%u | audio=%u | "
         "lights=%u | custom_mats=%zu | save_ok=%s | bak_ok=%s | pause_ok=%s | replay_ok=%s | "
+        "mp_test=%s | mp_profile=%.*s | mp_handoffs=%llu | mp_lag_hits=%llu/%llu | mp_loss=%llu | mp_reorder=%llu | mp_ok=%s | "
         "p3=%s | backend=%s | ticks=%llu | fps=%u | completion_verified=%s | live_bytes=%llu\n",
         victory ? "true" : "false",
         waves_cleared,
@@ -2290,6 +2380,15 @@ int main(int argc, char** argv) {
         bak_fallback_ok ? "true" : "false",
         pause_menu_ok ? "true" : "false",
         replay_ok ? "true" : "false",
+        opts.multiplayer_test ? "true" : "false",
+        static_cast<int>(network::to_string(opts.net_profile).size()),
+        network::to_string(opts.net_profile).data(),
+        static_cast<unsigned long long>(mp_final_stats.handoffs_completed),
+        static_cast<unsigned long long>(mp_final_stats.lag_comp_hits),
+        static_cast<unsigned long long>(mp_final_stats.lag_comp_queries),
+        static_cast<unsigned long long>(mp_impair_telem.dropped_loss),
+        static_cast<unsigned long long>(mp_impair_telem.reordered),
+        mp_ok ? "true" : "false",
         opts.p3_all ? "true" : "false",
         active_backend_name.c_str(),
         static_cast<unsigned long long>(total_fixed_ticks),
@@ -2384,6 +2483,15 @@ int main(int argc, char** argv) {
         metrics.set("bak_fallback_ok", bak_fallback_ok);
         metrics.set("pause_menu_ok", pause_menu_ok);
         metrics.set("replay_ok", replay_ok);
+        metrics.set("mp_test", opts.multiplayer_test);
+        metrics.set("mp_profile", std::string(network::to_string(opts.net_profile)));
+        metrics.set("mp_ok", mp_ok);
+        metrics.set("mp_handoffs", mp_final_stats.handoffs_completed);
+        metrics.set("mp_lag_hits", mp_final_stats.lag_comp_hits);
+        metrics.set("mp_dropped_loss", mp_impair_telem.dropped_loss);
+        metrics.set("mp_reordered", mp_impair_telem.reordered);
+        metrics.set("mp_duplicated", mp_impair_telem.duplicated);
+        metrics.set("mp_avg_delay_ms", mp_impair_telem.avg_added_delay_ms);
         metrics.set("shader_dir", shader_dir_str);
         metrics.set("shader_dir_source", shader_dir_source);
         metrics.set("external_shaders_loaded", static_cast<uint64_t>(external_shaders_loaded));

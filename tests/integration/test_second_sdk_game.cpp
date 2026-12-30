@@ -201,6 +201,7 @@ STRATUM_TEST(relocated_full_gpu_sdk_second_standalone_game_e2e) {
     {
         std::error_code ec;
         STRATUM_EXPECT_TRUE(fs::is_directory(cmake_dir, ec));
+        STRATUM_EXPECT_TRUE(fs::is_regular_file(sdk_moved / "include" / "stratum" / "network" / "impairment.hpp", ec));
         size_t cmake_files = 0u;
         for (const auto& entry : fs::recursive_directory_iterator(cmake_dir, ec)) {
             if (!entry.is_regular_file() || entry.path().extension() != ".cmake") continue;
@@ -588,6 +589,8 @@ STRATUM_TEST(relocated_full_gpu_sdk_second_standalone_game_e2e) {
                 "--width", "320",
                 "--height", "180",
                 "--sim-ticks", "180",
+                "--multiplayer-test",
+                "--net-profile", "hostile",
                 "--verify-completion",
                 "--json-report", pkg_report.string()
             },
@@ -599,6 +602,7 @@ STRATUM_TEST(relocated_full_gpu_sdk_second_standalone_game_e2e) {
         }
         STRATUM_EXPECT_TRUE(pkg_rc.has_value() && *pkg_rc == 0);
         STRATUM_EXPECT_TRUE(pkg_out.find("victory=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(pkg_out.find("mp_ok=true") != std::string::npos);
         STRATUM_EXPECT_TRUE(pkg_out.find("live_bytes=0") != std::string::npos);
 
         auto prep = scene::parse_json(read_text_file(pkg_report));
