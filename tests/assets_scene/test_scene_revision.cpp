@@ -9,12 +9,14 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1758,6 +1760,478 @@ STRATUM_TEST(scene_write_condition_multiprocess_concurrent_first_save) {
             STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
         }
 #endif
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(scene_file_lock_mt_contention_timeout_and_move_semantics) {
+    TempDirGuard tmp("r3_mt_lock_tsan");
+    const fs::path scene_a = tmp.path / "mt_lock_a.stscene";
+    const fs::path scene_a_alias = tmp.path / "." / "mt_lock_a.stscene";
+    const fs::path scene_b = tmp.path / "mt_lock_b.stscene";
+
+    {
+        const SceneDocument base = make_base_scene();
+        STRATUM_EXPECT_TRUE(save_stscene_atomic(scene_a, base).has_value());
+        STRATUM_EXPECT_TRUE(save_stscene_atomic(scene_b, base).has_value());
+
+        // 1. Immediate timeout_ms == 0 try, same-thread non-recursive timeout, canonical alias contention,
+        //    positive timeout duration, and prompt wakeup on notify_one() release.
+        auto lock_a = SceneFileLock::acquire(scene_a);
+        STRATUM_EXPECT_TRUE(lock_a.has_value() && lock_a->is_locked());
+        STRATUM_EXPECT_TRUE(lock_a->matches_path(scene_a));
+        STRATUM_EXPECT_TRUE(lock_a->matches_path(scene_a_alias));
+
+        // Same-thread re-acquire with timeout_ms == 0 fails immediately without deadlock or UB.
+        {
+            SceneLockOptions zero_opts{};
+            zero_opts.timeout_ms = 0u;
+            auto same_thread_zero = SceneFileLock::acquire(scene_a, zero_opts);
+            STRATUM_EXPECT_FALSE(same_thread_zero.has_value());
+            STRATUM_EXPECT_TRUE(lock_a->is_locked());
+        }
+
+        // Cross-thread immediate try (timeout_ms == 0) via both canonical & alias paths fails promptly.
+        {
+            std::atomic<bool> canon_failed{false};
+            std::atomic<bool> alias_failed{false};
+            std::atomic<int64_t> elapsed_ms{-1};
+            std::thread t([&]() {
+                const auto t0 = std::chrono::steady_clock::now();
+                SceneLockOptions zero_opts{};
+                zero_opts.timeout_ms = 0u;
+                auto r1 = SceneFileLock::acquire(scene_a, zero_opts);
+                auto r2 = SceneFileLock::acquire(scene_a_alias, zero_opts);
+                elapsed_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - t0)
+                                     .count(),
+                                 std::memory_order_release);
+                canon_failed.store(!r1.has_value(), std::memory_order_release);
+                alias_failed.store(!r2.has_value(), std::memory_order_release);
+            });
+            t.join();
+            STRATUM_EXPECT_TRUE(canon_failed.load(std::memory_order_acquire));
+            STRATUM_EXPECT_TRUE(alias_failed.load(std::memory_order_acquire));
+            STRATUM_EXPECT_TRUE(elapsed_ms.load(std::memory_order_acquire) < 500);
+        }
+
+        // Positive timeout waits until deadline (spurious-wakeup safe) when lock remains held.
+        {
+            std::atomic<bool> timed_out{false};
+            std::atomic<int64_t> waited_ms{-1};
+            std::thread t([&]() {
+                const auto t0 = std::chrono::steady_clock::now();
+                SceneLockOptions opts{};
+                opts.timeout_ms = 60u;
+                auto res = SceneFileLock::acquire(scene_a, opts);
+                waited_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count(),
+                                std::memory_order_release);
+                timed_out.store(!res.has_value(), std::memory_order_release);
+            });
+            t.join();
+            STRATUM_EXPECT_TRUE(timed_out.load(std::memory_order_acquire));
+            STRATUM_EXPECT_TRUE(waited_ms.load(std::memory_order_acquire) >= 40);
+        }
+
+        // Waiting thread with long timeout wakes promptly when holder releases lock.
+        {
+            std::mutex ready_mu;
+            std::condition_variable ready_cv;
+            bool waiter_started = false;
+            std::atomic<bool> acquired{false};
+            std::atomic<int64_t> wake_ms{-1};
+            uint64_t shared_payload = 0u;
+
+            std::thread waiter([&]() {
+                {
+                    std::lock_guard<std::mutex> lk(ready_mu);
+                    waiter_started = true;
+                }
+                ready_cv.notify_one();
+
+                const auto t0 = std::chrono::steady_clock::now();
+                SceneLockOptions opts{};
+                opts.timeout_ms = 5000u;
+                auto res = SceneFileLock::acquire(scene_a, opts);
+                wake_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count(),
+                              std::memory_order_release);
+                if (res && res->is_locked()) {
+                    // Non-atomic read synchronized strictly via SceneFileLock unlock -> acquire!
+                    if (shared_payload == 0xC0FFEE42ULL) {
+                        acquired.store(true, std::memory_order_release);
+                    }
+                    res->unlock();
+                }
+            });
+
+            {
+                std::unique_lock<std::mutex> lk(ready_mu);
+                ready_cv.wait(lk, [&]() { return waiter_started; });
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            shared_payload = 0xC0FFEE42ULL;
+            lock_a->unlock();
+            waiter.join();
+
+            STRATUM_EXPECT_TRUE(acquired.load(std::memory_order_acquire));
+            STRATUM_EXPECT_TRUE(wake_ms.load(std::memory_order_acquire) < 2500);
+        }
+
+        // 2. Move construction, move assignment (into empty & already-locked), double-unlock, and
+        //    cross-thread ownership handoff (legal & TSan-clean with cv+bool lock).
+        {
+            auto lk_a = SceneFileLock::acquire(scene_a);
+            auto lk_b = SceneFileLock::acquire(scene_b);
+            STRATUM_EXPECT_TRUE(lk_a.has_value() && lk_a->is_locked());
+            STRATUM_EXPECT_TRUE(lk_b.has_value() && lk_b->is_locked());
+
+            // Move-construct from lk_a
+            SceneFileLock moved_a(std::move(*lk_a));
+            STRATUM_EXPECT_FALSE(lk_a->is_locked());
+            STRATUM_EXPECT_TRUE(moved_a.is_locked());
+            STRATUM_EXPECT_TRUE(moved_a.matches_path(scene_a));
+
+            // Move-assign moved_a into lk_b -> MUST release scene_b and keep scene_a locked!
+            *lk_b = std::move(moved_a);
+            STRATUM_EXPECT_FALSE(moved_a.is_locked());
+            STRATUM_EXPECT_TRUE(lk_b->is_locked());
+            STRATUM_EXPECT_TRUE(lk_b->matches_path(scene_a));
+            STRATUM_EXPECT_FALSE(lk_b->matches_path(scene_b));
+
+            {
+                SceneLockOptions zero_opts{};
+                zero_opts.timeout_ms = 0u;
+                // scene_b was unlocked by move-assignment -> immediately acquirable!
+                auto probe_b = SceneFileLock::acquire(scene_b, zero_opts);
+                STRATUM_EXPECT_TRUE(probe_b.has_value() && probe_b->is_locked());
+                probe_b->unlock();
+                probe_b->unlock(); // idempotent double unlock
+                // scene_a is STILL locked by *lk_b -> immediate try fails!
+                auto probe_a = SceneFileLock::acquire(scene_a, zero_opts);
+                STRATUM_EXPECT_FALSE(probe_a.has_value());
+            }
+
+            // Cross-thread move handoff: unlock *lk_b on a different thread while a waiter blocks!
+            uint64_t handoff_value = 100u;
+            SceneFileLock transfer_lock = std::move(*lk_b);
+            STRATUM_EXPECT_FALSE(lk_b->is_locked());
+            STRATUM_EXPECT_TRUE(transfer_lock.is_locked());
+
+            std::atomic<bool> next_holder_ok{false};
+            std::thread releaser([lk = std::move(transfer_lock), &handoff_value]() mutable {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                handoff_value = 200u;
+                lk.unlock();
+            });
+            std::thread waiter([&]() {
+                SceneLockOptions opts{};
+                opts.timeout_ms = 5000u;
+                auto res = SceneFileLock::acquire(scene_a, opts);
+                if (res && res->is_locked()) {
+                    if (handoff_value == 200u) {
+                        next_holder_ok.store(true, std::memory_order_release);
+                    }
+                    res->unlock();
+                }
+            });
+            releaser.join();
+            waiter.join();
+            STRATUM_EXPECT_TRUE(next_holder_ok.load(std::memory_order_acquire));
+            STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+        }
+
+        // 3. 8-thread contention storm mixing generous, short, and zero timeouts on canonical + alias paths.
+        {
+            constexpr uint32_t kGenerousThreads = 4u;
+            constexpr uint32_t kTimeoutThreads = 4u;
+            constexpr uint32_t kTotalThreads = kGenerousThreads + kTimeoutThreads;
+            constexpr uint32_t kRounds = 20u;
+
+            std::mutex start_mu;
+            std::condition_variable start_cv;
+            uint32_t ready_count = 0u;
+            bool go = false;
+
+            std::atomic<bool> in_cs{false};
+            std::atomic<uint32_t> overlap_violations{0u};
+            std::atomic<uint32_t> generous_acquisitions{0u};
+            std::atomic<uint32_t> short_acquisitions{0u};
+            std::atomic<uint32_t> short_timeouts{0u};
+            uint64_t unprotected_shared_counter = 0u; // Strictly guarded by SceneFileLock (TSan checks!)
+
+            std::vector<std::thread> workers;
+            workers.reserve(kTotalThreads);
+            for (uint32_t tid = 0u; tid < kTotalThreads; ++tid) {
+                workers.emplace_back([&, tid]() {
+                    {
+                        std::unique_lock<std::mutex> lk(start_mu);
+                        ++ready_count;
+                        start_cv.notify_all();
+                        start_cv.wait(lk, [&]() { return go; });
+                    }
+                    const bool generous = (tid < kGenerousThreads);
+                    for (uint32_t r = 0u; r < kRounds; ++r) {
+                        const fs::path& target = ((tid + r) % 2u == 0u) ? scene_a : scene_a_alias;
+                        SceneLockOptions opts{};
+                        if (generous) {
+                            opts.timeout_ms = 5000u;
+                        } else {
+                            opts.timeout_ms = (r % 2u == 0u) ? 0u : 5u;
+                        }
+                        auto lk = SceneFileLock::acquire(target, opts);
+                        if (lk) {
+                            if (in_cs.exchange(true, std::memory_order_acq_rel)) {
+                                overlap_violations.fetch_add(1u, std::memory_order_relaxed);
+                            }
+                            ++unprotected_shared_counter;
+                            if (generous && (r % 4u == 0u)) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            } else {
+                                std::this_thread::yield();
+                            }
+                            in_cs.store(false, std::memory_order_release);
+                            lk->unlock();
+                            if (generous) {
+                                generous_acquisitions.fetch_add(1u, std::memory_order_relaxed);
+                            } else {
+                                short_acquisitions.fetch_add(1u, std::memory_order_relaxed);
+                            }
+                        } else if (!generous) {
+                            short_timeouts.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+
+            {
+                std::unique_lock<std::mutex> lk(start_mu);
+                start_cv.wait(lk, [&]() { return ready_count == kTotalThreads; });
+                go = true;
+            }
+            start_cv.notify_all();
+
+            for (auto& w : workers) {
+                w.join();
+            }
+
+            STRATUM_EXPECT_EQ(overlap_violations.load(), 0u);
+            STRATUM_EXPECT_EQ(generous_acquisitions.load(), kGenerousThreads * kRounds);
+            STRATUM_EXPECT_EQ(short_acquisitions.load() + short_timeouts.load(), kTimeoutThreads * kRounds);
+            STRATUM_EXPECT_EQ(unprotected_shared_counter,
+                              static_cast<uint64_t>(generous_acquisitions.load() + short_acquisitions.load()));
+            STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(scene_revision_mt_concurrent_first_save_and_merge_stress) {
+    TempDirGuard tmp("r3_mt_first_merge");
+
+    {
+        // Part A: 6 threads racing on MustBeAbsent first-save across 5 fresh scene paths ->
+        // EXACTLY 1 winner and EXACTLY 5 Conflicts with target_already_exists == true per trial!
+        constexpr uint32_t kTrials = 5u;
+        constexpr uint32_t kThreads = 6u;
+
+        for (uint32_t trial = 0u; trial < kTrials; ++trial) {
+            const fs::path trial_scene = tmp.path / std::format("mt_first_save_{}.stscene", trial);
+
+            std::mutex start_mu;
+            std::condition_variable start_cv;
+            uint32_t ready_count = 0u;
+            bool go = false;
+
+            std::atomic<uint32_t> winners{0u};
+            std::atomic<uint32_t> conflicts{0u};
+            std::atomic<uint32_t> unexpected_errors{0u};
+            std::mutex rev_mu;
+            std::string winner_rev;
+            std::vector<std::string> observed_actual_revs;
+
+            std::vector<std::thread> threads;
+            threads.reserve(kThreads);
+            for (uint32_t tid = 0u; tid < kThreads; ++tid) {
+                threads.emplace_back([&, tid]() {
+                    SceneDocument doc{};
+                    doc.name = "MtFirstSaveTrial";
+                    doc.schema_version = kCurrentSceneSchemaVersion;
+                    SceneEntity ent{};
+                    ent.name = std::format("FirstSave_T{}", tid);
+                    ent.pos = Float3{static_cast<float>(tid), 1.0f, 0.0f};
+                    ent.mesh = "proc://cube";
+                    doc.entities.push_back(std::move(ent));
+
+                    {
+                        std::unique_lock<std::mutex> lk(start_mu);
+                        ++ready_count;
+                        start_cv.notify_all();
+                        start_cv.wait(lk, [&]() { return go; });
+                    }
+
+                    SceneRevision new_rev{};
+                    SaveConflictInfo cinfo{};
+                    SceneLockOptions opts{};
+                    opts.timeout_ms = 5000u;
+                    Status st = save_stscene_atomic(
+                        trial_scene, doc, SceneWriteCondition::must_be_absent(), &new_rev, &cinfo, opts);
+                    if (st) {
+                        winners.fetch_add(1u, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lk(rev_mu);
+                        winner_rev = new_rev.token;
+                    } else if (st.error().code == ErrorCode::Conflict &&
+                               cinfo.target_already_exists &&
+                               cinfo.expected_revision == "<absent>" &&
+                               !cinfo.actual_revision.empty()) {
+                        conflicts.fetch_add(1u, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lk(rev_mu);
+                        observed_actual_revs.push_back(cinfo.actual_revision);
+                    } else {
+                        unexpected_errors.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                });
+            }
+
+            {
+                std::unique_lock<std::mutex> lk(start_mu);
+                start_cv.wait(lk, [&]() { return ready_count == kThreads; });
+                go = true;
+            }
+            start_cv.notify_all();
+
+            for (auto& t : threads) {
+                t.join();
+            }
+
+            STRATUM_EXPECT_EQ(unexpected_errors.load(), 0u);
+            STRATUM_EXPECT_EQ(winners.load(), 1u);
+            STRATUM_EXPECT_EQ(conflicts.load(), kThreads - 1u);
+            STRATUM_EXPECT_FALSE(winner_rev.empty());
+            for (const std::string& rev : observed_actual_revs) {
+                STRATUM_EXPECT_EQ(rev, winner_rev);
+            }
+            auto loaded = load_stscene(trial_scene);
+            STRATUM_EXPECT_TRUE(loaded.has_value());
+            if (loaded) {
+                STRATUM_EXPECT_TRUE(validate_scene(*loaded).has_value());
+                STRATUM_EXPECT_EQ(loaded->entities.size(), 1u);
+            }
+        }
+        STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+
+        // Part B: 6 threads racing on an initially nonexistent scene with MustBeAbsent -> 3-way merge
+        //         -> ExpectedRevision CAS retry -> ALL 6 unique entities preserved with 0 lost updates!
+        {
+            const fs::path merge_scene = tmp.path / "mt_first_merge.stscene";
+            SceneDocument empty_base{};
+            empty_base.name = "MtFirstMerge";
+            empty_base.schema_version = kCurrentSceneSchemaVersion;
+
+            std::mutex start_mu;
+            std::condition_variable start_cv;
+            uint32_t ready_count = 0u;
+            bool go = false;
+
+            std::atomic<uint32_t> committed{0u};
+            std::atomic<uint32_t> merge_failures{0u};
+
+            std::vector<std::thread> threads;
+            threads.reserve(kThreads);
+            for (uint32_t tid = 0u; tid < kThreads; ++tid) {
+                threads.emplace_back([&, tid]() {
+                    SceneDocument local_doc = empty_base;
+                    SceneEntity ent{};
+                    ent.name = std::format("Merged_T{}", tid);
+                    ent.pos = Float3{static_cast<float>(tid) * 2.0f, 1.5f, 0.0f};
+                    ent.mesh = "proc://sphere";
+                    local_doc.entities.push_back(std::move(ent));
+
+                    {
+                        std::unique_lock<std::mutex> lk(start_mu);
+                        ++ready_count;
+                        start_cv.notify_all();
+                        start_cv.wait(lk, [&]() { return go; });
+                    }
+
+                    bool saved = false;
+                    SceneLockOptions opts{};
+                    opts.timeout_ms = 5000u;
+                    for (uint32_t attempt = 0u; attempt < 64u && !saved; ++attempt) {
+                        if (attempt == 0u) {
+                            Status st = save_stscene_atomic(
+                                merge_scene, local_doc, SceneWriteCondition::must_be_absent(), nullptr, nullptr, opts);
+                            if (st) {
+                                saved = true;
+                                break;
+                            }
+                            if (st.error().code != ErrorCode::Conflict) {
+                                merge_failures.fetch_add(1u, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+
+                        auto lk = SceneFileLock::acquire(merge_scene, opts);
+                        if (!lk) {
+                            merge_failures.fetch_add(1u, std::memory_order_relaxed);
+                            break;
+                        }
+                        auto disk_doc = load_stscene(merge_scene);
+                        if (!disk_doc) {
+                            merge_failures.fetch_add(1u, std::memory_order_relaxed);
+                            break;
+                        }
+                        const SceneRevision disk_rev = compute_scene_revision(*disk_doc);
+                        const SceneMergeResult merged = merge_scene_documents(empty_base, local_doc, *disk_doc);
+                        if (merged.has_conflicts()) {
+                            merge_failures.fetch_add(1u, std::memory_order_relaxed);
+                            break;
+                        }
+                        Status st = save_stscene_atomic_locked(
+                            *lk, merge_scene, merged.merged_doc, SceneWriteCondition::expected(disk_rev.token));
+                        if (st) {
+                            saved = true;
+                        } else if (st.error().code != ErrorCode::Conflict) {
+                            merge_failures.fetch_add(1u, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    if (saved) {
+                        committed.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                });
+            }
+
+            {
+                std::unique_lock<std::mutex> lk(start_mu);
+                start_cv.wait(lk, [&]() { return ready_count == kThreads; });
+                go = true;
+            }
+            start_cv.notify_all();
+
+            for (auto& t : threads) {
+                t.join();
+            }
+
+            STRATUM_EXPECT_EQ(merge_failures.load(), 0u);
+            STRATUM_EXPECT_EQ(committed.load(), kThreads);
+            STRATUM_EXPECT_FALSE(has_sidecar_lock_or_tmp_files(tmp.path));
+
+            auto final_doc = load_stscene(merge_scene);
+            STRATUM_EXPECT_TRUE(final_doc.has_value());
+            if (final_doc) {
+                STRATUM_EXPECT_TRUE(validate_scene(*final_doc).has_value());
+                STRATUM_EXPECT_EQ(final_doc->entities.size(), kThreads);
+                for (uint32_t tid = 0u; tid < kThreads; ++tid) {
+                    STRATUM_EXPECT_TRUE(find_entity(*final_doc, std::format("Merged_T{}", tid)) != nullptr);
+                }
+            }
+        }
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

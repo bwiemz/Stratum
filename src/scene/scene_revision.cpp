@@ -12,6 +12,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <format>
 #include <fstream>
@@ -52,10 +53,49 @@
 
 namespace stratum::scene {
 
+namespace detail {
+
+// Portable, TSan-clean per-path in-process timed lock built on std::mutex +
+// std::condition_variable + boolean locked state. Avoids std::timed_mutex::try_lock_until,
+// which lowers to pthread_mutex_clocklock (unintercepted by GCC libtsan and broken under
+// Clang + libstdc++ 14).
+struct SceneInprocLockState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool locked = false;
+
+    [[nodiscard]] bool try_lock_until(std::chrono::steady_clock::time_point deadline,
+                                      uint32_t timeout_ms) {
+        std::unique_lock<std::mutex> lk(mutex);
+        if (!locked) {
+            locked = true;
+            return true;
+        }
+        if (timeout_ms == 0u) {
+            return false;
+        }
+        if (!cv.wait_until(lk, deadline, [this]() noexcept { return !locked; })) {
+            return false;
+        }
+        locked = true;
+        return true;
+    }
+
+    void unlock() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            locked = false;
+        }
+        cv.notify_one();
+    }
+};
+
+} // namespace detail
+
 namespace {
 
 // ============================================================================
-// Per-Path In-Process Timed Mutex Registry (Zero Hash-Stripe Collisions)
+// Per-Path In-Process Timed Lock Registry (Zero Hash-Stripe Collisions)
 // ============================================================================
 
 std::string canonical_lock_key(const std::filesystem::path& path) {
@@ -71,11 +111,11 @@ std::string canonical_lock_key(const std::filesystem::path& path) {
     return path.lexically_normal().generic_string();
 }
 
-struct InprocMutexRegistry {
+struct InprocLockRegistry {
     std::mutex guard;
-    std::unordered_map<std::string, std::weak_ptr<std::timed_mutex>> table;
+    std::unordered_map<std::string, std::weak_ptr<detail::SceneInprocLockState>> table;
 
-    std::shared_ptr<std::timed_mutex> get_or_create(const std::string& key) {
+    std::shared_ptr<detail::SceneInprocLockState> get_or_create(const std::string& key) {
         std::lock_guard<std::mutex> lk(guard);
         auto it = table.find(key);
         if (it != table.end()) {
@@ -83,7 +123,7 @@ struct InprocMutexRegistry {
                 return existing;
             }
         }
-        auto created = std::make_shared<std::timed_mutex>();
+        auto created = std::make_shared<detail::SceneInprocLockState>();
         table[key] = created;
         if (table.size() > 128u) {
             std::erase_if(table, [](const auto& kv) { return kv.second.expired(); });
@@ -103,10 +143,56 @@ struct InprocMutexRegistry {
     }
 };
 
-InprocMutexRegistry& inproc_mutex_registry() {
-    static InprocMutexRegistry reg;
+InprocLockRegistry& inproc_lock_registry() {
+    static InprocLockRegistry reg;
     return reg;
 }
+
+class ScopedInprocLock {
+public:
+    ScopedInprocLock(std::shared_ptr<detail::SceneInprocLockState> state, std::string key) noexcept
+        : state_(std::move(state)), key_(std::move(key)) {}
+
+    ~ScopedInprocLock() noexcept { release(); }
+
+    ScopedInprocLock(const ScopedInprocLock&) = delete;
+    ScopedInprocLock& operator=(const ScopedInprocLock&) = delete;
+
+    [[nodiscard]] bool try_lock_until(std::chrono::steady_clock::time_point deadline,
+                                      uint32_t timeout_ms) {
+        if (!state_) {
+            return false;
+        }
+        if (state_->try_lock_until(deadline, timeout_ms)) {
+            owns_ = true;
+            return true;
+        }
+        return false;
+    }
+
+    void release() noexcept {
+        if (owns_ && state_) {
+            state_->unlock();
+            owns_ = false;
+        }
+        state_.reset();
+        if (!key_.empty()) {
+            inproc_lock_registry().prune_if_expired(key_);
+            key_.clear();
+        }
+    }
+
+    [[nodiscard]] std::shared_ptr<detail::SceneInprocLockState> detach() noexcept {
+        owns_ = false;
+        key_.clear();
+        return std::move(state_);
+    }
+
+private:
+    std::shared_ptr<detail::SceneInprocLockState> state_;
+    std::string key_;
+    bool owns_ = false;
+};
 
 int64_t unix_epoch_ms() noexcept {
     const auto now = std::chrono::system_clock::now();
@@ -1750,13 +1836,15 @@ bool try_parse_embedded_pid(std::string_view suffix, uint64_t& out_pid) noexcept
 // SceneFileLock
 // ============================================================================
 
+SceneFileLock::SceneFileLock() noexcept = default;
+
 SceneFileLock::~SceneFileLock() noexcept {
     unlock();
 }
 
 SceneFileLock::SceneFileLock(SceneFileLock&& other) noexcept
-    : inproc_mutex_(std::move(other.inproc_mutex_)),
-      inproc_lock_(std::move(other.inproc_lock_)),
+    : inproc_state_(std::move(other.inproc_state_)),
+      inproc_locked_(other.inproc_locked_),
       lock_path_(std::move(other.lock_path_)),
       canonical_scene_key_(std::move(other.canonical_scene_key_)),
       owner_token_(std::move(other.owner_token_)),
@@ -1765,6 +1853,7 @@ SceneFileLock::SceneFileLock(SceneFileLock&& other) noexcept
       lock_dev_(other.lock_dev_),
       lock_ino_(other.lock_ino_),
       file_locked_(other.file_locked_) {
+    other.inproc_locked_ = false;
     other.native_fd_ = -1;
     other.native_handle_ = nullptr;
     other.lock_dev_ = 0u;
@@ -1778,8 +1867,8 @@ SceneFileLock::SceneFileLock(SceneFileLock&& other) noexcept
 SceneFileLock& SceneFileLock::operator=(SceneFileLock&& other) noexcept {
     if (this != &other) {
         unlock();
-        inproc_mutex_ = std::move(other.inproc_mutex_);
-        inproc_lock_ = std::move(other.inproc_lock_);
+        inproc_state_ = std::move(other.inproc_state_);
+        inproc_locked_ = other.inproc_locked_;
         lock_path_ = std::move(other.lock_path_);
         canonical_scene_key_ = std::move(other.canonical_scene_key_);
         owner_token_ = std::move(other.owner_token_);
@@ -1789,6 +1878,7 @@ SceneFileLock& SceneFileLock::operator=(SceneFileLock&& other) noexcept {
         lock_ino_ = other.lock_ino_;
         file_locked_ = other.file_locked_;
 
+        other.inproc_locked_ = false;
         other.native_fd_ = -1;
         other.native_handle_ = nullptr;
         other.lock_dev_ = 0u;
@@ -1802,7 +1892,8 @@ SceneFileLock& SceneFileLock::operator=(SceneFileLock&& other) noexcept {
 }
 
 void SceneFileLock::unlock() noexcept {
-    const std::string key_to_prune = canonical_scene_key_;
+    const std::string key_to_prune = std::move(canonical_scene_key_);
+    canonical_scene_key_.clear();
     if (file_locked_) {
 #if defined(_WIN32)
         if (native_handle_ != nullptr) {
@@ -1841,16 +1932,16 @@ void SceneFileLock::unlock() noexcept {
         file_locked_ = false;
     }
     lock_path_.clear();
-    canonical_scene_key_.clear();
     owner_token_.clear();
     lock_dev_ = 0u;
     lock_ino_ = 0u;
-    if (inproc_lock_.owns_lock()) {
-        inproc_lock_.unlock();
+    if (inproc_locked_ && inproc_state_) {
+        inproc_state_->unlock();
     }
-    inproc_mutex_.reset();
+    inproc_locked_ = false;
+    inproc_state_.reset();
     if (!key_to_prune.empty()) {
-        inproc_mutex_registry().prune_if_expired(key_to_prune);
+        inproc_lock_registry().prune_if_expired(key_to_prune);
     }
 }
 
@@ -1886,22 +1977,20 @@ Result<SceneFileLock> SceneFileLock::acquire(const std::filesystem::path& scene_
     }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(opts.timeout_ms);
-    const std::string scene_key = canonical_lock_key(scene_path);
-    std::shared_ptr<std::timed_mutex> mu = inproc_mutex_registry().get_or_create(scene_key);
-
-    std::unique_lock<std::timed_mutex> inproc(*mu, std::defer_lock);
-    if (!inproc.try_lock_until(deadline)) {
+    std::string scene_key = canonical_lock_key(scene_path);
+    ScopedInprocLock inproc_guard(inproc_lock_registry().get_or_create(scene_key), scene_key);
+    if (!inproc_guard.try_lock_until(deadline, opts.timeout_ms)) {
         return std::unexpected(make_error(
             ErrorCode::IoError,
             "Timed out waiting for in-process scene lock on '" + scene_path.string() + "'"));
     }
 
-    const std::filesystem::path lock_path = lock_path_for(scene_path);
+    std::filesystem::path lock_path = lock_path_for(scene_path);
     static std::atomic<uint64_t> s_lock_seq{0u};
     const uint64_t seq = s_lock_seq.fetch_add(1u, std::memory_order_relaxed);
     const uint64_t my_pid = core::os_pid();
     const std::string my_host = core::os_hostname();
-    const std::string my_token = generate_owner_token(my_pid, seq);
+    std::string my_token = generate_owner_token(my_pid, seq);
     const uint64_t jitter_seed = fnv1a_64(my_token);
 
     uint32_t attempt = 0u;
@@ -1995,11 +2084,11 @@ Result<SceneFileLock> SceneFileLock::acquire(const std::filesystem::path& scene_
         }
 
         SceneFileLock guard;
-        guard.inproc_mutex_ = std::move(mu);
-        guard.inproc_lock_ = std::move(inproc);
-        guard.lock_path_ = lock_path;
-        guard.canonical_scene_key_ = scene_key;
-        guard.owner_token_ = my_token;
+        guard.inproc_state_ = inproc_guard.detach();
+        guard.inproc_locked_ = true;
+        guard.lock_path_ = std::move(lock_path);
+        guard.canonical_scene_key_ = std::move(scene_key);
+        guard.owner_token_ = std::move(my_token);
         guard.native_handle_ = static_cast<void*>(h);
         guard.lock_dev_ = vol_id;
         guard.lock_ino_ = file_idx;
@@ -2089,11 +2178,11 @@ Result<SceneFileLock> SceneFileLock::acquire(const std::filesystem::path& scene_
         }
 
         SceneFileLock guard;
-        guard.inproc_mutex_ = std::move(mu);
-        guard.inproc_lock_ = std::move(inproc);
-        guard.lock_path_ = lock_path;
-        guard.canonical_scene_key_ = scene_key;
-        guard.owner_token_ = my_token;
+        guard.inproc_state_ = inproc_guard.detach();
+        guard.inproc_locked_ = true;
+        guard.lock_path_ = std::move(lock_path);
+        guard.canonical_scene_key_ = std::move(scene_key);
+        guard.owner_token_ = std::move(my_token);
         guard.native_fd_ = fd;
         guard.lock_dev_ = static_cast<uint64_t>(st_fd.st_dev);
         guard.lock_ino_ = static_cast<uint64_t>(st_fd.st_ino);

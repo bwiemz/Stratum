@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,6 +13,10 @@
 #include <vector>
 
 namespace stratum::scene {
+
+namespace detail {
+struct SceneInprocLockState;
+} // namespace detail
 
 struct SceneRevision {
     uint64_t hash = 0;
@@ -83,10 +86,11 @@ struct SceneMergeResult {
 
 // RAII OS-kernel advisory sidecar lock (`<scene_path>.lock`) using POSIX `flock` + inode
 // verification (Win32 `LockFileEx` + file-ID verification), PID/host/timestamp/token ownership
-// verification, race-free stale lock recovery, and per-path in-process timed mutex serialization.
+// verification, race-free stale lock recovery, and per-path in-process condition-variable timed
+// lock serialization.
 class SceneFileLock {
 public:
-    SceneFileLock() = default;
+    SceneFileLock() noexcept;
     ~SceneFileLock() noexcept;
 
     SceneFileLock(const SceneFileLock&) = delete;
@@ -107,9 +111,8 @@ public:
                                                        const SceneLockOptions& opts = {});
 
 private:
-    // Note: inproc_mutex_ MUST precede inproc_lock_ so inproc_lock_ unlocks before mutex release.
-    std::shared_ptr<std::timed_mutex> inproc_mutex_;
-    std::unique_lock<std::timed_mutex> inproc_lock_;
+    std::shared_ptr<detail::SceneInprocLockState> inproc_state_;
+    bool inproc_locked_ = false;
     std::filesystem::path lock_path_;
     std::string canonical_scene_key_;
     std::string owner_token_;
