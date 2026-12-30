@@ -4,6 +4,7 @@ set(_rhi_core_sources
     backend_plan.cpp
     feature_report.cpp
     pipeline_cache.cpp
+    pipeline_prewarm.cpp
     rhi_device.cpp
     shader_cache.cpp
     shader_paths.cpp

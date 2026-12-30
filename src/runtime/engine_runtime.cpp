@@ -4,12 +4,14 @@
 #include "stratum/assets/texture.hpp"
 #include "stratum/audio/audio_stream.hpp"
 #include "stratum/core/crash_reporter.hpp"
+#include "stratum/core/hash.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/physics/cloth_sim.hpp"
 #include "stratum/physics/hair_sim.hpp"
+#include "stratum/rhi/shader_cache.hpp"
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scripting/script_host.hpp"
@@ -108,6 +110,16 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
     StagedSubsystems staged{};
 
     // 1. Stage GPU custom MaterialGraphs (.stmat -> SPIR-V)
+    std::unique_ptr<rhi::ShaderCache> scoped_shader_cache;
+    rhi::ShaderCache* active_shader_cache = nullptr;
+    if (config_.enable_pipeline_cache && !config_.pipeline_cache_dir.empty()) {
+        rhi::ShaderCacheConfig scfg{};
+        scfg.cache_dir = config_.pipeline_cache_dir / "shaders";
+        scfg.enable_disk_persistence = true;
+        scoped_shader_cache = std::make_unique<rhi::ShaderCache>(std::move(scfg));
+        active_shader_cache = scoped_shader_cache.get();
+    }
+
     std::unordered_set<std::string> seen_materials;
     for (const scene::SceneEntity& se : doc.entities) {
         if (!se.material_graph_uri.empty() && seen_materials.insert(se.material_graph_uri).second) {
@@ -150,9 +162,9 @@ Result<EngineRuntime::StagedSubsystems> EngineRuntime::stage_scene_subsystems(
                     }
                 }
                 if (spv_words.empty() &&
-                    (scene::has_cached_material_spv(comp_res->glsl_fragment_source) || has_glslc)) {
+                    (scene::has_cached_material_spv(comp_res->glsl_fragment_source, active_shader_cache) || has_glslc)) {
                     auto cres = scene::compile_material_glsl_to_spv(
-                        comp_res->glsl_fragment_source, mp.filename().string());
+                        comp_res->glsl_fragment_source, mp.filename().string(), active_shader_cache);
                     if (!cres) {
                         return std::unexpected(cres.error());
                     }
@@ -326,17 +338,29 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
             }
         }
 
-        // 5. Register Rank 20 custom MaterialGraph Vulkan pipelines
+        // 5. Register Rank 20 / Rank 9 custom MaterialGraph Vulkan pipelines via async prewarm queue
+        std::unique_ptr<rhi::ShaderCache> scoped_fb_cache;
+        rhi::ShaderCache* active_fb_cache = nullptr;
+        if (config_.enable_pipeline_cache && !config_.pipeline_cache_dir.empty()) {
+            rhi::ShaderCacheConfig scfg{};
+            scfg.cache_dir = config_.pipeline_cache_dir / "shaders";
+            scfg.enable_disk_persistence = true;
+            scoped_fb_cache = std::make_unique<rhi::ShaderCache>(std::move(scfg));
+            active_fb_cache = scoped_fb_cache.get();
+        }
+        bool submitted_any_async = false;
         for (StagedSubsystems::StagedMaterialGraph& sm : staged.custom_materials) {
             if (sm.spv_words.empty()) {
                 continue;
             }
+            std::string active_glsl = sm.compiled.glsl_fragment_source;
             if (!renderer_.bindless_textures_active()) {
                 const std::string fb_glsl = scene::make_non_bindless_material_glsl(
                     sm.compiled.glsl_fragment_source);
-                if (scene::has_cached_material_spv(fb_glsl) || !scene::find_glslc_executable().empty()) {
-                    if (auto fb_spv = scene::compile_material_glsl_to_spv(fb_glsl, sm.uri)) {
+                if (scene::has_cached_material_spv(fb_glsl, active_fb_cache) || !scene::find_glslc_executable().empty()) {
+                    if (auto fb_spv = scene::compile_material_glsl_to_spv(fb_glsl, sm.uri, active_fb_cache)) {
                         sm.spv_words = std::move(*fb_spv);
+                        active_glsl = fb_glsl;
                     }
                 }
             }
@@ -347,10 +371,29 @@ Status EngineRuntime::commit_staged_subsystems(StagedSubsystems& staged,
                     ps.name, ps.slot_index, static_cast<uint8_t>(ps.type), ps.default_value
                 });
             }
-            if (auto st = renderer_.register_custom_material_spv(
-                    sm.material_id, sm.spv_words, sm.compiled.alpha_blend, rslots); !st) {
-                return st;
+            if (config_.enable_async_pipeline_prewarm && renderer_.active_backend() == rhi::RhiBackendKind::Vulkan) {
+                render::CustomMaterialSourceDesc src{};
+                src.material_id = sm.material_id;
+                src.material_graph_hash = sm.compiled.graph_hash;
+                src.content_hash = fnv1a_64(active_glsl);
+                src.alpha_blend = sm.compiled.alpha_blend;
+                src.debug_name = sm.uri;
+                src.parameter_slots = std::move(rslots);
+                src.spv_words = std::move(sm.spv_words);
+                auto sres = renderer_.submit_custom_material_async(std::move(src), rhi::PrewarmPriority::Normal);
+                if (!sres) {
+                    return std::unexpected(sres.error());
+                }
+                submitted_any_async = true;
+            } else {
+                if (auto st = renderer_.register_custom_material_spv(
+                        sm.material_id, sm.spv_words, sm.compiled.alpha_blend, rslots); !st) {
+                    return st;
+                }
             }
+        }
+        if (submitted_any_async && config_.wait_prewarm_on_scene_load) {
+            (void)renderer_.wait_for_prewarm(0u);
         }
     }
 
@@ -481,6 +524,8 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
         rcfg.enable_pbr_maps = config_.enable_pbr_maps;
         rcfg.pipeline_cache_dir = config_.pipeline_cache_dir;
         rcfg.enable_pipeline_cache = config_.enable_pipeline_cache;
+        rcfg.enable_async_pipeline_prewarm = config_.enable_async_pipeline_prewarm;
+        rcfg.hitch_threshold_ms = config_.hitch_threshold_ms;
         rcfg.streaming_upload_budget_bytes_per_frame = config_.streaming_upload_budget_bytes_per_frame;
         if (have_initial_scene) {
             rcfg.ambient_color = initial_staged.document().settings.ambient;
@@ -1823,6 +1868,174 @@ Result<scene::CompiledMaterialGraph> EngineRuntime::compile_and_register_materia
         return std::unexpected(res.error);
     }
     return std::move(res.compiled);
+}
+
+Result<uint64_t> EngineRuntime::compile_and_register_material_graph_async(
+    const scene::MaterialGraph& graph,
+    const scene::MaterialCompileOptions& in_opts,
+    std::string_view debug_name,
+    uint64_t override_material_id,
+    rhi::PrewarmPriority priority) {
+    scene::MaterialCompileOptions opts = in_opts;
+    opts.bindless_textures = !renderer_.is_initialized() || renderer_.bindless_textures_active();
+
+    auto compiled = scene::compile_material_graph(graph, opts);
+    if (!compiled) {
+        return std::unexpected(compiled.error());
+    }
+
+    const uint64_t mat_id = (override_material_id != 0ULL) ? override_material_id : compiled->graph_hash;
+    if (!renderer_.is_initialized() || renderer_.active_backend() != rhi::RhiBackendKind::Vulkan) {
+        return mat_id;
+    }
+
+    std::vector<render::CustomMaterialParamSlot> rslots;
+    rslots.reserve(compiled->parameter_slots.size());
+    for (const scene::MaterialParameterSlot& ps : compiled->parameter_slots) {
+        rslots.push_back(render::CustomMaterialParamSlot{
+            ps.name, ps.slot_index, static_cast<uint8_t>(ps.type), ps.default_value
+        });
+    }
+
+    std::string glsl_src = std::move(compiled->glsl_fragment_source);
+    const uint64_t content_hash = fnv1a_64(glsl_src);
+    const std::filesystem::path cache_dir_copy = config_.pipeline_cache_dir;
+    const bool use_disk_cache = config_.enable_pipeline_cache;
+    const std::string dbg_name(debug_name);
+
+    render::CustomMaterialSourceDesc src{};
+    src.material_id = mat_id;
+    src.material_graph_hash = compiled->graph_hash;
+    src.content_hash = content_hash;
+    src.alpha_blend = compiled->alpha_blend;
+    src.debug_name = dbg_name;
+    src.parameter_slots = std::move(rslots);
+    src.spv_compiler_fn = [glsl_captured = std::move(glsl_src),
+                           dbg_name,
+                           cache_dir_copy,
+                           use_disk_cache](const std::atomic<bool>& cancelled) -> Result<std::vector<uint32_t>> {
+        if (cancelled.load(std::memory_order_acquire)) {
+            return std::unexpected(make_error(ErrorCode::Internal, "Material SPIR-V compile cancelled"));
+        }
+        std::unique_ptr<rhi::ShaderCache> local_cache;
+        rhi::ShaderCache* cache_ptr = nullptr;
+        if (use_disk_cache && !cache_dir_copy.empty()) {
+            rhi::ShaderCacheConfig scfg{};
+            scfg.cache_dir = cache_dir_copy / "shaders";
+            scfg.enable_disk_persistence = true;
+            local_cache = std::make_unique<rhi::ShaderCache>(std::move(scfg));
+            cache_ptr = local_cache.get();
+        }
+        return scene::compile_material_glsl_to_spv(glsl_captured, dbg_name, cache_ptr);
+    };
+
+    auto sub = renderer_.submit_custom_material_async(std::move(src), priority);
+    if (!sub) {
+        return std::unexpected(sub.error());
+    }
+    return mat_id;
+}
+
+Result<uint64_t> EngineRuntime::register_lazy_material_graph(
+    const scene::MaterialGraph& graph,
+    const scene::MaterialCompileOptions& in_opts,
+    std::string_view debug_name,
+    uint64_t override_material_id) {
+    scene::MaterialCompileOptions opts = in_opts;
+    opts.bindless_textures = !renderer_.is_initialized() || renderer_.bindless_textures_active();
+
+    auto compiled = scene::compile_material_graph(graph, opts);
+    if (!compiled) {
+        return std::unexpected(compiled.error());
+    }
+
+    const uint64_t mat_id = (override_material_id != 0ULL) ? override_material_id : compiled->graph_hash;
+    if (!renderer_.is_initialized() || renderer_.active_backend() != rhi::RhiBackendKind::Vulkan) {
+        return mat_id;
+    }
+
+    std::vector<render::CustomMaterialParamSlot> rslots;
+    rslots.reserve(compiled->parameter_slots.size());
+    for (const scene::MaterialParameterSlot& ps : compiled->parameter_slots) {
+        rslots.push_back(render::CustomMaterialParamSlot{
+            ps.name, ps.slot_index, static_cast<uint8_t>(ps.type), ps.default_value
+        });
+    }
+
+    std::string glsl_src = std::move(compiled->glsl_fragment_source);
+    const uint64_t content_hash = fnv1a_64(glsl_src);
+    const std::filesystem::path cache_dir_copy = config_.pipeline_cache_dir;
+    const bool use_disk_cache = config_.enable_pipeline_cache;
+    const std::string dbg_name(debug_name);
+
+    render::CustomMaterialSourceDesc src{};
+    src.material_id = mat_id;
+    src.material_graph_hash = compiled->graph_hash;
+    src.content_hash = content_hash;
+    src.alpha_blend = compiled->alpha_blend;
+    src.debug_name = dbg_name;
+    src.parameter_slots = std::move(rslots);
+    src.spv_compiler_fn = [glsl_captured = std::move(glsl_src),
+                           dbg_name,
+                           cache_dir_copy,
+                           use_disk_cache](const std::atomic<bool>& cancelled) -> Result<std::vector<uint32_t>> {
+        if (cancelled.load(std::memory_order_acquire)) {
+            return std::unexpected(make_error(ErrorCode::Internal, "Material SPIR-V compile cancelled"));
+        }
+        std::unique_ptr<rhi::ShaderCache> local_cache;
+        rhi::ShaderCache* cache_ptr = nullptr;
+        if (use_disk_cache && !cache_dir_copy.empty()) {
+            rhi::ShaderCacheConfig scfg{};
+            scfg.cache_dir = cache_dir_copy / "shaders";
+            scfg.enable_disk_persistence = true;
+            local_cache = std::make_unique<rhi::ShaderCache>(std::move(scfg));
+            cache_ptr = local_cache.get();
+        }
+        return scene::compile_material_glsl_to_spv(glsl_captured, dbg_name, cache_ptr);
+    };
+
+    if (auto st = renderer_.register_custom_material_source(std::move(src)); !st) {
+        return std::unexpected(st.error());
+    }
+    return mat_id;
+}
+
+Status EngineRuntime::prewarm_scene_pipelines(bool wait_for_completion, uint32_t timeout_ms) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    if (!renderer_.is_initialized()) {
+        return {};
+    }
+    if (wait_for_completion) {
+        (void)renderer_.wait_for_prewarm(timeout_ms);
+    } else {
+        (void)renderer_.poll_async_pipeline_promotions();
+    }
+    return {};
+}
+
+bool EngineRuntime::wait_for_prewarm(uint32_t timeout_ms) {
+    if (!initialized_ || !renderer_.is_initialized()) {
+        return true;
+    }
+    return renderer_.wait_for_prewarm(timeout_ms);
+}
+
+rhi::PipelineHitchStats EngineRuntime::pipeline_hitch_stats() const {
+    if (!renderer_.is_initialized()) {
+        rhi::PipelineHitchStats empty{};
+        empty.hitch_threshold_ms = config_.hitch_threshold_ms;
+        return empty;
+    }
+    return renderer_.pipeline_hitch_stats();
+}
+
+void EngineRuntime::set_hitch_threshold_ms(double threshold_ms) noexcept {
+    config_.hitch_threshold_ms = threshold_ms;
+    if (renderer_.is_initialized()) {
+        renderer_.set_hitch_threshold_ms(threshold_ms);
+    }
 }
 
 void EngineRuntime::ui_overlay_callback(const render::OverlayRenderContext& ctx, void* user_data) {

@@ -6412,6 +6412,7 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
     uint64_t pipeline_cache_bytes = 0u;
     double pipeline_cache_warm_load_ms = 0.0;
     bool pipeline_cache_rebuilt = false;
+    core::PipelineHitchStats pipeline_hitch{};
 
     core::HardwareFingerprint hw_fp =
         core::make_host_hardware_fingerprint("software", 0u, 0u, "Stratum CPU Profiler");
@@ -6433,6 +6434,7 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         pipeline_cache_bytes = gres->pipeline_cache_bytes;
         pipeline_cache_warm_load_ms = gres->pipeline_cache_warm_load_ms;
         pipeline_cache_rebuilt = gres->pipeline_cache_rebuilt;
+        pipeline_hitch = gres->pipeline_hitch;
 
         hw_fp = core::make_host_hardware_fingerprint(
             gres->backend.empty() ? std::string_view("vulkan") : std::string_view(gres->backend),
@@ -6511,6 +6513,15 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         budget_sample.p50_cpu_ms = budget_sample.p50_frame_ms;
         budget_sample.p95_cpu_ms = budget_sample.p95_frame_ms;
         budget_sample.p99_cpu_ms = budget_sample.p99_frame_ms;
+
+        pipeline_hitch.p99_frame_ms = pct_cpu(0.99);
+        pipeline_hitch.p999_frame_ms = pct_cpu(0.999);
+        pipeline_hitch.total_frames_recorded = frames;
+        for (double fms : cpu_frame_ms) {
+            if (fms > pipeline_hitch.hitch_threshold_ms) {
+                ++pipeline_hitch.hitch_count;
+            }
+        }
 
         const rhi::CacheDirectorySummary disk_cache = rhi::inspect_cache_directory();
         pipeline_cache_warm = disk_cache.pipeline_cache_warm;
@@ -6704,6 +6715,31 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         cj.set("shader_cache_corrupt_discards", scs.corrupt_discards);
         cj.set("shader_cache_cached_bytes", scs.cached_bytes);
         out.set("cache", std::move(cj));
+
+        JsonValue phj = JsonValue::make_object();
+        phj.set("cache_hits", pipeline_hitch.cache_hits);
+        phj.set("cache_misses", pipeline_hitch.cache_misses);
+        phj.set("cache_invalidations", pipeline_hitch.cache_invalidations);
+        phj.set("cache_quarantined", pipeline_hitch.cache_quarantined);
+        phj.set("cache_hit_rate", pipeline_hitch.cache_hit_rate());
+        phj.set("async_jobs_submitted", pipeline_hitch.async_jobs_submitted);
+        phj.set("async_jobs_completed", pipeline_hitch.async_jobs_completed);
+        phj.set("async_jobs_failed", pipeline_hitch.async_jobs_failed);
+        phj.set("async_jobs_deduped", pipeline_hitch.async_jobs_deduped);
+        phj.set("async_jobs_cancelled", pipeline_hitch.async_jobs_cancelled);
+        phj.set("async_jobs_pending", pipeline_hitch.async_jobs_pending);
+        phj.set("fallback_draws_while_compiling", pipeline_hitch.fallback_draws_while_compiling);
+        phj.set("sync_compile_stalls", pipeline_hitch.sync_compile_stalls);
+        phj.set("promoted_pipelines", pipeline_hitch.promoted_pipelines);
+        phj.set("deferred_pipelines_destroyed", pipeline_hitch.deferred_pipelines_destroyed);
+        phj.set("max_main_thread_compile_ms", pipeline_hitch.max_main_thread_compile_ms);
+        phj.set("total_bg_compile_ms", pipeline_hitch.total_bg_compile_ms);
+        phj.set("p99_frame_ms", pipeline_hitch.p99_frame_ms);
+        phj.set("p999_frame_ms", pipeline_hitch.p999_frame_ms);
+        phj.set("hitch_count", pipeline_hitch.hitch_count);
+        phj.set("hitch_threshold_ms", pipeline_hitch.hitch_threshold_ms);
+        phj.set("total_frames_recorded", pipeline_hitch.total_frames_recorded);
+        out.set("pipeline_hitch", std::move(phj));
     }
 
     {

@@ -31,6 +31,7 @@
 #include "stratum/platform/stats.hpp"
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
+#include "stratum/rhi/pipeline_prewarm.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/soak_harness.hpp"
 #include "stratum/runtime/world_streamer.hpp"
@@ -99,6 +100,7 @@ struct GameOptions {
     std::filesystem::path profile_trace_path;
     std::filesystem::path save_slot_path;
     std::filesystem::path json_report_path;
+    std::filesystem::path cache_dir;
     bool check_budget = false;
     std::filesystem::path budget_dir;
     std::filesystem::path budget_file;
@@ -161,6 +163,7 @@ void print_usage(const char* argv0) {
         "  --max-vram-drift-mib <M> Max steady-state VRAM drift MiB during GPU soak (default 24.0)\n"
         "  --max-p99-ratio <R>     Max late/early P99 frame-time ratio during soak mode (default 3.0)\n"
         "  --json-report <path>    Write structured JSON completion telemetry report\n"
+        "  --cache-dir <dir>       Persistent versioned shader/PSO cache directory\n"
         "  --cpu-only              Force pure-CPU headless Software RHI mode\n"
         "  --no-level2             Stay on Level 1 (disable Level 2 portal transition)\n"
         "  --no-plugin             Disable dynamic aether_game_plugin loading\n"
@@ -284,6 +287,8 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             opts.save_slot_path = argv[++i];
         } else if (arg == "--json-report" && i + 1 < argc) {
             opts.json_report_path = argv[++i];
+        } else if (arg == "--cache-dir" && i + 1 < argc) {
+            opts.cache_dir = argv[++i];
         } else if (arg == "--check-budget") {
             opts.check_budget = true;
         } else if (arg == "--budget-dir" && i + 1 < argc) {
@@ -583,6 +588,8 @@ struct AetherCpuConfig {
     std::string title;
     bool nextgen = false;
     bool enable_cloth_hair = false;
+    std::filesystem::path pipeline_cache_dir;
+    bool enable_pipeline_cache = true;
     std::filesystem::path scene_path;
     std::vector<std::filesystem::path> plugin_paths;
 };
@@ -674,6 +681,13 @@ public:
         sw_rhi_.shutdown();
         sim_.shutdown();
         initialized_ = false;
+    }
+
+    [[nodiscard]] Status prewarm_scene_pipelines(bool /*wait_for_completion*/ = true, uint32_t /*timeout_ms*/ = 0u) {
+        return {};
+    }
+    [[nodiscard]] rhi::PipelineHitchStats pipeline_hitch_stats() const {
+        return rhi::PipelineHitchStats{};
     }
 
     [[nodiscard]] Status load_scene_transactional(
@@ -1084,6 +1098,9 @@ int main(int argc, char** argv) {
     bool vk_sync_validation_enabled = false;
     uint64_t vk_validation_errors = 0ULL;
     uint64_t vk_sync_errors = 0ULL;
+    rhi::PipelineHitchStats pipeline_hitch_stats{};
+    bool pipeline_cache_warm = false;
+    uint64_t pipeline_cache_bytes = 0ULL;
     rhi::HardwareFeatureReport hw_feature_report =
         rhi::make_non_vulkan_feature_report(active_backend_name);
     std::string runtime_error_msg;
@@ -1121,6 +1138,8 @@ int main(int argc, char** argv) {
         cfg.defer_input_begin_frame = true;
         cfg.width = opts.width;
         cfg.height = opts.height;
+        cfg.pipeline_cache_dir = opts.cache_dir;
+        cfg.enable_pipeline_cache = true;
         cfg.title = opts.p3_all ? "Aether Citadel: Relic Run (P3 Edition)" : "Aether Citadel: Relic Run";
 #if defined(STRATUM_NO_VULKAN)
         if (!opts.gpu_selection.is_empty()) {
@@ -1181,28 +1200,34 @@ int main(int argc, char** argv) {
         }
 
         auto load_game_scene = [&](ActiveRuntime& r, const std::filesystem::path& spath) -> Status {
+            Status st{};
             if (!opts.no_plugin) {
-                return r.load_scene_transactional(spath, runtime::SceneTransitionMode::ReplaceWorld);
-            }
-            auto doc_res = scene::load_stscene(spath);
-            if (!doc_res) {
-                return std::unexpected(doc_res.error());
-            }
-            scene::SceneDocument doc = std::move(*doc_res);
-            for (scene::SceneEntity& se : doc.entities) {
-                if (!se.material_graph_uri.empty()) {
-                    se.material_graph_uri.clear();
+                st = r.load_scene_transactional(spath, runtime::SceneTransitionMode::ReplaceWorld);
+            } else {
+                auto doc_res = scene::load_stscene(spath);
+                if (!doc_res) {
+                    return std::unexpected(doc_res.error());
                 }
-            }
-            for (scene::ScenePrefabInstance& pi : doc.prefab_instances) {
-                if (ends_with(pi.prefab_uri, "aether_relic_variant.stprefab")) {
-                    const size_t pos = pi.prefab_uri.rfind("aether_relic_variant.stprefab");
-                    pi.prefab_uri.replace(pos, std::string("aether_relic_variant.stprefab").size(),
-                                          "base_relic.stprefab");
+                scene::SceneDocument doc = std::move(*doc_res);
+                for (scene::SceneEntity& se : doc.entities) {
+                    if (!se.material_graph_uri.empty()) {
+                        se.material_graph_uri.clear();
+                    }
                 }
+                for (scene::ScenePrefabInstance& pi : doc.prefab_instances) {
+                    if (ends_with(pi.prefab_uri, "aether_relic_variant.stprefab")) {
+                        const size_t pos = pi.prefab_uri.rfind("aether_relic_variant.stprefab");
+                        pi.prefab_uri.replace(pos, std::string("aether_relic_variant.stprefab").size(),
+                                              "base_relic.stprefab");
+                    }
+                }
+                st = r.load_scene_document_transactional(
+                    doc, spath.parent_path(), runtime::SceneTransitionMode::ReplaceWorld);
             }
-            return r.load_scene_document_transactional(
-                doc, spath.parent_path(), runtime::SceneTransitionMode::ReplaceWorld);
+            if (st) {
+                (void)r.prewarm_scene_pipelines(true, 0u);
+            }
+            return st;
         };
 
         // Active scene entities & gameplay controllers
@@ -3530,6 +3555,10 @@ int main(int argc, char** argv) {
 #if !defined(STRATUM_NO_VULKAN)
         if (rt.renderer().is_initialized()) {
             hw_feature_report = rt.renderer().hardware_feature_report();
+            pipeline_hitch_stats = rt.pipeline_hitch_stats();
+            const rhi::PipelineCacheStats& pcs = rt.renderer().pipeline_cache_stats();
+            pipeline_cache_warm = pcs.warm_loaded;
+            pipeline_cache_bytes = std::max(pcs.loaded_bytes, pcs.live_bytes);
             const rhi::VramStats vs = rt.renderer().vram_stats();
             perf_peak_vram_mib = static_cast<double>(
                 std::max(vs.tracked_used_bytes, vs.tracked_peak_bytes)) / (1024.0 * 1024.0);
@@ -4125,6 +4154,31 @@ int main(int argc, char** argv) {
             root.set("upscaler", std::move(upj));
         }
         root.set("p3_active", opts.p3_all);
+        {
+            scene::JsonValue phj = scene::JsonValue::make_object();
+            phj.set("pipeline_cache_warm", pipeline_cache_warm);
+            phj.set("pipeline_cache_bytes", pipeline_cache_bytes);
+            phj.set("cache_hits", pipeline_hitch_stats.cache_hits);
+            phj.set("cache_misses", pipeline_hitch_stats.cache_misses);
+            phj.set("cache_invalidations", pipeline_hitch_stats.cache_invalidations);
+            phj.set("cache_quarantined", pipeline_hitch_stats.cache_quarantined);
+            phj.set("cache_hit_rate", pipeline_hitch_stats.cache_hit_rate());
+            phj.set("async_jobs_submitted", pipeline_hitch_stats.async_jobs_submitted);
+            phj.set("async_jobs_completed", pipeline_hitch_stats.async_jobs_completed);
+            phj.set("async_jobs_failed", pipeline_hitch_stats.async_jobs_failed);
+            phj.set("fallback_draws_while_compiling", pipeline_hitch_stats.fallback_draws_while_compiling);
+            phj.set("sync_compile_stalls", pipeline_hitch_stats.sync_compile_stalls);
+            phj.set("promoted_pipelines", pipeline_hitch_stats.promoted_pipelines);
+            phj.set("deferred_pipelines_destroyed", pipeline_hitch_stats.deferred_pipelines_destroyed);
+            phj.set("max_main_thread_compile_ms", pipeline_hitch_stats.max_main_thread_compile_ms);
+            phj.set("total_bg_compile_ms", pipeline_hitch_stats.total_bg_compile_ms);
+            phj.set("p99_frame_ms", pipeline_hitch_stats.p99_frame_ms);
+            phj.set("p999_frame_ms", pipeline_hitch_stats.p999_frame_ms);
+            phj.set("hitch_count", pipeline_hitch_stats.hitch_count);
+            phj.set("hitch_threshold_ms", pipeline_hitch_stats.hitch_threshold_ms);
+            phj.set("total_frames_recorded", pipeline_hitch_stats.total_frames_recorded);
+            root.set("pipeline_hitch", std::move(phj));
+        }
         root.set("verify_completion", opts.verify_completion);
         root.set("passed", overall_passed);
         root.set("live_bytes", live_bytes);

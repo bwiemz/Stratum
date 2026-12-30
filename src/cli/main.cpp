@@ -27,6 +27,7 @@
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/pipeline_cache.hpp"
+#include "stratum/rhi/pipeline_prewarm.hpp"
 #include "stratum/rhi/rhi_device.hpp"
 #include "stratum/rhi/shader_cache.hpp"
 #include "stratum/rhi/shader_inspector.hpp"
@@ -38,6 +39,7 @@
 #include "stratum/runtime/simulation_session.hpp"
 #include "stratum/runtime/soak_harness.hpp"
 #include "stratum/scene/material_graph.hpp"
+#include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/soak_harness.hpp"
 #include "stratum/test/visual_regression.hpp"
@@ -124,6 +126,9 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "      [--sync-validation] [--best-practices] [--gpu-assisted] [--strict]\n"
         "      [--width W] [--height H] [--feature <id>] [--json]\n"
         "      [--output-report <path>] [--save-captures <dir>] [--plugin <path>]\n"
+        "  prewarm-cache [options]                Prewarm scene shaders/materials into versioned persistent cache\n"
+        "      [--scene <path>] [--dir <path>] [--cache-dir <dir>] [--gpu <sel>]\n"
+        "      [--verify-warm] [--sync-validation] [--strict] [--json] [--plugin <path>]\n"
         "  mcp [options]                          Run stdio JSON-RPC 2.0 MCP server (14+ tools)\n"
         "      [--project <dir>] [--scene <path>] [--allow-missing-scene] [--headless] [--plugin <path>]\n"
         "  tool <name> [options]                  Invoke a single structured authoring/debug tool\n"
@@ -4873,6 +4878,627 @@ int cmd_validate_render(int argc, char** argv, const std::vector<std::filesystem
     return clean_pass ? 0 : 1;
 }
 
+void print_prewarm_cache_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s prewarm-cache [options]\n"
+        "  --scene <path>        Scene (.stscene) file to scan and prewarm (repeatable)\n"
+        "  --dir <path>          Directory to recursively scan for .stscene and .stmat files (repeatable)\n"
+        "  --cache-dir <dir>     Persistent versioned cache directory (default: Stratum cache dir)\n"
+        "  --gpu <sel>           Vulkan GPU selector (index, discrete|integrated|cpu, vendor, or name)\n"
+        "  --plugin <path>       Load Stratum plugin shared library for custom material nodes (repeatable)\n"
+        "  --verify-warm         Run a second cold-memory boot against --cache-dir and verify warm cache hit rate\n"
+        "  --sync-validation     Require Khronos VVL + Vulkan Synchronization Validation (0 errors/hazards)\n"
+        "  --strict              Fail non-zero on any material error, warm miss, VVL error, or memory leak\n"
+        "  --json                Emit clean structured JSON report to stdout (logs routed to stderr)\n"
+        "  -h, --help            Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+int cmd_prewarm_cache(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
+    const std::string_view argv0 = (argc > 0 && argv[0]) ? std::string_view(argv[0]) : std::string_view("stratum");
+
+    bool json_stdout = false;
+    for (int j = 2; j < argc; ++j) {
+        if (std::string_view(argv[j]) == "--json") {
+            json_stdout = true;
+            break;
+        }
+    }
+    struct LogStderrGuard {
+        bool active = false;
+        explicit LogStderrGuard(bool on) : active(on) {
+            if (active) stratum::set_log_stderr_only(true);
+        }
+        ~LogStderrGuard() noexcept {
+            if (active) stratum::set_log_stderr_only(false);
+        }
+    } log_guard{json_stdout};
+
+    auto emit_cli_error = [&](stratum::ErrorCode code, const std::string& msg, int rc) -> int {
+        if (json_stdout) {
+            stratum::scene::JsonValue ej = stratum::scene::JsonValue::make_object();
+            ej.set("passed", false);
+            ej.set("error_code", std::string(stratum::to_string(code)));
+            ej.set("error", msg);
+            const std::string txt = stratum::scene::dump_json(ej, 2);
+            std::fprintf(stdout, "%s\n", txt.c_str());
+        } else {
+            std::fprintf(stderr, "prewarm-cache error (%s): %s\n",
+                         std::string(stratum::to_string(code)).c_str(), msg.c_str());
+        }
+        return rc;
+    };
+
+    std::vector<std::filesystem::path> scene_paths;
+    std::vector<std::filesystem::path> scan_dirs;
+    std::filesystem::path cache_dir;
+    stratum::rhi::VkDeviceSelection gpu_selection{};
+    bool gpu_requested = false;
+    std::vector<std::filesystem::path> plugins = global_plugins;
+    bool verify_warm = false;
+    bool sync_validation = false;
+    bool strict = false;
+
+    auto need_val = [&](int& idx, std::string_view flag, std::string& err_msg) -> const char* {
+        if (idx + 1 >= argc) {
+            err_msg = "Missing value for " + std::string(flag);
+            return nullptr;
+        }
+        return argv[++idx];
+    };
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        std::string parse_err;
+        if (arg == "--help" || arg == "-h") {
+            print_prewarm_cache_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--scene") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_error(stratum::ErrorCode::InvalidArgument, parse_err, 2);
+            scene_paths.emplace_back(v);
+        } else if (arg == "--dir") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_error(stratum::ErrorCode::InvalidArgument, parse_err, 2);
+            scan_dirs.emplace_back(v);
+        } else if (arg == "--cache-dir") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_error(stratum::ErrorCode::InvalidArgument, parse_err, 2);
+            cache_dir = v;
+        } else if (arg == "--gpu") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_error(stratum::ErrorCode::InvalidArgument, parse_err, 2);
+            auto parsed = stratum::rhi::parse_vk_device_selection(v);
+            if (!parsed) {
+                return emit_cli_error(
+                    stratum::ErrorCode::InvalidArgument,
+                    "Invalid --gpu selector '" + std::string(v) + "': " + parsed.error().message, 2);
+            }
+            gpu_selection = *parsed;
+            gpu_requested = true;
+        } else if (arg == "--plugin") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_cli_error(stratum::ErrorCode::InvalidArgument, parse_err, 2);
+            plugins.emplace_back(v);
+        } else if (arg == "--verify-warm") {
+            verify_warm = true;
+        } else if (arg == "--sync-validation") {
+            sync_validation = true;
+        } else if (arg == "--strict") {
+            strict = true;
+        } else if (arg == "--json") {
+            json_stdout = true;
+        } else {
+            return emit_cli_error(
+                stratum::ErrorCode::InvalidArgument,
+                "Unknown prewarm-cache option: " + std::string(arg), 2);
+        }
+    }
+
+    if (scene_paths.empty() && scan_dirs.empty()) {
+        return emit_cli_error(
+            stratum::ErrorCode::InvalidArgument,
+            "prewarm-cache requires at least one --scene <path> or --dir <path>", 2);
+    }
+
+#if defined(STRATUM_NO_VULKAN)
+    if (gpu_requested) {
+        return emit_cli_error(
+            stratum::ErrorCode::Unsupported,
+            "GPU selection (--gpu) is unavailable in CPU-only builds (STRATUM_NO_VULKAN=ON)", 2);
+    }
+    if (sync_validation) {
+        return emit_cli_error(
+            stratum::ErrorCode::Unsupported,
+            "Vulkan synchronization validation (--sync-validation) is unavailable in CPU-only builds (STRATUM_NO_VULKAN=ON)", 2);
+    }
+#else
+    (void)gpu_requested;
+#endif
+
+    if (cache_dir.empty()) {
+        cache_dir = stratum::rhi::resolve_default_cache_dir();
+    }
+    if (cache_dir.empty()) {
+        return emit_cli_error(
+            stratum::ErrorCode::InvalidArgument,
+            "Cache directory is disabled (set --cache-dir <dir> to override STRATUM_CACHE_DIR)", 2);
+    }
+
+    std::vector<std::string> errors;
+    std::vector<std::filesystem::path> discovered_scenes;
+    std::vector<std::filesystem::path> discovered_materials;
+    std::unordered_set<std::string> seen_scene_keys;
+    std::unordered_set<std::string> seen_mat_keys;
+
+    auto add_scene_path = [&](const std::filesystem::path& p) {
+        std::error_code ec;
+        const std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
+        const std::string key = ec ? p.generic_string() : canon.generic_string();
+        if (seen_scene_keys.insert(key).second) {
+            discovered_scenes.push_back(ec ? p : canon);
+        }
+    };
+    auto add_mat_path = [&](const std::filesystem::path& p) {
+        std::error_code ec;
+        const std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
+        const std::string key = ec ? p.generic_string() : canon.generic_string();
+        if (seen_mat_keys.insert(key).second) {
+            discovered_materials.push_back(ec ? p : canon);
+        }
+    };
+
+    for (const std::filesystem::path& sp : scene_paths) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(sp, ec) || ec) {
+            return emit_cli_error(
+                stratum::ErrorCode::NotFound,
+                "Scene file not found: " + sp.string(), 1);
+        }
+        add_scene_path(sp);
+    }
+
+    for (const std::filesystem::path& dir : scan_dirs) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(dir, ec) || ec) {
+            return emit_cli_error(
+                stratum::ErrorCode::NotFound,
+                "Directory not found: " + dir.string(), 1);
+        }
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec) || ec) continue;
+            const std::string ext = entry.path().extension().string();
+            if (ext == ".stscene") {
+                add_scene_path(entry.path());
+            } else if (ext == ".stmat") {
+                add_mat_path(entry.path());
+            }
+        }
+    }
+
+    // Expand prefabs in all discovered .stscene files to uncover all referenced .stmat materials.
+    for (const std::filesystem::path& sp : discovered_scenes) {
+        auto doc_res = stratum::scene::load_stscene(sp);
+        if (!doc_res) {
+            errors.push_back("Failed loading scene '" + sp.string() + "': " + doc_res.error().message);
+            continue;
+        }
+        stratum::scene::SceneDocument work_doc = std::move(*doc_res);
+        if (!work_doc.prefab_instances.empty()) {
+            if (auto exp_res = stratum::scene::resolve_scene_prefabs(work_doc, sp.parent_path(), nullptr)) {
+                work_doc = std::move(exp_res->expanded_doc);
+            } else {
+                errors.push_back("Failed expanding prefabs in '" + sp.string() + "': " + exp_res.error().message);
+            }
+        }
+        for (const stratum::scene::SceneEntity& se : work_doc.entities) {
+            if (se.material_graph_uri.empty()) continue;
+            std::string_view raw = se.material_graph_uri;
+            if (raw.starts_with("file://")) raw.remove_prefix(7u);
+            std::filesystem::path mp(raw);
+            if (mp.is_relative()) {
+                mp = sp.parent_path() / mp;
+            }
+            add_mat_path(mp);
+        }
+    }
+
+    std::sort(discovered_scenes.begin(), discovered_scenes.end());
+    std::sort(discovered_materials.begin(), discovered_materials.end());
+
+    struct PrewarmPassMetrics {
+        bool ok = false;
+        bool pipeline_cache_warm = false;
+        uint64_t pipeline_cache_bytes = 0ULL;
+        uint32_t materials_prewarmed = 0u;
+        uint32_t materials_failed = 0u;
+        uint64_t glslc_invocations = 0ULL;
+        uint64_t vk_validation_errors = 0ULL;
+        uint64_t vk_sync_errors = 0ULL;
+        double elapsed_ms = 0.0;
+        stratum::rhi::PipelineHitchStats hitch{};
+    };
+
+    PrewarmPassMetrics pass1{};
+    PrewarmPassMetrics pass2{};
+    std::string mode = "cpu_only";
+    std::string gpu_device_name = "CPU Software Prewarm";
+    uint32_t gpu_vendor_id = 0u;
+    uint32_t gpu_device_id = 0u;
+
+    {
+        stratum::plugin::PluginManager pm;
+        for (const std::filesystem::path& pp : plugins) {
+            if (auto pres = pm.load_plugin(pp); !pres) {
+                pm.unload_all();
+                return emit_cli_error(
+                    pres.error().code,
+                    "Failed loading plugin '" + pp.string() + "': " + pres.error().message, 1);
+            }
+        }
+
+        auto run_pass = [&](PrewarmPassMetrics& out_m) -> bool {
+            const auto t0 = std::chrono::steady_clock::now();
+            const uint64_t glslc_before = stratum::scene::material_glslc_invocation_count();
+
+#if !defined(STRATUM_NO_VULKAN)
+            mode = "vulkan";
+            stratum::render::Renderer ren;
+            stratum::render::RendererConfig rcfg{};
+            rcfg.enable_nextgen_defaults();
+            rcfg.backend = stratum::rhi::RhiBackendKind::Vulkan;
+            rcfg.headless = true;
+            rcfg.width = 256u;
+            rcfg.height = 256u;
+            rcfg.device_selection = gpu_selection;
+            rcfg.enable_pipeline_cache = true;
+            rcfg.pipeline_cache_dir = cache_dir;
+            rcfg.enable_async_pipeline_prewarm = true;
+            rcfg.prewarm_worker_threads = 1u;
+            rcfg.enable_validation = sync_validation;
+            rcfg.require_validation = sync_validation;
+            rcfg.enable_sync_validation = sync_validation;
+
+            if (auto ist = ren.init(rcfg); !ist) {
+                errors.push_back("Renderer init failed: " + ist.error().message);
+                out_m.ok = false;
+                return false;
+            }
+            if (ren.context().is_initialized()) {
+                const auto& dprops = ren.context().device_properties();
+                gpu_device_name = dprops.deviceName;
+                gpu_vendor_id = dprops.vendorID;
+                gpu_device_id = dprops.deviceID;
+            }
+
+            const bool bindless = ren.bindless_textures_active();
+            for (const std::filesystem::path& mp : discovered_materials) {
+                auto gres = stratum::scene::load_stmat(mp);
+                if (!gres) {
+                    ++out_m.materials_failed;
+                    errors.push_back("Failed loading .stmat '" + mp.string() + "': " + gres.error().message);
+                    continue;
+                }
+                stratum::scene::MaterialCompileOptions copts{};
+                copts.bindless_textures = bindless;
+                copts.nextgen_outputs = true;
+                auto cres = stratum::scene::compile_material_graph(*gres, copts);
+                if (!cres) {
+                    ++out_m.materials_failed;
+                    errors.push_back("Failed compiling .stmat '" + mp.string() + "': " + cres.error().message);
+                    continue;
+                }
+
+                std::vector<stratum::render::CustomMaterialParamSlot> rslots;
+                rslots.reserve(cres->parameter_slots.size());
+                for (const stratum::scene::MaterialParameterSlot& ps : cres->parameter_slots) {
+                    rslots.push_back(stratum::render::CustomMaterialParamSlot{
+                        ps.name, ps.slot_index, static_cast<uint8_t>(ps.type), ps.default_value
+                    });
+                }
+
+                stratum::render::CustomMaterialSourceDesc src{};
+                src.material_id = cres->graph_hash;
+                src.material_graph_hash = cres->graph_hash;
+                src.content_hash = stratum::fnv1a_64(cres->glsl_fragment_source);
+                src.alpha_blend = cres->alpha_blend;
+                src.debug_name = mp.filename().string();
+                src.parameter_slots = std::move(rslots);
+                std::string glsl_copy = std::move(cres->glsl_fragment_source);
+                const std::string dbg_copy = src.debug_name;
+                const std::filesystem::path shader_dir_copy = cache_dir / "shaders";
+                src.spv_compiler_fn = [glsl_captured = std::move(glsl_copy), dbg_copy, shader_dir_copy](
+                                          const std::atomic<bool>& cancelled) -> stratum::Result<std::vector<uint32_t>> {
+                    if (cancelled.load(std::memory_order_acquire)) {
+                        return std::unexpected(stratum::make_error(stratum::ErrorCode::Internal, "Cancelled"));
+                    }
+                    stratum::rhi::ShaderCacheConfig scfg{};
+                    scfg.cache_dir = shader_dir_copy;
+                    scfg.enable_disk_persistence = true;
+                    stratum::rhi::ShaderCache local_sc(std::move(scfg));
+                    return stratum::scene::compile_material_glsl_to_spv(glsl_captured, dbg_copy, &local_sc);
+                };
+
+                auto sres = ren.submit_custom_material_async(std::move(src), stratum::rhi::PrewarmPriority::Normal);
+                if (!sres) {
+                    ++out_m.materials_failed;
+                    errors.push_back("Failed submitting async prewarm for '" + mp.string() + "': " + sres.error().message);
+                    continue;
+                }
+            }
+
+            (void)ren.wait_for_prewarm(0u);
+            out_m.hitch = ren.pipeline_hitch_stats();
+            const stratum::rhi::PipelineCacheStats pcs = ren.pipeline_cache_stats();
+            out_m.pipeline_cache_warm = pcs.warm_loaded;
+            out_m.pipeline_cache_bytes = std::max(pcs.loaded_bytes, pcs.live_bytes);
+            out_m.materials_prewarmed = static_cast<uint32_t>(out_m.hitch.promoted_pipelines);
+            out_m.materials_failed += static_cast<uint32_t>(out_m.hitch.async_jobs_failed);
+            if (ren.context().is_initialized()) {
+                const auto vrep = ren.context().validation_report();
+                out_m.vk_validation_errors = vrep.error_count;
+                out_m.vk_sync_errors = vrep.sync_error_count;
+            }
+            ren.shutdown();
+#else
+            (void)gpu_selection;
+            (void)sync_validation;
+            mode = "cpu_only";
+            stratum::rhi::PersistentPrewarmCache pcache;
+            stratum::rhi::PersistentPrewarmCacheConfig pcfg{};
+            pcfg.cache_dir = cache_dir / "prewarm";
+            pcfg.enable_disk_persistence = true;
+            pcfg.quarantine_corrupt_entries = true;
+            pcache.configure(std::move(pcfg));
+
+            stratum::rhi::PipelinePrewarmQueue pqueue;
+            pqueue.start(stratum::rhi::PipelinePrewarmQueueConfig{1u, 512u});
+            stratum::rhi::PipelineCacheDeviceKey cpu_dev_key{};
+            const bool has_glslc = !stratum::scene::find_glslc_executable().empty();
+
+            for (const std::filesystem::path& mp : discovered_materials) {
+                auto gres = stratum::scene::load_stmat(mp);
+                if (!gres) {
+                    ++out_m.materials_failed;
+                    errors.push_back("Failed loading .stmat '" + mp.string() + "': " + gres.error().message);
+                    continue;
+                }
+                auto cres = stratum::scene::compile_material_graph(*gres);
+                if (!cres) {
+                    ++out_m.materials_failed;
+                    errors.push_back("Failed compiling .stmat '" + mp.string() + "': " + cres.error().message);
+                    continue;
+                }
+                const uint64_t chash = stratum::fnv1a_64(cres->glsl_fragment_source);
+                const uint64_t pstate = stratum::rhi::compute_pipeline_state_hash(cres->alpha_blend, true, true, 0u);
+                const stratum::rhi::PrewarmCacheKey ckey = stratum::rhi::make_prewarm_cache_key(
+                    chash, cres->graph_hash, pstate, cpu_dev_key);
+
+                stratum::rhi::PrewarmJobRequest req{};
+                req.material_id = cres->graph_hash;
+                req.dedup_hash = stratum::hash_combine(chash, pstate);
+                req.priority = stratum::rhi::PrewarmPriority::Normal;
+                req.alpha_blend = cres->alpha_blend;
+                req.debug_name = mp.filename().string();
+                std::string glsl_copy = std::move(cres->glsl_fragment_source);
+                const std::string dbg_copy = req.debug_name;
+                const std::filesystem::path shader_dir_copy = cache_dir / "shaders";
+                req.compile_fn = [&pcache, ckey, glsl_captured = std::move(glsl_copy), dbg_copy, shader_dir_copy, has_glslc](
+                                     const std::atomic<bool>& cancelled) -> stratum::Result<stratum::rhi::PrewarmJobArtifact> {
+                    if (cancelled.load(std::memory_order_acquire)) {
+                        return std::unexpected(stratum::make_error(stratum::ErrorCode::Internal, "Cancelled"));
+                    }
+                    auto lres = pcache.lookup(ckey);
+                    if (lres.ok()) {
+                        stratum::rhi::PrewarmJobArtifact art{};
+                        art.spv_words = std::move(lres.entry.spv_words);
+                        art.pso_blob = std::move(lres.entry.pso_blob);
+                        art.cache_hit = true;
+                        return art;
+                    }
+                    stratum::rhi::PrewarmCacheEntry entry{};
+                    if (has_glslc) {
+                        stratum::rhi::ShaderCacheConfig scfg{};
+                        scfg.cache_dir = shader_dir_copy;
+                        scfg.enable_disk_persistence = true;
+                        stratum::rhi::ShaderCache local_sc(std::move(scfg));
+                        auto spv = stratum::scene::compile_material_glsl_to_spv(glsl_captured, dbg_copy, &local_sc);
+                        if (!spv) {
+                            return std::unexpected(spv.error());
+                        }
+                        entry.spv_words = std::move(*spv);
+                    } else {
+                        entry.pso_blob.assign(glsl_captured.begin(), glsl_captured.end());
+                    }
+                    if (auto st = pcache.store(ckey, entry); !st) {
+                        return std::unexpected(st.error());
+                    }
+                    stratum::rhi::PrewarmJobArtifact art{};
+                    art.spv_words = std::move(entry.spv_words);
+                    art.pso_blob = std::move(entry.pso_blob);
+                    art.cache_hit = false;
+                    return art;
+                };
+                (void)pqueue.submit(std::move(req));
+            }
+
+            (void)pqueue.wait_idle(0u);
+            std::vector<stratum::rhi::PrewarmCompletedJob> done;
+            (void)pqueue.poll_completed(done);
+            for (const auto& j : done) {
+                if (j.result.has_value()) {
+                    ++out_m.materials_prewarmed;
+                } else {
+                    ++out_m.materials_failed;
+                    errors.push_back("Failed prewarming '" + j.debug_name + "': " + j.result.error().message);
+                }
+            }
+            const auto pqs = pqueue.stats();
+            const auto pcs = pcache.stats();
+            out_m.hitch.cache_hits = pcs.hits;
+            out_m.hitch.cache_misses = pcs.misses;
+            out_m.hitch.cache_invalidations = pcs.invalidations;
+            out_m.hitch.cache_quarantined = pcs.quarantined;
+            out_m.hitch.async_jobs_submitted = pqs.submitted;
+            out_m.hitch.async_jobs_completed = pqs.completed;
+            out_m.hitch.async_jobs_failed = pqs.failed;
+            out_m.hitch.async_jobs_deduped = pqs.deduped;
+            out_m.hitch.total_bg_compile_ms = pqs.total_bg_compile_ms;
+            out_m.hitch.promoted_pipelines = out_m.materials_prewarmed;
+            out_m.pipeline_cache_warm = (pcs.hits > 0ULL && pcs.misses == 0ULL);
+            const auto dsum = stratum::rhi::inspect_cache_directory(cache_dir);
+            out_m.pipeline_cache_bytes = dsum.prewarm_cache_bytes + dsum.shader_cache_disk_bytes;
+            pqueue.shutdown();
+#endif
+
+            const auto t1 = std::chrono::steady_clock::now();
+            out_m.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            out_m.glslc_invocations = stratum::scene::material_glslc_invocation_count() - glslc_before;
+            out_m.ok = (out_m.materials_failed == 0u &&
+                        out_m.vk_validation_errors == 0ULL &&
+                        out_m.vk_sync_errors == 0ULL);
+            return out_m.ok;
+        };
+
+        (void)run_pass(pass1);
+        if (verify_warm && pass1.ok) {
+            stratum::rhi::global_shader_cache().clear(false);
+            (void)run_pass(pass2);
+        }
+
+        pm.unload_all();
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+    const bool warm_verified = !verify_warm
+        ? true
+        : (pass2.ok &&
+           pass2.hitch.cache_misses == 0ULL &&
+           pass2.hitch.cache_invalidations == 0ULL &&
+           pass2.glslc_invocations == 0ULL &&
+           (mode == "vulkan"
+                ? (pass2.pipeline_cache_warm && pass2.hitch.cache_hits > 0ULL)
+                : (discovered_materials.empty() || pass2.hitch.cache_hits >= pass2.materials_prewarmed)));
+
+    bool passed = pass1.ok && (!verify_warm || warm_verified) && (live_bytes == 0ULL);
+    if (strict && !errors.empty()) {
+        passed = false;
+    }
+
+    auto hitch_to_json = [](const stratum::rhi::PipelineHitchStats& ph) -> stratum::scene::JsonValue {
+        stratum::scene::JsonValue j = stratum::scene::JsonValue::make_object();
+        j.set("cache_hits", ph.cache_hits);
+        j.set("cache_misses", ph.cache_misses);
+        j.set("cache_invalidations", ph.cache_invalidations);
+        j.set("cache_quarantined", ph.cache_quarantined);
+        j.set("cache_hit_rate", ph.cache_hit_rate());
+        j.set("async_jobs_submitted", ph.async_jobs_submitted);
+        j.set("async_jobs_completed", ph.async_jobs_completed);
+        j.set("async_jobs_failed", ph.async_jobs_failed);
+        j.set("async_jobs_deduped", ph.async_jobs_deduped);
+        j.set("async_jobs_cancelled", ph.async_jobs_cancelled);
+        j.set("async_jobs_pending", ph.async_jobs_pending);
+        j.set("fallback_draws_while_compiling", ph.fallback_draws_while_compiling);
+        j.set("sync_compile_stalls", ph.sync_compile_stalls);
+        j.set("promoted_pipelines", ph.promoted_pipelines);
+        j.set("deferred_pipelines_destroyed", ph.deferred_pipelines_destroyed);
+        j.set("max_main_thread_compile_ms", ph.max_main_thread_compile_ms);
+        j.set("total_bg_compile_ms", ph.total_bg_compile_ms);
+        j.set("p99_frame_ms", ph.p99_frame_ms);
+        j.set("p999_frame_ms", ph.p999_frame_ms);
+        j.set("hitch_count", ph.hitch_count);
+        j.set("hitch_threshold_ms", ph.hitch_threshold_ms);
+        j.set("total_frames_recorded", ph.total_frames_recorded);
+        return j;
+    };
+
+    auto pass_to_json = [&](const PrewarmPassMetrics& pm) -> stratum::scene::JsonValue {
+        stratum::scene::JsonValue pj = stratum::scene::JsonValue::make_object();
+        pj.set("ok", pm.ok);
+        pj.set("pipeline_cache_warm", pm.pipeline_cache_warm);
+        pj.set("pipeline_cache_bytes", pm.pipeline_cache_bytes);
+        pj.set("materials_prewarmed", static_cast<uint64_t>(pm.materials_prewarmed));
+        pj.set("materials_failed", static_cast<uint64_t>(pm.materials_failed));
+        pj.set("glslc_invocations", pm.glslc_invocations);
+        pj.set("vk_validation_errors", pm.vk_validation_errors);
+        pj.set("vk_sync_errors", pm.vk_sync_errors);
+        pj.set("elapsed_ms", pm.elapsed_ms);
+        pj.set("warm_hit_rate", pm.hitch.cache_hit_rate());
+        pj.set("pipeline_hitch", hitch_to_json(pm.hitch));
+        return pj;
+    };
+
+    if (json_stdout) {
+        stratum::scene::JsonValue root = stratum::scene::JsonValue::make_object();
+        root.set("passed", passed);
+        root.set("mode", mode);
+        root.set("cache_dir", cache_dir.generic_string());
+        root.set("gpu_device", gpu_device_name);
+        root.set("gpu_vendor_id", static_cast<uint64_t>(gpu_vendor_id));
+        root.set("gpu_device_id", static_cast<uint64_t>(gpu_device_id));
+        root.set("scenes_scanned", static_cast<uint64_t>(discovered_scenes.size()));
+        root.set("materials_discovered", static_cast<uint64_t>(discovered_materials.size()));
+        root.set("materials_prewarmed", static_cast<uint64_t>(pass1.materials_prewarmed));
+        root.set("materials_failed", static_cast<uint64_t>(pass1.materials_failed));
+        root.set("verify_warm", verify_warm);
+        root.set("warm_verified", warm_verified);
+        root.set("strict", strict);
+        root.set("pass1", pass_to_json(pass1));
+        if (verify_warm) {
+            root.set("pass2", pass_to_json(pass2));
+            root.set("pipeline_hitch", hitch_to_json(pass2.hitch));
+        } else {
+            root.set("pipeline_hitch", hitch_to_json(pass1.hitch));
+        }
+        const auto dsum = stratum::rhi::inspect_cache_directory(cache_dir);
+        stratum::scene::JsonValue dj = stratum::scene::JsonValue::make_object();
+        dj.set("pipeline_cache_files", dsum.pipeline_cache_files);
+        dj.set("pipeline_cache_bytes", dsum.pipeline_cache_bytes);
+        dj.set("prewarm_cache_files", dsum.prewarm_cache_files);
+        dj.set("prewarm_cache_bytes", dsum.prewarm_cache_bytes);
+        dj.set("shader_cache_files", dsum.shader_cache_files);
+        dj.set("shader_cache_disk_bytes", dsum.shader_cache_disk_bytes);
+        dj.set("quarantined_files", dsum.quarantined_files);
+        root.set("cache_directory", std::move(dj));
+
+        stratum::scene::JsonValue earr = stratum::scene::JsonValue::make_array();
+        for (const std::string& e : errors) {
+            earr.push_back(e);
+        }
+        root.set("errors", std::move(earr));
+        root.set("live_bytes", live_bytes);
+
+        const std::string txt = stratum::scene::dump_json(root, 2);
+        std::fprintf(stdout, "%s\n", txt.c_str());
+    } else {
+        std::fprintf(stdout,
+            "Stratum prewarm-cache (%s, gpu=%s): scenes=%zu materials=%zu prewarmed=%u failed=%u "
+            "pass1(hits=%llu, misses=%llu, elapsed=%.2fms)",
+            mode.c_str(), gpu_device_name.c_str(),
+            discovered_scenes.size(), discovered_materials.size(),
+            pass1.materials_prewarmed, pass1.materials_failed,
+            static_cast<unsigned long long>(pass1.hitch.cache_hits),
+            static_cast<unsigned long long>(pass1.hitch.cache_misses),
+            pass1.elapsed_ms);
+        if (verify_warm) {
+            std::fprintf(stdout,
+                " | verify-warm(warm=%s, hits=%llu, misses=%llu, hit_rate=%.1f%%, glslc=%llu, elapsed=%.2fms)",
+                warm_verified ? "PASS" : "FAIL",
+                static_cast<unsigned long long>(pass2.hitch.cache_hits),
+                static_cast<unsigned long long>(pass2.hitch.cache_misses),
+                pass2.hitch.cache_hit_rate() * 100.0,
+                static_cast<unsigned long long>(pass2.glslc_invocations),
+                pass2.elapsed_ms);
+        }
+        std::fprintf(stdout, " | live_bytes=%llu | %s\n",
+                     static_cast<unsigned long long>(live_bytes),
+                     passed ? "PASSED" : "FAILED");
+    }
+
+    return passed ? 0 : 1;
+}
+
 int cmd_info(int argc, char** argv) {
     bool json_out = false;
     bool backends_only = false;
@@ -6110,6 +6736,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "validate-render") {
         return cmd_validate_render(sub_argc, sub_argv, global_plugins);
+    }
+
+    if (cmd == "prewarm-cache") {
+        return cmd_prewarm_cache(sub_argc, sub_argv, global_plugins);
     }
 
     if (cmd == "mcp") {

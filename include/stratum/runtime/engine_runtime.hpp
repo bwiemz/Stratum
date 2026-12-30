@@ -6,6 +6,7 @@
 #include "stratum/core/frame_debugger.hpp"
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
+#include "stratum/rhi/pipeline_prewarm.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/runtime/simulation_session.hpp"
 #include "stratum/scene/material_graph.hpp"
@@ -68,6 +69,9 @@ struct RuntimeConfig {
     bool enable_pbr_maps = true;
     std::filesystem::path pipeline_cache_dir;
     bool enable_pipeline_cache = true;
+    bool enable_async_pipeline_prewarm = true;
+    bool wait_prewarm_on_scene_load = true;
+    double hitch_threshold_ms = 33.33;
     uint64_t streaming_upload_budget_bytes_per_frame = 0ULL;
     uint32_t shadow_map_size = 256;
     float exposure = 1.0f;
@@ -301,6 +305,12 @@ public:
         float raw_dt = 1.0f / 60.0f);
     [[nodiscard]] core::MemoryDebugSnapshot capture_memory_snapshot(std::string_view label = {}) const;
 
+    // Rank 9 Shader Compilation & Pipeline Prewarm / Hitch Telemetry (CPU-only parity)
+    [[nodiscard]] Status prewarm_scene_pipelines(bool wait_for_completion = true, uint32_t timeout_ms = 0u);
+    bool wait_for_prewarm(uint32_t timeout_ms = 0u);
+    [[nodiscard]] rhi::PipelineHitchStats pipeline_hitch_stats() const;
+    void set_hitch_threshold_ms(double threshold_ms) noexcept;
+
     void request_quit() noexcept { quit_requested_ = true; }
     [[nodiscard]] bool quit_requested() const noexcept { return quit_requested_; }
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
@@ -419,6 +429,7 @@ private:
     rhi::SoftwareRhiBackend sw_rhi_{};
     PendingSceneTransition pending_transition_{};
     CpuFrameStats last_stats_{};
+    rhi::FrameHitchTracker cpu_hitch_tracker_{};
     core::FrameDebugCaptureOptions pending_frame_debug_opts_{};
     bool frame_debug_capture_requested_ = false;
     uint64_t frames_stepped_ = 0ULL;
@@ -490,6 +501,9 @@ struct RuntimeConfig {
     bool enable_pbr_maps = true;
     std::filesystem::path pipeline_cache_dir;
     bool enable_pipeline_cache = true;
+    bool enable_async_pipeline_prewarm = true;
+    bool wait_prewarm_on_scene_load = true;
+    double hitch_threshold_ms = 33.33;
     uint64_t streaming_upload_budget_bytes_per_frame = 0ULL;
     uint32_t shadow_map_size = 2048;
     float exposure = 1.0f;
@@ -716,6 +730,12 @@ public:
         float raw_dt = 1.0f / 60.0f);
     [[nodiscard]] core::MemoryDebugSnapshot capture_memory_snapshot(std::string_view label = {}) const;
 
+    // Rank 9 Shader Compilation & Pipeline Prewarm / Hitch Telemetry (CPU-only parity)
+    [[nodiscard]] Status prewarm_scene_pipelines(bool wait_for_completion = true, uint32_t timeout_ms = 0u);
+    bool wait_for_prewarm(uint32_t timeout_ms = 0u);
+    [[nodiscard]] rhi::PipelineHitchStats pipeline_hitch_stats() const;
+    void set_hitch_threshold_ms(double threshold_ms) noexcept;
+
     void request_quit() noexcept { quit_requested_ = true; }
     [[nodiscard]] bool quit_requested() const noexcept { return quit_requested_; }
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
@@ -770,6 +790,20 @@ public:
         std::string_view debug_name = "live_material.frag",
         bool fallback_on_error = true,
         uint64_t fallback_material_id = 0u);
+
+    // Rank 9 Non-blocking background .stmat compilation & scene pipeline prewarm
+    [[nodiscard]] Result<uint64_t> compile_and_register_material_graph_async(
+        const scene::MaterialGraph& graph,
+        const scene::MaterialCompileOptions& opts = {},
+        std::string_view debug_name = "live_material.frag",
+        uint64_t override_material_id = 0u,
+        rhi::PrewarmPriority priority = rhi::PrewarmPriority::High);
+
+    [[nodiscard]] Result<uint64_t> register_lazy_material_graph(
+        const scene::MaterialGraph& graph,
+        const scene::MaterialCompileOptions& opts = {},
+        std::string_view debug_name = "lazy_material.frag",
+        uint64_t override_material_id = 0u);
 
     // Rank 21 Visual Animation Graph live compilation & hot-reload
     [[nodiscard]] Result<animation::CompiledAnimGraph> compile_and_bind_anim_graph(

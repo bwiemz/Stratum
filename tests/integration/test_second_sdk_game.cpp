@@ -653,7 +653,9 @@ STRATUM_TEST(relocated_full_gpu_sdk_second_standalone_game_e2e) {
         fs::remove_all(ext_src, ec);
         fs::remove_all(sdk_moved, ec);
 
+        const fs::path pkg_cache = work.path / "pkg_prewarm_cache";
         const fs::path pkg_report = work.path / "pkg_report.json";
+        const fs::path pkg_report_warm = work.path / "pkg_report_warm.json";
         std::string pkg_out;
         auto pkg_rc = core::os_run_process(
             pkg_dir / exe_name,
@@ -662,6 +664,7 @@ STRATUM_TEST(relocated_full_gpu_sdk_second_standalone_game_e2e) {
                 "--width", "320",
                 "--height", "180",
                 "--sim-ticks", "180",
+                "--cache-dir", pkg_cache.string(),
                 "--multiplayer-test",
                 "--net-profile", "hostile",
                 "--verify-completion",
@@ -683,12 +686,54 @@ STRATUM_TEST(relocated_full_gpu_sdk_second_standalone_game_e2e) {
         if (prep.has_value()) {
             const auto* metrics = prep->find("metrics");
             const auto* backend = prep->find("backend");
+            const auto* ph = prep->find("pipeline_hitch");
+            STRATUM_EXPECT_TRUE(ph && ph->is_object());
+            if (ph && ph->is_object()) {
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(ph->find("sync_compile_stalls")->number_val), 0ULL);
+            }
             if (metrics && metrics->is_object() && backend && backend->is_string() &&
                 backend->string_val == "vulkan") {
                 const auto* ssrc = metrics->find("shader_dir_source");
                 const auto* sdir = metrics->find("shader_dir");
                 STRATUM_EXPECT_TRUE(ssrc && ssrc->is_string() && ssrc->string_val == "executable_local");
                 STRATUM_EXPECT_TRUE(sdir && sdir->is_string() && contains_path_token(sdir->string_val, pkg_dir));
+            }
+        }
+
+        // 9a. Second boot against the exact same NVMe cache dir -> verify warm cache hit rate & 0 stalls!
+        std::string warm_out;
+        auto warm_rc = core::os_run_process(
+            pkg_dir / exe_name,
+            {
+                "--headless",
+                "--width", "320",
+                "--height", "180",
+                "--sim-ticks", "180",
+                "--cache-dir", pkg_cache.string(),
+                "--verify-completion",
+                "--json-report", pkg_report_warm.string()
+            },
+            &warm_out,
+            unrelated_cwd);
+        if (!warm_rc.has_value() || *warm_rc != 0) {
+            std::fprintf(stderr, "Standalone relocated GPU Solaris Vanguard warm boot failed (rc=%d):\n%s\n",
+                         warm_rc.has_value() ? *warm_rc : -1, warm_out.c_str());
+        }
+        STRATUM_EXPECT_TRUE(warm_rc.has_value() && *warm_rc == 0);
+        STRATUM_EXPECT_TRUE(warm_out.find("victory=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(warm_out.find("live_bytes=0") != std::string::npos);
+        auto wrep = scene::parse_json(read_text_file(pkg_report_warm));
+        STRATUM_EXPECT_TRUE(wrep.has_value() && wrep->is_object());
+        if (wrep.has_value()) {
+            const auto* backend = wrep->find("backend");
+            const auto* ph = wrep->find("pipeline_hitch");
+            STRATUM_EXPECT_TRUE(ph && ph->is_object());
+            if (ph && ph->is_object() && backend && backend->is_string() && backend->string_val == "vulkan") {
+                STRATUM_EXPECT_TRUE(ph->find("pipeline_cache_warm") && ph->find("pipeline_cache_warm")->bool_val);
+                STRATUM_EXPECT_TRUE(static_cast<uint64_t>(ph->find("cache_hits")->number_val) >= 2ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(ph->find("cache_misses")->number_val), 0ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(ph->find("sync_compile_stalls")->number_val), 0ULL);
+                STRATUM_EXPECT_NEAR(ph->find("cache_hit_rate")->number_val, 1.0, 1e-6);
             }
         }
 

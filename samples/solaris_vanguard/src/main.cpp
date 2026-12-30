@@ -19,6 +19,7 @@
 #include "stratum/platform/stats.hpp"
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
+#include "stratum/rhi/pipeline_prewarm.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/soak_harness.hpp"
@@ -141,6 +142,7 @@ struct GameOptions {
     std::filesystem::path replay_in_path;
     std::filesystem::path save_slot_path;
     std::filesystem::path json_report_path;
+    std::filesystem::path cache_dir;
     bool check_budget = false;
     std::filesystem::path budget_dir;
     std::filesystem::path budget_file;
@@ -240,6 +242,7 @@ void print_usage(const char* argv0) {
         "  --max-vram-drift-mib <M> Max steady-state VRAM drift MiB during GPU soak (default 24.0)\n"
         "  --max-p99-ratio <R>     Max late/early P99 frame-time ratio during soak mode (default 3.0)\n"
         "  --json-report <path>    Write structured JSON completion & HardwareFeatureReport telemetry\n"
+        "  --cache-dir <dir>       Persistent versioned shader/PSO cache directory\n"
         "  --no-plugin             Disable dynamic solaris_vanguard_plugin loading\n"
         "  --upscaler <mode>       Temporal upscaler: off|auto|native_tsr|dlss|fsr|xess\n"
         "  --upscaler-quality <q>  Quality: native_aa|ultra_quality|quality|balanced|performance|ultra_performance\n"
@@ -337,6 +340,8 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             opts.save_slot_path = argv[++i];
         } else if (arg == "--json-report" && i + 1 < argc) {
             opts.json_report_path = argv[++i];
+        } else if (arg == "--cache-dir" && i + 1 < argc) {
+            opts.cache_dir = argv[++i];
         } else if (arg == "--check-budget") {
             opts.check_budget = true;
         } else if (arg == "--budget-dir" && i + 1 < argc) {
@@ -566,6 +571,9 @@ int main(int argc, char** argv) {
     bool vk_sync_validation_enabled = false;
     uint64_t vk_validation_errors = 0ULL;
     uint64_t vk_sync_errors = 0ULL;
+    rhi::PipelineHitchStats pipeline_hitch_stats{};
+    bool pipeline_cache_warm = false;
+    uint64_t pipeline_cache_bytes = 0ULL;
     rhi::HardwareFeatureReport hw_feature_report =
         rhi::make_non_vulkan_feature_report("software");
     network::DedicatedServerStats mp_final_stats{};
@@ -593,6 +601,8 @@ int main(int argc, char** argv) {
         cfg.defer_input_begin_frame = true;
         cfg.width = opts.width;
         cfg.height = opts.height;
+        cfg.pipeline_cache_dir = opts.cache_dir;
+        cfg.enable_pipeline_cache = true;
         cfg.software_render_interval = 12u;
         cfg.title = opts.p3_all
             ? "Solaris Vanguard: Orbital Bastion (P3 Edition)"
@@ -1345,17 +1355,23 @@ int main(int argc, char** argv) {
         };
 
         auto load_game_scene = [&](runtime::EngineRuntime& r, const std::filesystem::path& spath) -> Status {
+            Status st{};
             if (!opts.no_plugin) {
-                return r.load_scene_transactional(spath, runtime::SceneTransitionMode::ReplaceWorld);
+                st = r.load_scene_transactional(spath, runtime::SceneTransitionMode::ReplaceWorld);
+            } else {
+                auto doc_res = scene::load_stscene(spath);
+                if (!doc_res) return std::unexpected(doc_res.error());
+                scene::SceneDocument doc = std::move(*doc_res);
+                for (scene::SceneEntity& se : doc.entities) {
+                    se.material_graph_uri.clear();
+                }
+                st = r.load_scene_document_transactional(
+                    doc, spath.parent_path(), runtime::SceneTransitionMode::ReplaceWorld);
             }
-            auto doc_res = scene::load_stscene(spath);
-            if (!doc_res) return std::unexpected(doc_res.error());
-            scene::SceneDocument doc = std::move(*doc_res);
-            for (scene::SceneEntity& se : doc.entities) {
-                se.material_graph_uri.clear();
+            if (st) {
+                (void)r.prewarm_scene_pipelines(true, 0u);
             }
-            return r.load_scene_document_transactional(
-                doc, spath.parent_path(), runtime::SceneTransitionMode::ReplaceWorld);
+            return st;
         };
 
         runtime::RuntimeHooks hooks{};
@@ -2429,6 +2445,7 @@ int main(int argc, char** argv) {
 
             active_backend_name = std::string(rt.active_backend_name());
             hw_feature_report = rt.hardware_feature_report();
+            pipeline_hitch_stats = rt.pipeline_hitch_stats();
             if (hw_feature_report.selected_device.has_value()) {
                 const auto& sd = *hw_feature_report.selected_device;
                 gpu_device_name = sd.device_name;
@@ -2448,6 +2465,10 @@ int main(int argc, char** argv) {
                 shader_dir_source = std::string(rhi::to_string(rt.renderer().resolved_shader_source()));
                 external_shaders_loaded = rt.renderer().external_shaders_loaded();
                 custom_mats = std::max(custom_mats, rt.renderer().custom_material_count());
+                pipeline_hitch_stats = rt.pipeline_hitch_stats();
+                const rhi::PipelineCacheStats& pcs = rt.renderer().pipeline_cache_stats();
+                pipeline_cache_warm = pcs.warm_loaded;
+                pipeline_cache_bytes = std::max(pcs.loaded_bytes, pcs.live_bytes);
                 if (rt.renderer().active_backend() == rhi::RhiBackendKind::Vulkan &&
                     rt.renderer().context().is_initialized()) {
                     const auto& dprops = rt.renderer().context().device_properties();
@@ -3002,6 +3023,31 @@ int main(int argc, char** argv) {
             root.set("upscaler", std::move(upj));
         }
         root.set("p3_active", opts.p3_all);
+        {
+            scene::JsonValue phj = scene::JsonValue::make_object();
+            phj.set("pipeline_cache_warm", pipeline_cache_warm);
+            phj.set("pipeline_cache_bytes", pipeline_cache_bytes);
+            phj.set("cache_hits", pipeline_hitch_stats.cache_hits);
+            phj.set("cache_misses", pipeline_hitch_stats.cache_misses);
+            phj.set("cache_invalidations", pipeline_hitch_stats.cache_invalidations);
+            phj.set("cache_quarantined", pipeline_hitch_stats.cache_quarantined);
+            phj.set("cache_hit_rate", pipeline_hitch_stats.cache_hit_rate());
+            phj.set("async_jobs_submitted", pipeline_hitch_stats.async_jobs_submitted);
+            phj.set("async_jobs_completed", pipeline_hitch_stats.async_jobs_completed);
+            phj.set("async_jobs_failed", pipeline_hitch_stats.async_jobs_failed);
+            phj.set("fallback_draws_while_compiling", pipeline_hitch_stats.fallback_draws_while_compiling);
+            phj.set("sync_compile_stalls", pipeline_hitch_stats.sync_compile_stalls);
+            phj.set("promoted_pipelines", pipeline_hitch_stats.promoted_pipelines);
+            phj.set("deferred_pipelines_destroyed", pipeline_hitch_stats.deferred_pipelines_destroyed);
+            phj.set("max_main_thread_compile_ms", pipeline_hitch_stats.max_main_thread_compile_ms);
+            phj.set("total_bg_compile_ms", pipeline_hitch_stats.total_bg_compile_ms);
+            phj.set("p99_frame_ms", pipeline_hitch_stats.p99_frame_ms);
+            phj.set("p999_frame_ms", pipeline_hitch_stats.p999_frame_ms);
+            phj.set("hitch_count", pipeline_hitch_stats.hitch_count);
+            phj.set("hitch_threshold_ms", pipeline_hitch_stats.hitch_threshold_ms);
+            phj.set("total_frames_recorded", pipeline_hitch_stats.total_frames_recorded);
+            root.set("pipeline_hitch", std::move(phj));
+        }
         root.set("verify_completion", opts.verify_completion);
         root.set("passed", overall_passed);
         root.set("live_bytes", live_bytes);

@@ -23,6 +23,7 @@
 #include "stratum/render/virtual_texture_renderer.hpp"
 #include "stratum/rhi/debug_view.hpp"
 #include "stratum/rhi/feature_report.hpp"
+#include "stratum/rhi/pipeline_prewarm.hpp"
 #include "stratum/rhi/rhi_device.hpp"
 #include "stratum/rhi/shader_inspector.hpp"
 #include "stratum/rhi/shader_paths.hpp"
@@ -30,9 +31,11 @@
 #include "stratum/rhi/vk_device.hpp"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -98,6 +101,19 @@ struct CustomMaterialParamSlot {
     uint32_t slot_index = 0u; // [0 .. kRendererMaterialParamStride - 1]
     uint8_t value_kind = 0u;  // 0=Float, 2=Vec3, 3=Vec4
     Float4 default_value{0.0f, 0.0f, 0.0f, 1.0f};
+};
+
+// Descriptor for non-blocking background compilation & lazy encounter prewarm of custom .stmat shaders.
+struct CustomMaterialSourceDesc {
+    uint64_t material_id = 0ULL;
+    uint64_t material_graph_hash = 0ULL;
+    uint64_t content_hash = 0ULL;
+    bool alpha_blend = false;
+    std::string debug_name = "custom_material.frag";
+    std::vector<CustomMaterialParamSlot> parameter_slots;
+    // Provide EITHER precompiled SPIR-V words OR a pure-CPU background SPIR-V compiler callback.
+    std::vector<uint32_t> spv_words;
+    std::function<Result<std::vector<uint32_t>>(const std::atomic<bool>& cancelled)> spv_compiler_fn;
 };
 
 struct alignas(16) GpuSceneUniforms {
@@ -189,6 +205,9 @@ struct RendererConfig {
     bool enable_pbr_maps = true;
     std::filesystem::path pipeline_cache_dir;
     bool enable_pipeline_cache = true;
+    bool enable_async_pipeline_prewarm = true;
+    uint32_t prewarm_worker_threads = 1u;
+    double hitch_threshold_ms = 33.33;
     // Per-frame GPU mesh+texture streaming upload byte budget (0 = unlimited).
     // Always uploads at least 1 mesh/texture when pending so large assets never starve.
     uint64_t streaming_upload_budget_bytes_per_frame = 0ULL;
@@ -481,6 +500,26 @@ public:
     [[nodiscard]] Status register_custom_material_fallback(
         uint64_t material_id,
         bool alpha_blend = false);
+    // Rank 9 Non-blocking async shader/PSO prewarm & lazy encounter promotion
+    [[nodiscard]] Status register_custom_material_source(CustomMaterialSourceDesc desc);
+    [[nodiscard]] Result<rhi::PrewarmSubmitResult> submit_custom_material_async(
+        CustomMaterialSourceDesc desc,
+        rhi::PrewarmPriority priority = rhi::PrewarmPriority::High);
+    uint32_t poll_async_pipeline_promotions();
+    bool wait_for_prewarm(uint32_t timeout_ms = 0u);
+    [[nodiscard]] size_t prewarm_pending_count() const noexcept;
+    [[nodiscard]] bool is_custom_material_compiling(uint64_t material_id) const noexcept {
+        auto it = custom_material_pipelines_.find(material_id);
+        return it != custom_material_pipelines_.end() && it->second.is_compiling;
+    }
+    [[nodiscard]] bool is_custom_material_pbr_fallback(uint64_t material_id) const noexcept {
+        auto it = custom_material_pipelines_.find(material_id);
+        return it != custom_material_pipelines_.end() && it->second.is_pbr_fallback;
+    }
+    [[nodiscard]] rhi::PipelineHitchStats pipeline_hitch_stats() const;
+    void set_hitch_threshold_ms(double threshold_ms) noexcept;
+    void reset_hitch_stats() noexcept;
+    [[nodiscard]] std::filesystem::path prewarm_cache_dir() const;
     void unregister_custom_material(uint64_t material_id) noexcept;
     void prune_custom_materials(std::span<const uint64_t> keep_ids) noexcept;
     void clear_custom_materials() noexcept;
@@ -657,10 +696,19 @@ private:
     struct CustomMaterialPipelineEntry {
         VkPipeline pipeline = VK_NULL_HANDLE;
         uint64_t spv_hash = 0;
+        uint64_t content_hash = 0;
+        uint64_t generation = 0;
         bool alpha_blend = false;
-        bool is_fallback = false;
+        bool is_fallback = false;     // diagnostic magenta/black error fallback
+        bool is_pbr_fallback = false; // pre-warmed PBR fallback while async compile is in flight
+        bool is_compiling = false;
         rhi::ShaderComplexityStats complexity{};
         std::vector<CustomMaterialParamSlot> parameter_slots;
+    };
+
+    struct DeferredPipelineEviction {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        uint64_t retire_at_frame = 0ULL;
     };
 
     struct FrameResources {
@@ -857,6 +905,13 @@ private:
     void compact_and_shrink_mesh_pool(bool wait_all);
     [[nodiscard]] uint64_t compute_mesh_gpu_bytes(uint32_t gpu_id) const noexcept;
 
+    [[nodiscard]] static bool is_owned_custom_pipeline(const CustomMaterialPipelineEntry& entry) noexcept {
+        return !entry.is_fallback && !entry.is_pbr_fallback && entry.pipeline != VK_NULL_HANDLE;
+    }
+    void defer_destroy_pipeline(VkPipeline pipe) noexcept;
+    void init_prewarm_subsystem();
+    void dispatch_encountered_material_sources(const ecs::World& world);
+
     [[nodiscard]] VkShaderModule create_shader_module(const uint32_t* code, size_t size_bytes);
     [[nodiscard]] VkShaderModule create_shader_module_named(std::string_view spv_filename,
                                                             const uint32_t* embedded_code,
@@ -957,6 +1012,7 @@ private:
     std::vector<DeferredTextureEviction> deferred_texture_evictions_;
     std::vector<DeferredBufferEviction> deferred_buffer_evictions_;
     std::vector<DeferredMeshEviction> deferred_mesh_evictions_;
+    std::vector<DeferredPipelineEviction> deferred_pipeline_evictions_;
     uint32_t uncompacted_dead_mesh_count_ = 0u;
     uint64_t frame_streaming_upload_bytes_ = 0ULL;
     uint32_t frame_streaming_pending_uploads_ = 0u;
@@ -1067,6 +1123,19 @@ private:
     std::vector<rhi::DebugLineVertex> queued_debug_depth_verts_;
     std::vector<rhi::DebugLineVertex> queued_debug_xray_verts_;
     std::unordered_map<uint64_t, CustomMaterialPipelineEntry> custom_material_pipelines_;
+    std::unordered_map<uint64_t, CustomMaterialSourceDesc> pending_custom_material_sources_;
+    std::vector<uint32_t> cached_custom_vert_spv_;
+    // Declared in strict destruction order: prewarm_queue_ joins workers BEFORE prewarm_cache_ is destroyed.
+    rhi::PersistentPrewarmCache prewarm_cache_{};
+    rhi::FrameHitchTracker hitch_tracker_{};
+    rhi::PipelinePrewarmQueue prewarm_queue_{};
+    uint64_t core_cache_hits_ = 0ULL;
+    uint64_t core_cache_misses_ = 0ULL;
+    uint64_t core_cache_invalidations_ = 0ULL;
+    uint64_t core_cache_quarantined_ = 0ULL;
+    uint64_t fallback_draws_while_compiling_ = 0ULL;
+    uint64_t promoted_pipelines_ = 0ULL;
+    uint64_t deferred_pipelines_destroyed_ = 0ULL;
     VkPipeline custom_error_opaque_pipeline_ = VK_NULL_HANDLE;
     VkPipeline custom_error_blend_pipeline_ = VK_NULL_HANDLE;
     float baseline_pbr_complexity_heat_ = 0.36f;

@@ -277,6 +277,38 @@ struct FrameDebugUpscalerTelemetry {
     std::string fallback_reason;
 };
 
+// Rank 9 Shader Compilation & Pipeline Hitch Telemetry (pure-CPU struct, zero GPU deps)
+struct PipelineHitchStats {
+    uint64_t cache_hits = 0ULL;
+    uint64_t cache_misses = 0ULL;
+    uint64_t cache_invalidations = 0ULL;
+    uint64_t cache_quarantined = 0ULL;
+    uint64_t async_jobs_submitted = 0ULL;
+    uint64_t async_jobs_completed = 0ULL;
+    uint64_t async_jobs_failed = 0ULL;
+    uint64_t async_jobs_deduped = 0ULL;
+    uint64_t async_jobs_cancelled = 0ULL;
+    uint64_t async_jobs_pending = 0ULL;
+    uint64_t fallback_draws_while_compiling = 0ULL;
+    uint64_t sync_compile_stalls = 0ULL;
+    uint64_t promoted_pipelines = 0ULL;
+    uint64_t deferred_pipelines_destroyed = 0ULL;
+    double max_main_thread_compile_ms = 0.0;
+    double total_bg_compile_ms = 0.0;
+    double p99_frame_ms = 0.0;
+    double p999_frame_ms = 0.0;
+    uint64_t hitch_count = 0ULL;
+    double hitch_threshold_ms = 33.33;
+    uint64_t total_frames_recorded = 0ULL;
+
+    [[nodiscard]] double cache_hit_rate() const noexcept {
+        const uint64_t total = cache_hits + cache_misses;
+        return (total > 0ULL) ? (static_cast<double>(cache_hits) / static_cast<double>(total)) : 0.0;
+    }
+
+    [[nodiscard]] bool operator==(const PipelineHitchStats&) const noexcept = default;
+};
+
 struct FrameDebugCaptureOptions {
     bool capture_pass_previews = false;
     std::filesystem::path pass_preview_dir;
@@ -314,6 +346,7 @@ struct FrameDebugCapture {
     std::vector<FrameDebugResource> resources;
     std::vector<FrameDebugCpuNode> cpu_flame_roots;
     FrameDebugUpscalerTelemetry upscaler{};
+    PipelineHitchStats pipeline_hitch{};
     MemoryDebugSnapshot memory{};
 
     // Recomputes aggregate pass counters from `passes` (non-culled passes).
@@ -361,6 +394,7 @@ using core::GpuSlabDebugInfo;
 using core::MemoryDebugSnapshot;
 using core::MemoryDiffReport;
 using core::MemoryTagDelta;
+using core::PipelineHitchStats;
 using core::ProcessMemoryInfo;
 using core::ResidencyMemoryDebugInfo;
 using core::ResidentAssetDebugEntry;

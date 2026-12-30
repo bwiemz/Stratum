@@ -179,6 +179,7 @@ struct GpuProfileSample {
     uint64_t pipeline_cache_bytes = 0;
     double pipeline_cache_warm_load_ms = 0.0;
     bool pipeline_cache_rebuilt = false;
+    core::PipelineHitchStats pipeline_hitch{};
     uint32_t vendor_id = 0u;
     uint32_t device_id = 0u;
     std::string device_name;

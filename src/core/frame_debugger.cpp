@@ -883,6 +883,41 @@ std::string frame_debug_capture_to_json(const FrameDebugCapture& capture) {
         out += "\n  }";
     }
 
+    // Pipeline prewarm & hitch telemetry
+    {
+        const PipelineHitchStats& ph = capture.pipeline_hitch;
+        out += ",\n  \"pipeline_hitch\": {\n";
+        out += "    \"cache_hits\": " + std::to_string(ph.cache_hits) + ",\n";
+        out += "    \"cache_misses\": " + std::to_string(ph.cache_misses) + ",\n";
+        out += "    \"cache_invalidations\": " + std::to_string(ph.cache_invalidations) + ",\n";
+        out += "    \"cache_quarantined\": " + std::to_string(ph.cache_quarantined) + ",\n";
+        out += "    \"cache_hit_rate\": ";
+        append_json_f64(out, ph.cache_hit_rate());
+        out += ",\n    \"async_jobs_submitted\": " + std::to_string(ph.async_jobs_submitted);
+        out += ",\n    \"async_jobs_completed\": " + std::to_string(ph.async_jobs_completed);
+        out += ",\n    \"async_jobs_failed\": " + std::to_string(ph.async_jobs_failed);
+        out += ",\n    \"async_jobs_deduped\": " + std::to_string(ph.async_jobs_deduped);
+        out += ",\n    \"async_jobs_cancelled\": " + std::to_string(ph.async_jobs_cancelled);
+        out += ",\n    \"async_jobs_pending\": " + std::to_string(ph.async_jobs_pending);
+        out += ",\n    \"fallback_draws_while_compiling\": " + std::to_string(ph.fallback_draws_while_compiling);
+        out += ",\n    \"sync_compile_stalls\": " + std::to_string(ph.sync_compile_stalls);
+        out += ",\n    \"promoted_pipelines\": " + std::to_string(ph.promoted_pipelines);
+        out += ",\n    \"deferred_pipelines_destroyed\": " + std::to_string(ph.deferred_pipelines_destroyed);
+        out += ",\n    \"max_main_thread_compile_ms\": ";
+        append_json_f64(out, ph.max_main_thread_compile_ms);
+        out += ",\n    \"total_bg_compile_ms\": ";
+        append_json_f64(out, ph.total_bg_compile_ms);
+        out += ",\n    \"p99_frame_ms\": ";
+        append_json_f64(out, ph.p99_frame_ms);
+        out += ",\n    \"p999_frame_ms\": ";
+        append_json_f64(out, ph.p999_frame_ms);
+        out += ",\n    \"hitch_count\": " + std::to_string(ph.hitch_count);
+        out += ",\n    \"hitch_threshold_ms\": ";
+        append_json_f64(out, ph.hitch_threshold_ms);
+        out += ",\n    \"total_frames_recorded\": " + std::to_string(ph.total_frames_recorded);
+        out += "\n  }";
+    }
+
     // Memory snapshot
     out += ",\n  \"memory\":\n";
     append_memory_snapshot_json_impl(out, capture.memory, 2);

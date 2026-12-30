@@ -1859,21 +1859,21 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     allocator_.init(&vk_, physical_device_, device_, has_memory_budget_, true,
                     config_.initial_slab_bytes, config_.slab_bytes);
 
-    // Rank 15: Persistent VkPipelineCache load & strict STPC validation
+    // Rank 15 / Rank 9: Persistent VkPipelineCache load, strict STPC validation & quarantine
     pipeline_cache_ = VK_NULL_HANDLE;
     pipeline_cache_stats_ = PipelineCacheStats{};
     pipeline_cache_key_ = PipelineCacheDeviceKey{};
+    pipeline_cache_key_.vendor_id = device_props_.vendorID;
+    pipeline_cache_key_.device_id = device_props_.deviceID;
+    pipeline_cache_key_.driver_version = device_props_.driverVersion;
+    pipeline_cache_key_.engine_abi_version = kPipelineCacheEngineAbiVersion;
+    std::memcpy(pipeline_cache_key_.pipeline_cache_uuid.data(),
+                device_props_.pipelineCacheUUID,
+                kPipelineCacheUuidSize);
     pipeline_cache_path_.clear();
 
     if (config_.enable_pipeline_cache && vk_.create_pipeline_cache) {
         const auto cache_t0 = std::chrono::steady_clock::now();
-        pipeline_cache_key_.vendor_id = device_props_.vendorID;
-        pipeline_cache_key_.device_id = device_props_.deviceID;
-        pipeline_cache_key_.driver_version = device_props_.driverVersion;
-        pipeline_cache_key_.engine_abi_version = kPipelineCacheEngineAbiVersion;
-        std::memcpy(pipeline_cache_key_.pipeline_cache_uuid.data(),
-                    device_props_.pipelineCacheUUID,
-                    kPipelineCacheUuidSize);
 
         const std::filesystem::path cache_dir = !config_.pipeline_cache_dir.empty()
             ? config_.pipeline_cache_dir
@@ -1894,12 +1894,15 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
                 pipeline_cache_stats_.loaded_bytes = static_cast<uint64_t>(initial_cache_data.size());
             } else if (load_res.status != PipelineCacheValidationStatus::Missing) {
                 pipeline_cache_stats_.corrupt_or_mismatched_rebuilt = true;
-                core::log_warn("RHI", "Discarding invalid pipeline cache '{}' ({}): {}",
+                core::log_warn("RHI", "Quarantining invalid pipeline cache '{}' ({}): {}",
                                pipeline_cache_path_.string(),
                                to_string(load_res.status),
                                load_res.diagnostic);
-                std::error_code rm_ec;
-                std::filesystem::remove(pipeline_cache_path_, rm_ec);
+                const std::filesystem::path qpath = quarantine_corrupt_cache_file(pipeline_cache_path_);
+                if (!qpath.empty()) {
+                    pipeline_cache_stats_.quarantined_files += 1u;
+                    pipeline_cache_stats_.quarantined_path = qpath.string();
+                }
             }
         }
 

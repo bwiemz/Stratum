@@ -87,6 +87,259 @@ Float4 transform_local_sphere(const float rows[12], const float local_s[4]) noex
     return Float4{cx, cy, cz, local_s[3] * max_s};
 }
 
+// Worker-owned Vulkan pipeline + isolated per-job VkPipelineCache payload.
+// Destroys both handles safely if a job is cancelled, superseded, or abandoned at shutdown.
+struct VulkanPrewarmPayload {
+    const rhi::VkDispatchTable* vk = nullptr;
+    VkDevice device = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineCache local_cache = VK_NULL_HANDLE;
+    uint64_t spv_hash = 0ULL;
+    uint64_t content_hash = 0ULL;
+    rhi::ShaderComplexityStats complexity{};
+    std::vector<CustomMaterialParamSlot> parameter_slots;
+
+    ~VulkanPrewarmPayload() noexcept {
+        if (vk != nullptr && device != VK_NULL_HANDLE) {
+            if (pipeline != VK_NULL_HANDLE && vk->destroy_pipeline) {
+                vk->destroy_pipeline(device, pipeline, nullptr);
+                pipeline = VK_NULL_HANDLE;
+            }
+            if (local_cache != VK_NULL_HANDLE && vk->destroy_pipeline_cache) {
+                vk->destroy_pipeline_cache(device, local_cache, nullptr);
+                local_cache = VK_NULL_HANDLE;
+            }
+        }
+    }
+};
+
+// Pure thread-safe Vulkan custom material PSO compiler executed on background prewarm workers.
+// Uses an isolated worker-local VkPipelineCache (zero contention with main thread's VkPipelineCache).
+[[nodiscard]] Status compile_custom_material_vk_pipeline(
+    const rhi::VkDispatchTable& vk,
+    VkDevice dev,
+    VkPipelineLayout pipe_layout,
+    bool has_independent_blend,
+    std::span<const uint32_t> vert_spv,
+    std::span<const uint32_t> frag_spv,
+    bool alpha_blend,
+    std::span<const uint8_t> seed_pso_blob,
+    VkPipeline& out_pipe,
+    VkPipelineCache& out_local_cache,
+    std::vector<uint8_t>& out_pso_blob,
+    bool& out_seed_rejected) {
+    out_pipe = VK_NULL_HANDLE;
+    out_local_cache = VK_NULL_HANDLE;
+    out_pso_blob.clear();
+    out_seed_rejected = false;
+
+    if (dev == VK_NULL_HANDLE || pipe_layout == VK_NULL_HANDLE ||
+        vert_spv.size() < 5u || frag_spv.size() < 5u ||
+        frag_spv[0] != 0x07230203u || !vk.create_shader_module || !vk.create_graphics_pipelines) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid inputs for custom material PSO compile"));
+    }
+
+    if (vk.create_pipeline_cache) {
+        VkPipelineCacheCreateInfo pcci{};
+        pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        pcci.initialDataSize = seed_pso_blob.size();
+        pcci.pInitialData = seed_pso_blob.empty() ? nullptr : seed_pso_blob.data();
+        VkResult pcr = vk.create_pipeline_cache(dev, &pcci, nullptr, &out_local_cache);
+        if (pcr != VK_SUCCESS && !seed_pso_blob.empty()) {
+            out_seed_rejected = true;
+            pcci.initialDataSize = 0u;
+            pcci.pInitialData = nullptr;
+            pcr = vk.create_pipeline_cache(dev, &pcci, nullptr, &out_local_cache);
+        }
+        if (pcr != VK_SUCCESS) {
+            out_local_cache = VK_NULL_HANDLE;
+        }
+    }
+
+    auto destroy_local_cache = [&]() noexcept {
+        if (out_local_cache != VK_NULL_HANDLE && vk.destroy_pipeline_cache) {
+            vk.destroy_pipeline_cache(dev, out_local_cache, nullptr);
+            out_local_cache = VK_NULL_HANDLE;
+        }
+    };
+
+    VkShaderModuleCreateInfo vsmci{};
+    vsmci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    vsmci.codeSize = vert_spv.size() * sizeof(uint32_t);
+    vsmci.pCode = vert_spv.data();
+    VkShaderModule vert_mod = VK_NULL_HANDLE;
+    if (vk.create_shader_module(dev, &vsmci, nullptr, &vert_mod) != VK_SUCCESS || vert_mod == VK_NULL_HANDLE) {
+        destroy_local_cache();
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Worker failed to create vertex shader module"));
+    }
+
+    VkShaderModuleCreateInfo fsmci{};
+    fsmci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    fsmci.codeSize = frag_spv.size() * sizeof(uint32_t);
+    fsmci.pCode = frag_spv.data();
+    VkShaderModule frag_mod = VK_NULL_HANDLE;
+    if (vk.create_shader_module(dev, &fsmci, nullptr, &frag_mod) != VK_SUCCESS || frag_mod == VK_NULL_HANDLE) {
+        vk.destroy_shader_module(dev, vert_mod, nullptr);
+        destroy_local_cache();
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Worker failed to create fragment shader module"));
+    }
+
+    const VkPipelineShaderStageCreateInfo stages[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vert_mod, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, frag_mod, "main", nullptr},
+    };
+    const VkVertexInputBindingDescription vbind{0, sizeof(assets::PackedVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription pbr_attrs[] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+        {1, 0, VK_FORMAT_R32_UINT, 12},
+        {2, 0, VK_FORMAT_R32_UINT, 16},
+        {3, 0, VK_FORMAT_R32_UINT, 20},
+    };
+    VkPipelineVertexInputStateCreateInfo visci{};
+    visci.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    visci.vertexBindingDescriptionCount = 1;
+    visci.pVertexBindingDescriptions = &vbind;
+    visci.vertexAttributeDescriptionCount = 4;
+    visci.pVertexAttributeDescriptions = pbr_attrs;
+
+    VkPipelineInputAssemblyStateCreateInfo iasci{};
+    iasci.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    iasci.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    VkPipelineViewportStateCreateInfo vsci{};
+    vsci.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vsci.viewportCount = 1;
+    vsci.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo rsci{};
+    rsci.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rsci.polygonMode = VK_POLYGON_MODE_FILL;
+    rsci.cullMode = alpha_blend ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+    rsci.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rsci.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo msci{};
+    msci.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    msci.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineDepthStencilStateCreateInfo dssci{};
+    dssci.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    dssci.depthTestEnable = VK_TRUE;
+    dssci.depthWriteEnable = alpha_blend ? VK_FALSE : VK_TRUE;
+    dssci.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+
+    VkPipelineColorBlendAttachmentState cbas[4]{};
+    if (alpha_blend) {
+        cbas[0].blendEnable = VK_TRUE;
+        cbas[0].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        cbas[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cbas[0].colorBlendOp = VK_BLEND_OP_ADD;
+        cbas[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cbas[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cbas[0].alphaBlendOp = VK_BLEND_OP_ADD;
+        cbas[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        for (int i = 1; i < 3; ++i) {
+            if (has_independent_blend) {
+                cbas[i].blendEnable = VK_TRUE;
+                cbas[i].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbas[i].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbas[i].colorBlendOp = VK_BLEND_OP_MAX;
+                cbas[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbas[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbas[i].alphaBlendOp = VK_BLEND_OP_MAX;
+                cbas[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+            } else {
+                cbas[i] = cbas[0];
+            }
+        }
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            cbas[i].blendEnable = VK_FALSE;
+            cbas[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                     VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        }
+    }
+
+    VkPipelineColorBlendStateCreateInfo cbsci{};
+    cbsci.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbsci.attachmentCount = alpha_blend ? 3u : 4u;
+    cbsci.pAttachments = cbas;
+
+    const VkDynamicState dyn_states[] = {
+        VK_DYNAMIC_STATE_VIEWPORT,
+        VK_DYNAMIC_STATE_SCISSOR
+    };
+    VkPipelineDynamicStateCreateInfo dsci{};
+    dsci.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dsci.dynamicStateCount = 2;
+    dsci.pDynamicStates = dyn_states;
+
+    const VkFormat opaque_color_fmts[4] = {
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_R16G16_SFLOAT,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_R8_UNORM,
+    };
+    const VkFormat blend_color_fmts[3] = {
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_R8_UNORM,
+        VK_FORMAT_R8_UNORM,
+    };
+    VkPipelineRenderingCreateInfo prci{};
+    prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    prci.colorAttachmentCount = alpha_blend ? 3u : 4u;
+    prci.pColorAttachmentFormats = alpha_blend ? blend_color_fmts : opaque_color_fmts;
+    prci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+
+    VkGraphicsPipelineCreateInfo gpci{};
+    gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpci.pNext = &prci;
+    gpci.stageCount = 2;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &visci;
+    gpci.pInputAssemblyState = &iasci;
+    gpci.pViewportState = &vsci;
+    gpci.pRasterizationState = &rsci;
+    gpci.pMultisampleState = &msci;
+    gpci.pDepthStencilState = &dssci;
+    gpci.pColorBlendState = &cbsci;
+    gpci.pDynamicState = &dsci;
+    gpci.layout = pipe_layout;
+
+    const VkResult res = vk.create_graphics_pipelines(dev, out_local_cache, 1, &gpci, nullptr, &out_pipe);
+    vk.destroy_shader_module(dev, frag_mod, nullptr);
+    vk.destroy_shader_module(dev, vert_mod, nullptr);
+    if (res != VK_SUCCESS || out_pipe == VK_NULL_HANDLE) {
+        destroy_local_cache();
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Worker failed to create custom material VkPipeline"));
+    }
+
+    if (out_local_cache != VK_NULL_HANDLE && vk.get_pipeline_cache_data) {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            size_t sz = 0u;
+            VkResult cr = vk.get_pipeline_cache_data(dev, out_local_cache, &sz, nullptr);
+            if ((cr != VK_SUCCESS && cr != VK_INCOMPLETE) || sz == 0u ||
+                sz > rhi::kMaxPrewarmCachePayloadBytes / 2u) {
+                break;
+            }
+            out_pso_blob.resize(sz);
+            size_t actual_sz = sz;
+            cr = vk.get_pipeline_cache_data(dev, out_local_cache, &actual_sz, out_pso_blob.data());
+            if (cr == VK_SUCCESS) {
+                out_pso_blob.resize(actual_sz);
+                break;
+            }
+            out_pso_blob.clear();
+            if (cr != VK_INCOMPLETE) {
+                break;
+            }
+        }
+    }
+
+    return {};
+}
+
 } // namespace
 
 Renderer::~Renderer() {
@@ -190,6 +443,15 @@ Status Renderer::init(const RendererConfig& config) {
         render_height_ = config_.height;
         frame_index_ = 0u;
         last_stats_ = FrameStats{};
+        hitch_tracker_.set_hitch_threshold_ms(config_.hitch_threshold_ms);
+        hitch_tracker_.reset();
+        core_cache_hits_ = 0ULL;
+        core_cache_misses_ = 0ULL;
+        core_cache_invalidations_ = 0ULL;
+        core_cache_quarantined_ = 0ULL;
+        fallback_draws_while_compiling_ = 0ULL;
+        promoted_pipelines_ = 0ULL;
+        deferred_pipelines_destroyed_ = 0ULL;
         initialized_ = true;
         return {};
     };
@@ -520,6 +782,7 @@ Status Renderer::init(const RendererConfig& config) {
     last_submitted_slot_ = 0;
     has_prev_frame_ = false;
     ctx_.refresh_pipeline_cache_live_bytes();
+    init_prewarm_subsystem();
     last_stats_ = FrameStats{};
     {
         const rhi::PipelineCacheStats& pcs = ctx_.pipeline_cache_stats();
@@ -2568,13 +2831,20 @@ void Renderer::destroy_pipelines() noexcept {
 
     for (auto& [mid, entry] : custom_material_pipelines_) {
         (void)mid;
-        if (!entry.is_fallback) {
+        if (is_owned_custom_pipeline(entry)) {
             destroy_pipe(entry.pipeline);
         } else {
             entry.pipeline = VK_NULL_HANDLE;
         }
     }
     custom_material_pipelines_.clear();
+    for (DeferredPipelineEviction& dp : deferred_pipeline_evictions_) {
+        if (dp.pipeline != VK_NULL_HANDLE) {
+            destroy_pipe(dp.pipeline);
+            ++deferred_pipelines_destroyed_;
+        }
+    }
+    deferred_pipeline_evictions_.clear();
     destroy_pipe(custom_error_opaque_pipeline_);
     destroy_pipe(custom_error_blend_pipeline_);
 
@@ -3610,7 +3880,7 @@ uint64_t Renderer::compute_graph_signature() const noexcept {
         (config_.enable_taa ? 64ULL : 0ULL) |
         (config_.enable_advanced_lighting ? 128ULL : 0ULL) |
         (config_.enable_particles ? 256ULL : 0ULL) |
-        (!custom_material_pipelines_.empty() ? 512ULL : 0ULL) |
+        ((!config_.enable_advanced_lighting && !custom_material_pipelines_.empty()) ? 512ULL : 0ULL) |
         (config_.enable_ddgi ? 1024ULL : 0ULL) |
         (config_.enable_virtual_geometry ? 2048ULL : 0ULL) |
         (config_.enable_virtual_texturing ? 4096ULL : 0ULL) |
@@ -6723,6 +6993,7 @@ uint32_t Renderer::flush_deferred_evictions(bool wait_all) {
     if (deferred_texture_evictions_.empty() &&
         deferred_buffer_evictions_.empty() &&
         deferred_mesh_evictions_.empty() &&
+        deferred_pipeline_evictions_.empty() &&
         (!wait_all || uncompacted_dead_mesh_count_ == 0u)) {
         return 0u;
     }
@@ -6857,13 +7128,32 @@ uint32_t Renderer::flush_deferred_evictions(bool wait_all) {
         }
     }
 
+    // 4. Retire deferred custom VkPipelines whose kMaxFramesInFlight fences have all completed
+    if (!deferred_pipeline_evictions_.empty()) {
+        std::vector<DeferredPipelineEviction> keep_pipes;
+        keep_pipes.reserve(deferred_pipeline_evictions_.size());
+        for (DeferredPipelineEviction& dp : deferred_pipeline_evictions_) {
+            if (wait_all || frame_index_ >= dp.retire_at_frame) {
+                if (dp.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
+                    ctx_.vk().destroy_pipeline(ctx_.device(), dp.pipeline, nullptr);
+                    ++deferred_pipelines_destroyed_;
+                    ++retired_count;
+                }
+            } else {
+                keep_pipes.push_back(dp);
+            }
+        }
+        deferred_pipeline_evictions_ = std::move(keep_pipes);
+    }
+
     return retired_count;
 }
 
 size_t Renderer::pending_deferred_eviction_count() const noexcept {
     return deferred_texture_evictions_.size() +
            deferred_buffer_evictions_.size() +
-           deferred_mesh_evictions_.size();
+           deferred_mesh_evictions_.size() +
+           deferred_pipeline_evictions_.size();
 }
 
 uint64_t Renderer::compute_mesh_gpu_bytes(uint32_t gpu_id) const noexcept {
@@ -8075,6 +8365,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         last_stats_.pipeline_cache_bytes = 0u;
         last_stats_.shader_cache_hits = scs.hits;
         last_stats_.shader_cache_misses = scs.misses;
+        hitch_tracker_.record_frame_ms(static_cast<double>(rres->cpu_ms));
 
         if (frame_debug_capture_armed_) [[unlikely]] {
             frame_debug_capture_armed_ = false;
@@ -8136,6 +8427,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 ldr_r.size_bytes = static_cast<uint64_t>(config_.width) * config_.height * 4ULL;
                 pending_frame_debug_capture_.resources.push_back(std::move(ldr_r));
             }
+            pending_frame_debug_capture_.pipeline_hitch = pipeline_hitch_stats();
             pending_frame_debug_capture_.recompute_totals();
             has_pending_frame_debug_capture_ = true;
         }
@@ -8220,9 +8512,13 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         return std::unexpected(make_error(ErrorCode::VulkanError, "vkWaitForFences failed"));
     }
 
-    // Retire fence-safe deferred GPU texture/buffer/mesh evictions whose kMaxFramesInFlight
+    // Retire fence-safe deferred GPU texture/buffer/mesh/pipeline evictions whose kMaxFramesInFlight
     // frames have all completed on the GPU (zero UAF / zero SyncVal hazard!).
     (void)flush_deferred_evictions(false);
+    // Atomically promote any completed background shader/PSO compiles on the main thread (non-blocking!)
+    // and dispatch async prewarm jobs for any newly encountered custom material sources in `world`.
+    (void)poll_async_pipeline_promotions();
+    dispatch_encountered_material_sources(world);
     frame_streaming_upload_bytes_ = 0ULL;
     frame_streaming_pending_uploads_ = 0u;
 
@@ -8714,6 +9010,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                     if (has_custom_pipelines && mc->custom_material_id != 0u) {
                         auto cit = custom_material_pipelines_.find(mc->custom_material_id);
                         if (cit != custom_material_pipelines_.end() && cit->second.pipeline != VK_NULL_HANDLE) {
+                            if (cit->second.is_pbr_fallback || cit->second.is_compiling) {
+                                ++fallback_draws_while_compiling_;
+                            }
                             active_custom_mat_id = mc->custom_material_id;
                             // Match the pipeline's compiled attachment layout (3-MRT opaque vs 1-att alpha-blend)
                             custom_mat_blend = cit->second.alpha_blend;
@@ -8741,7 +9040,12 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                                     }
                                 }
                             }
+                        } else if (prewarm_queue_.latest_material_generation(mc->custom_material_id) > 0ULL) {
+                            ++fallback_draws_while_compiling_;
                         }
+                    } else if (mc->custom_material_id != 0u &&
+                               prewarm_queue_.latest_material_generation(mc->custom_material_id) > 0ULL) {
+                        ++fallback_draws_while_compiling_;
                     }
                     const uint32_t heat_u8 = static_cast<uint32_t>(
                         std::clamp(mat_heat, 0.0f, 1.0f) * 255.0f + 0.5f);
@@ -9849,6 +10153,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     last_stats_.custom_material_draws = custom_draw_count;
     last_stats_.custom_material_pipelines = static_cast<uint32_t>(custom_material_pipelines_.size());
     last_stats_.cpu_record_ms = std::chrono::duration<float, std::milli>(cpu_end - cpu_start).count();
+    hitch_tracker_.record_frame_ms(static_cast<double>(last_stats_.cpu_record_ms));
     {
         const rhi::PipelineCacheStats& pcs = ctx_.pipeline_cache_stats();
         const rhi::ShaderCacheStats scs = rhi::global_shader_cache().stats();
@@ -9877,6 +10182,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         cap.height = config_.height;
         cap.render_width = render_width_;
         cap.render_height = render_height_;
+        cap.pipeline_hitch = pipeline_hitch_stats();
         {
             const UpscalerStats& ust = upscaler_manager_.stats();
             cap.upscaler.enabled = config_.enable_upscaling;
@@ -10749,29 +11055,32 @@ Status Renderer::register_custom_material_fallback(uint64_t material_id, bool al
 
     auto it = custom_material_pipelines_.find(material_id);
     if (it != custom_material_pipelines_.end()) {
-        if (ctx_.vk().device_wait_idle) {
-            ctx_.vk().device_wait_idle(ctx_.device());
-        }
-        if (!it->second.is_fallback && it->second.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
-            ctx_.vk().destroy_pipeline(ctx_.device(), it->second.pipeline, nullptr);
+        if (is_owned_custom_pipeline(it->second)) {
+            defer_destroy_pipeline(it->second.pipeline);
         }
         it->second.pipeline = fb_pipe;
         it->second.spv_hash = 0u;
+        it->second.content_hash = 0u;
         it->second.alpha_blend = alpha_blend;
         it->second.is_fallback = true;
+        it->second.is_pbr_fallback = false;
+        it->second.is_compiling = false;
         it->second.complexity = fb_cpx;
         it->second.parameter_slots.clear();
     } else {
         CustomMaterialPipelineEntry e{};
         e.pipeline = fb_pipe;
         e.spv_hash = 0u;
+        e.content_hash = 0u;
         e.alpha_blend = alpha_blend;
         e.is_fallback = true;
+        e.is_pbr_fallback = false;
+        e.is_compiling = false;
         e.complexity = fb_cpx;
         custom_material_pipelines_.emplace(material_id, std::move(e));
     }
 
-    if (was_empty) {
+    if (was_empty && !config_.enable_advanced_lighting) {
         for (FrameResources& fr : frames_) {
             fr.graph_signature = 0u;
         }
@@ -10804,6 +11113,8 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
         return std::unexpected(make_error(ErrorCode::VulkanError, "Next-Gen PBR pipeline layout missing"));
     }
 
+    const auto sync_t0 = std::chrono::steady_clock::now();
+
     rhi::ShaderComplexityStats cpx{};
     if (auto c = rhi::analyze_spirv_complexity(spv_words); c) {
         cpx = *c;
@@ -10811,13 +11122,18 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
 
     const uint64_t spv_hash = hash_bytes(spv_words.data(), spv_words.size() * sizeof(uint32_t));
     if (auto it = custom_material_pipelines_.find(material_id); it != custom_material_pipelines_.end()) {
-        if (!it->second.is_fallback && it->second.spv_hash == spv_hash &&
+        if (!it->second.is_fallback && !it->second.is_pbr_fallback &&
+            it->second.spv_hash == spv_hash &&
             it->second.alpha_blend == alpha_blend && it->second.pipeline != VK_NULL_HANDLE) {
+            it->second.is_compiling = false;
             it->second.complexity = cpx;
             it->second.parameter_slots.assign(param_slots.begin(), param_slots.end());
             return {};
         }
     }
+
+    (void)prewarm_queue_.cancel_material(material_id);
+    pending_custom_material_sources_.erase(material_id);
 
     const auto& vk = ctx_.vk();
     VkDevice dev = ctx_.device();
@@ -10981,32 +11297,40 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
     }
     ctx_.refresh_pipeline_cache_live_bytes();
 
+    const auto sync_t1 = std::chrono::steady_clock::now();
+    const double sync_compile_ms =
+        std::chrono::duration<double, std::milli>(sync_t1 - sync_t0).count();
+    hitch_tracker_.record_main_thread_compile(sync_compile_ms, frame_index_ > 0ULL);
+
     auto it = custom_material_pipelines_.find(material_id);
     if (it != custom_material_pipelines_.end()) {
-        if (vk.device_wait_idle) {
-            vk.device_wait_idle(dev);
-        }
-        if (!it->second.is_fallback && it->second.pipeline != VK_NULL_HANDLE && vk.destroy_pipeline) {
-            vk.destroy_pipeline(dev, it->second.pipeline, nullptr);
+        if (is_owned_custom_pipeline(it->second)) {
+            defer_destroy_pipeline(it->second.pipeline);
         }
         it->second.pipeline = new_pipe;
         it->second.spv_hash = spv_hash;
+        it->second.content_hash = spv_hash;
         it->second.alpha_blend = alpha_blend;
         it->second.is_fallback = false;
+        it->second.is_pbr_fallback = false;
+        it->second.is_compiling = false;
         it->second.complexity = cpx;
         it->second.parameter_slots.assign(param_slots.begin(), param_slots.end());
     } else {
         CustomMaterialPipelineEntry entry{};
         entry.pipeline = new_pipe;
         entry.spv_hash = spv_hash;
+        entry.content_hash = spv_hash;
         entry.alpha_blend = alpha_blend;
         entry.is_fallback = false;
+        entry.is_pbr_fallback = false;
+        entry.is_compiling = false;
         entry.complexity = cpx;
         entry.parameter_slots.assign(param_slots.begin(), param_slots.end());
         custom_material_pipelines_.emplace(material_id, std::move(entry));
     }
 
-    if (was_empty) {
+    if (was_empty && !config_.enable_advanced_lighting) {
         for (FrameResources& fr : frames_) {
             fr.graph_signature = 0u;
         }
@@ -11019,21 +11343,568 @@ Status Renderer::register_custom_material_spv(uint64_t material_id,
     return {};
 }
 
+void Renderer::defer_destroy_pipeline(VkPipeline pipe) noexcept {
+    if (pipe == VK_NULL_HANDLE) {
+        return;
+    }
+    if (pipe == pbr_nextgen_pipeline_ ||
+        pipe == pbr_custom_debug_pipeline_ ||
+        pipe == pbr_transparent_pipeline_ ||
+        pipe == custom_error_opaque_pipeline_ ||
+        pipe == custom_error_blend_pipeline_) {
+        return;
+    }
+    deferred_pipeline_evictions_.push_back(DeferredPipelineEviction{
+        pipe,
+        frame_index_ + static_cast<uint64_t>(kMaxFramesInFlight)
+    });
+}
+
+void Renderer::init_prewarm_subsystem() {
+    prewarm_queue_.shutdown();
+    pending_custom_material_sources_.clear();
+    cached_custom_vert_spv_.clear();
+    core_cache_hits_ = 0ULL;
+    core_cache_misses_ = 0ULL;
+    core_cache_invalidations_ = 0ULL;
+    core_cache_quarantined_ = 0ULL;
+    fallback_draws_while_compiling_ = 0ULL;
+    promoted_pipelines_ = 0ULL;
+    deferred_pipelines_destroyed_ = 0ULL;
+
+    hitch_tracker_.set_hitch_threshold_ms(config_.hitch_threshold_ms);
+    hitch_tracker_.reset();
+
+    // Cache pbr_custom.vert.spv bytes ONCE on the main thread so background workers never
+    // access resolved_shader_dir_ or mutate external_shaders_loaded_.
+    if (!resolved_shader_dir_.empty()) {
+        const std::filesystem::path candidate = resolved_shader_dir_ / "pbr_custom.vert.spv";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
+            if (auto loaded = rhi::load_spirv_binary(candidate); loaded.has_value()) {
+                cached_custom_vert_spv_ = std::move(*loaded);
+            }
+        }
+    }
+    if (cached_custom_vert_spv_.empty()) {
+        const size_t word_count = shaders::pbr_custom_vert_spv_size / sizeof(uint32_t);
+        cached_custom_vert_spv_.assign(shaders::pbr_custom_vert_spv,
+                                       shaders::pbr_custom_vert_spv + word_count);
+    }
+
+    const std::filesystem::path base_cache_dir = config_.enable_pipeline_cache
+        ? (!config_.pipeline_cache_dir.empty() ? config_.pipeline_cache_dir : rhi::resolve_default_cache_dir())
+        : std::filesystem::path{};
+
+    rhi::PersistentPrewarmCacheConfig pcfg{};
+    pcfg.enable_disk_persistence = config_.enable_pipeline_cache && !base_cache_dir.empty();
+    pcfg.cache_dir = pcfg.enable_disk_persistence ? (base_cache_dir / "prewarm") : std::filesystem::path{};
+    pcfg.quarantine_corrupt_entries = true;
+    prewarm_cache_.clear(false);
+    prewarm_cache_.reset_stats();
+    prewarm_cache_.configure(std::move(pcfg));
+
+    if (config_.enable_pipeline_cache) {
+        const rhi::PipelineCacheStats& pcs = ctx_.pipeline_cache_stats();
+        if (pcs.warm_loaded) {
+            core_cache_hits_ = 1ULL;
+        } else {
+            core_cache_misses_ = 1ULL;
+        }
+        if (pcs.corrupt_or_mismatched_rebuilt) {
+            core_cache_invalidations_ = 1ULL;
+        }
+        core_cache_quarantined_ = pcs.quarantined_files;
+    }
+
+    if (config_.enable_async_pipeline_prewarm) {
+        rhi::PipelinePrewarmQueueConfig qcfg{};
+        qcfg.worker_threads = std::clamp(config_.prewarm_worker_threads, 1u, 4u);
+        qcfg.max_queued_jobs = 512u;
+        prewarm_queue_.start(qcfg);
+    }
+}
+
+void Renderer::dispatch_encountered_material_sources(const ecs::World& world) {
+    if (pending_custom_material_sources_.empty() || alt_backend_ || !ctx_.is_initialized()) {
+        return;
+    }
+
+    std::vector<uint64_t> encountered_ids;
+    world.each<ecs::MaterialComponent>(
+        [&](ecs::Entity, const ecs::MaterialComponent& mc) {
+            if (mc.custom_material_id == 0ULL) {
+                return;
+            }
+            if (pending_custom_material_sources_.contains(mc.custom_material_id)) {
+                if (std::find(encountered_ids.begin(), encountered_ids.end(), mc.custom_material_id) ==
+                    encountered_ids.end()) {
+                    encountered_ids.push_back(mc.custom_material_id);
+                }
+            }
+        });
+
+    for (uint64_t mid : encountered_ids) {
+        auto it = pending_custom_material_sources_.find(mid);
+        if (it == pending_custom_material_sources_.end()) {
+            continue;
+        }
+        CustomMaterialSourceDesc desc = std::move(it->second);
+        pending_custom_material_sources_.erase(it);
+        (void)submit_custom_material_async(std::move(desc), rhi::PrewarmPriority::High);
+    }
+}
+
+Status Renderer::register_custom_material_source(CustomMaterialSourceDesc desc) {
+    if (desc.material_id == 0ULL) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Custom material_id must be non-zero"));
+    }
+    if (desc.spv_words.empty() && !desc.spv_compiler_fn) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "CustomMaterialSourceDesc requires either spv_words or spv_compiler_fn"));
+    }
+    if (desc.content_hash == 0ULL && !desc.spv_words.empty()) {
+        desc.content_hash = hash_bytes(desc.spv_words.data(), desc.spv_words.size() * sizeof(uint32_t));
+    }
+    if (desc.material_graph_hash == 0ULL) {
+        desc.material_graph_hash = desc.material_id;
+    }
+    const uint64_t mid = desc.material_id;
+    pending_custom_material_sources_.insert_or_assign(mid, std::move(desc));
+    return {};
+}
+
+Result<rhi::PrewarmSubmitResult> Renderer::submit_custom_material_async(
+    CustomMaterialSourceDesc desc,
+    rhi::PrewarmPriority priority) {
+    if (alt_backend_) {
+        rhi::PrewarmSubmitResult noop{};
+        noop.accepted = true;
+        return noop;
+    }
+    if (!initialized_ || !ctx_.is_initialized()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
+    }
+    if (desc.material_id == 0ULL) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Custom material_id must be non-zero"));
+    }
+    if (desc.spv_words.empty() && !desc.spv_compiler_fn) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "CustomMaterialSourceDesc requires either spv_words or spv_compiler_fn"));
+    }
+    if (pbr_nextgen_pipe_layout_ == VK_NULL_HANDLE) {
+        return std::unexpected(make_error(ErrorCode::VulkanError, "Next-Gen PBR pipeline layout missing"));
+    }
+
+    if (desc.content_hash == 0ULL && !desc.spv_words.empty()) {
+        desc.content_hash = hash_bytes(desc.spv_words.data(), desc.spv_words.size() * sizeof(uint32_t));
+    }
+    if (desc.material_graph_hash == 0ULL) {
+        desc.material_graph_hash = desc.material_id;
+    }
+
+    // Fast-path dedup: already compiled with identical content hash and blend state.
+    if (auto it = custom_material_pipelines_.find(desc.material_id); it != custom_material_pipelines_.end()) {
+        if (is_owned_custom_pipeline(it->second) &&
+            !it->second.is_compiling &&
+            it->second.content_hash == desc.content_hash &&
+            it->second.alpha_blend == desc.alpha_blend) {
+            it->second.parameter_slots = desc.parameter_slots;
+            rhi::PrewarmSubmitResult dedup{};
+            dedup.accepted = true;
+            dedup.deduplicated = true;
+            dedup.material_generation = it->second.generation;
+            return dedup;
+        }
+    }
+
+    // Ensure NextGen targets exist if this is a baseline-PBR renderer receiving its very first custom material.
+    const bool was_empty = custom_material_pipelines_.empty();
+    if (!nextgen_targets_ready_) {
+        if (ctx_.vk().device_wait_idle) {
+            ctx_.vk().device_wait_idle(ctx_.device());
+        }
+        if (auto st = ensure_nextgen_targets(render_width_, render_height_); !st) {
+            return std::unexpected(st.error());
+        }
+        for (FrameResources& fr : frames_) {
+            write_frame_descriptors(fr);
+            fr.graph_signature = 0u;
+        }
+    }
+
+    if (!prewarm_queue_.is_running()) {
+        rhi::PipelinePrewarmQueueConfig qcfg{};
+        qcfg.worker_threads = std::clamp(config_.prewarm_worker_threads, 1u, 4u);
+        qcfg.max_queued_jobs = 512u;
+        prewarm_queue_.start(qcfg);
+    }
+
+    const uint64_t pstate_hash = rhi::compute_pipeline_state_hash(
+        desc.alpha_blend,
+        bindless_textures_active(),
+        true,
+        desc.alpha_blend ? 3u : 4u);
+    const rhi::PrewarmCacheKey cache_key = rhi::make_prewarm_cache_key(
+        desc.content_hash,
+        desc.material_graph_hash,
+        pstate_hash,
+        ctx_.pipeline_cache_device_key());
+
+    uint64_t dedup_h = kFnv1a64OffsetBasis;
+    dedup_h = hash_combine(dedup_h, desc.content_hash);
+    dedup_h = hash_combine(dedup_h, desc.material_graph_hash);
+    dedup_h = hash_combine(dedup_h, pstate_hash);
+
+    // Preserve a copy of parameter slots for fallback/placeholder state so we only mutate
+    // custom_material_pipelines_ AFTER prewarm_queue_.submit() succeeds (no stuck is_compiling
+    // entry if the queue is full!).
+    std::vector<CustomMaterialParamSlot> placeholder_param_slots = desc.parameter_slots;
+
+    // Immutable captures only: worker thread never touches Renderer mutable state.
+    const rhi::VkDispatchTable* vk_ptr = &ctx_.vk();
+    const VkDevice dev = ctx_.device();
+    const VkPipelineLayout pipe_layout = pbr_nextgen_pipe_layout_;
+    const bool has_indep_blend = ctx_.has_independent_blend();
+    const std::vector<uint32_t> vert_spv = cached_custom_vert_spv_;
+    rhi::PersistentPrewarmCache* cache_ptr = &prewarm_cache_;
+    const bool cache_enabled = config_.enable_pipeline_cache;
+
+    rhi::PrewarmJobRequest req{};
+    req.material_id = desc.material_id;
+    req.dedup_hash = dedup_h;
+    req.priority = priority;
+    req.alpha_blend = desc.alpha_blend;
+    req.debug_name = desc.debug_name;
+    req.compile_fn = [vk_ptr,
+                      dev,
+                      pipe_layout,
+                      has_indep_blend,
+                      vert_spv,
+                      cache_ptr,
+                      cache_enabled,
+                      cache_key,
+                      alpha_blend = desc.alpha_blend,
+                      content_hash = desc.content_hash,
+                      param_slots = std::move(desc.parameter_slots),
+                      provided_spv = std::move(desc.spv_words),
+                      compiler_fn = std::move(desc.spv_compiler_fn)](
+                         const std::atomic<bool>& cancelled) mutable -> Result<rhi::PrewarmJobArtifact> {
+        if (cancelled.load(std::memory_order_acquire)) {
+            return std::unexpected(make_error(ErrorCode::Internal, "Prewarm job cancelled"));
+        }
+
+        std::vector<uint32_t> frag_spv;
+        std::vector<uint8_t> seed_pso_blob;
+        bool cache_hit = false;
+        bool cache_invalidated = false;
+        bool cache_quarantined = false;
+
+        if (cache_enabled && cache_ptr != nullptr) {
+            rhi::PrewarmCacheLoadResult lres = cache_ptr->lookup(cache_key);
+            if (lres.ok() && !lres.entry.spv_words.empty()) {
+                frag_spv = std::move(lres.entry.spv_words);
+                seed_pso_blob = std::move(lres.entry.pso_blob);
+                cache_hit = true;
+            } else if (lres.status != rhi::PrewarmCacheStatus::Missing) {
+                cache_invalidated = true;
+                cache_quarantined = lres.quarantined;
+            }
+        }
+
+        if (frag_spv.empty()) {
+            if (!provided_spv.empty()) {
+                frag_spv = std::move(provided_spv);
+            } else if (compiler_fn) {
+                auto cres = compiler_fn(cancelled);
+                if (!cres) {
+                    return std::unexpected(cres.error());
+                }
+                frag_spv = std::move(*cres);
+            }
+        }
+
+        if (cancelled.load(std::memory_order_acquire)) {
+            return std::unexpected(make_error(ErrorCode::Internal, "Prewarm job cancelled after SPIR-V compile"));
+        }
+        if (frag_spv.size() < 5u || frag_spv[0] != 0x07230203u) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid custom material SPIR-V bytecode"));
+        }
+
+        VkPipeline new_pipe = VK_NULL_HANDLE;
+        VkPipelineCache local_cache = VK_NULL_HANDLE;
+        std::vector<uint8_t> out_pso_blob;
+        bool seed_rejected = false;
+        if (auto pst = compile_custom_material_vk_pipeline(
+                *vk_ptr, dev, pipe_layout, has_indep_blend,
+                vert_spv, frag_spv, alpha_blend, seed_pso_blob,
+                new_pipe, local_cache, out_pso_blob, seed_rejected);
+            !pst) {
+            return std::unexpected(pst.error());
+        }
+
+        auto payload = std::make_shared<VulkanPrewarmPayload>();
+        payload->vk = vk_ptr;
+        payload->device = dev;
+        payload->pipeline = new_pipe;
+        payload->local_cache = local_cache;
+        payload->spv_hash = hash_bytes(frag_spv.data(), frag_spv.size() * sizeof(uint32_t));
+        payload->content_hash = content_hash;
+        if (auto cpx = rhi::analyze_spirv_complexity(frag_spv); cpx) {
+            payload->complexity = *cpx;
+        }
+        payload->parameter_slots = std::move(param_slots);
+
+        if (seed_rejected) {
+            cache_invalidated = true;
+        }
+        if (cache_enabled && cache_ptr != nullptr && (!cache_hit || seed_rejected || seed_pso_blob.empty())) {
+            rhi::PrewarmCacheEntry entry{};
+            entry.spv_words = frag_spv;
+            entry.pso_blob = out_pso_blob;
+            entry.flags = alpha_blend ? 1u : 0u;
+            (void)cache_ptr->store(cache_key, entry);
+        }
+
+        rhi::PrewarmJobArtifact artifact{};
+        artifact.spv_words = std::move(frag_spv);
+        artifact.pso_blob = std::move(out_pso_blob);
+        artifact.cache_hit = cache_hit;
+        artifact.cache_invalidated = cache_invalidated;
+        artifact.cache_quarantined = cache_quarantined;
+        artifact.backend_object = std::move(payload);
+        return artifact;
+    };
+
+    rhi::PrewarmSubmitResult sub = prewarm_queue_.submit(std::move(req));
+    if (!sub.accepted) {
+        return std::unexpected(make_error(ErrorCode::OutOfMemory, "Pipeline prewarm queue is full or stopped"));
+    }
+
+    // Install pre-warmed standard PBR fallback only after submit succeeds so a full queue never
+    // leaves custom_material_pipelines_ stuck in is_compiling=true. Keep alpha_blend strictly
+    // aligned with the chosen fallback pipeline's color-attachment layout!
+    VkPipeline pbr_fb_pipe = desc.alpha_blend ? pbr_transparent_pipeline_ : pbr_custom_debug_pipeline_;
+    bool fb_alpha_blend = desc.alpha_blend;
+    if (pbr_fb_pipe == VK_NULL_HANDLE) {
+        pbr_fb_pipe = (pbr_custom_debug_pipeline_ != VK_NULL_HANDLE)
+            ? pbr_custom_debug_pipeline_
+            : pbr_nextgen_pipeline_;
+        fb_alpha_blend = false;
+    }
+
+    auto existing_it = custom_material_pipelines_.find(desc.material_id);
+    if (existing_it == custom_material_pipelines_.end()) {
+        CustomMaterialPipelineEntry placeholder{};
+        placeholder.pipeline = pbr_fb_pipe;
+        placeholder.spv_hash = 0ULL;
+        placeholder.content_hash = desc.content_hash;
+        placeholder.generation = sub.material_generation;
+        placeholder.alpha_blend = fb_alpha_blend;
+        placeholder.is_fallback = false;
+        placeholder.is_pbr_fallback = true;
+        placeholder.is_compiling = true;
+        placeholder.complexity.normalized_heat = baseline_pbr_complexity_heat_;
+        placeholder.parameter_slots = std::move(placeholder_param_slots);
+        custom_material_pipelines_.emplace(desc.material_id, std::move(placeholder));
+        if (was_empty && !config_.enable_advanced_lighting) {
+            for (FrameResources& fr : frames_) {
+                fr.graph_signature = 0u;
+            }
+        }
+    } else {
+        existing_it->second.is_compiling = true;
+        existing_it->second.generation = sub.material_generation;
+        if (existing_it->second.is_fallback) {
+            existing_it->second.pipeline = pbr_fb_pipe;
+            existing_it->second.is_fallback = false;
+            existing_it->second.is_pbr_fallback = true;
+            existing_it->second.alpha_blend = fb_alpha_blend;
+        }
+        existing_it->second.parameter_slots = std::move(placeholder_param_slots);
+    }
+    return sub;
+}
+
+uint32_t Renderer::poll_async_pipeline_promotions() {
+    if (!initialized_ || alt_backend_ || !ctx_.is_initialized()) {
+        return 0u;
+    }
+
+    std::vector<rhi::PrewarmCompletedJob> batch;
+    if (prewarm_queue_.poll_completed(batch) == 0u) {
+        return 0u;
+    }
+
+    const auto& vk = ctx_.vk();
+    VkDevice dev = ctx_.device();
+    uint32_t promoted_now = 0u;
+    bool merged_any_cache = false;
+
+    for (rhi::PrewarmCompletedJob& job : batch) {
+        if (job.cancelled || job.superseded) {
+            continue;
+        }
+        const uint64_t latest_gen = prewarm_queue_.latest_material_generation(job.material_id);
+        if (latest_gen > job.material_generation) {
+            continue;
+        }
+
+        auto entry_it = custom_material_pipelines_.find(job.material_id);
+        if (!job.result.has_value()) {
+            core::log_warn("Render", "Async custom material prewarm failed for '{}' (id={}): {}",
+                           job.debug_name, job.material_id, job.result.error().message);
+            if (entry_it != custom_material_pipelines_.end() &&
+                entry_it->second.generation <= job.material_generation) {
+                entry_it->second.is_compiling = false;
+            }
+            continue;
+        }
+
+        auto payload = std::static_pointer_cast<VulkanPrewarmPayload>(job.result->backend_object);
+        if (!payload || payload->pipeline == VK_NULL_HANDLE) {
+            if (entry_it != custom_material_pipelines_.end()) {
+                entry_it->second.is_compiling = false;
+            }
+            continue;
+        }
+
+        if (payload->local_cache != VK_NULL_HANDLE) {
+            if (ctx_.pipeline_cache() != VK_NULL_HANDLE && vk.merge_pipeline_caches) {
+                (void)vk.merge_pipeline_caches(dev, ctx_.pipeline_cache(), 1u, &payload->local_cache);
+                merged_any_cache = true;
+            }
+            if (vk.destroy_pipeline_cache) {
+                vk.destroy_pipeline_cache(dev, payload->local_cache, nullptr);
+            }
+            payload->local_cache = VK_NULL_HANDLE;
+        }
+
+        VkPipeline promoted_pipe = std::exchange(payload->pipeline, VK_NULL_HANDLE);
+        const bool was_empty = custom_material_pipelines_.empty();
+
+        if (entry_it != custom_material_pipelines_.end()) {
+            if (is_owned_custom_pipeline(entry_it->second) && entry_it->second.pipeline != promoted_pipe) {
+                defer_destroy_pipeline(entry_it->second.pipeline);
+            }
+            entry_it->second.pipeline = promoted_pipe;
+            entry_it->second.spv_hash = payload->spv_hash;
+            entry_it->second.content_hash = payload->content_hash;
+            entry_it->second.generation = job.material_generation;
+            entry_it->second.alpha_blend = job.alpha_blend;
+            entry_it->second.is_fallback = false;
+            entry_it->second.is_pbr_fallback = false;
+            entry_it->second.is_compiling = false;
+            entry_it->second.complexity = payload->complexity;
+            entry_it->second.parameter_slots = std::move(payload->parameter_slots);
+        } else {
+            CustomMaterialPipelineEntry entry{};
+            entry.pipeline = promoted_pipe;
+            entry.spv_hash = payload->spv_hash;
+            entry.content_hash = payload->content_hash;
+            entry.generation = job.material_generation;
+            entry.alpha_blend = job.alpha_blend;
+            entry.is_fallback = false;
+            entry.is_pbr_fallback = false;
+            entry.is_compiling = false;
+            entry.complexity = payload->complexity;
+            entry.parameter_slots = std::move(payload->parameter_slots);
+            custom_material_pipelines_.emplace(job.material_id, std::move(entry));
+        }
+
+        if (was_empty && !config_.enable_advanced_lighting) {
+            for (FrameResources& fr : frames_) {
+                fr.graph_signature = 0u;
+            }
+        }
+        ++promoted_pipelines_;
+        ++promoted_now;
+    }
+
+    if (merged_any_cache) {
+        ctx_.refresh_pipeline_cache_live_bytes();
+    }
+    return promoted_now;
+}
+
+bool Renderer::wait_for_prewarm(uint32_t timeout_ms) {
+    if (!initialized_ || alt_backend_) {
+        return true;
+    }
+    const bool idle = prewarm_queue_.wait_idle(timeout_ms);
+    (void)poll_async_pipeline_promotions();
+    return idle;
+}
+
+size_t Renderer::prewarm_pending_count() const noexcept {
+    if (!initialized_ || alt_backend_) {
+        return 0u;
+    }
+    return prewarm_queue_.pending_count() + prewarm_queue_.completed_count();
+}
+
+rhi::PipelineHitchStats Renderer::pipeline_hitch_stats() const {
+    rhi::PipelineHitchStats stats{};
+    hitch_tracker_.populate_stats(stats);
+
+    const rhi::PrewarmCacheStats pcs = prewarm_cache_.stats();
+    const rhi::PrewarmQueueStats pqs = prewarm_queue_.stats();
+
+    stats.cache_hits = core_cache_hits_ + pcs.hits;
+    stats.cache_misses = core_cache_misses_ + pcs.misses;
+    stats.cache_invalidations = core_cache_invalidations_ + pcs.invalidations;
+    stats.cache_quarantined = core_cache_quarantined_ + pcs.quarantined;
+
+    stats.async_jobs_submitted = pqs.submitted;
+    stats.async_jobs_completed = pqs.completed;
+    stats.async_jobs_failed = pqs.failed;
+    stats.async_jobs_deduped = pqs.deduped;
+    stats.async_jobs_cancelled = pqs.cancelled;
+    stats.async_jobs_pending = pqs.pending + pqs.in_flight;
+    stats.total_bg_compile_ms = pqs.total_bg_compile_ms;
+
+    stats.fallback_draws_while_compiling = fallback_draws_while_compiling_;
+    stats.promoted_pipelines = promoted_pipelines_;
+    stats.deferred_pipelines_destroyed = deferred_pipelines_destroyed_;
+    return stats;
+}
+
+void Renderer::set_hitch_threshold_ms(double threshold_ms) noexcept {
+    config_.hitch_threshold_ms = threshold_ms;
+    hitch_tracker_.set_hitch_threshold_ms(threshold_ms);
+}
+
+void Renderer::reset_hitch_stats() noexcept {
+    hitch_tracker_.reset();
+    prewarm_cache_.reset_stats();
+    prewarm_queue_.reset_stats();
+    core_cache_hits_ = 0ULL;
+    core_cache_misses_ = 0ULL;
+    core_cache_invalidations_ = 0ULL;
+    core_cache_quarantined_ = 0ULL;
+    fallback_draws_while_compiling_ = 0ULL;
+    promoted_pipelines_ = 0ULL;
+    deferred_pipelines_destroyed_ = 0ULL;
+}
+
+std::filesystem::path Renderer::prewarm_cache_dir() const {
+    return prewarm_cache_.config().cache_dir;
+}
+
 void Renderer::unregister_custom_material(uint64_t material_id) noexcept {
+    (void)prewarm_queue_.cancel_material(material_id);
+    pending_custom_material_sources_.erase(material_id);
     auto it = custom_material_pipelines_.find(material_id);
     if (it == custom_material_pipelines_.end()) {
         return;
     }
-    if (ctx_.is_initialized()) {
-        if (ctx_.vk().device_wait_idle) {
-            ctx_.vk().device_wait_idle(ctx_.device());
-        }
-        if (!it->second.is_fallback && it->second.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
-            ctx_.vk().destroy_pipeline(ctx_.device(), it->second.pipeline, nullptr);
-        }
+    if (ctx_.is_initialized() && is_owned_custom_pipeline(it->second)) {
+        defer_destroy_pipeline(it->second.pipeline);
     }
     custom_material_pipelines_.erase(it);
-    if (custom_material_pipelines_.empty()) {
+    if (custom_material_pipelines_.empty() && !config_.enable_advanced_lighting) {
         for (FrameResources& fr : frames_) {
             fr.graph_signature = 0u;
         }
@@ -11041,7 +11912,7 @@ void Renderer::unregister_custom_material(uint64_t material_id) noexcept {
 }
 
 void Renderer::prune_custom_materials(std::span<const uint64_t> keep_ids) noexcept {
-    if (custom_material_pipelines_.empty()) {
+    if (custom_material_pipelines_.empty() && pending_custom_material_sources_.empty()) {
         return;
     }
     std::vector<uint64_t> to_remove;
@@ -11051,28 +11922,28 @@ void Renderer::prune_custom_materials(std::span<const uint64_t> keep_ids) noexce
             to_remove.push_back(mid);
         }
     }
+    for (const auto& [mid, src] : pending_custom_material_sources_) {
+        (void)src;
+        if (std::find(keep_ids.begin(), keep_ids.end(), mid) == keep_ids.end() &&
+            std::find(to_remove.begin(), to_remove.end(), mid) == to_remove.end()) {
+            to_remove.push_back(mid);
+        }
+    }
     if (to_remove.empty()) {
         return;
     }
-    if (ctx_.is_initialized()) {
-        if (ctx_.vk().device_wait_idle) {
-            ctx_.vk().device_wait_idle(ctx_.device());
-        }
-        for (uint64_t mid : to_remove) {
-            auto it = custom_material_pipelines_.find(mid);
-            if (it != custom_material_pipelines_.end()) {
-                if (!it->second.is_fallback && it->second.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
-                    ctx_.vk().destroy_pipeline(ctx_.device(), it->second.pipeline, nullptr);
-                }
-                custom_material_pipelines_.erase(it);
+    for (uint64_t mid : to_remove) {
+        (void)prewarm_queue_.cancel_material(mid);
+        pending_custom_material_sources_.erase(mid);
+        auto it = custom_material_pipelines_.find(mid);
+        if (it != custom_material_pipelines_.end()) {
+            if (ctx_.is_initialized() && is_owned_custom_pipeline(it->second)) {
+                defer_destroy_pipeline(it->second.pipeline);
             }
-        }
-    } else {
-        for (uint64_t mid : to_remove) {
-            custom_material_pipelines_.erase(mid);
+            custom_material_pipelines_.erase(it);
         }
     }
-    if (custom_material_pipelines_.empty()) {
+    if (custom_material_pipelines_.empty() && !config_.enable_advanced_lighting) {
         for (FrameResources& fr : frames_) {
             fr.graph_signature = 0u;
         }
@@ -11080,27 +11951,43 @@ void Renderer::prune_custom_materials(std::span<const uint64_t> keep_ids) noexce
 }
 
 void Renderer::clear_custom_materials() noexcept {
+    prewarm_queue_.cancel_all();
+    pending_custom_material_sources_.clear();
     if (custom_material_pipelines_.empty()) {
         return;
     }
     if (ctx_.is_initialized()) {
-        if (ctx_.vk().device_wait_idle) {
-            ctx_.vk().device_wait_idle(ctx_.device());
-        }
         for (auto& [mid, entry] : custom_material_pipelines_) {
             (void)mid;
-            if (!entry.is_fallback && entry.pipeline != VK_NULL_HANDLE && ctx_.vk().destroy_pipeline) {
-                ctx_.vk().destroy_pipeline(ctx_.device(), entry.pipeline, nullptr);
+            if (is_owned_custom_pipeline(entry)) {
+                defer_destroy_pipeline(entry.pipeline);
             }
         }
     }
     custom_material_pipelines_.clear();
-    for (FrameResources& fr : frames_) {
-        fr.graph_signature = 0u;
+    if (!config_.enable_advanced_lighting) {
+        for (FrameResources& fr : frames_) {
+            fr.graph_signature = 0u;
+        }
     }
 }
 
 void Renderer::shutdown() noexcept {
+    // Join all background prewarm worker threads & destroy any unconsumed worker payloads
+    // FIRST while VkDevice / VkPipelineLayout / VkPipelineCache are still alive!
+    prewarm_queue_.shutdown();
+    pending_custom_material_sources_.clear();
+    cached_custom_vert_spv_.clear();
+    prewarm_cache_.clear(false);
+    hitch_tracker_.reset();
+    core_cache_hits_ = 0ULL;
+    core_cache_misses_ = 0ULL;
+    core_cache_invalidations_ = 0ULL;
+    core_cache_quarantined_ = 0ULL;
+    fallback_draws_while_compiling_ = 0ULL;
+    promoted_pipelines_ = 0ULL;
+    deferred_pipelines_destroyed_ = 0ULL;
+
     if (alt_backend_) {
         alt_backend_->shutdown();
         alt_backend_.reset();
@@ -12716,6 +13603,7 @@ Status Renderer::finalize_frame_debug_capture(core::FrameDebugCapture& out,
         out.upscaler.fallback_reason = ust.fallback_reason;
     }
 
+    out.pipeline_hitch = pipeline_hitch_stats();
     out.recompute_totals();
     return {};
 }

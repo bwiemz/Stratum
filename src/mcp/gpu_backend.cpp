@@ -471,6 +471,7 @@ public:
 
         const rhi::VramStats vram = renderer.vram_stats();
         const rhi::PipelineCacheStats pc_stats = renderer.pipeline_cache_stats();
+        const rhi::PipelineHitchStats ph_stats = renderer.pipeline_hitch_stats();
         if (ov_handle != 0u) {
             renderer.remove_overlay_callback(ov_handle);
         }
@@ -509,6 +510,7 @@ public:
             std::max(pc_stats.loaded_bytes, pc_stats.live_bytes));
         sample.pipeline_cache_warm_load_ms = pc_stats.warm_load_ms;
         sample.pipeline_cache_rebuilt = pc_stats.corrupt_or_mismatched_rebuilt;
+        sample.pipeline_hitch = ph_stats;
         sample.vendor_id = dev_vendor_id;
         sample.device_id = dev_device_id;
         sample.device_name = dev_name;

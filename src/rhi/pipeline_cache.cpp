@@ -412,6 +412,44 @@ Status save_pipeline_cache_file(
     return {};
 }
 
+std::filesystem::path quarantine_corrupt_cache_file(
+    const std::filesystem::path& bad_file,
+    const std::filesystem::path& quarantine_dir) {
+    if (bad_file.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(bad_file, ec) || ec) {
+        return {};
+    }
+
+    const std::filesystem::path qdir = quarantine_dir.empty()
+        ? (bad_file.parent_path() / "quarantine")
+        : quarantine_dir;
+    std::filesystem::create_directories(qdir, ec);
+    if (!ec) {
+        static std::atomic<uint64_t> s_q_seq{0u};
+        const uint64_t seq = s_q_seq.fetch_add(1u, std::memory_order_relaxed);
+        const std::filesystem::path dst =
+            qdir / std::format("{}.bad.{}.{}",
+                               bad_file.filename().string(),
+                               core::os_pid(),
+                               seq);
+        if (auto st = core::os_atomic_replace_file(bad_file, dst); st.has_value()) {
+            return dst;
+        }
+        std::filesystem::rename(bad_file, dst, ec);
+        if (!ec) {
+            return dst;
+        }
+    }
+
+    // Fallback: remove corrupt file so the cache slot can rebuild cleanly even on restricted FS.
+    ec.clear();
+    std::filesystem::remove(bad_file, ec);
+    return {};
+}
+
 CacheDirectorySummary inspect_cache_directory(const std::filesystem::path& cache_dir) {
     CacheDirectorySummary summary{};
     summary.cache_dir = cache_dir.empty() ? resolve_default_cache_dir() : cache_dir;
@@ -419,6 +457,7 @@ CacheDirectorySummary inspect_cache_directory(const std::filesystem::path& cache
         return summary;
     }
     summary.shader_cache_dir = summary.cache_dir / "shaders";
+    summary.prewarm_cache_dir = summary.cache_dir / "prewarm";
 
     std::error_code ec;
     if (std::filesystem::is_directory(summary.cache_dir, ec) && !ec) {
@@ -453,6 +492,35 @@ CacheDirectorySummary inspect_cache_directory(const std::filesystem::path& cache
             }
         }
     }
+
+    ec.clear();
+    if (std::filesystem::is_directory(summary.prewarm_cache_dir, ec) && !ec) {
+        for (const auto& entry : std::filesystem::directory_iterator(summary.prewarm_cache_dir, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec) || ec) continue;
+            if (entry.path().extension() == ".stpw") {
+                const uint64_t fsz = entry.file_size(ec);
+                if (!ec) {
+                    ++summary.prewarm_cache_files;
+                    summary.prewarm_cache_bytes += fsz;
+                }
+            }
+        }
+    }
+
+    auto count_quarantine = [&](const std::filesystem::path& qdir) {
+        std::error_code qec;
+        if (std::filesystem::is_directory(qdir, qec) && !qec) {
+            for (const auto& entry : std::filesystem::directory_iterator(qdir, qec)) {
+                if (qec) break;
+                if (entry.is_regular_file(qec) && !qec) {
+                    ++summary.quarantined_files;
+                }
+            }
+        }
+    };
+    count_quarantine(summary.cache_dir / "quarantine");
+    count_quarantine(summary.prewarm_cache_dir / "quarantine");
 
     return summary;
 }

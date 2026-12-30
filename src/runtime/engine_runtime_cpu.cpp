@@ -47,6 +47,8 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
     frames_stepped_ = 0ULL;
     sw_frame_dirty_ = true;
     last_stats_ = CpuFrameStats{};
+    cpu_hitch_tracker_.set_hitch_threshold_ms(config_.hitch_threshold_ms);
+    cpu_hitch_tracker_.reset();
 
     SimulationSessionConfig scfg{};
     scfg.headless_audio = true;
@@ -350,6 +352,7 @@ Result<CpuFrameStats> EngineRuntime::step_frame_impl(float raw_dt, std::optional
     if (profiling_frame) {
         core::Profiler::end_frame();
     }
+    cpu_hitch_tracker_.record_frame_ms(last_stats_.cpu_frame_ms);
     return last_stats_;
 }
 
@@ -520,9 +523,32 @@ Result<core::FrameDebugCapture> EngineRuntime::capture_frame_debug(
     if (opts.include_memory_snapshot) {
         cap.memory = capture_memory_snapshot("frame_capture");
     }
+    cap.pipeline_hitch = pipeline_hitch_stats();
     cap.recompute_totals();
     frame_debug_capture_requested_ = false;
     return cap;
+}
+
+Status EngineRuntime::prewarm_scene_pipelines(bool /*wait_for_completion*/, uint32_t /*timeout_ms*/) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
+    }
+    return {};
+}
+
+bool EngineRuntime::wait_for_prewarm(uint32_t /*timeout_ms*/) {
+    return true;
+}
+
+rhi::PipelineHitchStats EngineRuntime::pipeline_hitch_stats() const {
+    rhi::PipelineHitchStats stats{};
+    cpu_hitch_tracker_.populate_stats(stats);
+    return stats;
+}
+
+void EngineRuntime::set_hitch_threshold_ms(double threshold_ms) noexcept {
+    config_.hitch_threshold_ms = threshold_ms;
+    cpu_hitch_tracker_.set_hitch_threshold_ms(threshold_ms);
 }
 
 } // namespace stratum::runtime

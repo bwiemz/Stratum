@@ -91,19 +91,25 @@ struct PipelineCacheStats {
     uint64_t loaded_bytes = 0u;
     uint64_t saved_bytes = 0u;
     uint64_t live_bytes = 0u;
+    uint64_t quarantined_files = 0u;
     double warm_load_ms = 0.0;
     std::string cache_path;
+    std::string quarantined_path;
     PipelineCacheValidationStatus load_status = PipelineCacheValidationStatus::Missing;
 };
 
 struct CacheDirectorySummary {
     std::filesystem::path cache_dir;
     std::filesystem::path shader_cache_dir;
+    std::filesystem::path prewarm_cache_dir;
     uint64_t pipeline_cache_files = 0u;
     uint64_t pipeline_cache_bytes = 0u;
     bool pipeline_cache_warm = false;
     uint64_t shader_cache_files = 0u;
     uint64_t shader_cache_disk_bytes = 0u;
+    uint64_t prewarm_cache_files = 0u;
+    uint64_t prewarm_cache_bytes = 0u;
+    uint64_t quarantined_files = 0u;
 };
 
 // Pure-CPU IEEE 802.3 CRC32 (polynomial 0xEDB88320).
@@ -139,7 +145,15 @@ struct CacheDirectorySummary {
     const PipelineCacheDeviceKey& key,
     std::span<const uint8_t> payload);
 
-// Non-mutating inspection of on-disk .stpc and .stsc cache directories for CLI/telemetry.
+// Moves a corrupt, truncated, or driver/ABI-mismatched cache file into `<quarantine_dir>`
+// (default: `<path.parent_path()>/quarantine`) so the active slot can rebuild cleanly.
+// Falls back to deleting `bad_file` if moving into quarantine fails. Returns the quarantine path
+// on move success or an empty path if removed/missing.
+[[nodiscard]] std::filesystem::path quarantine_corrupt_cache_file(
+    const std::filesystem::path& bad_file,
+    const std::filesystem::path& quarantine_dir = {});
+
+// Non-mutating inspection of on-disk .stpc, .stsc, and .stpw cache directories for CLI/telemetry.
 [[nodiscard]] CacheDirectorySummary inspect_cache_directory(
     const std::filesystem::path& cache_dir = {});
 

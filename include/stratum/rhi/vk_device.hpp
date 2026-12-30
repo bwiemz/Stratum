@@ -415,6 +415,9 @@ public:
     [[nodiscard]] const PipelineCacheStats& pipeline_cache_stats() const noexcept {
         return pipeline_cache_stats_;
     }
+    [[nodiscard]] const PipelineCacheDeviceKey& pipeline_cache_device_key() const noexcept {
+        return pipeline_cache_key_;
+    }
     [[nodiscard]] uint64_t query_pipeline_cache_bytes() const noexcept;
     void refresh_pipeline_cache_live_bytes() noexcept;
     [[nodiscard]] Status flush_pipeline_cache();

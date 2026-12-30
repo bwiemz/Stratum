@@ -56,3 +56,27 @@ target_compile_definitions(test_backend_maturity_cpu
 )
 
 add_test(NAME test_backend_maturity_cpu COMMAND test_backend_maturity_cpu)
+
+add_executable(test_pipeline_prewarm_cpu
+    test_pipeline_prewarm_cpu.cpp
+)
+
+target_compile_features(test_pipeline_prewarm_cpu PRIVATE cxx_std_23)
+
+target_link_libraries(test_pipeline_prewarm_cpu
+    PRIVATE
+        stratum_rhi_core
+        stratum_scene
+        stratum_mcp_core
+)
+
+target_compile_definitions(test_pipeline_prewarm_cpu
+    PRIVATE
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_CLI_PATH="$<TARGET_FILE:stratum_cli>"
+)
+
+add_dependencies(test_pipeline_prewarm_cpu stratum_cli)
+
+add_test(NAME test_pipeline_prewarm_cpu COMMAND test_pipeline_prewarm_cpu)
