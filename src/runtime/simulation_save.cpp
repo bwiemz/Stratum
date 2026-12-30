@@ -3684,6 +3684,7 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
     } else {
         input_buffer_.clear();
     }
+    sync_raw_input_from_buffer();
 
     prefab_spawn_seq_ = save.meta.prefab_spawn_seq;
     clock_.restore_state(

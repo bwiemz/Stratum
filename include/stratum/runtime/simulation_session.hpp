@@ -77,6 +77,11 @@ struct SimulationSessionConfig {
 // Host hooks invoked from inside SimulationSession's single canonical stepping pipeline.
 struct SimulationStepCallbacks {
     void* plugin_host_ptr = nullptr;
+    // Runs right before EACH individual fixed simulation substep with that tick's exact 1-based
+    // index (`1, 2, ...`) after advancing `input().begin_frame()`, right before latching per-tick
+    // inputs into `FixedStepInputBuffer` and prior to scripts/physics/gameplay. Automatically
+    // skipped during active replay playback so recorded inputs are never contaminated.
+    std::function<void(uint64_t tick, float fixed_dt)> on_before_fixed_tick;
     std::function<void(float step_dt)> on_fixed_update;
     std::function<void(float fixed_dt)> on_post_physics;
     // Runs after fixed-tick replay checkpoint record/verify (safe for deterministic level transitions between substeps).
@@ -86,6 +91,9 @@ struct SimulationStepCallbacks {
     uint32_t ui_height = 0u;
     bool run_variable_update = true;
     bool input_already_latched = false;
+    // Optional per-call ceiling on fixed substeps executed during this frame (in addition to
+    // `clock().max_substeps()` and `clock().target_tick()`).
+    std::optional<uint32_t> max_fixed_ticks{};
 };
 
 struct SimulationStepStats {
@@ -177,6 +185,7 @@ public:
     using PhysicsEventObserver = std::function<void(const physics::ContactEvent&)>;
     using ParticleBurstObserver = std::function<void(ecs::Entity, uint32_t count, uint32_t substep_index)>;
     using StreamerCellObserver = std::function<void(const assets::AssetRegistry&)>;
+    using BeforeFixedTickCallback = std::function<void(uint64_t tick, float fixed_dt)>;
 
     SimulationSession() = default;
     ~SimulationSession();
@@ -244,14 +253,40 @@ public:
     void propagate_rng_seed_to_subsystems() noexcept;
     [[nodiscard]] bool is_replay_deterministic_session() const noexcept;
 
+    // Registers a persistent per-fixed-tick pre-step input callback invoked right before EACH
+    // individual fixed tick with that tick's exact 1-based index (immune to render FPS and parity).
+    void set_before_fixed_tick_callback(BeforeFixedTickCallback cb) noexcept {
+        before_fixed_tick_callback_ = std::move(cb);
+    }
+    [[nodiscard]] bool has_before_fixed_tick_callback() const noexcept {
+        return static_cast<bool>(before_fixed_tick_callback_);
+    }
+
+    // Hard fixed-tick ceiling / budget controls forwarded to `SimulationClock`.
+    void set_target_tick(uint64_t target_tick) noexcept { clock_.set_target_tick(target_tick); }
+    void clear_target_tick() noexcept { clock_.clear_target_tick(); }
+    [[nodiscard]] std::optional<uint64_t> target_tick() const noexcept { return clock_.target_tick(); }
+    [[nodiscard]] bool target_tick_reached() const noexcept { return clock_.target_tick_reached(); }
+    void set_tick_budget(uint64_t additional_ticks) noexcept { clock_.set_tick_budget(additional_ticks); }
+    [[nodiscard]] std::optional<uint64_t> remaining_tick_budget() const noexcept {
+        return clock_.remaining_tick_budget();
+    }
+
     // --- Single Canonical Deterministic Stepping Pipeline ---
-    // Advances fixed substeps according to `clock_.step(raw_dt)` and runs variable update.
+    // Advances fixed substeps according to `clock_.step(raw_dt)` (strictly bounded by
+    // `clock().target_tick()` and `cbs.max_fixed_ticks`) and runs variable update.
     [[nodiscard]] Result<SimulationStepStats> step_frame_simulation(
         float raw_dt,
         const SimulationStepCallbacks& cbs = {});
 
+    // Advances fixed substeps by `raw_dt`, executing at most `max_ticks` fixed ticks in this call.
+    [[nodiscard]] Result<SimulationStepStats> step_frame_with_budget(
+        float raw_dt,
+        uint32_t max_ticks,
+        const SimulationStepCallbacks& cbs = {});
+
     // Advances an exact number of fixed substeps (used by MCP `runtime.step` and deterministic tests)
-    // through the exact same `execute_fixed_substep()` pipeline.
+    // through the exact same `execute_fixed_substep()` pipeline (also bounded by `clock().target_tick()`).
     [[nodiscard]] Result<SimulationStepStats> step_exact_ticks(
         uint32_t ticks,
         const SimulationStepCallbacks& cbs = {});
@@ -489,6 +524,7 @@ public:
 private:
     struct ActiveStepState {
         const SimulationStepCallbacks* cbs = nullptr;
+        const platform::InputSystem* ui_input = nullptr;
         void* plugin_host = nullptr;
         std::optional<Error>* out_error = nullptr;
         SimulationStepStats* out_stats = nullptr;
@@ -507,13 +543,16 @@ private:
                                uint32_t substep_index,
                                const SimulationStepCallbacks& cbs,
                                std::optional<Error>& out_error,
-                               SimulationStepStats& out_stats);
+                               SimulationStepStats& out_stats,
+                               const platform::InputSystem* pre_substep_input = nullptr);
     [[nodiscard]] Status run_variable_update(float raw_dt,
                                              float vis_dt,
                                              const SimulationStepCallbacks& cbs,
-                                             uint32_t fixed_ticks_executed);
+                                             uint32_t fixed_ticks_executed,
+                                             const platform::InputSystem* ui_input_override = nullptr);
     void step_managed_character_controllers(float step_dt);
     void mix_headless_audio(float fixed_dt) noexcept;
+    void sync_raw_input_from_buffer() noexcept;
     [[nodiscard]] std::string entity_name_for(ecs::Entity e) const;
 
     SimulationSessionConfig config_{};
@@ -544,6 +583,7 @@ private:
     StreamerCellObserver streamer_post_evict_observer_;
     assets::ResidencyEvictCallback streamer_residency_evict_observer_;
     std::function<void(bool)> streamer_cell_loaded_observer_;
+    BeforeFixedTickCallback before_fixed_tick_callback_;
 
     std::unique_ptr<animation::AnimationSystemCpu> anim_;
     std::unique_ptr<ai::AiSystem> ai_;

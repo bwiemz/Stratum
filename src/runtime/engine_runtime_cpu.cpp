@@ -245,6 +245,14 @@ Status EngineRuntime::ensure_sw_rendered() {
 }
 
 Result<CpuFrameStats> EngineRuntime::step_frame(float raw_dt) {
+    return step_frame_impl(raw_dt, std::nullopt);
+}
+
+Result<CpuFrameStats> EngineRuntime::step_frame_with_budget(float raw_dt, uint32_t max_ticks) {
+    return step_frame_impl(raw_dt, max_ticks);
+}
+
+Result<CpuFrameStats> EngineRuntime::step_frame_impl(float raw_dt, std::optional<uint32_t> max_ticks) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
@@ -266,14 +274,26 @@ Result<CpuFrameStats> EngineRuntime::step_frame(float raw_dt) {
         core::Profiler::begin_frame();
     }
 
+    if (!config_.defer_input_begin_frame) {
+        sim_.input().begin_frame();
+    }
     if (hooks_.on_frame_input) {
         hooks_.on_frame_input(*this, raw_dt);
+    }
+    if (config_.quit_on_escape && sim_.input().is_pressed(platform::ActionId::Quit)) {
+        quit_requested_ = true;
     }
 
     SimulationStepCallbacks cbs{};
     cbs.plugin_host_ptr = this;
     cbs.ui_width = config_.width;
     cbs.ui_height = config_.height;
+    cbs.max_fixed_ticks = max_ticks;
+    if (hooks_.on_before_fixed_tick) {
+        cbs.on_before_fixed_tick = [this](uint64_t tick, float fixed_dt) {
+            hooks_.on_before_fixed_tick(*this, tick, fixed_dt);
+        };
+    }
     if (hooks_.on_fixed_update) {
         cbs.on_fixed_update = [this](float fixed_dt) { hooks_.on_fixed_update(*this, fixed_dt); };
     }
@@ -344,13 +364,21 @@ Status EngineRuntime::run() {
         if (has_frame_limit && count >= config_.max_frames) {
             break;
         }
+        if (sim_.clock().target_tick_reached()) {
+            break;
+        }
         auto st = step_frame(fixed_dt);
         if (!st) {
             return std::unexpected(st.error());
         }
         ++count;
-        if (config_.headless && !has_frame_limit) {
+        if (sim_.clock().target_tick_reached()) {
             break;
+        }
+        if (config_.headless && !has_frame_limit) {
+            if (!sim_.clock().has_target_tick() || sim_.clock().is_paused() || sim_.clock().time_scale() <= 0.0f) {
+                break;
+            }
         }
     }
     return {};

@@ -1151,6 +1151,14 @@ Status EngineRuntime::verify_active_replay_complete(bool allow_empty_checkpoints
 }
 
 Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
+    return step_frame_impl(raw_dt, std::nullopt);
+}
+
+Result<render::FrameStats> EngineRuntime::step_frame_with_budget(float raw_dt, uint32_t max_ticks) {
+    return step_frame_impl(raw_dt, max_ticks);
+}
+
+Result<render::FrameStats> EngineRuntime::step_frame_impl(float raw_dt, std::optional<uint32_t> max_ticks) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EngineRuntime not initialized"));
     }
@@ -1194,6 +1202,12 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
         // 3. Delegate ALL fixed-step & variable simulation directly to canonical SimulationSession
         SimulationStepCallbacks scbs{};
         scbs.plugin_host_ptr = this;
+        scbs.max_fixed_ticks = max_ticks;
+        if (hooks_.on_before_fixed_tick) {
+            scbs.on_before_fixed_tick = [this](uint64_t tick, float fixed_dt) {
+                hooks_.on_before_fixed_tick(*this, tick, fixed_dt);
+            };
+        }
         if (hooks_.on_fixed_update) {
             scbs.on_fixed_update = [this](float step_dt) {
                 hooks_.on_fixed_update(*this, step_dt);
@@ -1228,6 +1242,9 @@ Result<render::FrameStats> EngineRuntime::step_frame(float raw_dt) {
 
         auto sim_res = sim_.step_frame_simulation(raw_dt, scbs);
         if (!sim_res) {
+            if (config_.defer_input_begin_frame) {
+                sim_.input().begin_frame();
+            }
             if (profiling_frame) core::Profiler::end_frame();
             return std::unexpected(sim_res.error());
         }
@@ -1432,6 +1449,9 @@ Status EngineRuntime::run() {
         if (has_frame_limit && executed >= config_.max_frames) {
             break;
         }
+        if (sim_.clock().target_tick_reached()) {
+            break;
+        }
         if (config_.enable_renderer && !config_.headless && window_.should_close()) {
             break;
         }
@@ -1452,8 +1472,13 @@ Status EngineRuntime::run() {
         }
         ++executed;
 
-        if (config_.headless && !has_frame_limit) {
+        if (sim_.clock().target_tick_reached()) {
             break;
+        }
+        if (config_.headless && !has_frame_limit) {
+            if (!sim_.clock().has_target_tick() || sim_.clock().is_paused() || sim_.clock().time_scale() <= 0.0f) {
+                break;
+            }
         }
     }
     return {};

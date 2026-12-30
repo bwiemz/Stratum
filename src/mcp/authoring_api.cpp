@@ -3239,6 +3239,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("time_scale", make_schema_prop("number", "SimulationClock time scale (default 1.0)"));
         p.set("fixed_dt", make_schema_prop("number", "Fixed simulation step in seconds (default 1/60)"));
         p.set("paused", make_schema_prop("boolean", "Pause/unpause simulation clock"));
+        p.set("target_tick", make_schema_prop("integer", "Optional hard fixed-tick ceiling (simulation never advances past this tick)"));
         p.set("record_replay", make_schema_prop("string", "Optional output .streplay path to record deterministic simulation replay"));
         defs.push_back({"runtime.play", "Enter or exit isolated Play mode without mutating the authoring SceneDocument", make_tool_schema(std::move(p))});
     }
@@ -3246,6 +3247,8 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         JsonValue p = JsonValue::make_object();
         p.set("ticks", make_schema_prop("integer", "Exact number of fixed simulation ticks to advance (default 1)"));
         p.set("dt", make_schema_prop("number", "Optional frame delta seconds stepped via SimulationClock instead of fixed tick count"));
+        p.set("max_ticks", make_schema_prop("integer", "Optional per-call maximum fixed ticks budget when stepping via dt"));
+        p.set("target_tick", make_schema_prop("integer", "Optional updated hard fixed-tick ceiling (null clears the ceiling)"));
         p.set("inputs", make_schema_prop("array", "Optional synthetic inputs (action, key, axis, mouse, entity move_vel/force/impulse)"));
         p.set("time_scale", make_schema_prop("number", "Optional updated time_scale"));
         p.set("paused", make_schema_prop("boolean", "Optional updated paused flag"));
@@ -4559,6 +4562,18 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'play_sequence' (expected boolean)"));
         }
     }
+    bool target_tick_specified = false;
+    std::optional<uint64_t> target_tick_opt;
+    if (const auto* v = args.find("target_tick")) {
+        target_tick_specified = true;
+        if (!v->is_null()) {
+            uint64_t tv = 0ULL;
+            if (!try_get_u64(v, tv)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'target_tick' (expected non-negative integer or null)"));
+            }
+            target_tick_opt = tv;
+        }
+    }
 
     if (time_scale < 0.0 ||
         time_scale > static_cast<double>(runtime::SimulationClock::kMaxTimeScale) ||
@@ -4582,6 +4597,13 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
         }
         play_.session.clock().set_time_scale(static_cast<float>(time_scale));
         play_.session.clock().set_paused(paused);
+        if (target_tick_specified) {
+            if (target_tick_opt.has_value()) {
+                play_.session.set_target_tick(*target_tick_opt);
+            } else {
+                play_.session.clear_target_tick();
+            }
+        }
         play_.time_scale = static_cast<double>(play_.session.clock().time_scale());
         play_.paused = play_.session.clock().is_paused();
 
@@ -4617,6 +4639,7 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
     scfg.clock.fixed_dt = fixed_dt;
     scfg.clock.max_frame_dt = std::max(0.1f, static_cast<float>(fixed_dt) * 2.0f);
     scfg.clock.time_scale = static_cast<float>(time_scale);
+    scfg.clock.target_tick = target_tick_opt;
     scfg.rng_seed = seed;
     scfg.ui_width = 640u;
     scfg.ui_height = 480u;
@@ -4764,10 +4787,29 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
         play_.session.clock().set_paused(p);
         play_.paused = play_.session.clock().is_paused();
     }
+    if (const auto* ttv = args.find("target_tick")) {
+        if (ttv->is_null()) {
+            play_.session.clear_target_tick();
+        } else {
+            uint64_t tv = 0ULL;
+            if (!try_get_u64(ttv, tv)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'target_tick' (expected non-negative integer or null)"));
+            }
+            play_.session.set_target_tick(tv);
+        }
+    }
 
     uint32_t ticks = 1u;
     bool use_dt = false;
     double step_dt_sec = 0.0;
+    std::optional<uint32_t> max_ticks_opt;
+    if (const auto* mtv = args.find("max_ticks")) {
+        uint32_t mt = 0u;
+        if (!try_get_u32(mtv, mt) || mt > 60000u) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'max_ticks' (must be in [0, 60000])"));
+        }
+        max_ticks_opt = mt;
+    }
     if (const auto* tv = args.find("ticks")) {
         if (!try_get_u32(tv, ticks) || ticks > 60000u) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'ticks' (must be in [0, 60000])"));
@@ -4777,6 +4819,9 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'dt' (must be in [0, 60])"));
         }
         use_dt = true;
+    }
+    if (!use_dt && max_ticks_opt.has_value()) {
+        ticks = std::min(ticks, *max_ticks_opt);
     }
 
     // Parse optional synthetic inputs & entity drives
@@ -4869,13 +4914,23 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
         const double slice_limit = std::min(max_raw_slice, scale_cap);
         double remaining = step_dt_sec;
         if (remaining == 0.0) {
-            auto sres = play_.session.step_frame_simulation(0.0f, scbs);
+            auto sres = max_ticks_opt.has_value()
+                ? play_.session.step_frame_with_budget(0.0f, *max_ticks_opt, scbs)
+                : play_.session.step_frame_simulation(0.0f, scbs);
             play_.session.clear_entity_drives();
             if (!sres) return std::unexpected(sres.error());
             ticks_executed += sres->fixed_ticks_executed;
         } else {
             bool first_slice = true;
+            bool ran_variable_update = false;
+            bool latched_any_slice = false;
             while (remaining > 1e-9) {
+                if (max_ticks_opt.has_value() && ticks_executed >= *max_ticks_opt) {
+                    break;
+                }
+                if (play_.session.target_tick_reached()) {
+                    break;
+                }
                 if (!first_slice) {
                     // Clear discrete press/release edges & look/zoom deltas after slice 1 while
                     // keeping held actions pressed across the remaining multi-slice dt.
@@ -4884,13 +4939,27 @@ Result<JsonValue> AuthoringSession::tool_runtime_step(const JsonValue& args) {
                 const double slice = std::min(remaining, slice_limit);
                 remaining -= slice;
                 scbs.run_variable_update = (remaining <= 1e-9);
-                auto sres = play_.session.step_frame_simulation(static_cast<float>(slice), scbs);
+                auto sres = max_ticks_opt.has_value()
+                    ? play_.session.step_frame_with_budget(
+                          static_cast<float>(slice), *max_ticks_opt - ticks_executed, scbs)
+                    : play_.session.step_frame_simulation(static_cast<float>(slice), scbs);
                 if (!sres) {
                     play_.session.clear_entity_drives();
                     return std::unexpected(sres.error());
                 }
                 ticks_executed += sres->fixed_ticks_executed;
+                latched_any_slice = true;
+                ran_variable_update = scbs.run_variable_update;
                 first_slice = false;
+            }
+            if (!ran_variable_update) {
+                scbs.run_variable_update = true;
+                scbs.input_already_latched = latched_any_slice;
+                auto vres = play_.session.step_frame_with_budget(0.0f, 0u, scbs);
+                if (!vres) {
+                    play_.session.clear_entity_drives();
+                    return std::unexpected(vres.error());
+                }
             }
             play_.session.clear_entity_drives();
         }

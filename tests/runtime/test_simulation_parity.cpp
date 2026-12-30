@@ -1652,6 +1652,143 @@ STRATUM_TEST(custom_scheduler_systems_persist_and_sleeping_joint_save_parity) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank2_cpu_exact_tick_budget_and_per_tick_hook_parity) {
+    TempDirGuard tmp("r2_cpu_exact_tick");
+    const fs::path script_path = tmp.path / "tick_parity.stscript";
+    write_text_file(script_path, R"stscript(
+var ticks = 0.0
+var jump_edges = 0.0
+on_update {
+  ticks = ticks + 1.0
+  add_pos(0.3 * dt, 0.0, 0.0)
+}
+on_action("Jump") {
+  jump_edges = jump_edges + 1.0
+  add_pos(0.0, 0.5, 0.0)
+}
+)stscript");
+
+    scene::SceneDocument doc{};
+    doc.name = "CpuExactTickParity";
+    {
+        scene::SceneEntity e{};
+        e.name = "Actor";
+        e.pos = Float3{0.0f, 1.0f, 0.0f};
+        e.script = scene::SceneScript{.uri = script_path.filename().string(), .kind = "vm", .enabled = true};
+        doc.entities.push_back(e);
+    }
+
+    auto inject_odd_script = [](platform::InputSystem& in, uint64_t tick) {
+        in.inject_action(platform::ActionId::Jump, (tick == 1ULL || tick == 7ULL || tick == 69ULL || tick == 179ULL));
+    };
+
+    // Exact odd/even tick budgets (1, 7, 179, 180) across 30/60/120/240 FPS + step_exact_ticks parity
+    for (uint64_t budget : std::array<uint64_t, 4>{1ULL, 7ULL, 179ULL, 180ULL}) {
+        uint64_t exact_hash = 0ULL;
+        {
+            SimulationSession sim;
+            SimulationSessionConfig cfg{};
+            cfg.enable_audio = false;
+            cfg.enable_ui = false;
+            cfg.enable_ai = false;
+            cfg.clock.fixed_dt = 1.0 / 60.0;
+            cfg.clock.target_tick = budget;
+            STRATUM_EXPECT_TRUE(sim.init(cfg).has_value());
+            STRATUM_EXPECT_TRUE(sim.load_scene_document(doc, tmp.path).has_value());
+            sim.set_before_fixed_tick_callback([&](uint64_t tick, float) {
+                inject_odd_script(sim.input(), tick);
+            });
+            auto sres = sim.step_exact_ticks(static_cast<uint32_t>(budget + 10ULL));
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            STRATUM_EXPECT_EQ(sim.clock().fixed_tick(), budget);
+            exact_hash = sim.compute_simulation_state_hash();
+            sim.shutdown();
+        }
+
+        for (uint32_t fps : std::array<uint32_t, 4>{30u, 60u, 120u, 240u}) {
+            SimulationSession sim;
+            SimulationSessionConfig cfg{};
+            cfg.enable_audio = false;
+            cfg.enable_ui = false;
+            cfg.enable_ai = false;
+            cfg.clock.fixed_dt = 1.0 / 60.0;
+            STRATUM_EXPECT_TRUE(sim.init(cfg).has_value());
+            STRATUM_EXPECT_TRUE(sim.load_scene_document(doc, tmp.path).has_value());
+            sim.set_target_tick(budget);
+            sim.set_before_fixed_tick_callback([&](uint64_t tick, float) {
+                inject_odd_script(sim.input(), tick);
+            });
+            const float dt = 1.0f / static_cast<float>(fps);
+            const uint32_t cap = static_cast<uint32_t>(budget * 8ULL + 64ULL);
+            uint32_t frames = 0u;
+            while (!sim.target_tick_reached() && frames < cap) {
+                auto sres = sim.step_frame_simulation(dt);
+                STRATUM_EXPECT_TRUE(sres.has_value());
+                if (!sres) break;
+                ++frames;
+            }
+            STRATUM_EXPECT_EQ(sim.clock().fixed_tick(), budget);
+            STRATUM_EXPECT_EQ(sim.compute_simulation_state_hash(), exact_hash);
+            sim.shutdown();
+        }
+
+#if defined(STRATUM_NO_VULKAN)
+        if (budget == 179ULL) {
+            EngineRuntime rt;
+            RuntimeConfig rcfg{};
+            rcfg.headless = true;
+            rcfg.enable_renderer = false;
+            rcfg.enable_audio = false;
+            rcfg.enable_ui = false;
+            rcfg.enable_ai = false;
+            rcfg.clock.fixed_dt = 1.0 / 60.0;
+            RuntimeHooks hooks{};
+            hooks.on_before_fixed_tick = [&](EngineRuntime& r, uint64_t tick, float) {
+                inject_odd_script(r.input(), tick);
+            };
+            STRATUM_EXPECT_TRUE(rt.init(rcfg, std::move(hooks)).has_value());
+            STRATUM_EXPECT_TRUE(rt.load_scene_document(doc, tmp.path).has_value());
+            rt.set_target_tick(179ULL);
+            uint32_t frames = 0u;
+            while (!rt.target_tick_reached() && frames < 256u) {
+                auto sres = rt.step_frame(1.0f / 30.0f);
+                STRATUM_EXPECT_TRUE(sres.has_value());
+                if (!sres) break;
+                ++frames;
+            }
+            STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 179ULL);
+            STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), exact_hash);
+            rt.shutdown();
+
+            // Verify CPU-only EngineRuntime::run() terminates cleanly if target_tick is cleared mid-run
+            // AND matches GPU EngineRuntime's !defer_input_begin_frame + quit_on_escape semantics!
+            EngineRuntime rt2;
+            RuntimeConfig rcfg2{};
+            rcfg2.headless = true;
+            rcfg2.enable_renderer = false;
+            rcfg2.enable_audio = false;
+            rcfg2.enable_ui = false;
+            rcfg2.enable_ai = false;
+            rcfg2.max_frames = 0u;
+            rcfg2.clock.fixed_dt = 1.0 / 60.0;
+            rcfg2.clock.target_tick = 10ULL;
+            RuntimeHooks hooks2{};
+            hooks2.on_fixed_update = [](EngineRuntime& r, float) {
+                if (r.clock().fixed_tick() == 3ULL) {
+                    r.clear_target_tick();
+                }
+            };
+            STRATUM_EXPECT_TRUE(rt2.init(rcfg2, std::move(hooks2)).has_value());
+            STRATUM_EXPECT_TRUE(rt2.run().has_value());
+            STRATUM_EXPECT_EQ(rt2.clock().fixed_tick(), 3ULL);
+            rt2.shutdown();
+        }
+#endif
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

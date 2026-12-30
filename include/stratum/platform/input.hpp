@@ -222,6 +222,10 @@ public:
     [[nodiscard]] bool just_pressed(ActionId action) const noexcept;
     [[nodiscard]] bool just_released(ActionId action) const noexcept;
     [[nodiscard]] float axis(AxisId axis) const noexcept;
+    [[nodiscard]] bool is_axis_overridden(AxisId axis) const noexcept {
+        const size_t idx = static_cast<size_t>(axis);
+        return idx < kAxisCount && axis_overridden_[idx];
+    }
 
     [[nodiscard]] bool is_key_pressed(int scancode) const noexcept;
     [[nodiscard]] bool just_key_pressed(int scancode) const noexcept;

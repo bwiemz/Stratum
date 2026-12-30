@@ -3989,6 +3989,175 @@ STRATUM_TEST(rank1_concurrent_first_save_multiprocess_sessions) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(mcp_runtime_target_tick_and_max_ticks_budget) {
+    TempDir tmp("mcp_tick_budget");
+    const fs::path scene_path = tmp.path / "budget_scene.stscene";
+    write_text_file(scene_path, R"stscene(
+scene "McpBudgetScene" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.1, 0.1, 0.1] }
+  entity "Floor" {
+    pos: [0, 0, 0]
+    physics: { body: static, shape: plane, plane_normal: [0, 1, 0], plane_offset: 0.0 }
+  }
+  entity "Box" {
+    pos: [0, 5, 0]
+    physics: { body: dynamic, mass: 1.0, shape: box, half_extents: [0.5, 0.5, 0.5] }
+  }
+}
+)stscene");
+
+    {
+        AuthoringSession sess;
+        STRATUM_EXPECT_TRUE(sess.load_scene(scene_path).has_value());
+
+        // 1. Start Play mode with hard target_tick = 7; stepping dt=1.0s (60 ticks worth) MUST stop at strictly 7!
+        {
+            JsonValue play_args = JsonValue::make_object();
+            play_args.set("target_tick", uint64_t{7});
+            auto pres = sess.call_tool("runtime.play", play_args);
+            STRATUM_EXPECT_TRUE(pres.has_value());
+
+            JsonValue step_args = JsonValue::make_object();
+            step_args.set("dt", 1.0);
+            auto sres = sess.call_tool("runtime.step", step_args);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (sres) {
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sres->find("fixed_tick")->number_val), 7ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sres->find("ticks_executed")->number_val), 7ULL);
+            }
+        }
+
+        // 2. Clear target_tick (null) and step dt=0.5s with per-call max_ticks=3 -> MUST execute strictly 3 ticks (7 -> 10)!
+        {
+            JsonValue step_args = JsonValue::make_object();
+            step_args.set("target_tick", JsonValue::make_null());
+            step_args.set("dt", 0.5);
+            step_args.set("max_ticks", uint64_t{3});
+            auto sres = sess.call_tool("runtime.step", step_args);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (sres) {
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sres->find("fixed_tick")->number_val), 10ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sres->find("ticks_executed")->number_val), 3ULL);
+            }
+        }
+
+        // 3. Set target_tick=13 and request ticks=10 -> MUST stop strictly at 13 (3 ticks executed)!
+        {
+            JsonValue step_args = JsonValue::make_object();
+            step_args.set("target_tick", uint64_t{13});
+            step_args.set("ticks", uint64_t{10});
+            auto sres = sess.call_tool("runtime.step", step_args);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (sres) {
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sres->find("fixed_tick")->number_val), 13ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sres->find("ticks_executed")->number_val), 3ULL);
+            }
+        }
+
+        // 4. Finding 2 regressions:
+        //    (a) Default `ticks` (omitted) MUST still respect `max_ticks: 0` (execute 0 ticks, NOT 1)!
+        {
+            JsonValue step_args = JsonValue::make_object();
+            step_args.set("target_tick", JsonValue::make_null());
+            step_args.set("max_ticks", uint64_t{0});
+            auto sres = sess.call_tool("runtime.step", step_args);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (sres) {
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sres->find("fixed_tick")->number_val), 13ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sres->find("ticks_executed")->number_val), 0ULL);
+            }
+        }
+        //    (b) `dt > 0` with `max_ticks: 0` (0 slice iterations) MUST execute 0 ticks cleanly!
+        {
+            JsonValue step_args = JsonValue::make_object();
+            step_args.set("dt", 0.5);
+            step_args.set("max_ticks", uint64_t{0});
+            auto sres = sess.call_tool("runtime.step", step_args);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (sres) {
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sres->find("fixed_tick")->number_val), 13ULL);
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(sres->find("ticks_executed")->number_val), 0ULL);
+            }
+        }
+        //    (c) Early stop on `dt` + `max_ticks` with discrete Jump press & LookX MUST NOT
+        //        double-latch Jump/LookX into the next `runtime.step`!
+        {
+            const fs::path edge_script = tmp.path / "edge_count.stscript";
+            write_text_file(edge_script, R"stscript(
+var jump_count = 0.0
+on_action("Jump") {
+  jump_count = jump_count + 1.0
+  add_pos(0.0, 1.0, 0.0)
+}
+)stscript");
+            const fs::path edge_scene = tmp.path / "edge_scene.stscene";
+            write_text_file(edge_scene, R"stscene(
+scene "McpEdgeScene" {
+  version: 2
+  entity "EdgeActor" {
+    pos: [0, 0, 0]
+    script: { uri: "edge_count.stscript", kind: "vm", enabled: true }
+  }
+}
+)stscene");
+            JsonValue stop_args = JsonValue::make_object();
+            stop_args.set("stop", true);
+            STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", stop_args).has_value());
+
+            STRATUM_EXPECT_TRUE(sess.load_scene(edge_scene).has_value());
+            STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", JsonValue::make_object()).has_value());
+
+            JsonValue inputs = JsonValue::make_array();
+            {
+                JsonValue j = JsonValue::make_object();
+                j.set("action", "Jump");
+                j.set("pressed", true);
+                inputs.push_back(std::move(j));
+            }
+            {
+                JsonValue lx = JsonValue::make_object();
+                lx.set("axis", "LookX");
+                lx.set("value", 3.5);
+                inputs.push_back(std::move(lx));
+            }
+            JsonValue s1 = JsonValue::make_object();
+            s1.set("dt", 0.5);
+            s1.set("max_ticks", uint64_t{2});
+            s1.set("inputs", std::move(inputs));
+            auto r1 = sess.call_tool("runtime.step", s1);
+            STRATUM_EXPECT_TRUE(r1.has_value());
+            if (r1) {
+                STRATUM_EXPECT_EQ(static_cast<uint64_t>(r1->find("ticks_executed")->number_val), 2ULL);
+            }
+
+            // Next step with NO new Jump press MUST NOT fire a phantom second Jump!
+            JsonValue s2 = JsonValue::make_object();
+            s2.set("ticks", uint64_t{2});
+            auto r2 = sess.call_tool("runtime.step", s2);
+            STRATUM_EXPECT_TRUE(r2.has_value());
+            if (r2) {
+                const auto* ents = r2->find("entities");
+                STRATUM_EXPECT_TRUE(ents && ents->is_array() && ents->array_val.size() == 1u);
+                if (ents && ents->is_array() && !ents->array_val.empty()) {
+                    const auto* pos = ents->array_val[0].find("pos");
+                    STRATUM_EXPECT_TRUE(pos && pos->is_array() && pos->array_val.size() == 3u);
+                    if (pos && pos->is_array() && pos->array_val.size() == 3u) {
+                        STRATUM_EXPECT_NEAR(pos->array_val[1].number_val, 1.0, 1e-4);
+                    }
+                }
+            }
+        }
+
+        {
+            JsonValue stop_args = JsonValue::make_object();
+            stop_args.set("stop", true);
+            STRATUM_EXPECT_TRUE(sess.call_tool("runtime.play", stop_args).has_value());
+        }
+    }
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--worker") == 0) {
         return run_mcp_worker_mode(argc, argv);

@@ -11421,6 +11421,43 @@ scene "CliFixedDt120" {
             "--playback-replay", rep.string()
         }, tmp.path, &bad_seed_out);
         STRATUM_EXPECT_NE(brc, 0);
+
+        // 1b. CLI `stratum run --sim-ticks 179 --fps 30` MUST execute strictly 179 ticks (never 180)
+        //     and replay bit-exact at 30/60/120/240 FPS!
+        const fs::path rep_odd = tmp.path / "cli_179_30fps.streplay";
+        std::string odd_rec_out;
+        const int orc = run_process({
+            STRATUM_CLI_BIN, "run", sc.string(),
+            "--headless", "--backend", "software",
+            "--width", "64", "--height", "36",
+            "--sim-ticks", "179",
+            "--fps", "30",
+            "--seed", "42",
+            "--record-replay", rep_odd.string()
+        }, tmp.path, &odd_rec_out);
+        STRATUM_EXPECT_EQ(orc, 0);
+        STRATUM_EXPECT_TRUE(odd_rec_out.find("fixed_ticks=179") != std::string::npos);
+        STRATUM_EXPECT_TRUE(odd_rec_out.find("live_bytes=0") != std::string::npos);
+        auto loaded_odd = stratum::runtime::load_replay(rep_odd);
+        STRATUM_EXPECT_TRUE(loaded_odd.has_value());
+        if (loaded_odd) {
+            STRATUM_EXPECT_EQ(loaded_odd->header.tick_count, 179u);
+        }
+        for (const char* fps_s : {"30", "120", "240"}) {
+            std::string odd_pb_out;
+            const int oprc = run_process({
+                STRATUM_CLI_BIN, "run", sc.string(),
+                "--headless", "--backend", "software",
+                "--width", "64", "--height", "36",
+                "--fps", fps_s,
+                "--playback-replay", rep_odd.string(),
+                "--verify-replay"
+            }, tmp.path, &odd_pb_out);
+            STRATUM_EXPECT_EQ(oprc, 0);
+            STRATUM_EXPECT_TRUE(odd_pb_out.find("fixed_ticks=179") != std::string::npos);
+            STRATUM_EXPECT_TRUE(odd_pb_out.find("replay_verified=PASS") != std::string::npos);
+            STRATUM_EXPECT_TRUE(odd_pb_out.find("live_bytes=0") != std::string::npos);
+        }
     }
 
     // 2. AetherCitadel full winning replay + mid-replay save/reload + corrupt/.bak + pause menu
@@ -11434,6 +11471,45 @@ scene "CliFixedDt120" {
         }
         STRATUM_EXPECT_TRUE(fs::exists(aether_bin));
         if (fs::exists(aether_bin)) {
+            // 2a. Rank 2 exact fixed-tick execution: live 30 FPS + --verify-save-reload MUST hit
+            //     strictly 180 ticks (never 181), AND --sim-ticks 179 --fps 30 MUST hit strictly 179 ticks!
+            {
+                std::string ac_30_save;
+                const int rc30 = run_process({
+                    aether_bin.string(),
+                    "--headless", "--width", "160", "--height", "90",
+                    "--sim-ticks", "180", "--fps", "30",
+                    "--verify-save-reload", "--verify-completion"
+                }, tmp.path, &ac_30_save);
+                STRATUM_EXPECT_EQ(rc30, 0);
+                STRATUM_EXPECT_TRUE(ac_30_save.find("fixed_ticks=180") != std::string::npos);
+                STRATUM_EXPECT_TRUE(ac_30_save.find("victory=true") != std::string::npos);
+                STRATUM_EXPECT_TRUE(ac_30_save.find("save_ok=true") != std::string::npos);
+                STRATUM_EXPECT_TRUE(ac_30_save.find("live_bytes=0") != std::string::npos);
+
+                const fs::path ac_179_rep = tmp.path / "aether_179.streplay";
+                std::string ac_179_live;
+                const int rc179 = run_process({
+                    aether_bin.string(),
+                    "--headless", "--width", "160", "--height", "90",
+                    "--sim-ticks", "179", "--fps", "30",
+                    "--replay-out", ac_179_rep.string()
+                }, tmp.path, &ac_179_live);
+                STRATUM_EXPECT_EQ(rc179, 0);
+                STRATUM_EXPECT_TRUE(ac_179_live.find("fixed_ticks=179") != std::string::npos);
+                STRATUM_EXPECT_TRUE(ac_179_live.find("live_bytes=0") != std::string::npos);
+
+                std::string ac_179_pb;
+                const int rc179_pb = run_process({
+                    aether_bin.string(),
+                    "--headless", "--width", "160", "--height", "90",
+                    "--fps", "30", "--replay-in", ac_179_rep.string()
+                }, tmp.path, &ac_179_pb);
+                STRATUM_EXPECT_EQ(rc179_pb, 0);
+                STRATUM_EXPECT_TRUE(ac_179_pb.find("fixed_ticks=179") != std::string::npos);
+                STRATUM_EXPECT_TRUE(ac_179_pb.find("replay_ok=true") != std::string::npos);
+                STRATUM_EXPECT_TRUE(ac_179_pb.find("live_bytes=0") != std::string::npos);
+            }
             const fs::path ac_replay = tmp.path / "aether_full.streplay";
             std::string rec_out;
             const int rrc = run_process({

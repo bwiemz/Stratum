@@ -25,6 +25,11 @@ void SimulationClock::configure(const SimulationClockConfig& cfg) noexcept {
 
     max_substeps_ = std::clamp(cfg.max_substeps, 1u, 32u);
     set_time_scale(cfg.time_scale);
+    if (cfg.target_tick.has_value()) {
+        set_target_tick(*cfg.target_tick);
+    } else {
+        clear_target_tick();
+    }
 }
 
 void SimulationClock::reset() noexcept {
@@ -96,11 +101,40 @@ float SimulationClock::interpolation_alpha() const noexcept {
     return static_cast<float>(std::clamp(accumulator_ / fixed_dt_, 0.0, 1.0));
 }
 
+void SimulationClock::set_target_tick(uint64_t target_tick) noexcept {
+    target_tick_ = target_tick;
+    if (fixed_tick_ >= target_tick) {
+        accumulator_ = 0.0;
+    }
+}
+
+void SimulationClock::set_tick_budget(uint64_t additional_ticks) noexcept {
+    if (std::numeric_limits<uint64_t>::max() - fixed_tick_ < additional_ticks) {
+        target_tick_ = std::numeric_limits<uint64_t>::max();
+    } else {
+        target_tick_ = fixed_tick_ + additional_ticks;
+    }
+    if (additional_ticks == 0ULL) {
+        accumulator_ = 0.0;
+    }
+}
+
+std::optional<uint64_t> SimulationClock::remaining_tick_budget() const noexcept {
+    if (!target_tick_.has_value()) {
+        return std::nullopt;
+    }
+    return (fixed_tick_ >= *target_tick_) ? 0ULL : (*target_tick_ - fixed_tick_);
+}
+
 uint32_t SimulationClock::advance(float raw_dt) noexcept {
     return step(raw_dt, [](float) noexcept {});
 }
 
-uint32_t SimulationClock::prepare_frame(float raw_dt) noexcept {
+uint32_t SimulationClock::advance_with_budget(float raw_dt, uint32_t max_ticks_this_frame) noexcept {
+    return step_with_budget(raw_dt, max_ticks_this_frame, [](float) noexcept {});
+}
+
+uint32_t SimulationClock::prepare_frame(float raw_dt, uint32_t max_ticks_this_frame) noexcept {
     ++render_frame_;
 
     const float safe_raw_dt = (std::isfinite(raw_dt) && raw_dt > 0.0f)
@@ -108,34 +142,58 @@ uint32_t SimulationClock::prepare_frame(float raw_dt) noexcept {
                                   : 0.0f;
     last_raw_dt_ = safe_raw_dt;
 
+    uint32_t effective_cap = std::min(max_substeps_, max_ticks_this_frame);
+    uint64_t target_rem = std::numeric_limits<uint64_t>::max();
+    if (target_tick_.has_value()) {
+        target_rem = (fixed_tick_ >= *target_tick_) ? 0ULL : (*target_tick_ - fixed_tick_);
+        effective_cap = static_cast<uint32_t>(std::min<uint64_t>(effective_cap, target_rem));
+    }
+
+    if (effective_cap == 0u) {
+        pending_single_step_ = false;
+        if (target_tick_.has_value() && fixed_tick_ >= *target_tick_) {
+            accumulator_ = 0.0;
+        }
+        last_scaled_dt_ = 0.0f;
+        last_substeps_ = 0u;
+        return 0u;
+    }
+
     if (paused_) {
         if (pending_single_step_) {
             pending_single_step_ = false;
             last_scaled_dt_ = fixed_dt_f32();
-            last_substeps_ = 1;
+            last_substeps_ = 1u;
+            if (target_tick_.has_value() && target_rem <= 1ULL) {
+                accumulator_ = 0.0;
+            }
             return 1u;
         }
         last_scaled_dt_ = 0.0f;
-        last_substeps_ = 0;
+        last_substeps_ = 0u;
         return 0u;
     }
 
     pending_single_step_ = false;
 
     const double scaled_dt = static_cast<double>(safe_raw_dt) * static_cast<double>(time_scale_);
-    const double max_budget = fixed_dt_ * static_cast<double>(max_substeps_);
+    const double max_budget = fixed_dt_ * static_cast<double>(effective_cap);
     const double clamped_scaled = std::min(scaled_dt, max_budget);
     last_scaled_dt_ = static_cast<float>(clamped_scaled);
 
     accumulator_ += clamped_scaled;
 
-    uint32_t substeps = 0;
-    while (accumulator_ + kStepEpsilon >= fixed_dt_ && substeps < max_substeps_) {
+    uint32_t substeps = 0u;
+    while (accumulator_ + kStepEpsilon >= fixed_dt_ && substeps < effective_cap) {
         accumulator_ -= fixed_dt_;
         ++substeps;
     }
 
-    if (substeps == max_substeps_ && accumulator_ >= fixed_dt_) {
+    if (target_tick_.has_value() && static_cast<uint64_t>(substeps) >= target_rem) {
+        // Reached exact target_tick boundary: discard any leftover fractional time so
+        // extending/clearing the budget later never fires a phantom carry-over tick.
+        accumulator_ = 0.0;
+    } else if (substeps == effective_cap && accumulator_ >= fixed_dt_) {
         accumulator_ = 0.0;
     }
 

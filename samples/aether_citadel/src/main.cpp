@@ -108,7 +108,7 @@ void print_usage(const char* argv0) {
         "Aether Citadel: Relic Run (Standalone External Stratum Engine Game)\n"
         "Usage: %s [options]\n"
         "  --headless              Run offscreen headless verification\n"
-        "  --fps <30|60|120>       Simulated display refresh rate in headless mode (default 60)\n"
+        "  --fps <30|60|120|240>   Simulated display refresh rate in headless mode (default 60)\n"
         "  --sim-ticks <N>         Exact fixed simulation ticks to execute (default 160 headless)\n"
         "  --frames <N>            Render frame limit (alternative to --sim-ticks)\n"
         "  --width <W>             Framebuffer width (default 1280)\n"
@@ -523,6 +523,7 @@ class AetherCpuRuntime;
 
 struct AetherCpuHooks {
     std::function<void(AetherCpuRuntime&)> on_scene_loaded;
+    std::function<void(AetherCpuRuntime&, uint64_t, float)> on_before_fixed_tick;
     std::function<void(AetherCpuRuntime&, float)> on_fixed_update;
     std::function<Status(AetherCpuRuntime&, uint64_t)> on_after_fixed_tick;
     std::function<void(AetherCpuRuntime&, float, float)> on_variable_update;
@@ -640,7 +641,28 @@ public:
         return {};
     }
 
+    void set_before_fixed_tick_callback(
+        std::function<void(AetherCpuRuntime&, uint64_t, float)> cb) noexcept {
+        hooks_.on_before_fixed_tick = std::move(cb);
+    }
+    void set_target_tick(uint64_t target_tick) noexcept { sim_.set_target_tick(target_tick); }
+    void clear_target_tick() noexcept { sim_.clear_target_tick(); }
+    [[nodiscard]] std::optional<uint64_t> target_tick() const noexcept { return sim_.target_tick(); }
+    [[nodiscard]] bool target_tick_reached() const noexcept { return sim_.target_tick_reached(); }
+    void set_tick_budget(uint64_t additional_ticks) noexcept { sim_.set_tick_budget(additional_ticks); }
+    [[nodiscard]] std::optional<uint64_t> remaining_tick_budget() const noexcept {
+        return sim_.remaining_tick_budget();
+    }
+
     [[nodiscard]] Status step_frame(float raw_dt) {
+        return step_frame_impl(raw_dt, std::nullopt);
+    }
+
+    [[nodiscard]] Status step_frame_with_budget(float raw_dt, uint32_t max_ticks) {
+        return step_frame_impl(raw_dt, max_ticks);
+    }
+
+    [[nodiscard]] Status step_frame_impl(float raw_dt, std::optional<uint32_t> max_ticks) {
         if (!initialized_) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "AetherCpuRuntime not initialized"));
         }
@@ -653,6 +675,12 @@ public:
         cbs.plugin_host_ptr = this;
         cbs.ui_width = config_.width;
         cbs.ui_height = config_.height;
+        cbs.max_fixed_ticks = max_ticks;
+        if (hooks_.on_before_fixed_tick) {
+            cbs.on_before_fixed_tick = [this](uint64_t tick, float fixed_dt) {
+                hooks_.on_before_fixed_tick(*this, tick, fixed_dt);
+            };
+        }
         if (hooks_.on_fixed_update) {
             cbs.on_fixed_update = [this](float fixed_dt) { hooks_.on_fixed_update(*this, fixed_dt); };
         }
@@ -896,6 +924,8 @@ int main(int argc, char** argv) {
     uint64_t plugin_bt_calls = 0ULL;
     uint64_t plugin_score = 0ULL;
     uint64_t total_fixed_ticks = 0ULL;
+    uint64_t expected_target_ticks = 0ULL;
+    uint64_t final_state_hash = 0ULL;
 
     // P3 (Ranks 26-35) telemetry accumulators across Level 1 + Level 2
     bool ddgi_on = false;
@@ -2071,6 +2101,17 @@ int main(int argc, char** argv) {
         ActiveRuntimeHooks hooks{};
         hooks.on_scene_loaded = bind_active_scene;
 
+        if (opts.headless) {
+            // Schedule deterministic gameplay inputs per exact 1-based fixed tick via the runtime hook
+            // (immune to 30/60/120/240 FPS and odd/even tick parity; skipped automatically during replay).
+            hooks.on_before_fixed_tick = [&](ActiveRuntime& r, uint64_t tick, float /*fixed_dt*/) {
+                const bool hold_right = !victory && (tick >= 13ULL);
+                const bool fire_orb = (current_level == 1u && tick == 41ULL);
+                r.input().inject_action(platform::ActionId::MoveRight, hold_right);
+                r.input().inject_action(platform::ActionId::Fire, fire_orb);
+            };
+        }
+
         hooks.on_fixed_update = [&](ActiveRuntime& r, float fixed_dt) {
             const uint64_t tick = r.clock().fixed_tick();
 
@@ -2526,14 +2567,18 @@ int main(int argc, char** argv) {
                 : opts.save_slot_path;
             const std::filesystem::path bak_path = scene::save_backup_path(slot_path);
 
-            // 1. Save initial backup snapshot (save #1), then save #2 with rotate_backup=true so .bak is valid!
+            // 1. Save initial backup snapshot (save #1), then advance at most 1 budgeted tick
+            //    and write save #2 with rotate_backup=true so primary and .bak are distinct valid saves!
+            const uint64_t save1_tick = rt.clock().fixed_tick();
             const scene::SaveCustomBag bag1 = make_custom_bag();
             if (auto w1 = rt.save_to_slot(slot_path, bag1, scene::SaveFormat::Binary, false); !w1) {
                 core::log_error("AetherCitadel", "Save #1 failed: {}", w1.error().message);
                 return false;
             }
-            if (auto st = rt.step_frame(1.0f / 60.0f); !st) {
-                return false;
+            if (!rt.target_tick_reached()) {
+                if (auto st = rt.step_frame_with_budget(rt.clock().fixed_dt_f32(), 1u); !st) {
+                    return false;
+                }
             }
             const uint64_t saved_tick = rt.clock().fixed_tick();
             const uint64_t saved_world_hash = runtime::compute_simulation_state_hash(rt.world(), rt.physics());
@@ -2636,20 +2681,37 @@ int main(int argc, char** argv) {
             // 3. Test load_from_slot_with_fallback on corrupted primary -> must recover cleanly from .bak!
             scene::SaveCustomBag fb_bag{};
             auto fb_res = rt.load_from_slot_with_fallback(slot_path, &fb_bag);
-            if (!fb_res || !fb_res->used_backup) {
-                core::log_error("AetherCitadel", "Save .bak fallback failed");
+            if (!fb_res || !fb_res->used_backup || rt.clock().fixed_tick() != save1_tick) {
+                core::log_error("AetherCitadel", "Save .bak fallback failed (tick={}/{})",
+                                rt.clock().fixed_tick(), save1_tick);
                 return false;
             }
             bak_fallback_ok = true;
 
-            // 4. Restore valid primary .stsave, advance 8 mutation frames, reload primary & verify bit-exact match!
+            // 4. Restore valid primary .stsave, advance 8 throwaway mutation frames (with target_tick
+            //    temporarily lifted via RAII guard), reload primary & verify bit-exact match!
             {
                 std::ofstream ofs(slot_path, std::ios::binary | std::ios::trunc);
                 ofs.write(reinterpret_cast<const char*>(valid_primary_bytes.data()),
                           static_cast<std::streamsize>(valid_primary_bytes.size()));
             }
-            for (int mf = 0; mf < 8; ++mf) {
-                if (auto st = rt.step_frame(1.0f / 60.0f); !st) return false;
+            {
+                const std::optional<uint64_t> prev_target = rt.target_tick();
+                struct TargetTickGuard {
+                    ActiveRuntime& runtime;
+                    std::optional<uint64_t> saved;
+                    ~TargetTickGuard() {
+                        if (saved.has_value()) {
+                            runtime.set_target_tick(*saved);
+                        } else {
+                            runtime.clear_target_tick();
+                        }
+                    }
+                } target_guard{rt, prev_target};
+                rt.clear_target_tick();
+                for (int mf = 0; mf < 8; ++mf) {
+                    if (auto st = rt.step_frame(1.0f / 60.0f); !st) return false;
+                }
             }
             scene::SaveCustomBag restored_bag{};
             auto lres = rt.load_from_slot(slot_path, &restored_bag);
@@ -2733,6 +2795,7 @@ int main(int argc, char** argv) {
                 rt.ui().tree().get(pause_panel) ? rt.ui().tree().get(pause_panel)->visible : false;
             const float prev_pause_opacity =
                 rt.ui().tree().get(pause_panel) ? rt.ui().tree().get(pause_panel)->anim_opacity : 1.0f;
+            const platform::InputSystem prev_raw_input = rt.input();
             const runtime::FixedStepInputBuffer::StateSnapshot prev_input_buf =
                 rt.input_buffer().capture_snapshot();
 
@@ -2785,7 +2848,7 @@ int main(int argc, char** argv) {
                 pp_restore->anim_opacity = prev_pause_opacity;
             }
             rt.ui().input_router().set_focus(rt.ui().tree(), prev_focused);
-            rt.input().clear_all();
+            rt.input() = prev_raw_input;
             rt.input_buffer().restore_snapshot(prev_input_buf);
 
             return sim_frozen && tween_completed && moved_down && moved_up &&
@@ -2988,26 +3051,21 @@ int main(int argc, char** argv) {
             ? player.data().header.tick_count
             : (opts.sim_ticks_specified ? static_cast<uint64_t>(opts.sim_ticks)
                                         : (opts.frames_specified ? static_cast<uint64_t>(opts.max_frames) : 160ULL));
-        const uint32_t max_frame_cap = opts.frames_specified
-            ? opts.max_frames
-            : static_cast<uint32_t>(target_ticks * std::max<uint32_t>(1u, opts.fps / 30u) + 64u);
+        expected_target_ticks = target_ticks;
+        const uint64_t frames_per_tick = std::max<uint64_t>(
+            2ULL, static_cast<uint64_t>(std::ceil(static_cast<double>(opts.fps) * rt.clock().fixed_dt())) + 1ULL);
+        const uint64_t cap_u64 = (target_ticks > (UINT64_MAX - 64ULL) / frames_per_tick)
+            ? static_cast<uint64_t>(UINT32_MAX)
+            : std::min<uint64_t>(static_cast<uint64_t>(UINT32_MAX), target_ticks * frames_per_tick + 64ULL);
+        const uint32_t max_frame_cap = opts.frames_specified ? opts.max_frames : static_cast<uint32_t>(cap_u64);
 
         bool save_verified_done = false;
         bool pause_verified_done = false;
 
         if (runtime_ready && opts.headless) {
+            rt.set_target_tick(target_ticks);
             uint32_t frames_run = 0u;
-            while (rt.clock().fixed_tick() < target_ticks && frames_run < max_frame_cap) {
-                const uint64_t cur_tick = rt.clock().fixed_tick();
-
-                // Inject deterministic gameplay inputs when NOT playing back a recorded .streplay
-                if (!is_replaying) {
-                    const bool hold_right = !victory && (cur_tick >= 12ULL);
-                    const bool fire_orb = (current_level == 1u && cur_tick == 40ULL);
-                    rt.input().inject_action(platform::ActionId::MoveRight, hold_right);
-                    rt.input().inject_action(platform::ActionId::Fire, fire_orb);
-                }
-
+            while (!rt.target_tick_reached() && frames_run < max_frame_cap) {
                 if (auto st = rt.step_frame(frame_dt); !st) {
                     runtime_error_msg = "Frame " + std::to_string(frames_run) + " failed: " + st.error().message;
                     core::log_error("AetherCitadel", "{}", runtime_error_msg);
@@ -3133,6 +3191,7 @@ int main(int argc, char** argv) {
         // Collect final metrics before teardown
         if (runtime_ready) {
             total_fixed_ticks = rt.clock().fixed_tick();
+            final_state_hash = rt.compute_simulation_state_hash();
             player_disp += length(last_pos - start_pos);
             if (rt.animation() && player_ent.is_valid() && rt.world().is_alive(player_ent)) {
                 if (const auto* ag = rt.animation()->get_anim_graph(player_ent)) {
@@ -3375,6 +3434,13 @@ int main(int argc, char** argv) {
                " sync_enabled=" + std::string(vk_sync_validation_enabled ? "true" : "false"))
             : "skipped (validation not enabled)"
     });
+    const bool enforce_exact_ticks = opts.headless && !opts.frames_specified;
+    const bool exact_ticks_ok = !enforce_exact_ticks || (total_fixed_ticks == expected_target_ticks);
+    checks.push_back(CompletionCheck{
+        "exact_ticks", enforce_exact_ticks, exact_ticks_ok,
+        "fixed_ticks=" + std::to_string(total_fixed_ticks) +
+        " (expected " + std::to_string(expected_target_ticks) + ")"
+    });
     checks.push_back(CompletionCheck{
         "live_bytes", true, live_bytes == 0ULL,
         "live_bytes=" + std::to_string(live_bytes) + " (expected 0)"
@@ -3389,6 +3455,7 @@ int main(int argc, char** argv) {
     const bool all_completion_passed = (failed_check_count == 0u);
     const bool base_checks_passed =
         runtime_error_msg.empty() &&
+        exact_ticks_ok &&
         live_bytes == 0ULL &&
         vk_validation_errors == 0ULL &&
         vk_sync_errors == 0ULL &&
@@ -3400,7 +3467,7 @@ int main(int argc, char** argv) {
 
     std::printf(
         "AetherCitadel | victory=%s | relics=%u/3 | triggers=%u | level=%u | level_transitions=%u | "
-        "fixed_ticks=%llu | fps=%u | stairs_climbed=%s | platform_carried=%s | ccd_hit=%s | hinge_moved=%s | "
+        "fixed_ticks=%llu | state_hash=0x%016llx | fps=%u | stairs_climbed=%s | platform_carried=%s | ccd_hit=%s | hinge_moved=%s | "
         "save_ok=%s | bak_fallback_ok=%s | pause_menu_ok=%s | bad_reload_preserved=%s | replay_ok=%s | "
         "local_lights=%u | player_disp=%.2f | root_motion_dist=%.2f | ik2_err=%.5f | fabrik_err=%.5f | "
         "anim_events=%u | audio_voices=%u | anim_state=%s | "
@@ -3425,6 +3492,7 @@ int main(int argc, char** argv) {
         current_level,
         level_transitions,
         static_cast<unsigned long long>(total_fixed_ticks),
+        static_cast<unsigned long long>(final_state_hash),
         opts.fps,
         stairs_climbed ? "true" : "false",
         platform_carried ? "true" : "false",
@@ -3536,6 +3604,11 @@ int main(int argc, char** argv) {
         root.set("current_level", current_level);
         root.set("level_transitions", level_transitions);
         root.set("fixed_ticks", total_fixed_ticks);
+        {
+            char hbuf[24]{};
+            std::snprintf(hbuf, sizeof(hbuf), "0x%016llx", static_cast<unsigned long long>(final_state_hash));
+            root.set("state_hash", std::string(hbuf));
+        }
         root.set("fps", opts.fps);
         root.set("backend", active_backend_name);
         root.set("gpu_device", gpu_device_name);

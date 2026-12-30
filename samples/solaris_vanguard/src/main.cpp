@@ -191,7 +191,7 @@ void print_usage(const char* argv0) {
         "Usage: %s [options]\n"
         "  --headless              Run offscreen headless verification\n"
         "  --cpu-only              Force pure-CPU headless Software RHI mode\n"
-        "  --fps <30|60|120>       Simulated display refresh rate in headless mode (default 60)\n"
+        "  --fps <30|60|120|240>   Simulated display refresh rate in headless mode (default 60)\n"
         "  --sim-ticks <N>         Exact fixed simulation ticks to execute (default 180 headless)\n"
         "  --frames <N>            Render frame limit (alternative to --sim-ticks)\n"
         "  --width <W>             Framebuffer width (default 1280)\n"
@@ -453,6 +453,8 @@ int main(int argc, char** argv) {
     uint32_t reflected_components = 0u;
     bool reflection_roundtrip_ok = false;
     uint64_t total_fixed_ticks = 0ULL;
+    uint64_t expected_target_ticks = 0ULL;
+    uint64_t final_state_hash = 0ULL;
     int64_t total_score = 0;
 
     // P3 & HardwareFeatureReport telemetry
@@ -1289,6 +1291,30 @@ int main(int argc, char** argv) {
         runtime::RuntimeHooks hooks{};
         hooks.on_scene_loaded = bind_active_scene;
 
+        if (opts.headless) {
+            // Schedule deterministic tactical defense inputs per exact 1-based fixed tick via the
+            // runtime pre-tick hook (100% immune to 30/60/120/240 FPS and odd/even tick parity;
+            // automatically skipped during active replay playback).
+            hooks.on_before_fixed_tick = [&](runtime::EngineRuntime& r, uint64_t tick, float /*fixed_dt*/) {
+                const bool go_north = (tick >= 3ULL && tick <= 26ULL);    // Deploy West Turret Pad
+                const bool go_east = (tick >= 31ULL && tick <= 102ULL);   // Cross Ammo Pad -> Deploy East Turret Pad
+                const bool go_west = (tick >= 113ULL && tick <= 146ULL);  // Reposition to Bastion Center
+                const bool go_south = (tick >= 123ULL && tick <= 144ULL);
+                const bool fire_gun =
+                    (tick == 17ULL) || (tick == 29ULL) ||
+                    (tick == 97ULL) || (tick == 119ULL) ||
+                    (tick == 135ULL) || (tick == 151ULL);
+                const bool fire_grapple = (tick == 69ULL);
+
+                r.input().inject_action(platform::ActionId::MoveForward, go_north);
+                r.input().inject_action(platform::ActionId::MoveBackward, go_south);
+                r.input().inject_action(platform::ActionId::MoveRight, go_east);
+                r.input().inject_action(platform::ActionId::MoveLeft, go_west);
+                r.input().inject_action(platform::ActionId::Fire, fire_gun);
+                r.input().inject_action(platform::ActionId::Jump, fire_grapple);
+            };
+        }
+
         hooks.on_fixed_update = [&](runtime::EngineRuntime& r, float fixed_dt) {
             const uint64_t tick = r.clock().fixed_tick();
 
@@ -1810,13 +1836,16 @@ int main(int argc, char** argv) {
                 }
             } temp_save_guard{using_temp, slot_path, bak_path};
 
+            const uint64_t save1_tick = rt.clock().fixed_tick();
             const scene::SaveCustomBag bag1 = make_custom_bag();
             if (auto w1 = rt.save_to_slot(slot_path, bag1, scene::SaveFormat::Binary, false); !w1) {
                 core::log_error("SolarisVanguard", "Save #1 failed: {}", w1.error().message);
                 return false;
             }
-            if (auto st = rt.step_frame(1.0f / 60.0f); !st) {
-                return false;
+            if (!rt.target_tick_reached()) {
+                if (auto st = rt.step_frame_with_budget(rt.clock().fixed_dt_f32(), 1u); !st) {
+                    return false;
+                }
             }
 
             const uint64_t saved_tick = rt.clock().fixed_tick();
@@ -1880,17 +1909,33 @@ int main(int argc, char** argv) {
             // Verify .bak fallback recovery on corrupted primary
             scene::SaveCustomBag fb_bag{};
             auto fb_res = rt.load_from_slot_with_fallback(slot_path, &fb_bag);
-            if (!fb_res || !fb_res->used_backup) return false;
+            if (!fb_res || !fb_res->used_backup || rt.clock().fixed_tick() != save1_tick) return false;
             bak_fallback_ok = true;
 
-            // Restore valid primary, step 6 mutation frames, reload & verify bit-exact match!
+            // Restore valid primary, step 6 throwaway mutation frames (with target_tick temporarily
+            // lifted via RAII guard), reload & verify bit-exact match!
             {
                 std::ofstream ofs(slot_path, std::ios::binary | std::ios::trunc);
                 ofs.write(reinterpret_cast<const char*>(valid_bytes.data()),
                           static_cast<std::streamsize>(valid_bytes.size()));
             }
-            for (int mf = 0; mf < 6; ++mf) {
-                if (auto st = rt.step_frame(1.0f / 60.0f); !st) return false;
+            {
+                const std::optional<uint64_t> prev_target = rt.target_tick();
+                struct TargetTickGuard {
+                    runtime::EngineRuntime& runtime;
+                    std::optional<uint64_t> saved;
+                    ~TargetTickGuard() {
+                        if (saved.has_value()) {
+                            runtime.set_target_tick(*saved);
+                        } else {
+                            runtime.clear_target_tick();
+                        }
+                    }
+                } target_guard{rt, prev_target};
+                rt.clear_target_tick();
+                for (int mf = 0; mf < 6; ++mf) {
+                    if (auto st = rt.step_frame(1.0f / 60.0f); !st) return false;
+                }
             }
 
             scene::SaveCustomBag restored_bag{};
@@ -1970,6 +2015,7 @@ int main(int argc, char** argv) {
             const ui::UiNodeId prev_focused = rt.ui().input_router().focused_node();
             const bool prev_vis = rt.ui().tree().get(pause_panel) ? rt.ui().tree().get(pause_panel)->visible : false;
             const float prev_op = rt.ui().tree().get(pause_panel) ? rt.ui().tree().get(pause_panel)->anim_opacity : 1.0f;
+            const platform::InputSystem prev_raw_input = rt.input();
             const runtime::FixedStepInputBuffer::StateSnapshot prev_ibuf = rt.input_buffer().capture_snapshot();
 
             pause_menu_open = true;
@@ -2017,7 +2063,7 @@ int main(int argc, char** argv) {
                 pp_restore->anim_opacity = prev_op;
             }
             rt.ui().input_router().set_focus(rt.ui().tree(), prev_focused);
-            rt.input().clear_all();
+            rt.input() = prev_raw_input;
             rt.input_buffer().restore_snapshot(prev_ibuf);
             return sim_frozen && tween_done && moved_down && moved_up &&
                    pause_resume_clicked && !rt.clock().is_paused();
@@ -2029,38 +2075,21 @@ int main(int argc, char** argv) {
             ? player.data().header.tick_count
             : (opts.sim_ticks_specified ? static_cast<uint64_t>(opts.sim_ticks)
                                         : (opts.frames_specified ? static_cast<uint64_t>(opts.max_frames) : 180ULL));
-        const uint32_t max_frame_cap = opts.frames_specified
-            ? opts.max_frames
-            : static_cast<uint32_t>(target_ticks * std::max<uint32_t>(1u, opts.fps / 30u) + 64u);
+        expected_target_ticks = target_ticks;
+        const uint64_t frames_per_tick = std::max<uint64_t>(
+            2ULL, static_cast<uint64_t>(std::ceil(static_cast<double>(opts.fps) * rt.clock().fixed_dt())) + 1ULL);
+        const uint64_t cap_u64 = (target_ticks > (UINT64_MAX - 64ULL) / frames_per_tick)
+            ? static_cast<uint64_t>(UINT32_MAX)
+            : std::min<uint64_t>(static_cast<uint64_t>(UINT32_MAX), target_ticks * frames_per_tick + 64ULL);
+        const uint32_t max_frame_cap = opts.frames_specified ? opts.max_frames : static_cast<uint32_t>(cap_u64);
 
         bool save_verified_done = false;
         bool pause_verified_done = false;
 
         if (runtime_ready && opts.headless) {
+            rt.set_target_tick(target_ticks);
             uint32_t frames_run = 0u;
-            while (rt.clock().fixed_tick() < target_ticks && frames_run < max_frame_cap) {
-                const uint64_t cur_tick = rt.clock().fixed_tick();
-
-                if (!is_replaying) {
-                    // Deterministic tactical defense script fed purely through InputSystem actions!
-                    const bool go_north = (cur_tick >= 2ULL && cur_tick < 26ULL);   // Deploy West Turret Pad
-                    const bool go_east = (cur_tick >= 30ULL && cur_tick < 102ULL);  // Cross Ammo Pad -> Deploy East Turret Pad
-                    const bool go_west = (cur_tick >= 112ULL && cur_tick < 146ULL); // Reposition to Bastion Center
-                    const bool go_south = (cur_tick >= 122ULL && cur_tick < 144ULL);
-                    const bool fire_gun =
-                        (cur_tick == 16ULL) || (cur_tick == 28ULL) ||
-                        (cur_tick == 96ULL) || (cur_tick == 118ULL) ||
-                        (cur_tick == 134ULL) || (cur_tick == 150ULL);
-                    const bool fire_grapple = (cur_tick == 68ULL);
-
-                    rt.input().inject_action(platform::ActionId::MoveForward, go_north);
-                    rt.input().inject_action(platform::ActionId::MoveBackward, go_south);
-                    rt.input().inject_action(platform::ActionId::MoveRight, go_east);
-                    rt.input().inject_action(platform::ActionId::MoveLeft, go_west);
-                    rt.input().inject_action(platform::ActionId::Fire, fire_gun);
-                    rt.input().inject_action(platform::ActionId::Jump, fire_grapple);
-                }
-
+            while (!rt.target_tick_reached() && frames_run < max_frame_cap) {
                 if (auto st = rt.step_frame(frame_dt); !st) {
                     runtime_error_msg = "Frame " + std::to_string(frames_run) + " failed: " + st.error().message;
                     core::log_error("SolarisVanguard", "{}", runtime_error_msg);
@@ -2157,6 +2186,7 @@ int main(int argc, char** argv) {
         // Collect Final Telemetry Before Teardown
         if (runtime_ready) {
             total_fixed_ticks = rt.clock().fixed_tick();
+            final_state_hash = rt.compute_simulation_state_hash();
             custom_systems_executed =
                 thermal_state.ticks + turret_net_state.ticks + tether_sync_state.ticks;
 
@@ -2411,6 +2441,13 @@ int main(int argc, char** argv) {
                ", sync_errors=" + std::to_string(vk_sync_errors))
             : "skipped"
     });
+    const bool enforce_exact_ticks = opts.headless && !opts.frames_specified;
+    const bool exact_ticks_ok = !enforce_exact_ticks || (total_fixed_ticks == expected_target_ticks);
+    checks.push_back(CompletionCheck{
+        "exact_ticks", enforce_exact_ticks, exact_ticks_ok,
+        "fixed_ticks=" + std::to_string(total_fixed_ticks) +
+        " (expected " + std::to_string(expected_target_ticks) + ")"
+    });
     checks.push_back(CompletionCheck{
         "live_bytes", true, live_bytes == 0ULL,
         "live_bytes=" + std::to_string(live_bytes) + " (expected 0)"
@@ -2423,6 +2460,7 @@ int main(int argc, char** argv) {
     const bool all_completion_passed = (failed_check_count == 0u);
     const bool base_passed =
         runtime_error_msg.empty() &&
+        exact_ticks_ok &&
         live_bytes == 0ULL &&
         vk_validation_errors == 0ULL &&
         vk_sync_errors == 0ULL &&
@@ -2439,7 +2477,7 @@ int main(int argc, char** argv) {
         "ai=%zu | nav_polys=%u | nav_detour=%s | crowd=%u | particles=%u | ribbon=%u | audio=%u | "
         "lights=%u | custom_mats=%zu | save_ok=%s | bak_ok=%s | pause_ok=%s | replay_ok=%s | "
         "mp_test=%s | mp_profile=%.*s | mp_handoffs=%llu | mp_lag_hits=%llu/%llu | mp_loss=%llu | mp_reorder=%llu | mp_ok=%s | "
-        "p3=%s | backend=%s | ticks=%llu | fps=%u | completion_verified=%s | live_bytes=%llu\n",
+        "p3=%s | backend=%s | ticks=%llu | state_hash=0x%016llx | fps=%u | score=%lld | completion_verified=%s | live_bytes=%llu\n",
         victory ? "true" : "false",
         waves_cleared,
         drones_destroyed,
@@ -2483,7 +2521,9 @@ int main(int argc, char** argv) {
         opts.p3_all ? "true" : "false",
         active_backend_name.c_str(),
         static_cast<unsigned long long>(total_fixed_ticks),
+        static_cast<unsigned long long>(final_state_hash),
         opts.fps,
+        static_cast<long long>(total_score),
         all_completion_passed ? "true" : "false",
         static_cast<unsigned long long>(live_bytes));
 
@@ -2500,6 +2540,11 @@ int main(int argc, char** argv) {
         root.set("grapple_kills", grapple_kills);
         root.set("triggers_fired", triggers_fired);
         root.set("fixed_ticks", total_fixed_ticks);
+        {
+            char hbuf[24]{};
+            std::snprintf(hbuf, sizeof(hbuf), "0x%016llx", static_cast<unsigned long long>(final_state_hash));
+            root.set("state_hash", std::string(hbuf));
+        }
         root.set("fps", opts.fps);
         root.set("score", total_score);
         root.set("backend", active_backend_name);

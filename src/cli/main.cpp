@@ -141,6 +141,8 @@ void print_run_usage(FILE* stream, std::string_view argv0) {
         "Usage: %.*s run <scene.stscene> [options]\n"
         "  --headless                  Run offscreen without a display server (default 60 frames)\n"
         "  --frames <N>                Number of simulation/render frames to execute\n"
+        "  --sim-ticks <N>             Exact fixed simulation ticks to execute (strict tick budget)\n"
+        "  --fps <N>                   Simulated headless display refresh rate (1..240, e.g. 30|60|120|240)\n"
         "  --dump-ppm <path>           Write final rendered frame to a binary P6 PPM file\n"
         "  --dump-png <path>           Write final rendered frame to a lossless RGBA8 PNG file\n"
         "  --width <W>                 Render width in pixels (default 1280)\n"
@@ -417,6 +419,10 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     float upscaler_sharpness = 0.35f;
     bool upscaler_sharpness_specified = false;
     uint32_t frames = 0;
+    uint32_t sim_ticks = 0;
+    bool sim_ticks_specified = false;
+    uint32_t fps = 0;
+    bool fps_specified = false;
     uint32_t width = 1280;
     uint32_t height = 720;
     stratum::rhi::RhiBackendKind backend = stratum::rhi::RhiBackendKind::Auto;
@@ -486,6 +492,20 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
                 return 2;
             }
             frames_specified = true;
+        } else if (arg == "--sim-ticks") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, sim_ticks)) {
+                std::fprintf(stderr, "Invalid --sim-ticks value\n");
+                return 2;
+            }
+            sim_ticks_specified = true;
+        } else if (arg == "--fps") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, fps) || fps == 0u || fps > 240u) {
+                std::fprintf(stderr, "Invalid --fps value (expected 1..240)\n");
+                return 2;
+            }
+            fps_specified = true;
         } else if (arg == "--dump-ppm") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -611,12 +631,15 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
         }
     }
 
-    if (headless && !frames_specified) {
-        frames = replay_player.is_loaded()
-            ? replay_player.data().header.tick_count
-            : 60u;
+    const bool use_tick_budget = sim_ticks_specified || (replay_player.is_loaded() && !frames_specified);
+    const uint64_t target_ticks = sim_ticks_specified
+        ? static_cast<uint64_t>(sim_ticks)
+        : (replay_player.is_loaded() ? static_cast<uint64_t>(replay_player.data().header.tick_count) : 0ULL);
+
+    if (headless && !frames_specified && !use_tick_budget) {
+        frames = 60u;
     }
-    const bool has_frame_limit = headless || frames_specified;
+    const bool has_frame_limit = frames_specified || (headless && !use_tick_budget);
 
     if (!no_auto_plugins) {
         plugin_paths = discover_bundle_plugins(scene_path, plugin_paths);
@@ -625,6 +648,7 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
     int exit_code = 0;
     uint32_t entity_count = 0;
     uint32_t executed_frames = 0;
+    uint64_t executed_fixed_ticks = 0ULL;
     double avg_frame_ms = 0.0;
     double gpu_ms = 0.0;
     double vram_mb = 0.0;
@@ -700,25 +724,45 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
 
         scene_name = sim.scene_doc().name;
         entity_count = static_cast<uint32_t>(sim.entity_map().entities.size());
-        const uint32_t target_frames = has_frame_limit ? frames : 60u;
-        const float step_dt = sim.clock().fixed_dt_f32();
+        const float step_dt = fps_specified
+            ? (1.0f / static_cast<float>(fps))
+            : sim.clock().fixed_dt_f32();
+        if (use_tick_budget) {
+            sim.set_target_tick(target_ticks);
+        }
+        const uint64_t frames_per_tick = fps_specified
+            ? std::max<uint64_t>(2ULL, static_cast<uint64_t>(std::ceil(static_cast<double>(fps) * sim.clock().fixed_dt())) + 1ULL)
+            : 2ULL;
+        const uint64_t cap_u64 = (target_ticks > (UINT64_MAX - 64ULL) / frames_per_tick)
+            ? static_cast<uint64_t>(UINT32_MAX)
+            : std::min<uint64_t>(static_cast<uint64_t>(UINT32_MAX),
+                                 std::max<uint64_t>(1ULL, target_ticks) * frames_per_tick + 64ULL);
+        const uint32_t max_frame_cap = has_frame_limit ? frames : static_cast<uint32_t>(cap_u64);
 
         const auto loop_start = std::chrono::steady_clock::now();
-        for (uint32_t f = 0u; f < target_frames; ++f) {
+        for (uint32_t f = 0u; f < max_frame_cap; ++f) {
+            if (use_tick_budget && sim.target_tick_reached()) {
+                break;
+            }
             if (auto sres = sim.step_frame_simulation(step_dt); !sres) {
                 std::fprintf(stderr, "Simulation step failed: %s\n", sres.error().message.c_str());
                 exit_code = 1;
                 break;
             }
-            if (f + 1u == target_frames || (f % 10u) == 0u) {
+            ++executed_frames;
+            const bool done_now = (use_tick_budget && sim.target_tick_reached()) || (f + 1u == max_frame_cap);
+            if (done_now || (f % 10u) == 0u) {
                 if (auto rres = sw_rhi.render_world(sim.world(), sim.assets()); !rres) {
                     std::fprintf(stderr, "Software RHI render failed: %s\n", rres.error().message.c_str());
                     exit_code = 1;
                     break;
                 }
             }
-            ++executed_frames;
+            if (use_tick_budget && sim.target_tick_reached()) {
+                break;
+            }
         }
+        executed_fixed_ticks = sim.clock().fixed_tick();
         const auto loop_end = std::chrono::steady_clock::now();
         const double total_ms = std::chrono::duration<double, std::milli>(loop_end - loop_start).count();
         avg_frame_ms = executed_frames > 0u ? (total_ms / static_cast<double>(executed_frames)) : 0.0;
@@ -851,8 +895,40 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
         scene_name = rt.scene_doc().name;
         entity_count = static_cast<uint32_t>(rt.entity_map().entities.size());
 
+        if (use_tick_budget) {
+            rt.set_target_tick(target_ticks);
+        }
+
         const auto loop_start = std::chrono::steady_clock::now();
-        if (!has_frame_limit || frames > 0) {
+        if (fps_specified || use_tick_budget) {
+            const float step_dt = fps_specified
+                ? (1.0f / static_cast<float>(fps))
+                : rt.clock().fixed_dt_f32();
+            const uint64_t frames_per_tick = fps_specified
+                ? std::max<uint64_t>(2ULL, static_cast<uint64_t>(std::ceil(static_cast<double>(fps) * rt.clock().fixed_dt())) + 1ULL)
+                : 2ULL;
+            const uint64_t cap_u64 = (target_ticks > (UINT64_MAX - 64ULL) / frames_per_tick)
+                ? static_cast<uint64_t>(UINT32_MAX)
+                : std::min<uint64_t>(static_cast<uint64_t>(UINT32_MAX),
+                                     std::max<uint64_t>(1ULL, target_ticks) * frames_per_tick + 64ULL);
+            const uint32_t max_frame_cap = has_frame_limit ? frames : static_cast<uint32_t>(cap_u64);
+            for (uint32_t f = 0u; f < max_frame_cap && !rt.quit_requested(); ++f) {
+                if (!headless && rt.window().is_initialized() && rt.window().should_close()) {
+                    break;
+                }
+                if (use_tick_budget && rt.target_tick_reached()) {
+                    break;
+                }
+                if (auto sres = rt.step_frame(step_dt); !sres) {
+                    std::fprintf(stderr, "Runtime execution failed: %s\n", sres.error().message.c_str());
+                    exit_code = 1;
+                    break;
+                }
+                if (use_tick_budget && rt.target_tick_reached()) {
+                    break;
+                }
+            }
+        } else if (!has_frame_limit || frames > 0) {
             if (auto st = rt.run(); !st) {
                 std::fprintf(stderr, "Runtime execution failed: %s\n", st.error().message.c_str());
                 exit_code = 1;
@@ -861,6 +937,7 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
         const auto loop_end = std::chrono::steady_clock::now();
 
         executed_frames = static_cast<uint32_t>(rt.clock().render_frame());
+        executed_fixed_ticks = rt.clock().fixed_tick();
         const double total_ms = std::chrono::duration<double, std::milli>(loop_end - loop_start).count();
         avg_frame_ms = executed_frames > 0 ? (total_ms / static_cast<double>(executed_frames)) : 0.0;
 
@@ -943,10 +1020,11 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
 
     if (exit_code == 0) {
         if (!record_replay_path.empty() || !playback_replay_path.empty()) {
-            std::printf("Scene '%s' | entities=%u | frames=%u | avg_ms=%.3f | gpu_ms=%.3f | vram=%.2f MiB | replay_verified=%s | checkpoints=%u | live_bytes=%llu\n",
+            std::printf("Scene '%s' | entities=%u | frames=%u | fixed_ticks=%llu | avg_ms=%.3f | gpu_ms=%.3f | vram=%.2f MiB | replay_verified=%s | checkpoints=%u | live_bytes=%llu\n",
                         scene_name.c_str(),
                         entity_count,
                         executed_frames,
+                        static_cast<unsigned long long>(executed_fixed_ticks),
                         avg_frame_ms,
                         gpu_ms,
                         vram_mb,
@@ -954,10 +1032,11 @@ int cmd_run_scene(int argc, char** argv, const std::vector<std::filesystem::path
                         replay_checkpoints,
                         static_cast<unsigned long long>(live_bytes));
         } else {
-            std::printf("Scene '%s' | entities=%u | frames=%u | avg_ms=%.3f | gpu_ms=%.3f | vram=%.2f MiB | live_bytes=%llu\n",
+            std::printf("Scene '%s' | entities=%u | frames=%u | fixed_ticks=%llu | avg_ms=%.3f | gpu_ms=%.3f | vram=%.2f MiB | live_bytes=%llu\n",
                         scene_name.c_str(),
                         entity_count,
                         executed_frames,
+                        static_cast<unsigned long long>(executed_fixed_ticks),
                         avg_frame_ms,
                         gpu_ms,
                         vram_mb,

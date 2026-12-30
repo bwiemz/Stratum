@@ -1016,8 +1016,10 @@ void SimulationSession::shutdown() noexcept {
     scene_base_dir_.clear();
     active_scene_hash_ = 0ULL;
     prefab_spawn_seq_ = 0ULL;
+    clock_.clear_target_tick();
     clock_.reset();
     input_buffer_.clear();
+    before_fixed_tick_callback_ = nullptr;
     replay_recorder_ = nullptr;
     replay_player_ = nullptr;
     replay_playback_active_ = false;
@@ -1967,7 +1969,9 @@ Status SimulationSession::rebuild_scheduler() {
                         ? active_step_.cbs->ui_height
                         : std::max(1u, config_.ui_height);
                     sync_sequence_subtitles_to_ui(ui_w, ui_h);
-                    ui_->update(input_, ui_w, ui_h, active_step_.vis_dt, ctx.dt);
+                    const platform::InputSystem& ui_in =
+                        active_step_.ui_input ? *active_step_.ui_input : input_;
+                    ui_->update(ui_in, ui_w, ui_h, active_step_.vis_dt, ctx.dt);
                 }
             }).build()); !st) return st;
 
@@ -2027,7 +2031,8 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
                                               uint32_t substep_index,
                                               const SimulationStepCallbacks& cbs,
                                               std::optional<Error>& out_error,
-                                              SimulationStepStats& out_stats) {
+                                              SimulationStepStats& out_stats,
+                                              const platform::InputSystem* pre_substep_input) {
     if (out_error.has_value()) {
         return;
     }
@@ -2041,8 +2046,9 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
     const uint64_t tick = clock_.fixed_tick();
     const double sim_time = clock_.sim_time();
 
-    // 1. ReplayInput (fail fast on missing tick; only call begin_fixed_step in non-replay mode so
-    //    live latched pending_pressed_ never arms a phantom coyote buffer into replay playback)
+    // 1. ReplayInput / Per-Fixed-Tick Pre-Step Input Hook
+    //    (fail fast on missing replay tick; only invoke per-tick hook and begin_fixed_step in
+    //     non-replay mode so live inputs never contaminate recorded replay playback)
     if (replay_player_ && replay_player_->is_loaded()) {
         if (!replay_player_->apply_tick_input(tick, input_buffer_, &pending_drives_)) {
             const auto& vr = replay_player_->verify_result();
@@ -2062,6 +2068,36 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
             return;
         }
     } else {
+        const bool has_before_tick_hook =
+            static_cast<bool>(before_fixed_tick_callback_) ||
+            static_cast<bool>(cbs.on_before_fixed_tick);
+        if (has_before_tick_hook) {
+            // Pre-substep frame input has already been latched into `input_buffer_`.
+            // Advance `input_.begin_frame()` so previously latched discrete edges, relative axes,
+            // and text input are not double-counted, restore any frame-level MoveX/MoveY axis
+            // override so hybrid interactive input is preserved unless overwritten by the hook,
+            // invoke the per-tick hook(s), merge into `input_buffer_`, and clear hook edges
+            // immediately so direct SimulationSession callers don't re-latch them next frame.
+            input_.begin_frame();
+            if (pre_substep_input != nullptr) {
+                if (pre_substep_input->is_axis_overridden(platform::AxisId::MoveX)) {
+                    input_.inject_axis(platform::AxisId::MoveX,
+                                       pre_substep_input->axis(platform::AxisId::MoveX));
+                }
+                if (pre_substep_input->is_axis_overridden(platform::AxisId::MoveY)) {
+                    input_.inject_axis(platform::AxisId::MoveY,
+                                       pre_substep_input->axis(platform::AxisId::MoveY));
+                }
+            }
+            if (before_fixed_tick_callback_) {
+                before_fixed_tick_callback_(tick, fixed_dt);
+            }
+            if (cbs.on_before_fixed_tick) {
+                cbs.on_before_fixed_tick(tick, fixed_dt);
+            }
+            input_buffer_.latch_frame(input_, fixed_dt);
+            input_.begin_frame();
+        }
         input_buffer_.begin_fixed_step(fixed_dt);
         if (replay_recorder_ && replay_recorder_->is_recording()) {
             replay_recorder_->record_tick_input(tick, input_buffer_, pending_drives_);
@@ -2160,13 +2196,15 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
 Status SimulationSession::run_variable_update(float raw_dt,
                                               float vis_dt,
                                               const SimulationStepCallbacks& cbs,
-                                              uint32_t fixed_ticks_executed) {
+                                              uint32_t fixed_ticks_executed,
+                                              const platform::InputSystem* ui_input_override) {
     if (auto sync_st = ensure_scheduler_synced(); !sync_st) {
         return sync_st;
     }
 
     std::optional<Error> var_error;
     active_step_.cbs = &cbs;
+    active_step_.ui_input = ui_input_override;
     active_step_.plugin_host = cbs.plugin_host_ptr ? cbs.plugin_host_ptr : static_cast<void*>(this);
     active_step_.out_error = &var_error;
     active_step_.vis_dt = vis_dt;
@@ -2186,6 +2224,7 @@ Status SimulationSession::run_variable_update(float raw_dt,
     }
 
     active_step_.cbs = nullptr;
+    active_step_.ui_input = nullptr;
     active_step_.out_error = nullptr;
 
     if (!st) {
@@ -2195,6 +2234,53 @@ Status SimulationSession::run_variable_update(float raw_dt,
         return std::unexpected(std::move(*var_error));
     }
     return {};
+}
+
+void SimulationSession::sync_raw_input_from_buffer() noexcept {
+    // Synchronize live `InputSystem` held state to match the restored `FixedStepInputBuffer`
+    // while preserving key bindings, then advance `begin_frame()` so `prev == curr == restored_held`.
+    // Prevents spurious `just_pressed`/`just_released` edges on the first tick after save reload.
+    input_.clear_all();
+    for (size_t sc = 0u; sc < FixedStepInputBuffer::kMaxScancodes; ++sc) {
+        if (input_buffer_.is_key_pressed(static_cast<int>(sc))) {
+            input_.inject_key(static_cast<int>(sc), true);
+        }
+    }
+    for (uint32_t s = 0u; s < FixedStepInputBuffer::kMaxGamepads; ++s) {
+        const platform::GamepadState& gp = input_buffer_.gamepad(s);
+        if (!gp.connected) continue;
+        input_.inject_gamepad_connected(s, gp.instance_id, true);
+        input_.inject_gamepad_deadzone(s, gp.deadzone);
+        for (size_t b = 0u; b < platform::GamepadState::kButtonCount; ++b) {
+            input_.inject_gamepad_button(s, static_cast<platform::GamepadButton>(b), gp.curr_buttons[b]);
+        }
+        for (size_t a = 0u; a < platform::GamepadState::kAxisCount; ++a) {
+            input_.inject_gamepad_axis(s, static_cast<platform::GamepadAxis>(a), gp.axes[a]);
+        }
+    }
+    // Apply explicit action held states AFTER keys/gamepads so direct ActionId states take precedence.
+    for (size_t i = 0u; i < FixedStepInputBuffer::kActionCount; ++i) {
+        const auto act = static_cast<platform::ActionId>(i);
+        input_.inject_action(act, input_buffer_.is_pressed(act));
+    }
+    const Float2 mpos = input_buffer_.mouse_position();
+    input_.inject_mouse_position(mpos.x, mpos.y);
+    for (uint8_t b = 0u; b < FixedStepInputBuffer::kMouseButtonCount; ++b) {
+        input_.inject_mouse_button(b, input_buffer_.is_mouse_button_pressed(b));
+    }
+    input_.inject_key_mods(input_buffer_.key_mods());
+    input_.begin_frame();
+}
+
+Result<SimulationStepStats> SimulationSession::step_frame_with_budget(
+    float raw_dt,
+    uint32_t max_ticks,
+    const SimulationStepCallbacks& cbs) {
+    SimulationStepCallbacks bounded = cbs;
+    bounded.max_fixed_ticks = bounded.max_fixed_ticks.has_value()
+        ? std::min(*bounded.max_fixed_ticks, max_ticks)
+        : max_ticks;
+    return step_frame_simulation(raw_dt, bounded);
 }
 
 Result<SimulationStepStats> SimulationSession::step_frame_simulation(
@@ -2209,42 +2295,55 @@ Result<SimulationStepStats> SimulationSession::step_frame_simulation(
     }
 
     const bool replaying = (replay_player_ != nullptr && replay_player_->is_loaded());
+    const bool has_before_tick_hook =
+        static_cast<bool>(before_fixed_tick_callback_) ||
+        static_cast<bool>(cbs.on_before_fixed_tick);
+    // Preserve pre-substep InputSystem frame state so VariableUpdate's UiUpdate sees un-wiped
+    // interactive edges/deltas/text even when `on_before_fixed_tick` mutates `input_`, and always
+    // latch interactive frame input into `input_buffer_` before stepping so 0-substep (120/240 FPS)
+    // and multi-substep (30 FPS) hybrid sessions never lose discrete edges or relative mouse deltas.
+    std::optional<platform::InputSystem> pre_substep_input;
+    if (!replaying && has_before_tick_hook) {
+        pre_substep_input = input_;
+    }
     if (!replaying && !cbs.input_already_latched) {
         input_buffer_.latch_frame(input_, raw_dt);
     }
 
-    float effective_raw_dt = raw_dt;
+    uint32_t frame_tick_cap = cbs.max_fixed_ticks.has_value()
+        ? std::min(clock_.max_substeps(), *cbs.max_fixed_ticks)
+        : clock_.max_substeps();
+
     if (replaying && !clock_.is_paused() && clock_.time_scale() > 0.0f) {
         const bool ticks_empty = replay_player_->data().ticks.empty();
         const uint64_t final_tick = ticks_empty ? 0ULL : replay_player_->data().ticks.back().tick;
         if (replay_player_->is_finished() || ticks_empty || clock_.fixed_tick() >= final_tick) {
-            const float safe_raw = (std::isfinite(raw_dt) && raw_dt > 0.0f)
-                ? std::min(raw_dt, clock_.max_frame_dt())
-                : 0.0f;
-            const double scaled = static_cast<double>(safe_raw) * static_cast<double>(clock_.time_scale());
-            if (clock_.exact_accumulator() + scaled + SimulationClock::kStepEpsilon >= clock_.fixed_dt()) {
-                return std::unexpected(make_error(
-                    ErrorCode::ValidationError,
-                    "Replay playback already completed at tick " + std::to_string(clock_.fixed_tick()) +
-                    "; cannot step past end of recorded trace"));
+            if (frame_tick_cap > 0u && !clock_.target_tick_reached()) {
+                const float safe_raw = (std::isfinite(raw_dt) && raw_dt > 0.0f)
+                    ? std::min(raw_dt, clock_.max_frame_dt())
+                    : 0.0f;
+                const double scaled = static_cast<double>(safe_raw) * static_cast<double>(clock_.time_scale());
+                if (clock_.exact_accumulator() + scaled + SimulationClock::kStepEpsilon >= clock_.fixed_dt()) {
+                    return std::unexpected(make_error(
+                        ErrorCode::ValidationError,
+                        "Replay playback already completed at tick " + std::to_string(clock_.fixed_tick()) +
+                        "; cannot step past end of recorded trace"));
+                }
             }
+            frame_tick_cap = 0u;
         } else {
             const uint64_t rem = final_tick - clock_.fixed_tick();
-            const double max_scaled =
-                static_cast<double>(rem) * clock_.fixed_dt() - clock_.exact_accumulator();
-            const double max_raw = std::max(0.0, max_scaled / static_cast<double>(clock_.time_scale()));
-            if (static_cast<double>(effective_raw_dt) > max_raw) {
-                effective_raw_dt = static_cast<float>(max_raw);
-            }
+            frame_tick_cap = static_cast<uint32_t>(std::min<uint64_t>(frame_tick_cap, rem));
         }
     }
 
     SimulationStepStats stats{};
     active_fixed_substep_index_ = 0u;
     std::optional<Error> step_error;
+    const platform::InputSystem* pre_in_ptr = pre_substep_input ? &(*pre_substep_input) : nullptr;
 
-    (void)clock_.step(effective_raw_dt, [&](float fixed_dt) -> bool {
-        execute_fixed_substep(fixed_dt, stats.fixed_ticks_executed, cbs, step_error, stats);
+    (void)clock_.step_with_budget(raw_dt, frame_tick_cap, [&](float fixed_dt) -> bool {
+        execute_fixed_substep(fixed_dt, stats.fixed_ticks_executed, cbs, step_error, stats, pre_in_ptr);
         return !step_error.has_value();
     });
     core::set_crash_breadcrumb_tick(clock_.fixed_tick());
@@ -2257,7 +2356,7 @@ Result<SimulationStepStats> SimulationSession::step_frame_simulation(
 
     stats.vis_dt = clock_.last_scaled_dt();
     if (cbs.run_variable_update) {
-        if (auto st = run_variable_update(raw_dt, stats.vis_dt, cbs, stats.fixed_ticks_executed); !st) {
+        if (auto st = run_variable_update(raw_dt, stats.vis_dt, cbs, stats.fixed_ticks_executed, pre_in_ptr); !st) {
             return std::unexpected(st.error());
         }
     }
@@ -2275,13 +2374,31 @@ Result<SimulationStepStats> SimulationSession::step_exact_ticks(
         return std::unexpected(vst.error());
     }
 
+    if (cbs.max_fixed_ticks.has_value()) {
+        ticks = std::min(ticks, *cbs.max_fixed_ticks);
+    }
+
     SimulationStepStats stats{};
     const bool replaying = (replay_player_ != nullptr && replay_player_->is_loaded());
+    const bool has_before_tick_hook =
+        static_cast<bool>(before_fixed_tick_callback_) ||
+        static_cast<bool>(cbs.on_before_fixed_tick);
     const float fdt = clock_.fixed_dt_f32();
     std::optional<Error> step_error;
+    std::optional<platform::InputSystem> pre_substep_input;
+    if (!replaying && has_before_tick_hook) {
+        pre_substep_input = input_;
+    }
+    const platform::InputSystem* pre_in_ptr = pre_substep_input ? &(*pre_substep_input) : nullptr;
 
-    if (!clock_.is_paused() && clock_.time_scale() > 0.0f) {
+    if (clock_.target_tick_reached()) {
+        clock_.reset_accumulator();
+    } else if (!clock_.is_paused() && clock_.time_scale() > 0.0f) {
         for (uint32_t i = 0u; i < ticks; ++i) {
+            if (clock_.target_tick_reached()) {
+                clock_.reset_accumulator();
+                break;
+            }
             if (replaying) {
                 const bool ticks_empty = replay_player_->data().ticks.empty();
                 const uint64_t final_tick = ticks_empty ? 0ULL : replay_player_->data().ticks.back().tick;
@@ -2294,18 +2411,20 @@ Result<SimulationStepStats> SimulationSession::step_exact_ticks(
                 }
             }
             if (!replaying) {
-                if (i > 0u) {
+                if (i == 0u) {
+                    if (!cbs.input_already_latched) {
+                        input_buffer_.latch_frame(input_, fdt);
+                    }
+                } else if (!has_before_tick_hook) {
                     // Advance InputSystem frame boundary after tick 0 so held actions stay held
                     // across all ticks while edge-triggered just_pressed/just_released & look/zoom
                     // deltas fire exactly once, matching EngineRuntime and EditorApp Play mode.
                     input_.begin_frame();
-                }
-                if (i > 0u || !cbs.input_already_latched) {
                     input_buffer_.latch_frame(input_, fdt);
                 }
             }
             (void)clock_.step_exact_ticks(1u, [&](float fixed_dt) {
-                execute_fixed_substep(fixed_dt, 0u, cbs, step_error, stats);
+                execute_fixed_substep(fixed_dt, 0u, cbs, step_error, stats, pre_in_ptr);
             });
             core::set_crash_breadcrumb_tick(clock_.fixed_tick());
             physics_.clear_pending_frame_forces();
@@ -2317,13 +2436,14 @@ Result<SimulationStepStats> SimulationSession::step_exact_ticks(
     }
     active_fixed_substep_index_ = 0u;
 
-    const float raw_dt_total = static_cast<float>(static_cast<double>(ticks) * clock_.fixed_dt());
+    const uint32_t dt_ticks = clock_.is_paused() ? ticks : stats.fixed_ticks_executed;
+    const float raw_dt_total = static_cast<float>(static_cast<double>(dt_ticks) * clock_.fixed_dt());
     stats.vis_dt = clock_.is_paused()
         ? 0.0f
         : static_cast<float>(static_cast<double>(raw_dt_total) * static_cast<double>(clock_.time_scale()));
 
     if (cbs.run_variable_update) {
-        if (auto st = run_variable_update(raw_dt_total, stats.vis_dt, cbs, stats.fixed_ticks_executed); !st) {
+        if (auto st = run_variable_update(raw_dt_total, stats.vis_dt, cbs, stats.fixed_ticks_executed, pre_in_ptr); !st) {
             return std::unexpected(st.error());
         }
     }

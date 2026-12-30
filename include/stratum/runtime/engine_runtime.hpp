@@ -98,6 +98,10 @@ struct RuntimeConfig {
 
 struct RuntimeHooks {
     std::function<void(EngineRuntime&, float raw_dt)> on_frame_input;
+    // Runs right before EACH individual fixed tick with that tick's exact 1-based index
+    // (after `input().begin_frame()`, before latching into `FixedStepInputBuffer` and prior
+    // to scripts/physics/gameplay). Automatically skipped during active replay playback.
+    std::function<void(EngineRuntime&, uint64_t tick, float fixed_dt)> on_before_fixed_tick;
     std::function<void(EngineRuntime&, float fixed_dt)> on_fixed_update;
     std::function<void(EngineRuntime&, float fixed_dt)> on_post_physics;
     std::function<Status(EngineRuntime&, uint64_t tick)> on_after_fixed_tick;
@@ -121,6 +125,20 @@ public:
     void shutdown() noexcept;
 
     void set_hooks(RuntimeHooks hooks) noexcept { hooks_ = std::move(hooks); }
+    void set_before_fixed_tick_callback(
+        std::function<void(EngineRuntime&, uint64_t tick, float fixed_dt)> cb) noexcept {
+        hooks_.on_before_fixed_tick = std::move(cb);
+    }
+
+    // Hard fixed-tick ceiling / budget controls forwarded to `SimulationClock`.
+    void set_target_tick(uint64_t target_tick) noexcept { sim_.set_target_tick(target_tick); }
+    void clear_target_tick() noexcept { sim_.clear_target_tick(); }
+    [[nodiscard]] std::optional<uint64_t> target_tick() const noexcept { return sim_.target_tick(); }
+    [[nodiscard]] bool target_tick_reached() const noexcept { return sim_.target_tick_reached(); }
+    void set_tick_budget(uint64_t additional_ticks) noexcept { sim_.set_tick_budget(additional_ticks); }
+    [[nodiscard]] std::optional<uint64_t> remaining_tick_budget() const noexcept {
+        return sim_.remaining_tick_budget();
+    }
 
     [[nodiscard]] SimulationSession& sim_session() noexcept { return sim_; }
     [[nodiscard]] const SimulationSession& sim_session() const noexcept { return sim_; }
@@ -262,6 +280,7 @@ public:
     }
 
     [[nodiscard]] Result<CpuFrameStats> step_frame(float raw_dt);
+    [[nodiscard]] Result<CpuFrameStats> step_frame_with_budget(float raw_dt, uint32_t max_ticks);
     [[nodiscard]] Status run();
 
     [[nodiscard]] Status readback_rgba8(std::vector<uint8_t>& out_rgba8,
@@ -390,6 +409,7 @@ private:
         scene::SceneDocument doc{};
     };
 
+    [[nodiscard]] Result<CpuFrameStats> step_frame_impl(float raw_dt, std::optional<uint32_t> max_ticks);
     [[nodiscard]] Status ensure_sw_rendered();
 
     RuntimeConfig config_{};
@@ -500,6 +520,10 @@ struct RuntimeConfig {
 struct RuntimeHooks {
     // Runs once per rendered frame after polling platform events and before latching the input buffer.
     std::function<void(EngineRuntime&, float raw_dt)> on_frame_input;
+    // Runs right before EACH individual fixed simulation substep with that tick's exact 1-based index
+    // (after `input().begin_frame()`, before latching per-tick inputs into `FixedStepInputBuffer`
+    // and prior to scripts/physics/gameplay). Automatically skipped during active replay playback.
+    std::function<void(EngineRuntime&, uint64_t tick, float fixed_dt)> on_before_fixed_tick;
     // Runs on every fixed simulation substep after scripts and before physics integration.
     std::function<void(EngineRuntime&, float fixed_dt)> on_fixed_update;
     // Runs on every fixed simulation substep immediately after physics sync_to_ecs().
@@ -532,6 +556,20 @@ public:
     void shutdown() noexcept;
 
     void set_hooks(RuntimeHooks hooks) noexcept { hooks_ = std::move(hooks); }
+    void set_before_fixed_tick_callback(
+        std::function<void(EngineRuntime&, uint64_t tick, float fixed_dt)> cb) noexcept {
+        hooks_.on_before_fixed_tick = std::move(cb);
+    }
+
+    // Hard fixed-tick ceiling / budget controls forwarded to `SimulationClock`.
+    void set_target_tick(uint64_t target_tick) noexcept { sim_.set_target_tick(target_tick); }
+    void clear_target_tick() noexcept { sim_.clear_target_tick(); }
+    [[nodiscard]] std::optional<uint64_t> target_tick() const noexcept { return sim_.target_tick(); }
+    [[nodiscard]] bool target_tick_reached() const noexcept { return sim_.target_tick_reached(); }
+    void set_tick_budget(uint64_t additional_ticks) noexcept { sim_.set_tick_budget(additional_ticks); }
+    [[nodiscard]] std::optional<uint64_t> remaining_tick_budget() const noexcept {
+        return sim_.remaining_tick_budget();
+    }
 
     [[nodiscard]] SimulationSession& sim_session() noexcept { return sim_; }
     [[nodiscard]] const SimulationSession& sim_session() const noexcept { return sim_; }
@@ -653,7 +691,11 @@ public:
     // SimulationSession fixed/variable steps -> render).
     [[nodiscard]] Result<render::FrameStats> step_frame(float raw_dt);
 
-    // Executes the main frame loop until `max_frames`, window close, or quit request.
+    // Executes one deterministic runtime frame while capping fixed substeps in this call
+    // to at most `max_ticks` (also bounded by `clock().max_substeps()` and `target_tick()`).
+    [[nodiscard]] Result<render::FrameStats> step_frame_with_budget(float raw_dt, uint32_t max_ticks);
+
+    // Executes the main frame loop until `max_frames`, `target_tick()`, window close, or quit request.
     [[nodiscard]] Status run();
 
     [[nodiscard]] Status flush_and_readback_stats(render::FrameStats& out_stats);
@@ -824,6 +866,7 @@ private:
                                                       SceneTransitionMode mode,
                                                       const scene::ReconcileOptions& reconcile_opts);
 
+    [[nodiscard]] Result<render::FrameStats> step_frame_impl(float raw_dt, std::optional<uint32_t> max_ticks);
     [[nodiscard]] Status ensure_sw_rendered();
 
     static void ui_overlay_callback(const render::OverlayRenderContext& ctx, void* user_data);

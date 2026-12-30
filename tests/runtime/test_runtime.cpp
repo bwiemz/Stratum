@@ -4245,6 +4245,575 @@ on_update {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank2_exact_tick_budget_per_tick_input_hook_and_odd_save_reload_parity) {
+    TempDir tmp("rank2_exact_tick_budget");
+
+    // 1. SimulationClock strict tick budgets across odd/even targets and 30/45/60/120/240 FPS + jitter
+    {
+        const std::array<uint64_t, 6> targets = {0ULL, 1ULL, 7ULL, 179ULL, 180ULL, 181ULL};
+        const std::array<uint32_t, 5> rates = {30u, 45u, 60u, 120u, 240u};
+        for (uint64_t target : targets) {
+            for (uint32_t fps : rates) {
+                SimulationClockConfig ccfg{};
+                ccfg.fixed_dt = 1.0 / 60.0;
+                ccfg.target_tick = target;
+                SimulationClock clk(ccfg);
+                const float dt = 1.0f / static_cast<float>(fps);
+                const uint32_t cap = static_cast<uint32_t>(target * 8ULL + 32ULL);
+                uint32_t frames = 0u;
+                while (!clk.target_tick_reached() && frames < cap) {
+                    (void)clk.advance(dt);
+                    ++frames;
+                }
+                STRATUM_EXPECT_EQ(clk.fixed_tick(), target);
+                STRATUM_EXPECT_TRUE(clk.target_tick_reached());
+                STRATUM_EXPECT_TRUE(clk.remaining_tick_budget().has_value());
+                STRATUM_EXPECT_EQ(*clk.remaining_tick_budget(), 0ULL);
+                STRATUM_EXPECT_NEAR(clk.exact_accumulator(), 0.0, 1e-12);
+                // Extra calls past target_tick (live, paused single-step, exact ticks) MUST execute 0 ticks!
+                STRATUM_EXPECT_EQ(clk.advance(1.0f / 15.0f), 0u);
+                clk.set_paused(true);
+                clk.step_single_tick();
+                STRATUM_EXPECT_EQ(clk.advance(1.0f / 60.0f), 0u);
+                clk.set_paused(false);
+                STRATUM_EXPECT_EQ(clk.step_exact_ticks(5u, [](float) {}), 0u);
+                STRATUM_EXPECT_EQ(clk.fixed_tick(), target);
+
+                // Extending budget by 5 ticks MUST advance strictly 5 ticks with zero phantom carry-over
+                clk.set_tick_budget(5ULL);
+                STRATUM_EXPECT_EQ(*clk.target_tick(), target + 5ULL);
+                uint32_t ext_frames = 0u;
+                while (!clk.target_tick_reached() && ext_frames < 128u) {
+                    (void)clk.advance(dt);
+                    ++ext_frames;
+                }
+                STRATUM_EXPECT_EQ(clk.fixed_tick(), target + 5ULL);
+            }
+        }
+
+        // Per-frame budget cap via advance_with_budget & step_exact_ticks clamping
+        SimulationClock clk;
+        STRATUM_EXPECT_EQ(clk.advance_with_budget(1.0f / 15.0f, 1u), 1u);
+        STRATUM_EXPECT_EQ(clk.fixed_tick(), 1ULL);
+        clk.set_target_tick(4ULL);
+        STRATUM_EXPECT_EQ(clk.step_exact_ticks(10u, [](float) {}), 3u);
+        STRATUM_EXPECT_EQ(clk.fixed_tick(), 4ULL);
+    }
+
+    // Build a deterministic scene with VM script tracking held actions AND discrete odd-tick press/release edges
+    const fs::path script_path = tmp.path / "odd_tick_script.stscript";
+    {
+        std::ofstream ofs(script_path, std::ios::binary | std::ios::trunc);
+        ofs << R"stscript(
+var ticks = 0.0
+var right_held = 0.0
+var right_edges = 0.0
+var jump_edges = 0.0
+var fire_edges = 0.0
+on_update {
+  ticks = ticks + 1.0
+  add_pos(0.25 * dt, 0.0, 0.0)
+}
+on_action("MoveRight") {
+  right_edges = right_edges + 1.0
+}
+on_action_held("MoveRight") {
+  right_held = right_held + 1.0
+  add_pos(1.5 * dt, 0.0, 0.0)
+}
+on_action("Jump") {
+  jump_edges = jump_edges + 1.0
+  add_pos(0.0, 0.5, 0.0)
+}
+on_action("Fire") {
+  fire_edges = fire_edges + 1.0
+  add_pos(0.0, 0.0, 0.5)
+}
+)stscript";
+    }
+
+    scene::SceneDocument doc{};
+    doc.name = "Rank2ExactTickScene";
+    doc.settings.gravity = Float3{0.0f, -9.81f, 0.0f};
+    {
+        scene::SceneEntity floor{};
+        floor.name = "Floor";
+        floor.pos = Float3{0.0f, 0.0f, 0.0f};
+        floor.physics = scene::ScenePhysics{
+            .body = ecs::BodyType::Static,
+            .shape = ecs::ShapeType::Plane,
+            .plane_normal = Float3{0.0f, 1.0f, 0.0f},
+            .plane_offset = 0.0f,
+        };
+        doc.entities.push_back(floor);
+
+        scene::SceneEntity actor{};
+        actor.name = "Runner";
+        actor.pos = Float3{0.0f, 1.0f, 0.0f};
+        actor.script = scene::SceneScript{.uri = script_path.filename().string(), .kind = "vm", .enabled = true};
+        doc.entities.push_back(actor);
+
+        scene::SceneEntity crate{};
+        crate.name = "Crate";
+        crate.pos = Float3{2.0f, 3.0f, 0.0f};
+        crate.physics = scene::ScenePhysics{
+            .body = ecs::BodyType::Dynamic,
+            .mass = 1.0f,
+            .shape = ecs::ShapeType::Box,
+            .half_extents = Float3{0.5f, 0.5f, 0.5f},
+        };
+        doc.entities.push_back(crate);
+    }
+
+    // Odd-parity scripted inputs: MoveRight held across odd/even boundaries (including across tick 37 save!),
+    // Jump and Fire triggered on ODD ticks (1, 7, 17, 69, 179)!
+    auto schedule_inputs = [](platform::InputSystem& in, uint64_t tick) {
+        const bool hold_right = (tick >= 3ULL && tick <= 55ULL) || (tick >= 71ULL && tick <= 165ULL);
+        const bool tap_jump = (tick == 1ULL) || (tick == 7ULL) || (tick == 17ULL) || (tick == 69ULL) || (tick == 179ULL);
+        const bool tap_fire = (tick == 1ULL) || (tick == 13ULL) || (tick == 69ULL) || (tick == 151ULL);
+        in.inject_action(platform::ActionId::MoveRight, hold_right);
+        in.inject_action(platform::ActionId::Jump, tap_jump);
+        in.inject_action(platform::ActionId::Fire, tap_fire);
+    };
+
+    auto read_script_var = [](const EngineRuntime& rt, std::string_view name) -> float {
+        auto it = rt.entity_map().entities.find("Runner");
+        if (it == rt.entity_map().entities.end() || !rt.scripts()) return -1.0f;
+        scripting::ScriptSystem::ScriptInstanceSnapshot snap{};
+        auto res = rt.scripts()->capture_entity_script_state(rt.world(), it->second, snap);
+        if (!res.has_value() || !*res) return -1.0f;
+        const uint64_t h = fnv1a_64(name);
+        for (const auto& v : snap.vm_vars) {
+            if (v.name_hash == h) return v.value;
+        }
+        return -1.0f;
+    };
+
+    // 2. EngineRuntime exact tick budgets (1, 7, 179, 180, 181) + per-tick hook bit-exact parity across 30/60/120/240 FPS
+    const std::array<uint64_t, 5> budgets = {1ULL, 7ULL, 179ULL, 180ULL, 181ULL};
+    const std::array<uint32_t, 4> fps_list = {30u, 60u, 120u, 240u};
+    std::unordered_map<uint64_t, uint64_t> baseline_hashes;
+
+    for (uint64_t budget : budgets) {
+        uint64_t ref_hash = 0ULL;
+        for (uint32_t fps : fps_list) {
+            EngineRuntime rt;
+            RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.enable_audio = false;
+            cfg.enable_ui = false;
+            cfg.defer_input_begin_frame = true;
+            cfg.clock.fixed_dt = 1.0 / 60.0;
+            cfg.rng_seed = 0x2026ULL;
+
+            std::vector<uint64_t> seen_ticks;
+            seen_ticks.reserve(static_cast<size_t>(budget));
+            RuntimeHooks hooks{};
+            hooks.on_before_fixed_tick = [&](EngineRuntime& r, uint64_t tick, float) {
+                seen_ticks.push_back(tick);
+                schedule_inputs(r.input(), tick);
+            };
+            STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+            STRATUM_EXPECT_TRUE(rt.load_scene_document(doc, tmp.path).has_value());
+            rt.set_target_tick(budget);
+
+            const float dt = 1.0f / static_cast<float>(fps);
+            const uint32_t max_frames = static_cast<uint32_t>(budget * 8ULL + 64ULL);
+            uint32_t frames = 0u;
+            while (!rt.target_tick_reached() && frames < max_frames) {
+                auto sres = rt.step_frame(dt);
+                STRATUM_EXPECT_TRUE(sres.has_value());
+                if (!sres) break;
+                ++frames;
+            }
+            STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), budget);
+            STRATUM_EXPECT_EQ(seen_ticks.size(), static_cast<size_t>(budget));
+            if (!seen_ticks.empty()) {
+                STRATUM_EXPECT_EQ(seen_ticks.front(), 1ULL);
+                STRATUM_EXPECT_EQ(seen_ticks.back(), budget);
+            }
+
+            const uint64_t h = rt.compute_simulation_state_hash();
+            if (fps == 30u) {
+                ref_hash = h;
+                baseline_hashes[budget] = h;
+            } else {
+                STRATUM_EXPECT_EQ(h, ref_hash);
+            }
+
+            if (budget == 179ULL) {
+                STRATUM_EXPECT_NEAR(read_script_var(rt, "ticks"), 179.0f, 1e-4f);
+                STRATUM_EXPECT_NEAR(read_script_var(rt, "right_held"), 148.0f, 1e-4f);
+                STRATUM_EXPECT_NEAR(read_script_var(rt, "right_edges"), 2.0f, 1e-4f);
+                STRATUM_EXPECT_NEAR(read_script_var(rt, "jump_edges"), 5.0f, 1e-4f);
+                STRATUM_EXPECT_NEAR(read_script_var(rt, "fire_edges"), 4.0f, 1e-4f);
+            }
+            rt.shutdown();
+        }
+    }
+
+    // 3. Mid-run ODD-TICK save/reload parity across 30/60/120/240 FPS for both 179 and 180 ticks!
+    //    Save happens at tick 36 -> +1 budgeted tick to ODD tick 37 (while MoveRight is HELD!),
+    //    followed by .bak fallback verification, 6 throwaway mutation frames with conflicting inputs,
+    //    reload of tick 37, and resumption to exact target (179 or 180)!
+    for (uint64_t budget : std::array<uint64_t, 2>{179ULL, 180ULL}) {
+        for (uint32_t fps : fps_list) {
+            const fs::path slot = tmp.path / ("odd_save_" + std::to_string(budget) + "_" + std::to_string(fps) + ".stsave");
+            EngineRuntime rt;
+            RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.enable_audio = false;
+            cfg.enable_ui = false;
+            cfg.defer_input_begin_frame = true;
+            cfg.clock.fixed_dt = 1.0 / 60.0;
+            cfg.rng_seed = 0x2026ULL;
+
+            bool mutating = false;
+            RuntimeHooks hooks{};
+            hooks.on_before_fixed_tick = [&](EngineRuntime& r, uint64_t tick, float) {
+                if (mutating) {
+                    // Intentionally release MoveRight and spam Jump/Fire during throwaway mutation frames
+                    // to verify save reload cleanly restores InputSystem held state with zero spurious edge!
+                    r.input().inject_action(platform::ActionId::MoveRight, false);
+                    r.input().inject_action(platform::ActionId::Jump, true);
+                    r.input().inject_action(platform::ActionId::Fire, true);
+                } else {
+                    schedule_inputs(r.input(), tick);
+                }
+            };
+            STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+            STRATUM_EXPECT_TRUE(rt.load_scene_document(doc, tmp.path).has_value());
+            rt.set_target_tick(budget);
+
+            const float dt = 1.0f / static_cast<float>(fps);
+            const uint32_t max_frames = static_cast<uint32_t>(budget * 8ULL + 64ULL);
+            uint32_t frames = 0u;
+            bool did_save = false;
+            while (!rt.target_tick_reached() && frames < max_frames) {
+                auto sres = rt.step_frame(dt);
+                STRATUM_EXPECT_TRUE(sres.has_value());
+                if (!sres) break;
+                ++frames;
+
+                if (!did_save && rt.clock().fixed_tick() >= 36ULL) {
+                    did_save = true;
+                    const uint64_t save1_tick = rt.clock().fixed_tick();
+                    STRATUM_EXPECT_TRUE(rt.save_to_slot(slot, {}, scene::SaveFormat::Binary, false).has_value());
+                    // Advance 1 budgeted tick to flip parity odd (e.g., 36 -> 37 at 30 FPS)
+                    STRATUM_EXPECT_TRUE(rt.step_frame_with_budget(rt.clock().fixed_dt_f32(), 1u).has_value());
+                    const uint64_t saved_tick = rt.clock().fixed_tick();
+                    STRATUM_EXPECT_EQ(saved_tick, save1_tick + 1ULL);
+                    const uint64_t saved_hash = rt.compute_simulation_state_hash();
+                    STRATUM_EXPECT_TRUE(rt.save_to_slot(slot, {}, scene::SaveFormat::Binary, true).has_value());
+
+                    // Throwaway mutation frames with conflicting inputs
+                    mutating = true;
+                    rt.clear_target_tick();
+                    for (int mf = 0; mf < 6; ++mf) {
+                        STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+                    }
+                    mutating = false;
+                    rt.set_target_tick(budget);
+
+                    // Reload tick 37 and verify bit-exact match
+                    STRATUM_EXPECT_TRUE(rt.load_from_slot(slot).has_value());
+                    STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), saved_tick);
+                    STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), saved_hash);
+                }
+            }
+            STRATUM_EXPECT_TRUE(did_save);
+            STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), budget);
+            STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), baseline_hashes.at(budget));
+            STRATUM_EXPECT_NEAR(read_script_var(rt, "ticks"), static_cast<float>(budget), 1e-4f);
+            STRATUM_EXPECT_NEAR(read_script_var(rt, "right_held"), 148.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(read_script_var(rt, "right_edges"), 2.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(read_script_var(rt, "jump_edges"), 5.0f, 1e-4f);
+            STRATUM_EXPECT_NEAR(read_script_var(rt, "fire_edges"), 4.0f, 1e-4f);
+            rt.shutdown();
+        }
+    }
+
+    // 4. Odd-tick (179) Replay record at 30 FPS + playback at 30/60/120/240 FPS with hostile live hook isolated
+    {
+        const fs::path rep_path = tmp.path / "odd_179.streplay";
+        {
+            EngineRuntime rt;
+            RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.enable_audio = false;
+            cfg.enable_ui = false;
+            cfg.defer_input_begin_frame = true;
+            cfg.clock.fixed_dt = 1.0 / 60.0;
+            cfg.rng_seed = 0x2026ULL;
+            RuntimeHooks hooks{};
+            hooks.on_before_fixed_tick = [&](EngineRuntime& r, uint64_t tick, float) {
+                schedule_inputs(r.input(), tick);
+            };
+            STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+            STRATUM_EXPECT_TRUE(rt.load_scene_document(doc, tmp.path).has_value());
+            ReplayRecorder rec;
+            STRATUM_EXPECT_TRUE(rt.start_replay_recording(&rec, 1u).has_value());
+            rt.set_target_tick(179ULL);
+            uint32_t frames = 0u;
+            while (!rt.target_tick_reached() && frames < 256u) {
+                auto sres = rt.step_frame(1.0f / 30.0f);
+                STRATUM_EXPECT_TRUE(sres.has_value());
+                if (!sres) break;
+                ++frames;
+            }
+            STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 179ULL);
+            STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), baseline_hashes.at(179ULL));
+            rec.finish();
+            STRATUM_EXPECT_EQ(rec.data().header.tick_count, 179u);
+            STRATUM_EXPECT_TRUE(rec.save(rep_path).has_value());
+            rt.shutdown();
+        }
+
+        for (uint32_t fps : fps_list) {
+            EngineRuntime rt;
+            RuntimeConfig cfg{};
+            cfg.headless = true;
+            cfg.enable_renderer = false;
+            cfg.enable_audio = false;
+            cfg.enable_ui = false;
+            cfg.defer_input_begin_frame = true;
+            cfg.clock.fixed_dt = 1.0 / 60.0;
+            cfg.rng_seed = 0x2026ULL;
+
+            uint32_t hostile_hook_calls = 0u;
+            RuntimeHooks hooks{};
+            hooks.on_before_fixed_tick = [&](EngineRuntime& r, uint64_t, float) {
+                ++hostile_hook_calls;
+                r.input().inject_action(platform::ActionId::MoveRight, false);
+                r.input().inject_action(platform::ActionId::Jump, true);
+            };
+            STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+            STRATUM_EXPECT_TRUE(rt.load_scene_document(doc, tmp.path).has_value());
+            ReplayPlayer player;
+            STRATUM_EXPECT_TRUE(player.load(rep_path).has_value());
+            STRATUM_EXPECT_TRUE(rt.start_replay_playback(&player).has_value());
+            rt.set_target_tick(player.data().header.tick_count);
+
+            const float dt = 1.0f / static_cast<float>(fps);
+            const uint32_t max_frames = 179u * 8u + 64u;
+            uint32_t frames = 0u;
+            while (!rt.target_tick_reached() && frames < max_frames) {
+                auto sres = rt.step_frame(dt);
+                STRATUM_EXPECT_TRUE(sres.has_value());
+                if (!sres) break;
+                ++frames;
+            }
+            STRATUM_EXPECT_EQ(hostile_hook_calls, 0u);
+            STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 179ULL);
+            STRATUM_EXPECT_TRUE(rt.verify_active_replay_complete(false).has_value());
+            STRATUM_EXPECT_EQ(rt.compute_simulation_state_hash(), baseline_hashes.at(179ULL));
+            rt.shutdown();
+        }
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(rank2_audit_regressions_hybrid_input_midframe_target_and_run_termination) {
+    // 1. Finding 1: Hybrid interactive (`on_frame_input`) + `on_before_fixed_tick` across 30/60/120/240 FPS
+    //    MUST preserve discrete edges (`Jump`, mouse button, text), relative axes (`LookX`),
+    //    continuous axis overrides (`MoveX`), AND VariableUpdate `UiUpdate` input without wiping or double-firing!
+    for (uint32_t fps : std::array<uint32_t, 4>{30u, 60u, 120u, 240u}) {
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_audio = false;
+        cfg.enable_ui = true;
+        cfg.width = 320u;
+        cfg.height = 180u;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+
+        uint32_t jump_edge_count = 0u;
+        uint32_t mouse_edge_count = 0u;
+        uint32_t fire_edge_count = 0u;
+        float look_x_total = 0.0f;
+        std::string text_seen;
+        float first_tick_move_x = 0.0f;
+        bool ui_button_clicked = false;
+        uint32_t frame_idx = 0u;
+
+        RuntimeHooks hooks{};
+        hooks.on_frame_input = [&](EngineRuntime& r, float) {
+            // Frame 0: inject 1-frame Jump tap, mouse button 0 press, LookX delta, text, and continuous MoveX!
+            r.input().inject_axis(platform::AxisId::MoveX, 0.75f);
+            if (frame_idx == 0u) {
+                r.input().inject_action(platform::ActionId::Jump, true);
+                r.input().inject_mouse_button(0u, true);
+                r.input().inject_axis(platform::AxisId::LookX, 4.5f);
+                r.input().inject_text_input("Z");
+            } else {
+                r.input().inject_action(platform::ActionId::Jump, false);
+                r.input().inject_mouse_button(0u, false);
+            }
+        };
+        hooks.on_before_fixed_tick = [&](EngineRuntime& r, uint64_t tick, float) {
+            r.input().inject_action(platform::ActionId::Fire, (tick == 1ULL || tick == 3ULL));
+        };
+        hooks.on_fixed_update = [&](EngineRuntime& r, float) {
+            const uint64_t tick = r.clock().fixed_tick();
+            if (r.input_buffer().just_pressed(platform::ActionId::Jump)) ++jump_edge_count;
+            if (r.input_buffer().just_mouse_button_pressed(0u)) ++mouse_edge_count;
+            if (r.input_buffer().just_pressed(platform::ActionId::Fire)) ++fire_edge_count;
+            look_x_total += r.input_buffer().axis(platform::AxisId::LookX);
+            if (!r.input_buffer().text_input().empty()) {
+                text_seen.append(r.input_buffer().text_input());
+            }
+            if (tick == 1ULL) {
+                first_tick_move_x = r.input_buffer().axis(platform::AxisId::MoveX);
+            }
+        };
+
+        STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+        // Add a focused UI button that responds to Jump confirm during VariableUpdate's UiUpdate!
+        const ui::UiNodeId btn = rt.ui().tree().create_button("ActBtn", "Act", rt.ui().tree().root());
+        if (auto* bn = rt.ui().tree().get(btn)) {
+            bn->on_click = [&](ui::UiNodeId) { ui_button_clicked = true; };
+        }
+        rt.ui().input_router().set_focus(rt.ui().tree(), btn);
+        rt.set_target_tick(4ULL);
+
+        const float dt = 1.0f / static_cast<float>(fps);
+        const uint32_t max_frames = 4u * 8u + 32u;
+        while (!rt.target_tick_reached() && frame_idx < max_frames) {
+            auto sres = rt.step_frame(dt);
+            STRATUM_EXPECT_TRUE(sres.has_value());
+            if (!sres) break;
+            ++frame_idx;
+        }
+
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 4ULL);
+        STRATUM_EXPECT_EQ(jump_edge_count, 1u);
+        STRATUM_EXPECT_EQ(mouse_edge_count, 1u);
+        STRATUM_EXPECT_EQ(fire_edge_count, 2u);
+        STRATUM_EXPECT_NEAR(look_x_total, 4.5f, 1e-5f);
+        STRATUM_EXPECT_EQ(text_seen, std::string("Z"));
+        STRATUM_EXPECT_NEAR(first_tick_move_x, 0.75f, 1e-5f);
+        STRATUM_EXPECT_TRUE(ui_button_clicked);
+        rt.shutdown();
+    }
+
+    // 1b. Direct SimulationSession with `on_before_fixed_tick` MUST NOT re-latch hook edges next frame
+    {
+        SimulationSession sim;
+        SimulationSessionConfig scfg{};
+        scfg.enable_audio = false;
+        scfg.enable_ui = false;
+        scfg.enable_ai = false;
+        scfg.clock.fixed_dt = 1.0 / 60.0;
+        STRATUM_EXPECT_TRUE(sim.init(scfg).has_value());
+        sim.set_before_fixed_tick_callback([&](uint64_t tick, float) {
+            sim.input().inject_action(platform::ActionId::Fire, tick == 1ULL);
+        });
+        uint32_t fire_presses = 0u;
+        SimulationStepCallbacks cbs{};
+        cbs.on_fixed_update = [&](float) {
+            if (sim.input_buffer().just_pressed(platform::ActionId::Fire)) ++fire_presses;
+        };
+        // Step 4 frames without manually calling sim.input().begin_frame()
+        for (int f = 0; f < 4; ++f) {
+            STRATUM_EXPECT_TRUE(sim.step_frame_simulation(1.0f / 60.0f, cbs).has_value());
+        }
+        STRATUM_EXPECT_EQ(fire_presses, 1u);
+        sim.shutdown();
+    }
+
+    // 2. Finding 3: Mid-frame `target_tick` mutation inside `on_tick`, `configure()` accumulator
+    //    consistency, and `SimulationSession::step_exact_ticks` respecting `cbs.max_fixed_ticks`
+    {
+        SimulationClock clk;
+        // 30 FPS schedules 2 substeps; lowering target_tick to 1 inside substep 0 MUST halt substep 1!
+        uint32_t ran = 0u;
+        const uint32_t exec = clk.step_with_budget(1.0f / 30.0f, 4u, [&](float) {
+            ++ran;
+            if (clk.fixed_tick() == 1ULL) {
+                clk.set_target_tick(1ULL);
+            }
+        });
+        STRATUM_EXPECT_EQ(ran, 1u);
+        STRATUM_EXPECT_EQ(exec, 1u);
+        STRATUM_EXPECT_EQ(clk.fixed_tick(), 1ULL);
+        STRATUM_EXPECT_EQ(clk.last_substeps(), 1u);
+        STRATUM_EXPECT_NEAR(clk.exact_accumulator(), 0.0, 1e-12);
+
+        // Same for step_exact_ticks when target_tick is lowered mid-loop
+        clk.clear_target_tick();
+        uint32_t exact_ran = 0u;
+        const uint32_t exact_exec = clk.step_exact_ticks(5u, [&](float) {
+            ++exact_ran;
+            if (clk.fixed_tick() == 3ULL) {
+                clk.set_target_tick(3ULL);
+            }
+        });
+        STRATUM_EXPECT_EQ(exact_ran, 2u);
+        STRATUM_EXPECT_EQ(exact_exec, 2u);
+        STRATUM_EXPECT_EQ(clk.fixed_tick(), 3ULL);
+        STRATUM_EXPECT_NEAR(clk.exact_accumulator(), 0.0, 1e-12);
+
+        // configure() with target_tick <= fixed_tick MUST zero accumulator immediately
+        clk.clear_target_tick();
+        STRATUM_EXPECT_EQ(clk.advance(1.0f / 120.0f), 0u);
+        STRATUM_EXPECT_TRUE(clk.exact_accumulator() > 0.0);
+        SimulationClockConfig ccfg{};
+        ccfg.fixed_dt = 1.0 / 60.0;
+        ccfg.target_tick = 3ULL;
+        clk.configure(ccfg);
+        STRATUM_EXPECT_NEAR(clk.exact_accumulator(), 0.0, 1e-12);
+
+        // SimulationSession::step_exact_ticks MUST respect cbs.max_fixed_ticks
+        SimulationSession sim;
+        SimulationSessionConfig scfg{};
+        scfg.enable_audio = false;
+        scfg.enable_ui = false;
+        scfg.enable_ai = false;
+        STRATUM_EXPECT_TRUE(sim.init(scfg).has_value());
+        SimulationStepCallbacks cbs{};
+        cbs.max_fixed_ticks = 3u;
+        auto sres = sim.step_exact_ticks(10u, cbs);
+        STRATUM_EXPECT_TRUE(sres.has_value());
+        if (sres) {
+            STRATUM_EXPECT_EQ(sres->fixed_ticks_executed, 3u);
+        }
+        STRATUM_EXPECT_EQ(sim.clock().fixed_tick(), 3ULL);
+        sim.shutdown();
+    }
+
+    // 3. Finding 4: EngineRuntime::run() in headless mode with max_frames==0 MUST terminate cleanly
+    //    if a hook calls clear_target_tick() mid-run (never infinite-loop!)
+    {
+        EngineRuntime rt;
+        RuntimeConfig cfg{};
+        cfg.headless = true;
+        cfg.enable_renderer = false;
+        cfg.enable_audio = false;
+        cfg.enable_ui = false;
+        cfg.max_frames = 0u;
+        cfg.clock.fixed_dt = 1.0 / 60.0;
+        cfg.clock.target_tick = 10ULL;
+
+        RuntimeHooks hooks{};
+        hooks.on_fixed_update = [](EngineRuntime& r, float) {
+            if (r.clock().fixed_tick() == 3ULL) {
+                r.clear_target_tick();
+            }
+        };
+        STRATUM_EXPECT_TRUE(rt.init(cfg, std::move(hooks)).has_value());
+        STRATUM_EXPECT_TRUE(rt.run().has_value());
+        STRATUM_EXPECT_EQ(rt.clock().fixed_tick(), 3ULL);
+        rt.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

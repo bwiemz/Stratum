@@ -493,7 +493,80 @@ STRATUM_TEST(relocated_full_gpu_sdk_second_standalone_game_e2e) {
         }
         STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
         STRATUM_EXPECT_TRUE(out.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("ticks=180") != std::string::npos);
         STRATUM_EXPECT_TRUE(out.find("live_bytes=0") != std::string::npos);
+    }
+
+    // 6b. Exact fixed-tick execution & cross-FPS parity (Rank 2 regression):
+    //     - Live 30 FPS + --verify-save-reload MUST hit exact 180 ticks, Victory, 3/3 waves, 6/6 drones,
+    //       2/2 turrets, 1 grapple kill, 5 raycast hits, score 2550, and bit-exact state_hash vs 60 FPS!
+    //     - Odd tick budget (--sim-ticks 179 --fps 30) live + replay MUST execute STRICTLY 179 ticks!
+    {
+        const fs::path rep_60_json = work.path / "solaris_60_nosave.json";
+        const fs::path rep_30_save_json = work.path / "solaris_30_save.json";
+        const fs::path rep_179_path = work.path / "solaris_179.streplay";
+        const fs::path rep_179_live_30 = work.path / "solaris_179_live_30.json";
+        const fs::path rep_179_pb_30 = work.path / "solaris_179_pb_30.json";
+
+        std::string out_60;
+        auto rc_60 = core::os_run_process(
+            game_exe,
+            {"--headless", "--width", "160", "--height", "90", "--sim-ticks", "180", "--fps", "60",
+             "--verify-completion", "--json-report", rep_60_json.string()},
+            &out_60, unrelated_cwd);
+        STRATUM_EXPECT_TRUE(rc_60.has_value() && *rc_60 == 0);
+
+        std::string out_30_save;
+        auto rc_30_save = core::os_run_process(
+            game_exe,
+            {"--headless", "--width", "160", "--height", "90", "--sim-ticks", "180", "--fps", "30",
+             "--verify-save-reload", "--verify-completion", "--json-report", rep_30_save_json.string()},
+            &out_30_save, unrelated_cwd);
+        if (!rc_30_save.has_value() || *rc_30_save != 0) {
+            std::fprintf(stderr, "Solaris Vanguard 30 FPS save/reload failed (rc=%d):\n%s\n",
+                         rc_30_save.has_value() ? *rc_30_save : -1, out_30_save.c_str());
+        }
+        STRATUM_EXPECT_TRUE(rc_30_save.has_value() && *rc_30_save == 0);
+
+        auto j60 = scene::parse_json(read_text_file(rep_60_json));
+        auto j30 = scene::parse_json(read_text_file(rep_30_save_json));
+        STRATUM_EXPECT_TRUE(j60.has_value() && j30.has_value());
+        if (j60 && j30) {
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(j30->find("fixed_ticks")->number_val), 180ULL);
+            STRATUM_EXPECT_TRUE(j30->find("victory")->bool_val);
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(j30->find("waves_cleared")->number_val), 3ULL);
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(j30->find("drones_destroyed")->number_val), 6ULL);
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(j30->find("turrets_deployed")->number_val), 2ULL);
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(j30->find("grapple_kills")->number_val), 1ULL);
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(j30->find("raycast_hits")->number_val), 5ULL);
+            STRATUM_EXPECT_EQ(static_cast<int64_t>(j30->find("score")->number_val), 2550LL);
+            STRATUM_EXPECT_EQ(j30->find("state_hash")->string_val, j60->find("state_hash")->string_val);
+        }
+
+        std::string out_179;
+        auto rc_179 = core::os_run_process(
+            game_exe,
+            {"--headless", "--width", "160", "--height", "90", "--sim-ticks", "179", "--fps", "30",
+             "--replay-out", rep_179_path.string(), "--json-report", rep_179_live_30.string()},
+            &out_179, unrelated_cwd);
+        STRATUM_EXPECT_TRUE(rc_179.has_value() && *rc_179 == 0);
+
+        std::string out_179_pb;
+        auto rc_179_pb = core::os_run_process(
+            game_exe,
+            {"--headless", "--width", "160", "--height", "90", "--fps", "30",
+             "--replay-in", rep_179_path.string(), "--json-report", rep_179_pb_30.string()},
+            &out_179_pb, unrelated_cwd);
+        STRATUM_EXPECT_TRUE(rc_179_pb.has_value() && *rc_179_pb == 0);
+
+        auto j179l = scene::parse_json(read_text_file(rep_179_live_30));
+        auto j179p = scene::parse_json(read_text_file(rep_179_pb_30));
+        STRATUM_EXPECT_TRUE(j179l.has_value() && j179p.has_value());
+        if (j179l && j179p) {
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(j179l->find("fixed_ticks")->number_val), 179ULL);
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(j179p->find("fixed_ticks")->number_val), 179ULL);
+            STRATUM_EXPECT_EQ(j179l->find("state_hash")->string_val, j179p->find("state_hash")->string_val);
+        }
     }
 
     // 7. Negative completion gate & invalid --gpu selector rejection
