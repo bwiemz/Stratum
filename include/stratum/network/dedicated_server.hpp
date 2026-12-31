@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace stratum::network {
@@ -26,6 +27,7 @@ namespace stratum::network {
 struct DedicatedServerConfig {
     uint16_t port = 0; // 0 = ephemeral when use_udp = true
     bool use_udp = false;
+    bool use_simulated_impairment_clock = false; // If true, ImpairedTransport uses simulated time even with UdpTransport
     uint32_t shard_count = 2;
     uint32_t max_clients = 256;
     float tick_rate_hz = 20.0f;
@@ -37,6 +39,13 @@ struct DedicatedServerConfig {
     Float3 world_min{-160.0f, -50.0f, -160.0f};
     Float3 world_max{160.0f, 50.0f, 160.0f};
     float ghost_border = 8.0f;
+    float aoi_cell_size = 32.0f;
+    float aoi_near_radius = 45.0f;
+    float aoi_mid_radius = 120.0f;
+    float aoi_far_radius = 280.0f;
+    float client_view_radius = 280.0f;
+    float entity_interest_radius = 280.0f;
+    bool spread_client_spawns = false;
     std::string region = "us-east";
     std::string token_secret = "stratum-dedicated-secret";
     bool require_match_token = true;
@@ -68,11 +77,21 @@ struct DedicatedServerStats {
     uint64_t stale_inputs_dropped = 0;
     uint64_t tokens_accepted = 0;
     uint64_t tokens_rejected = 0;
+    uint64_t total_connects = 0;
+    uint64_t total_disconnects = 0;
+    uint64_t total_reconnects = 0;
     uint64_t lag_comp_queries = 0;
     uint64_t lag_comp_hits = 0;
+    uint64_t lag_comp_rejected = 0;
     uint64_t near_updates = 0;
     uint64_t mid_updates = 0;
     uint64_t far_updates = 0;
+    uint64_t aoi_total_pairs = 0;
+    uint64_t aoi_culled_pairs = 0;
+    uint64_t full_scan_fallbacks = 0;
+    uint64_t bw_throttled_packets = 0;
+    uint64_t full_state_equivalent_bytes = 0;
+    uint64_t delta_encoded_bytes = 0;
     uint64_t snapshot_acks_received = 0;
     uint64_t snapshot_losses_detected = 0;
     double avg_congestion_scale = 1.0;
@@ -167,12 +186,13 @@ public:
 
     void shutdown() noexcept;
 
-    // Seed an extra world entity (e.g. from a .stscene or stress test setup).
+    // Seed or remove a world entity (e.g. from a .stscene or stress test setup).
     [[nodiscard]] Result<uint32_t> spawn_world_entity(uint32_t net_id,
                                                       Float3 pos,
                                                       Float3 vel,
                                                       float radius = 0.75f,
                                                       uint32_t owner_client_id = 0);
+    bool remove_world_entity(uint32_t net_id);
 
     // Executes one authoritative tick (polling network, stepping bots/shards, lag-comp history, parallel snapshots).
     void tick(double dt_sec = 0.0);
@@ -187,6 +207,9 @@ public:
                                                             double client_rtt_sec,
                                                             uint32_t shooter_net_id = 0,
                                                             double interp_delay_sec = 0.0);
+
+    // Executes strict authoritative lag-compensated hit validation (raycast/sphere, tick/timestamp, NaN/future/expired checks).
+    [[nodiscard]] LagCompHitResult verify_lag_compensated_hit(const LagCompHitRequest& req);
 
     [[nodiscard]] bool is_running() const noexcept { return initialized_; }
     [[nodiscard]] NetAddress server_address() const noexcept;
@@ -278,6 +301,12 @@ private:
         std::equal_to<uint32_t>,
         NetworkAllocator<std::pair<const uint32_t, physics::BodyHandle>>>;
 
+    using PlayerIdSet = std::unordered_set<
+        uint32_t,
+        std::hash<uint32_t>,
+        std::equal_to<uint32_t>,
+        NetworkAllocator<uint32_t>>;
+
     void poll_incoming_packets();
     void handle_packet(const NetAddress& src, const PacketHeader& hdr, std::span<const uint8_t> payload);
     void accept_client_connection(const NetAddress& src,
@@ -316,6 +345,7 @@ private:
     ClientMap clients_;
     AddrMap addr_to_client_;
     PlayerToNetIdMap player_owned_entity_;
+    PlayerIdSet seen_player_ids_;
     NetToBodyMap entity_physics_bodies_;
     NetworkVector<DisconnectedEntityGrace> disconnected_grace_;
     std::vector<std::unique_ptr<LoopbackBot>> bots_;

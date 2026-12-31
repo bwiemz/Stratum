@@ -11,6 +11,7 @@ add_library(stratum_network STATIC
     lag_compensation.cpp
     matchmaking.cpp
     dedicated_server.cpp
+    scale_load_harness.cpp
 )
 
 add_library(Stratum::stratum_network ALIAS stratum_network)

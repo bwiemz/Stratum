@@ -173,22 +173,69 @@ bool ray_plane(Vec3 origin, Vec3 dir, float max_t, const physics::ColliderShape&
     return true;
 }
 
-bool ray_shape(Vec3 origin, Vec3 dir, float max_t,
-               const physics::ColliderShape& shape, Vec3 pos, Quat rot,
-               float& out_t, Vec3& out_normal) noexcept {
+bool is_finite_vec3(Vec3 v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+bool is_finite_quat(Quat q) noexcept {
+    return std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) && std::isfinite(q.w);
+}
+
+bool is_finite_collider(const physics::ColliderShape& shape) noexcept {
     switch (shape.type) {
         case ecs::ShapeType::Sphere:
-            return ray_sphere(origin, dir, max_t, pos, shape.radius, out_t, out_normal);
+            return std::isfinite(shape.radius) && shape.radius >= 0.0f;
         case ecs::ShapeType::Box:
-            return ray_box(origin, dir, max_t, pos, rot, shape.half_extents, out_t, out_normal);
+            return is_finite_vec3(shape.half_extents) &&
+                   shape.half_extents.x >= 0.0f && shape.half_extents.y >= 0.0f && shape.half_extents.z >= 0.0f;
         case ecs::ShapeType::Capsule:
-            return ray_capsule(origin, dir, max_t, pos, rot, shape.radius, shape.half_height, out_t, out_normal);
+            return std::isfinite(shape.radius) && shape.radius >= 0.0f &&
+                   std::isfinite(shape.half_height) && shape.half_height >= 0.0f;
         case ecs::ShapeType::Plane:
-            return ray_plane(origin, dir, max_t, shape, pos, rot, out_t, out_normal);
+            return is_finite_vec3(shape.plane_normal) && std::isfinite(shape.plane_offset);
         case ecs::ShapeType::Heightfield:
-            return false;
+            return true;
     }
     return false;
+}
+
+bool ray_shape(Vec3 origin, Vec3 dir, float max_t,
+               const physics::ColliderShape& shape, Vec3 pos, Quat rot,
+               float inflate_radius,
+               float& out_t, Vec3& out_normal) noexcept {
+    if (!is_finite_vec3(origin) || !is_finite_vec3(dir) || !is_finite_vec3(pos) ||
+        !is_finite_quat(rot) || !std::isfinite(max_t) || !std::isfinite(inflate_radius) ||
+        !is_finite_collider(shape)) {
+        return false;
+    }
+    const float pad = std::max(0.0f, inflate_radius);
+    bool hit = false;
+    switch (shape.type) {
+        case ecs::ShapeType::Sphere:
+            hit = ray_sphere(origin, dir, max_t, pos, shape.radius + pad, out_t, out_normal);
+            break;
+        case ecs::ShapeType::Box:
+            hit = ray_box(origin, dir, max_t, pos, rot,
+                          Vec3(shape.half_extents.x + pad,
+                               shape.half_extents.y + pad,
+                               shape.half_extents.z + pad),
+                          out_t, out_normal);
+            break;
+        case ecs::ShapeType::Capsule:
+            hit = ray_capsule(origin, dir, max_t, pos, rot,
+                              shape.radius + pad, shape.half_height, out_t, out_normal);
+            break;
+        case ecs::ShapeType::Plane:
+            hit = ray_plane(origin, dir, max_t, shape, pos, rot, out_t, out_normal);
+            break;
+        case ecs::ShapeType::Heightfield:
+            hit = false;
+            break;
+    }
+    if (!hit || !std::isfinite(out_t) || out_t < 0.0f || out_t > max_t || !is_finite_vec3(out_normal)) {
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -244,11 +291,21 @@ void LagCompensationHistory::record_entity_pose(uint32_t net_id,
                                                 ecs::Entity entity,
                                                 physics::BodyHandle physics_body,
                                                 uint32_t collision_layer) {
+    if (!std::isfinite(server_time_sec) ||
+        !is_finite_vec3(Vec3(position)) ||
+        !is_finite_quat(rotation) ||
+        !is_finite_vec3(Vec3(velocity)) ||
+        !is_finite_collider(collider)) {
+        return;
+    }
     HistoricalPose pose{};
     pose.server_tick = server_tick;
     pose.timestamp_sec = server_time_sec;
     pose.position = position;
     pose.rotation = rotation.normalized();
+    if (!is_finite_quat(pose.rotation)) {
+        pose.rotation = Quat::identity();
+    }
     pose.velocity = velocity;
     pose.collider = collider;
     pose.physics_body = physics_body;
@@ -299,6 +356,9 @@ void LagCompensationHistory::record_world(uint32_t server_tick,
 bool LagCompensationHistory::sample_pose(uint32_t net_id,
                                          double target_time_sec,
                                          HistoricalPose& out_pose) const noexcept {
+    if (!std::isfinite(target_time_sec)) {
+        return false;
+    }
     auto it = tracks_.find(net_id);
     if (it == tracks_.end() || it->second.count == 0u) {
         return false;
@@ -335,6 +395,7 @@ bool LagCompensationHistory::sample_pose(uint32_t net_id,
                             : 1.0f;
 
     out_pose = b;
+    out_pose.active = a.active && b.active;
     out_pose.timestamp_sec = target_time_sec;
     out_pose.position = Float3{
         a.position.x + (b.position.x - a.position.x) * alpha,
@@ -348,6 +409,26 @@ bool LagCompensationHistory::sample_pose(uint32_t net_id,
         a.velocity.z + (b.velocity.z - a.velocity.z) * alpha
     };
     return true;
+}
+
+bool LagCompensationHistory::sample_pose_strict(uint32_t net_id,
+                                                double target_time_sec,
+                                                HistoricalPose& out_pose) const noexcept {
+    if (!std::isfinite(target_time_sec)) {
+        return false;
+    }
+    auto it = tracks_.find(net_id);
+    if (it == tracks_.end() || it->second.count == 0u) {
+        return false;
+    }
+    const EntityHistoryRing& ring = it->second;
+    const HistoricalPose& first = ring.at_chronological(0u);
+    const HistoricalPose& last = ring.at_chronological(ring.count - 1u);
+    constexpr double kEps = 1e-5;
+    if (target_time_sec < first.timestamp_sec - kEps || target_time_sec > last.timestamp_sec + kEps) {
+        return false;
+    }
+    return sample_pose(net_id, std::clamp(target_time_sec, first.timestamp_sec, last.timestamp_sec), out_pose);
 }
 
 bool LagCompensationHistory::is_tracked_body(physics::BodyHandle body) const noexcept {
@@ -376,6 +457,11 @@ LagCompRaycastResult LagCompensationHistory::rewind_and_raycast(
     const physics::QueryFilter& filter,
     double interp_delay_sec) const {
     LagCompRaycastResult res{};
+    if (!is_finite_vec3(origin) || !is_finite_vec3(direction) ||
+        !std::isfinite(max_dist) || !std::isfinite(server_time_sec) ||
+        !std::isfinite(client_rtt_sec) || !std::isfinite(interp_delay_sec)) {
+        return res;
+    }
     res.requested_time_sec = server_time_sec;
     const double safe_rtt = std::max(0.0, client_rtt_sec);
     const double safe_interp = std::max(0.0, interp_delay_sec);
@@ -438,7 +524,7 @@ LagCompRaycastResult LagCompensationHistory::rewind_and_raycast(
         float hit_t = 0.0f;
         Vec3 hit_n = Vec3::unit_y();
         if (ray_shape(origin, unit_dir, query_max_t,
-                      pose.collider, Vec3(pose.position), pose.rotation,
+                      pose.collider, Vec3(pose.position), pose.rotation, 0.0f,
                       hit_t, hit_n)) {
             if (!res.hit || hit_t < best_t - 1e-6f) {
                 best_t = hit_t;
@@ -457,6 +543,224 @@ LagCompRaycastResult LagCompensationHistory::rewind_and_raycast(
     }
 
     return res;
+}
+
+LagCompHitResult LagCompensationHistory::verify_lag_compensated_hit(
+    const LagCompHitRequest& req,
+    const physics::PhysicsWorld* physics) const {
+    LagCompHitResult out{};
+    out.reject_reason = LagCompRejectReason::InvalidInput;
+
+    // 1. Strict finite & geometric bounds validation
+    if (!is_finite_vec3(req.origin) || !is_finite_vec3(req.direction) ||
+        !std::isfinite(req.max_dist) || !std::isfinite(req.hit_radius) ||
+        !std::isfinite(req.server_time_sec) || !std::isfinite(req.tick_dt_sec) ||
+        !std::isfinite(req.shot_time_sec) || !std::isfinite(req.client_rtt_sec) ||
+        !std::isfinite(req.interp_delay_sec)) {
+        return out;
+    }
+    const float dir_len_sq = length_sq(req.direction);
+    if (dir_len_sq <= 1e-12f || req.max_dist <= 0.0f || req.hit_radius < 0.0f ||
+        req.tick_dt_sec <= 0.0 || req.server_time_sec < 0.0 ||
+        req.client_rtt_sec < 0.0 || req.interp_delay_sec < 0.0) {
+        return out;
+    }
+
+    const double raw_max_ticks = max_rewind_sec_ / req.tick_dt_sec;
+    const double clamped_max_ticks = std::clamp(
+        std::isfinite(raw_max_ticks) ? raw_max_ticks : static_cast<double>(kHistoryCapacity),
+        1.0, static_cast<double>(kHistoryCapacity));
+    const uint32_t derived_max_ticks = static_cast<uint32_t>(std::lround(clamped_max_ticks));
+    const uint32_t effective_max_ticks = (req.max_rewind_ticks > 0u)
+                                             ? std::min<uint32_t>(req.max_rewind_ticks, static_cast<uint32_t>(kHistoryCapacity))
+                                             : derived_max_ticks;
+    const double effective_max_rewind_sec = std::min(
+        max_rewind_sec_,
+        static_cast<double>(effective_max_ticks) * req.tick_dt_sec + 1e-6);
+
+    auto safe_delta_ticks = [&](double rewind_s) noexcept -> uint32_t {
+        const double q = rewind_s / req.tick_dt_sec;
+        const double max_d = static_cast<double>(req.current_server_tick);
+        if (!std::isfinite(q) || q >= max_d) {
+            return req.current_server_tick;
+        }
+        if (q <= 0.0) {
+            return 0u;
+        }
+        return static_cast<uint32_t>(std::lround(q));
+    };
+
+    constexpr double kFutureEps = 1e-5;
+    double target_time_sec = req.server_time_sec;
+    uint32_t target_tick = req.current_server_tick;
+
+    // 2. Validate & compute compensated timestamp / tick (strictly rejecting future & expired)
+    if (req.use_shot_tick) {
+        if (req.shot_tick > req.current_server_tick) {
+            out.reject_reason = LagCompRejectReason::FutureTimestamp;
+            return out;
+        }
+        const uint32_t delta_ticks = req.current_server_tick - req.shot_tick;
+        if (delta_ticks > effective_max_ticks) {
+            out.reject_reason = LagCompRejectReason::ExpiredTimestamp;
+            return out;
+        }
+        target_tick = req.shot_tick;
+        const double rewind_sec = static_cast<double>(delta_ticks) * req.tick_dt_sec;
+        if (rewind_sec > effective_max_rewind_sec + 1e-6) {
+            out.reject_reason = LagCompRejectReason::ExpiredTimestamp;
+            return out;
+        }
+        target_time_sec = req.server_time_sec - rewind_sec;
+    } else if (req.use_shot_time) {
+        if (req.shot_time_sec > req.server_time_sec + kFutureEps) {
+            out.reject_reason = LagCompRejectReason::FutureTimestamp;
+            return out;
+        }
+        const double rewind_sec = req.server_time_sec - req.shot_time_sec;
+        if (rewind_sec > effective_max_rewind_sec + 1e-6) {
+            out.reject_reason = LagCompRejectReason::ExpiredTimestamp;
+            return out;
+        }
+        target_time_sec = req.shot_time_sec;
+        const uint32_t dticks = safe_delta_ticks(rewind_sec);
+        target_tick = (req.current_server_tick >= dticks) ? (req.current_server_tick - dticks) : 0u;
+    } else {
+        const double rewind_sec = req.client_rtt_sec * 0.5 + req.interp_delay_sec;
+        if (rewind_sec > effective_max_rewind_sec + 1e-6) {
+            out.reject_reason = LagCompRejectReason::ExpiredTimestamp;
+            return out;
+        }
+        target_time_sec = req.server_time_sec - rewind_sec;
+        const uint32_t dticks = safe_delta_ticks(rewind_sec);
+        target_tick = (req.current_server_tick >= dticks) ? (req.current_server_tick - dticks) : 0u;
+    }
+
+    if (target_time_sec < -kFutureEps) {
+        out.reject_reason = LagCompRejectReason::ExpiredTimestamp;
+        return out;
+    }
+
+    out.valid_request = true;
+    out.rewound_tick = target_tick;
+    out.rewound_time_sec = target_time_sec;
+    out.rewind_delta_sec = std::max(0.0, req.server_time_sec - target_time_sec);
+
+    const Vec3 unit_dir = req.direction * (1.0f / std::sqrt(dir_len_sq));
+    float best_t = req.max_dist + 1.0f;
+    bool hit_world = false;
+
+    // 3. Check static world geometry occlusion (zero mutation of live PhysicsWorld).
+    // When hit_radius > 0, ALSO sweep a sphere of radius hit_radius so swept shots cannot punch through thin walls!
+    if (physics != nullptr && !req.filter.ignore_static) {
+        physics::QueryFilter static_filter = req.filter;
+        static_filter.ignore_dynamic = true;
+        static_filter.ignore_kinematic = true;
+        const physics::RaycastHit world_hit = physics->raycast(req.origin, unit_dir, req.max_dist, static_filter);
+        if (world_hit.hit && !is_tracked_body(world_hit.body_handle)) {
+            best_t = world_hit.distance;
+            hit_world = true;
+            out.point = world_hit.point;
+            out.normal = world_hit.normal;
+            out.distance = world_hit.distance;
+        }
+        if (req.hit_radius > 0.0f) {
+            const physics::SweepHit sweep_hit = physics->sweep_shape(
+                physics::ColliderShape::sphere(req.hit_radius),
+                req.origin, Quat::identity(), unit_dir, req.max_dist, static_filter);
+            if (sweep_hit.hit && !is_tracked_body(sweep_hit.body_handle) &&
+                (!hit_world || sweep_hit.distance < best_t)) {
+                best_t = sweep_hit.distance;
+                hit_world = true;
+                out.point = sweep_hit.point;
+                out.normal = sweep_hit.normal;
+                out.distance = sweep_hit.distance;
+            }
+        }
+    }
+
+    // 4. Test tracked entity history deterministically (sorted by net_id)
+    NetworkVector<uint32_t> sorted_ids;
+    if (req.expected_target_net_id != 0u) {
+        if (req.expected_target_net_id != req.shooter_net_id &&
+            tracks_.find(req.expected_target_net_id) != tracks_.end()) {
+            sorted_ids.push_back(req.expected_target_net_id);
+        }
+    } else {
+        sorted_ids.reserve(tracks_.size());
+        for (const auto& kv : tracks_) {
+            if (kv.first != req.shooter_net_id && kv.second.count > 0u) {
+                sorted_ids.push_back(kv.first);
+            }
+        }
+        std::sort(sorted_ids.begin(), sorted_ids.end());
+    }
+
+    bool any_in_window = false;
+    bool any_expired = false;
+    bool entity_hit = false;
+
+    for (uint32_t net_id : sorted_ids) {
+        auto tit = tracks_.find(net_id);
+        if (tit == tracks_.end() || tit->second.count == 0u) {
+            continue;
+        }
+        const HistoricalPose& oldest = tit->second.at_chronological(0u);
+        if (target_time_sec < oldest.timestamp_sec - 1e-5) {
+            // Only flag ExpiredTimestamp when the ring actually evicted older history;
+            // an entity spawned after target_time_sec simply did not exist yet (valid Miss).
+            if (tit->second.count >= kHistoryCapacity) {
+                any_expired = true;
+            }
+            continue;
+        }
+        HistoricalPose pose{};
+        if (!sample_pose_strict(net_id, target_time_sec, pose) || !pose.active) {
+            continue;
+        }
+        any_in_window = true;
+
+        if (pose.physics_body != physics::kInvalidBody &&
+            (pose.physics_body == req.filter.ignore_body ||
+             pose.physics_body == req.filter.ignore_body_secondary)) {
+            continue;
+        }
+        if ((pose.collision_layer & req.filter.layer_mask) == 0u) {
+            continue;
+        }
+
+        const float query_max_t = (entity_hit || hit_world) ? best_t : req.max_dist;
+        float hit_t = 0.0f;
+        Vec3 hit_n = Vec3::unit_y();
+        if (ray_shape(req.origin, unit_dir, query_max_t,
+                      pose.collider, Vec3(pose.position), pose.rotation, req.hit_radius,
+                      hit_t, hit_n)) {
+            if ((!entity_hit && !hit_world) || hit_t < best_t - 1e-6f) {
+                best_t = hit_t;
+                entity_hit = true;
+                hit_world = false;
+                out.hit = true;
+                out.reject_reason = LagCompRejectReason::None;
+                out.hit_net_id = net_id;
+                out.distance = hit_t;
+                out.point = req.origin + unit_dir * hit_t;
+                out.normal = hit_n;
+                out.target_rewound_position = pose.position;
+                out.target_rewound_rotation = pose.rotation;
+            }
+        }
+    }
+
+    if (entity_hit) {
+        return out;
+    }
+    if (!any_in_window && any_expired) {
+        out.valid_request = false;
+        out.reject_reason = LagCompRejectReason::ExpiredTimestamp;
+        return out;
+    }
+    out.reject_reason = hit_world ? LagCompRejectReason::OccludedByWorld : LagCompRejectReason::Miss;
+    return out;
 }
 
 } // namespace stratum::network

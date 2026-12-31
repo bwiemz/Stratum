@@ -267,6 +267,14 @@ Status UdpTransport::bind(const NetAddress& addr) {
         (void)::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY,
                            reinterpret_cast<const char*>(&v6only), static_cast<int>(sizeof(v6only)));
     }
+    // Best-effort 2 MiB socket buffers so 64-128+ concurrent UDP clients avoid kernel queue drops.
+    {
+        const int sock_buf_bytes = 2 * 1024 * 1024;
+        (void)::setsockopt(sock, SOL_SOCKET, SO_RCVBUF,
+                           reinterpret_cast<const char*>(&sock_buf_bytes), static_cast<int>(sizeof(sock_buf_bytes)));
+        (void)::setsockopt(sock, SOL_SOCKET, SO_SNDBUF,
+                           reinterpret_cast<const char*>(&sock_buf_bytes), static_cast<int>(sizeof(sock_buf_bytes)));
+    }
 #else
     NativeSocket sock = ::socket(domain, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP);
     if (sock == kInvalidNativeSocket) {
@@ -276,6 +284,12 @@ Status UdpTransport::bind(const NetAddress& addr) {
     if (domain == AF_INET6) {
         const int v6only = 1;
         (void)::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    }
+    // Best-effort 2 MiB socket buffers so 64-128+ concurrent UDP clients avoid kernel queue drops.
+    {
+        const int sock_buf_bytes = 2 * 1024 * 1024;
+        (void)::setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &sock_buf_bytes, sizeof(sock_buf_bytes));
+        (void)::setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sock_buf_bytes, sizeof(sock_buf_bytes));
     }
 #endif
 

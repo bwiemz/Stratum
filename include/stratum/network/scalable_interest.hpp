@@ -157,10 +157,17 @@ struct EncodedClientSnapshot {
     uint32_t mid_count = 0;
     uint32_t far_count = 0;
     uint32_t deferred_count = 0;
+    uint32_t aoi_visible_count = 0;
+    uint32_t aoi_culled_count = 0;
+    uint32_t spatial_cells_probed = 0;
     size_t payload_bytes = 0;
     size_t datagram_bytes = 0;
+    size_t full_state_equivalent_bytes = 0;
+    size_t delta_encoded_bytes = 0;
     double observed_kbps = 0.0;
     bool full_resync = false;
+    bool bw_throttled = false;
+    bool used_full_scan_fallback = false;
     NetworkVector<uint8_t> datagram;
 };
 
@@ -173,6 +180,13 @@ struct ScalableEncodeStats {
     uint64_t mid_updates = 0;
     uint64_t far_updates = 0;
     uint64_t deferred_entities = 0;
+    uint64_t aoi_total_pairs = 0;
+    uint64_t aoi_culled_pairs = 0;
+    uint64_t spatial_cells_probed = 0;
+    uint64_t full_scan_fallbacks = 0;
+    uint64_t bw_throttled_packets = 0;
+    uint64_t full_state_equivalent_bytes = 0;
+    uint64_t delta_encoded_bytes = 0;
     double avg_client_kbps = 0.0;
     double max_client_kbps = 0.0;
     bool all_within_budget = true;
@@ -339,6 +353,9 @@ private:
     ScalableInterestConfig config_{};
     float inv_cell_size_ = 1.0f / 32.0f;
     float max_grid_entity_radius_ = 0.0f;
+    bool has_grid_cells_ = false;
+    CellCoord occupied_min_cell_{};
+    CellCoord occupied_max_cell_{};
 
     // Immutable spatial index during parallel encode
     NetworkVector<ScalableEntityState> entities_;

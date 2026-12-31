@@ -337,6 +337,10 @@ Status DedicatedServer::init(const DedicatedServerConfig& cfg,
     shards_.init(scfg);
 
     ScalableInterestConfig icfg{};
+    icfg.cell_size = std::max(1.0f, config_.aoi_cell_size);
+    icfg.near_radius = std::max(1.0f, config_.aoi_near_radius);
+    icfg.mid_radius = std::max(icfg.near_radius, config_.aoi_mid_radius);
+    icfg.far_radius = std::max(icfg.mid_radius, config_.aoi_far_radius);
     icfg.server_tick_hz = config_.tick_rate_hz;
     icfg.near_hz = std::min(20.0f, config_.tick_rate_hz);
     icfg.mid_hz = std::min(10.0f, icfg.near_hz);
@@ -362,8 +366,14 @@ Status DedicatedServer::init(const DedicatedServerConfig& cfg,
             return st;
         }
         if (use_impairment) {
+            const ImpairmentClockMode clk_mode = config_.use_simulated_impairment_clock
+                                                     ? ImpairmentClockMode::Simulated
+                                                     : ImpairmentClockMode::WallClock;
             auto imp = std::make_unique<ImpairedTransport>(
-                std::move(udp), config_.impairment_profile, ImpairmentClockMode::WallClock);
+                std::move(udp), config_.impairment_profile, clk_mode);
+            if (clk_mode == ImpairmentClockMode::Simulated) {
+                imp->set_time(now_sec_);
+            }
             impaired_transport_ = imp.get();
             transport_ = std::move(imp);
         } else {
@@ -495,6 +505,7 @@ void DedicatedServer::shutdown() noexcept {
     clients_.clear();
     addr_to_client_.clear();
     player_owned_entity_.clear();
+    seen_player_ids_.clear();
     entity_physics_bodies_.clear();
     disconnected_grace_.clear();
     disconnected_grace_.shrink_to_fit();
@@ -534,7 +545,7 @@ Result<uint32_t> DedicatedServer::spawn_world_entity(uint32_t net_id,
     rec.position = pos;
     rec.rotation = Quat::identity();
     rec.velocity = vel;
-    rec.interest_radius = 280.0f;
+    rec.interest_radius = std::max(1.0f, config_.entity_interest_radius);
     rec.flags = (owner_client_id != 0u) ? NetEntityState::kFlagOwned : 0u;
     rec.last_simulated_tick = (current_tick_ > 0u) ? (current_tick_ - 1u) : 0u;
 
@@ -556,6 +567,22 @@ Result<uint32_t> DedicatedServer::spawn_world_entity(uint32_t net_id,
                                  pos, Quat::identity(), vel,
                                  bdesc.collider, ecs::Entity::null(), bh, 1u);
     return net_id;
+}
+
+bool DedicatedServer::remove_world_entity(uint32_t net_id) {
+    if (net_id == 0u) {
+        return false;
+    }
+    const bool removed = shards_.remove_entity(net_id);
+    auto bit = entity_physics_bodies_.find(net_id);
+    if (bit != entity_physics_bodies_.end()) {
+        if (physics_.is_valid_body(bit->second)) {
+            physics_.destroy_body(bit->second);
+        }
+        entity_physics_bodies_.erase(bit);
+    }
+    lag_comp_.remove_entity(net_id);
+    return removed;
 }
 
 NetAddress DedicatedServer::server_address() const noexcept {
@@ -587,18 +614,65 @@ void DedicatedServer::accept_client_connection(const NetAddress& src,
     if (existing_addr != addr_to_client_.end()) {
         auto cit = clients_.find(existing_addr->second);
         if (cit != clients_.end()) {
-            cit->second.last_heard_sec = now_sec_;
-            std::array<uint8_t, 8> reply{};
-            SpanWriter sw(reply);
-            (void)sw.write_u32_le(cit->second.client_id);
-            (void)sw.write_u32_le(cit->second.shard_id);
-            PacketHeader ph{};
-            ph.type = PacketType::Accept;
-            ph.sequence = cit->second.tx_seq++;
-            ph.ack = cit->second.ack_rx.ack();
-            ph.ack_bits = cit->second.ack_rx.ack_bits();
-            send_raw_packet(src, ph, sw.written());
-            return;
+            if (cit->second.player_id == player_id) {
+                cit->second.last_heard_sec = now_sec_;
+                std::array<uint8_t, 8> reply{};
+                SpanWriter sw(reply);
+                (void)sw.write_u32_le(cit->second.client_id);
+                (void)sw.write_u32_le(cit->second.shard_id);
+                PacketHeader ph{};
+                ph.type = PacketType::Accept;
+                ph.sequence = cit->second.tx_seq++;
+                ph.ack = cit->second.ack_rx.ack();
+                ph.ack_bits = cit->second.ack_rx.ack_bits();
+                send_raw_packet(src, ph, sw.written());
+                return;
+            }
+            // Different player_id reusing a vacated ephemeral port before the prior slot timed out:
+            // evict the stale slot cleanly so the new player NEVER hijacks the old session or entity!
+            const uint32_t stale_cid = cit->second.client_id;
+            const uint32_t stale_pid = cit->second.player_id;
+            const uint32_t stale_owned = cit->second.owned_net_id;
+            addr_to_client_.erase(existing_addr);
+            clients_.erase(cit);
+            interest_.remove_client(stale_cid);
+            ++stats_.heartbeat_evictions;
+            ++stats_.total_disconnects;
+            if (stale_pid != 0u) {
+                (void)directory_.release_slot(session_id_, stale_pid);
+            }
+            if (stale_owned != 0u) {
+                if (stale_pid == 0u || config_.reconnect_grace_sec <= 0.0) {
+                    destroy_owned_entity(stale_owned, stale_pid);
+                    ++stats_.orphaned_entities_reclaimed;
+                } else {
+                    disconnected_grace_.push_back(DisconnectedEntityGrace{stale_pid, stale_owned, now_sec_});
+                }
+            }
+        } else {
+            addr_to_client_.erase(existing_addr);
+        }
+    }
+
+    // If the same player_id is reconnecting from a new UDP port before its prior slot timed out,
+    // cleanly supersede the stale slot first so evict_timed_out_clients() never destroys the live entity!
+    bool superseded_active_slot = false;
+    if (player_id != 0u) {
+        uint32_t old_cid = 0u;
+        NetAddress old_addr{};
+        for (const auto& [cid_existing, cc_existing] : clients_) {
+            if (cc_existing.player_id == player_id) {
+                old_cid = cid_existing;
+                old_addr = cc_existing.address;
+                break;
+            }
+        }
+        if (old_cid != 0u) {
+            addr_to_client_.erase(old_addr);
+            clients_.erase(old_cid);
+            interest_.remove_client(old_cid);
+            ++stats_.total_disconnects;
+            superseded_active_slot = true;
         }
     }
 
@@ -607,28 +681,51 @@ void DedicatedServer::accept_client_connection(const NetAddress& src,
     }
 
     const uint32_t cid = next_client_id_++;
-    const bool is_reconnect = (player_id != 0u && player_owned_entity_.find(player_id) != player_owned_entity_.end());
+    const bool seen_before = (player_id != 0u) && !seen_player_ids_.insert(player_id).second;
+    const bool has_existing_entity =
+        (player_id != 0u && player_owned_entity_.find(player_id) != player_owned_entity_.end());
+    const bool is_reconnect = superseded_active_slot || has_existing_entity || seen_before;
     uint32_t owned_net_id = 0;
 
-    if (is_reconnect) {
-        owned_net_id = player_owned_entity_[player_id];
-        if (ShardEntityRecord* rec = shards_.find_authoritative_entity(owned_net_id)) {
-            rec->owner_client_id = cid;
-        } else {
-            owned_net_id = 0;
+    if (has_existing_entity || superseded_active_slot) {
+        auto pit = player_owned_entity_.find(player_id);
+        if (pit != player_owned_entity_.end()) {
+            owned_net_id = pit->second;
+            if (ShardEntityRecord* rec = shards_.find_authoritative_entity(owned_net_id)) {
+                rec->owner_client_id = cid;
+            } else {
+                owned_net_id = 0;
+            }
         }
         std::erase_if(disconnected_grace_, [player_id](const DisconnectedEntityGrace& g) {
             return g.player_id == player_id;
         });
         ++stats_.reconnect_resyncs;
     }
+    if (is_reconnect) {
+        ++stats_.total_reconnects;
+    }
+    ++stats_.total_connects;
 
     Float3 spawn_pos{0.0f, 1.0f, 0.0f};
     if (owned_net_id == 0u) {
-        const float mid_x = 0.5f * (config_.world_min.x + config_.world_max.x);
-        const float mid_z = 0.5f * (config_.world_min.z + config_.world_max.z);
-        const float sign_x = ((cid & 1u) == 0u) ? 1.0f : -1.0f;
-        spawn_pos = Float3{mid_x + sign_x * 3.5f, 1.0f, mid_z + static_cast<float>(static_cast<int32_t>(cid % 9u) - 4) * 3.5f};
+        if (config_.spread_client_spawns) {
+            const float span_x = std::max(1.0f, (config_.world_max.x - config_.world_min.x) - 24.0f);
+            const float span_z = std::max(1.0f, (config_.world_max.z - config_.world_min.z) - 24.0f);
+            const uint32_t seed_id = (player_id != 0u) ? player_id : cid;
+            const float fx = static_cast<float>((seed_id * 167u + 31u) % 997u) / 997.0f;
+            const float fz = static_cast<float>((seed_id * 293u + 59u) % 991u) / 991.0f;
+            spawn_pos = Float3{
+                config_.world_min.x + 12.0f + fx * span_x,
+                1.0f,
+                config_.world_min.z + 12.0f + fz * span_z
+            };
+        } else {
+            const float mid_x = 0.5f * (config_.world_min.x + config_.world_max.x);
+            const float mid_z = 0.5f * (config_.world_min.z + config_.world_max.z);
+            const float sign_x = ((cid & 1u) == 0u) ? 1.0f : -1.0f;
+            spawn_pos = Float3{mid_x + sign_x * 3.5f, 1.0f, mid_z + static_cast<float>(static_cast<int32_t>(cid % 9u) - 4) * 3.5f};
+        }
         if (auto nres = spawn_world_entity(0u, spawn_pos, Float3{0.0f, 0.0f, 0.0f}, 0.75f, cid); nres.has_value()) {
             owned_net_id = *nres;
             if (player_id != 0u) {
@@ -661,7 +758,7 @@ void DedicatedServer::accept_client_connection(const NetAddress& src,
     view.client_id = cid;
     view.shard_id = cc.shard_id;
     view.view_position = cc.view_position;
-    view.view_radius = 280.0f;
+    view.view_radius = std::max(1.0f, config_.client_view_radius);
     view.max_kbps = config_.client_budget_kbps;
     view.force_full_resync = true;
     interest_.upsert_client(view);
@@ -814,6 +911,7 @@ void DedicatedServer::handle_packet(const NetAddress& src,
             addr_to_client_.erase(src);
             clients_.erase(cid);
             interest_.remove_client(cid);
+            ++stats_.total_disconnects;
             if (pid != 0u) {
                 (void)directory_.release_slot(session_id_, pid);
             }
@@ -832,7 +930,7 @@ void DedicatedServer::poll_incoming_packets() {
         return;
     }
     std::array<uint8_t, kMaxDatagramSize> buf{};
-    for (int iter = 0; iter < 512; ++iter) {
+    for (int iter = 0; iter < 4096; ++iter) {
         NetAddress src{};
         auto rres = transport_->recv(src, buf);
         if (!rres.has_value() || *rres == 0u) {
@@ -894,6 +992,7 @@ void DedicatedServer::evict_timed_out_clients() {
         clients_.erase(it);
         interest_.remove_client(cid);
         ++stats_.heartbeat_evictions;
+        ++stats_.total_disconnects;
 
         if (owned != 0u) {
             if (pid == 0u || config_.reconnect_grace_sec <= 0.0) {
@@ -1038,7 +1137,7 @@ void DedicatedServer::sync_physics_and_record_history() {
         view.client_id = c.client_id;
         view.shard_id = c.shard_id;
         view.view_position = c.view_position;
-        view.view_radius = 280.0f;
+        view.view_radius = std::max(1.0f, config_.client_view_radius);
         view.max_kbps = config_.client_budget_kbps;
         view.ack_input_seq = c.last_input_seq;
         interest_.upsert_client(view);
@@ -1083,6 +1182,12 @@ void DedicatedServer::broadcast_snapshots(double dt_sec) {
     stats_.near_updates += estats.near_updates;
     stats_.mid_updates += estats.mid_updates;
     stats_.far_updates += estats.far_updates;
+    stats_.aoi_total_pairs += estats.aoi_total_pairs;
+    stats_.aoi_culled_pairs += estats.aoi_culled_pairs;
+    stats_.full_scan_fallbacks += estats.full_scan_fallbacks;
+    stats_.bw_throttled_packets += estats.bw_throttled_packets;
+    stats_.full_state_equivalent_bytes += estats.full_state_equivalent_bytes;
+    stats_.delta_encoded_bytes += estats.delta_encoded_bytes;
     stats_.avg_client_kbps = estats.avg_client_kbps;
     stats_.peak_client_kbps = std::max(stats_.peak_client_kbps, estats.max_client_kbps);
     if (!estats.all_within_budget) {
@@ -1115,7 +1220,7 @@ void DedicatedServer::tick(double dt_sec) {
         loopback_hub_->set_time(now_sec_);
     }
     if (impaired_transport_ != nullptr) {
-        if (!config_.use_udp) {
+        if (!config_.use_udp || config_.use_simulated_impairment_clock) {
             impaired_transport_->pump(now_sec_);
         } else {
             impaired_transport_->pump();
@@ -1144,7 +1249,7 @@ void DedicatedServer::tick(double dt_sec) {
     // 7. Parallel per-client multi-tier snapshot encode & transmit
     broadcast_snapshots(step_dt);
     if (impaired_transport_ != nullptr) {
-        if (!config_.use_udp) {
+        if (!config_.use_udp || config_.use_simulated_impairment_clock) {
             impaired_transport_->pump(now_sec_);
         } else {
             impaired_transport_->pump();
@@ -1209,6 +1314,29 @@ LagCompRaycastResult DedicatedServer::validate_hit_raycast(Vec3 origin,
         physics::QueryFilter{}, interp_delay_sec);
     if (res.hit && !res.hit_world_geometry) {
         ++stats_.lag_comp_hits;
+    } else {
+        ++stats_.lag_comp_rejected;
+    }
+    return res;
+}
+
+LagCompHitResult DedicatedServer::verify_lag_compensated_hit(const LagCompHitRequest& req) {
+    ++stats_.lag_comp_queries;
+    LagCompHitRequest effective = req;
+    if (effective.server_time_sec == 0.0 && now_sec_ > 0.0) {
+        effective.server_time_sec = now_sec_;
+    }
+    if (effective.current_server_tick == 0u && current_tick_ > 0u) {
+        effective.current_server_tick = current_tick_;
+    }
+    if (effective.tick_dt_sec == 0.0 && config_.tick_rate_hz > 0.0f) {
+        effective.tick_dt_sec = 1.0 / static_cast<double>(config_.tick_rate_hz);
+    }
+    const LagCompHitResult res = lag_comp_.verify_lag_compensated_hit(effective, &physics_);
+    if (res.hit) {
+        ++stats_.lag_comp_hits;
+    } else {
+        ++stats_.lag_comp_rejected;
     }
     return res;
 }

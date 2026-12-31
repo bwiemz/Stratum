@@ -294,11 +294,16 @@ void ScalableInterestManager::set_config(const ScalableInterestConfig& cfg) noex
 }
 
 ScalableInterestManager::CellCoord ScalableInterestManager::to_cell(Float3 p) const noexcept {
-    return CellCoord{
-        static_cast<int32_t>(std::floor(p.x * inv_cell_size_)),
-        static_cast<int32_t>(std::floor(p.y * inv_cell_size_)),
-        static_cast<int32_t>(std::floor(p.z * inv_cell_size_))
+    auto safe_cell = [&](float coord) noexcept -> int32_t {
+        const double scaled = static_cast<double>(coord) * static_cast<double>(inv_cell_size_);
+        if (!std::isfinite(scaled)) {
+            return 0;
+        }
+        constexpr double kMinCell = static_cast<double>(INT32_MIN / 2);
+        constexpr double kMaxCell = static_cast<double>(INT32_MAX / 2);
+        return static_cast<int32_t>(std::floor(std::clamp(scaled, kMinCell, kMaxCell)));
     };
+    return CellCoord{safe_cell(p.x), safe_cell(p.y), safe_cell(p.z)};
 }
 
 void ScalableInterestManager::clear() noexcept {
@@ -316,6 +321,9 @@ void ScalableInterestManager::clear() noexcept {
     clients_.shrink_to_fit();
     client_id_to_slot_.clear();
     max_grid_entity_radius_ = 0.0f;
+    has_grid_cells_ = false;
+    occupied_min_cell_ = CellCoord{};
+    occupied_max_cell_ = CellCoord{};
 }
 
 void ScalableInterestManager::upsert_client(const ScalableClientView& view) {
@@ -616,6 +624,9 @@ void ScalableInterestManager::rebuild_entities(std::span<const ScalableEntitySta
     cell_buckets_.clear();
     cell_lookup_.clear();
     max_grid_entity_radius_ = 0.0f;
+    has_grid_cells_ = false;
+    occupied_min_cell_ = CellCoord{};
+    occupied_max_cell_ = CellCoord{};
 
     if (entities_.empty()) {
         return;
@@ -641,7 +652,20 @@ void ScalableInterestManager::rebuild_entities(std::span<const ScalableEntitySta
             global_indices_.push_back(i);
         } else {
             max_grid_entity_radius_ = std::max(max_grid_entity_radius_, r);
-            entries.push_back(CellEntry{to_cell(entities_[i].position), i});
+            const CellCoord c = to_cell(entities_[i].position);
+            if (!has_grid_cells_) {
+                occupied_min_cell_ = c;
+                occupied_max_cell_ = c;
+                has_grid_cells_ = true;
+            } else {
+                occupied_min_cell_.x = std::min(occupied_min_cell_.x, c.x);
+                occupied_min_cell_.y = std::min(occupied_min_cell_.y, c.y);
+                occupied_min_cell_.z = std::min(occupied_min_cell_.z, c.z);
+                occupied_max_cell_.x = std::max(occupied_max_cell_.x, c.x);
+                occupied_max_cell_.y = std::max(occupied_max_cell_.y, c.y);
+                occupied_max_cell_.z = std::max(occupied_max_cell_.z, c.z);
+            }
+            entries.push_back(CellEntry{c, i});
         }
     }
 
@@ -727,13 +751,21 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
     out.mid_count = 0;
     out.far_count = 0;
     out.deferred_count = 0;
+    out.aoi_visible_count = 0;
+    out.aoi_culled_count = 0;
+    out.spatial_cells_probed = 0;
     out.payload_bytes = 0;
     out.datagram_bytes = 0;
+    out.full_state_equivalent_bytes = 0;
+    out.delta_encoded_bytes = 0;
     out.full_resync = emit_full_resync;
+    out.bw_throttled = false;
+    out.used_full_scan_fallback = false;
     out.datagram.clear();
 
     const size_t max_datagram_bytes = slot.budget.begin_tick(dt_sec);
     if (max_datagram_bytes < kPacketHeaderSize + DeltaSnapshotHeader::kWireSize) {
+        out.bw_throttled = !entities_.empty();
         out.observed_kbps = slot.budget.observed_kbps();
         return;
     }
@@ -788,16 +820,17 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
         std::sort(removed_ids.begin(), removed_ids.end());
     }
 
+    const size_t full_record_bytes = delta_record_wire_size(ComponentGroupMask::kAll);
     auto consider_entity = [&](uint32_t entity_idx) {
         const ScalableEntityState& ent = entities_[entity_idx];
         const float dx = ent.position.x - slot.view.view_position.x;
         const float dy = ent.position.y - slot.view.view_position.y;
         const float dz = ent.position.z - slot.view.view_position.z;
         const float dist_sq = dx * dx + dy * dy + dz * dz;
-        if (dist_sq > view_r_sq) {
+        if (!std::isfinite(dist_sq) || dist_sq > view_r_sq) {
             return;
         }
-        const float ent_r = std::max(0.0f, ent.interest_radius);
+        const float ent_r = std::isfinite(ent.interest_radius) ? std::max(0.0f, ent.interest_radius) : 0.0f;
         if (dist_sq > (ent_r * ent_r)) {
             return;
         }
@@ -806,6 +839,7 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
         if (tier == ReplicationTier::Culled) {
             return;
         }
+        ++out.aoi_visible_count;
         const uint32_t interval = tier_interval_ticks(tier);
 
         auto bit = slot.baselines.find(ent.net_id);
@@ -826,6 +860,8 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
                                        ? ComponentGroupMask::kAll
                                        : compute_component_delta_mask(ent, bit->second.state);
         if (delta_mask == ComponentGroupMask::kNone) {
+            // Unchanged AOI-visible & tier-due entity skipped by delta compression (0 bytes vs full state).
+            out.full_state_equivalent_bytes += full_record_bytes;
             return;
         }
 
@@ -845,48 +881,107 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
         });
     };
 
-    const float search_r = view_r;
-    const CellCoord cmin = to_cell(Float3{
-        slot.view.view_position.x - search_r,
-        slot.view.view_position.y - search_r,
-        slot.view.view_position.z - search_r
-    });
-    const CellCoord cmax = to_cell(Float3{
-        slot.view.view_position.x + search_r,
-        slot.view.view_position.y + search_r,
-        slot.view.view_position.z + search_r
-    });
+    const bool view_finite = std::isfinite(slot.view.view_position.x) &&
+                             std::isfinite(slot.view.view_position.y) &&
+                             std::isfinite(slot.view.view_position.z) &&
+                             std::isfinite(view_r);
+    if (view_finite && has_grid_cells_ && !cell_lookup_.empty()) {
+        const float search_r = view_r;
+        const CellCoord raw_cmin = to_cell(Float3{
+            slot.view.view_position.x - search_r,
+            slot.view.view_position.y - search_r,
+            slot.view.view_position.z - search_r
+        });
+        const CellCoord raw_cmax = to_cell(Float3{
+            slot.view.view_position.x + search_r,
+            slot.view.view_position.y + search_r,
+            slot.view.view_position.z + search_r
+        });
 
-    const int64_t nx = static_cast<int64_t>(cmax.x) - static_cast<int64_t>(cmin.x) + 1;
-    const int64_t ny = static_cast<int64_t>(cmax.y) - static_cast<int64_t>(cmin.y) + 1;
-    const int64_t nz = static_cast<int64_t>(cmax.z) - static_cast<int64_t>(cmin.z) + 1;
-    const uint64_t span = (nx > 0 && ny > 0 && nz > 0)
-                              ? (static_cast<uint64_t>(nx) * static_cast<uint64_t>(ny) * static_cast<uint64_t>(nz))
-                              : UINT64_MAX;
+        // Clamp cell query volume strictly to the occupied spatial hash bounding box so 2.5D/planar
+        // worlds never inflate Y-axis probes and trigger O(N*M) all-pairs fallback scans!
+        const CellCoord cmin{
+            std::max(raw_cmin.x, occupied_min_cell_.x),
+            std::max(raw_cmin.y, occupied_min_cell_.y),
+            std::max(raw_cmin.z, occupied_min_cell_.z)
+        };
+        const CellCoord cmax{
+            std::min(raw_cmax.x, occupied_max_cell_.x),
+            std::min(raw_cmax.y, occupied_max_cell_.y),
+            std::min(raw_cmax.z, occupied_max_cell_.z)
+        };
 
-    if (span <= entities_.size() && !cell_lookup_.empty()) {
         for (uint32_t gidx : global_indices_) {
             consider_entity(gidx);
         }
-        for (int32_t cx = cmin.x; cx <= cmax.x; ++cx) {
-            for (int32_t cy = cmin.y; cy <= cmax.y; ++cy) {
-                for (int32_t cz = cmin.z; cz <= cmax.z; ++cz) {
-                    auto cit = cell_lookup_.find(CellCoord{cx, cy, cz});
-                    if (cit == cell_lookup_.end()) {
+
+        if (cmin.x <= cmax.x && cmin.y <= cmax.y && cmin.z <= cmax.z) {
+            const uint64_t probe_limit = std::max<uint64_t>(cell_buckets_.size(), 256ULL);
+            const int64_t nx = static_cast<int64_t>(cmax.x) - static_cast<int64_t>(cmin.x) + 1;
+            const int64_t ny = static_cast<int64_t>(cmax.y) - static_cast<int64_t>(cmin.y) + 1;
+            const int64_t nz = static_cast<int64_t>(cmax.z) - static_cast<int64_t>(cmin.z) + 1;
+
+            bool within_probe_limit = (nx > 0 && ny > 0 && nz > 0);
+            if (within_probe_limit) {
+                const uint64_t unx = static_cast<uint64_t>(nx);
+                const uint64_t uny = static_cast<uint64_t>(ny);
+                const uint64_t unz = static_cast<uint64_t>(nz);
+                if (unx > probe_limit || uny > probe_limit / unx) {
+                    within_probe_limit = false;
+                } else {
+                    const uint64_t xy = unx * uny;
+                    if (unz > probe_limit / xy) {
+                        within_probe_limit = false;
+                    } else {
+                        within_probe_limit = ((xy * unz) <= probe_limit);
+                    }
+                }
+            }
+
+            if (within_probe_limit) {
+                for (int64_t cx = cmin.x; cx <= cmax.x; ++cx) {
+                    for (int64_t cy = cmin.y; cy <= cmax.y; ++cy) {
+                        for (int64_t cz = cmin.z; cz <= cmax.z; ++cz) {
+                            ++out.spatial_cells_probed;
+                            auto cit = cell_lookup_.find(CellCoord{
+                                static_cast<int32_t>(cx),
+                                static_cast<int32_t>(cy),
+                                static_cast<int32_t>(cz)
+                            });
+                            if (cit == cell_lookup_.end()) {
+                                continue;
+                            }
+                            const CellBucket& bucket = cell_buckets_[cit->second];
+                            for (uint32_t k = 0; k < bucket.count; ++k) {
+                                consider_entity(cell_entity_indices_[bucket.offset + k]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Only fall back to iterating occupied cell buckets (bounded by occupied cells, never raw all-pairs!)
+                out.used_full_scan_fallback = true;
+                for (const CellBucket& bucket : cell_buckets_) {
+                    if (bucket.coord.x < cmin.x || bucket.coord.x > cmax.x ||
+                        bucket.coord.y < cmin.y || bucket.coord.y > cmax.y ||
+                        bucket.coord.z < cmin.z || bucket.coord.z > cmax.z) {
                         continue;
                     }
-                    const CellBucket& bucket = cell_buckets_[cit->second];
+                    ++out.spatial_cells_probed;
                     for (uint32_t k = 0; k < bucket.count; ++k) {
                         consider_entity(cell_entity_indices_[bucket.offset + k]);
                     }
                 }
             }
         }
-    } else {
-        for (uint32_t i = 0; i < static_cast<uint32_t>(entities_.size()); ++i) {
-            consider_entity(i);
+    } else if (view_finite && !global_indices_.empty()) {
+        for (uint32_t gidx : global_indices_) {
+            consider_entity(gidx);
         }
     }
+
+    const uint32_t total_ents = static_cast<uint32_t>(entities_.size());
+    out.aoi_culled_count = (total_ents >= out.aoi_visible_count) ? (total_ents - out.aoi_visible_count) : 0u;
 
     if (candidates.empty() && removed_ids.empty() && !emit_full_resync) {
         out.observed_kbps = slot.budget.observed_kbps();
@@ -929,6 +1024,7 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
                                    std::max(0.1f, ent.base_priority) *
                                    tier_priority_weight(cand.tier);
             ++out.deferred_count;
+            out.bw_throttled = true;
         }
     }
 
@@ -985,6 +1081,8 @@ void ScalableInterestManager::encode_single_client(uint32_t client_slot_idx,
         if (!write_delta_entity(sw, rec)) {
             break;
         }
+        out.full_state_equivalent_bytes += full_record_bytes;
+        out.delta_encoded_bytes += delta_record_wire_size(rec.group_mask);
 
         EntityBaseline& base = slot.baselines[ent.net_id];
         if (slot.ever_replicated_ids.insert(ent.net_id).second) {
@@ -1116,6 +1214,19 @@ ScalableEncodeStats ScalableInterestManager::encode_snapshots(
         stats.mid_updates += static_cast<uint64_t>(snap.mid_count);
         stats.far_updates += static_cast<uint64_t>(snap.far_count);
         stats.deferred_entities += static_cast<uint64_t>(snap.deferred_count);
+        if (snap.aoi_visible_count + snap.aoi_culled_count > 0u) {
+            stats.aoi_total_pairs += static_cast<uint64_t>(snap.aoi_visible_count + snap.aoi_culled_count);
+            stats.aoi_culled_pairs += static_cast<uint64_t>(snap.aoi_culled_count);
+        }
+        stats.spatial_cells_probed += static_cast<uint64_t>(snap.spatial_cells_probed);
+        if (snap.used_full_scan_fallback) {
+            ++stats.full_scan_fallbacks;
+        }
+        if (snap.bw_throttled) {
+            ++stats.bw_throttled_packets;
+        }
+        stats.full_state_equivalent_bytes += static_cast<uint64_t>(snap.full_state_equivalent_bytes);
+        stats.delta_encoded_bytes += static_cast<uint64_t>(snap.delta_encoded_bytes);
         sum_kbps += snap.observed_kbps;
         stats.max_client_kbps = std::max(stats.max_client_kbps, snap.observed_kbps);
         if (!clients_[i].budget.within_cap(0.5)) {

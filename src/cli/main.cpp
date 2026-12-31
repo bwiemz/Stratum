@@ -18,6 +18,7 @@
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/mcp/mcp_server.hpp"
 #include "stratum/network/dedicated_server.hpp"
+#include "stratum/network/scale_load_harness.hpp"
 #include "stratum/network/impairment.hpp"
 #include "stratum/network/matchmaking.hpp"
 #include "stratum/platform/input.hpp"
@@ -333,10 +334,19 @@ void print_server_usage(FILE* stream, std::string_view argv0) {
 void print_net_test_usage(FILE* stream, std::string_view argv0) {
     std::fprintf(stream,
         "Usage: %.*s net-test [options]\n"
-        "  --profile <name>       Impairment preset: none|lan|wifi|mobile_4g|hostile|blackout_3s (default: hostile)\n"
+        "  --scale-load           Run large-scale multiplayer load, AOI, churn, blackout & lag-comp harness\n"
+        "  --profile <name>       Impairment preset: clean|none|lan|wifi|mobile|mobile_4g|hostile|blackout|blackout_3s\n"
         "  --net-profile <name>   Alias for --profile\n"
-        "  --clients <N>          Number of live UDP clients (1..16, default: 3)\n"
-        "  --duration-ms <M>      Test duration in ms (default: 1800, or blackout + 2000)\n"
+        "  --clients <N>          Number of concurrent clients (1..16 default mode, 1..256 scale-load mode)\n"
+        "  --entities <E>         Ambient world entities in scale-load mode (0..4096, default: 200)\n"
+        "  --ticks <T>            Authoritative server ticks in scale-load mode (20..5000, default: 180)\n"
+        "  --churn                Enable rolling connect/disconnect/timeout/blackout/reconnect churn (scale-load)\n"
+        "  --no-churn             Disable rolling churn in scale-load mode\n"
+        "  --udp                  Use real OS UDP loopback sockets (scale-load)\n"
+        "  --loopback             Use deterministic in-process loopback transport (scale-load default)\n"
+        "  --max-tick-p99-ms <M>  Fail if server tick P99 exceeds M ms (default: 25.0)\n"
+        "  --max-bw-kbps <K>      Per-client bandwidth cap in kbps (default: 64.0)\n"
+        "  --duration-ms <M>      Test duration in ms for basic live UDP mode (default: 1800)\n"
         "  --latency-ms <M>       Override one-way base latency in ms\n"
         "  --jitter-ms <J>        Override jitter scale/stddev in ms\n"
         "  --burst-loss <R>       Override Gilbert-Elliott burst loss ratio [0..0.5]\n"
@@ -346,7 +356,7 @@ void print_net_test_usage(FILE* stream, std::string_view argv0) {
         "  --mtu <bytes>          Override MTU drop guard in bytes\n"
         "  --blackout-ms <M>      Override scheduled blackout duration in ms\n"
         "  --seed <u64>           Deterministic RNG seed\n"
-        "  --json                 Output structured JSON report to stdout\n"
+        "  --json                 Output structured JSON report to stdout (logs redirected to stderr)\n"
         "  -h, --help             Show this help message\n",
         static_cast<int>(argv0.size()), argv0.data());
 }
@@ -2272,11 +2282,19 @@ int try_parse_impairment_arg(std::string_view arg,
                              int& i,
                              int argc,
                              char** argv,
-                             CliImpairmentArgs& out) {
+                             CliImpairmentArgs& out,
+                             std::string* err_out = nullptr) {
+    auto report_err = [&](const std::string& msg) -> int {
+        if (err_out != nullptr) {
+            *err_out = msg;
+        } else {
+            std::fprintf(stderr, "%s\n", msg.c_str());
+        }
+        return -1;
+    };
     auto need_val = [&](std::string_view flag) -> const char* {
         if (i + 1 >= argc) {
-            std::fprintf(stderr, "Missing value for %.*s\n",
-                         static_cast<int>(flag.size()), flag.data());
+            (void)report_err("Missing value for " + std::string(flag));
             return nullptr;
         }
         return argv[++i];
@@ -2285,9 +2303,8 @@ int try_parse_impairment_arg(std::string_view arg,
     if (arg == "--net-profile" || arg == "--profile") {
         const char* v = need_val(arg);
         if (!v || !stratum::network::parse_impairment_preset(v, out.preset)) {
-            std::fprintf(stderr, "Invalid %.*s value (expected none|lan|wifi|mobile_4g|hostile|blackout_3s)\n",
-                         static_cast<int>(arg.size()), arg.data());
-            return -1;
+            return report_err("Invalid " + std::string(arg) +
+                              " value (expected clean|none|lan|wifi|mobile|mobile_4g|hostile|blackout|blackout_3s)");
         }
         out.preset_set = true;
         return 1;
@@ -2295,8 +2312,7 @@ int try_parse_impairment_arg(std::string_view arg,
     if (arg == "--latency-ms") {
         const char* v = need_val(arg);
         if (!v || !parse_f64(v, out.latency_ms) || out.latency_ms < 0.0 || out.latency_ms > 5000.0) {
-            std::fprintf(stderr, "Invalid --latency-ms value (expected 0..5000)\n");
-            return -1;
+            return report_err("Invalid --latency-ms value (expected 0..5000)");
         }
         out.has_latency = true;
         return 1;
@@ -2304,8 +2320,7 @@ int try_parse_impairment_arg(std::string_view arg,
     if (arg == "--jitter-ms") {
         const char* v = need_val(arg);
         if (!v || !parse_f64(v, out.jitter_ms) || out.jitter_ms < 0.0 || out.jitter_ms > 2000.0) {
-            std::fprintf(stderr, "Invalid --jitter-ms value (expected 0..2000)\n");
-            return -1;
+            return report_err("Invalid --jitter-ms value (expected 0..2000)");
         }
         out.has_jitter = true;
         return 1;
@@ -2313,8 +2328,7 @@ int try_parse_impairment_arg(std::string_view arg,
     if (arg == "--burst-loss") {
         const char* v = need_val(arg);
         if (!v || !parse_f64(v, out.burst_loss) || out.burst_loss < 0.0 || out.burst_loss > 0.5) {
-            std::fprintf(stderr, "Invalid --burst-loss value (expected 0..0.5)\n");
-            return -1;
+            return report_err("Invalid --burst-loss value (expected 0..0.5)");
         }
         out.has_burst_loss = true;
         return 1;
@@ -2322,8 +2336,7 @@ int try_parse_impairment_arg(std::string_view arg,
     if (arg == "--reorder-rate") {
         const char* v = need_val(arg);
         if (!v || !parse_f64(v, out.reorder_rate) || out.reorder_rate < 0.0 || out.reorder_rate > 0.5) {
-            std::fprintf(stderr, "Invalid --reorder-rate value (expected 0..0.5)\n");
-            return -1;
+            return report_err("Invalid --reorder-rate value (expected 0..0.5)");
         }
         out.has_reorder = true;
         return 1;
@@ -2331,8 +2344,7 @@ int try_parse_impairment_arg(std::string_view arg,
     if (arg == "--dup-rate") {
         const char* v = need_val(arg);
         if (!v || !parse_f64(v, out.dup_rate) || out.dup_rate < 0.0 || out.dup_rate > 0.5) {
-            std::fprintf(stderr, "Invalid --dup-rate value (expected 0..0.5)\n");
-            return -1;
+            return report_err("Invalid --dup-rate value (expected 0..0.5)");
         }
         out.has_dup = true;
         return 1;
@@ -2340,8 +2352,7 @@ int try_parse_impairment_arg(std::string_view arg,
     if (arg == "--bw-kbps") {
         const char* v = need_val(arg);
         if (!v || !parse_f64(v, out.bw_kbps) || out.bw_kbps < 0.0 || out.bw_kbps > 1000000.0) {
-            std::fprintf(stderr, "Invalid --bw-kbps value\n");
-            return -1;
+            return report_err("Invalid --bw-kbps value");
         }
         out.has_bw = true;
         return 1;
@@ -2349,8 +2360,7 @@ int try_parse_impairment_arg(std::string_view arg,
     if (arg == "--mtu") {
         const char* v = need_val(arg);
         if (!v || !parse_u32(v, out.mtu_bytes) || out.mtu_bytes > 65535u) {
-            std::fprintf(stderr, "Invalid --mtu value\n");
-            return -1;
+            return report_err("Invalid --mtu value");
         }
         out.has_mtu = true;
         return 1;
@@ -2358,8 +2368,7 @@ int try_parse_impairment_arg(std::string_view arg,
     if (arg == "--blackout-ms") {
         const char* v = need_val(arg);
         if (!v || !parse_f64(v, out.blackout_ms) || out.blackout_ms < 0.0 || out.blackout_ms > 30000.0) {
-            std::fprintf(stderr, "Invalid --blackout-ms value (expected 0..30000)\n");
-            return -1;
+            return report_err("Invalid --blackout-ms value (expected 0..30000)");
         }
         out.has_blackout = true;
         return 1;
@@ -2367,8 +2376,7 @@ int try_parse_impairment_arg(std::string_view arg,
     if (arg == "--seed") {
         const char* v = need_val(arg);
         if (!v || !parse_u64(v, out.seed)) {
-            std::fprintf(stderr, "Invalid --seed value\n");
-            return -1;
+            return report_err("Invalid --seed value");
         }
         out.has_seed = true;
         return 1;
@@ -2637,17 +2645,50 @@ int cmd_server(int argc, char** argv) {
 
 int cmd_net_test(int argc, char** argv) {
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
-    CliImpairmentArgs imp_args{};
-    uint32_t client_count = 3u;
-    uint32_t duration_ms = 0u;
     bool emit_json = false;
+    for (int j = 2; j < argc; ++j) {
+        if (std::string_view(argv[j]) == "--json") {
+            emit_json = true;
+            break;
+        }
+    }
+    if (emit_json) {
+        stratum::set_log_stderr_only(true);
+    }
+
+    auto fail_net_test = [&](int rc, const std::string& msg) -> int {
+        if (emit_json) {
+            stratum::scene::JsonValue err = stratum::scene::JsonValue::make_object();
+            err.set("status", stratum::scene::JsonValue("error"));
+            err.set("passed", stratum::scene::JsonValue(false));
+            err.set("error", stratum::scene::JsonValue(msg));
+            err.set("live_bytes", stratum::scene::JsonValue(stratum::MemoryTracker::total_live_bytes()));
+            const std::string out = stratum::scene::dump_json(err, 2);
+            std::fwrite(out.data(), 1, out.size(), stdout);
+            std::fputc('\n', stdout);
+        } else {
+            std::fprintf(stderr, "%s\n", msg.c_str());
+        }
+        return rc;
+    };
+
+    CliImpairmentArgs imp_args{};
+    bool scale_load = false;
+    bool clients_specified = false;
+    uint32_t client_count = 3u;
+    uint32_t entity_count = 200u;
+    uint32_t scale_ticks = 180u;
+    bool churn_specified = false;
+    bool enable_churn = false;
+    bool use_udp_scale = false;
+    double max_tick_p99_ms = 25.0;
+    double max_bw_kbps = 64.0;
+    uint32_t duration_ms = 0u;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
-        auto need_val = [&](std::string_view flag) -> const char* {
+        auto need_val = [&](std::string_view /*flag*/) -> const char* {
             if (i + 1 >= argc) {
-                std::fprintf(stderr, "Missing value for %.*s\n",
-                             static_cast<int>(flag.size()), flag.data());
                 return nullptr;
             }
             return argv[++i];
@@ -2658,26 +2699,72 @@ int cmd_net_test(int argc, char** argv) {
             return 0;
         } else if (arg == "--json") {
             emit_json = true;
+        } else if (arg == "--scale-load") {
+            scale_load = true;
+        } else if (arg == "--churn") {
+            scale_load = true;
+            churn_specified = true;
+            enable_churn = true;
+        } else if (arg == "--no-churn") {
+            scale_load = true;
+            churn_specified = true;
+            enable_churn = false;
+        } else if (arg == "--udp") {
+            scale_load = true;
+            use_udp_scale = true;
+        } else if (arg == "--loopback") {
+            scale_load = true;
+            use_udp_scale = false;
         } else if (arg == "--clients") {
             const char* v = need_val(arg);
-            if (!v || !parse_u32(v, client_count) || client_count == 0u || client_count > 16u) {
-                std::fprintf(stderr, "Invalid --clients value (expected 1..16)\n");
-                return 2;
+            if (!v || !parse_u32(v, client_count) || client_count == 0u || client_count > 256u) {
+                return fail_net_test(2, "Invalid --clients value (expected 1..256)");
             }
+            clients_specified = true;
+            if (client_count > 16u) {
+                scale_load = true;
+            }
+        } else if (arg == "--entities") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, entity_count) || entity_count > 4096u) {
+                return fail_net_test(2, "Invalid --entities value (expected 0..4096)");
+            }
+            scale_load = true;
+        } else if (arg == "--ticks") {
+            const char* v = need_val(arg);
+            if (!v || !parse_u32(v, scale_ticks) || scale_ticks < 20u || scale_ticks > 5000u) {
+                return fail_net_test(2, "Invalid --ticks value (expected 20..5000)");
+            }
+            scale_load = true;
+        } else if (arg == "--max-tick-p99-ms") {
+            const char* v = need_val(arg);
+            if (!v || !parse_f64(v, max_tick_p99_ms) || !std::isfinite(max_tick_p99_ms) || max_tick_p99_ms <= 0.0) {
+                return fail_net_test(2, "Invalid --max-tick-p99-ms value (expected finite value > 0)");
+            }
+            scale_load = true;
+        } else if (arg == "--max-bw-kbps") {
+            const char* v = need_val(arg);
+            if (!v || !parse_f64(v, max_bw_kbps) || !std::isfinite(max_bw_kbps) ||
+                max_bw_kbps < 4.0 || max_bw_kbps > 100000.0) {
+                return fail_net_test(2, "Invalid --max-bw-kbps value (expected 4..100000)");
+            }
+            scale_load = true;
         } else if (arg == "--duration-ms") {
             const char* v = need_val(arg);
             if (!v || !parse_u32(v, duration_ms) || duration_ms < 200u || duration_ms > 60000u) {
-                std::fprintf(stderr, "Invalid --duration-ms value (expected 200..60000)\n");
-                return 2;
+                return fail_net_test(2, "Invalid --duration-ms value (expected 200..60000)");
             }
         } else {
-            const int rc_imp = try_parse_impairment_arg(arg, i, argc, argv, imp_args);
-            if (rc_imp < 0) return 2;
+            std::string imp_err;
+            const int rc_imp = try_parse_impairment_arg(arg, i, argc, argv, imp_args, &imp_err);
+            if (rc_imp < 0) {
+                return fail_net_test(2, imp_err);
+            }
             if (rc_imp == 0) {
-                std::fprintf(stderr, "Unknown option for net-test: %.*s\n",
-                             static_cast<int>(arg.size()), arg.data());
-                print_net_test_usage(stderr, argv0);
-                return 2;
+                if (!emit_json) {
+                    print_net_test_usage(stderr, argv0);
+                }
+                return fail_net_test(2, "Unknown option for net-test: " + std::string(arg));
             }
         }
     }
@@ -2685,6 +2772,72 @@ int cmd_net_test(int argc, char** argv) {
     const auto active_preset = imp_args.preset_set
                                    ? imp_args.preset
                                    : stratum::network::NetworkImpairmentPreset::Hostile;
+
+    if (scale_load) {
+        stratum::network::NetScaleLoadConfig lcfg{};
+        lcfg.client_count = clients_specified ? client_count : 64u;
+        lcfg.extra_world_entities = entity_count;
+        lcfg.ticks = scale_ticks;
+        lcfg.use_udp = use_udp_scale;
+        lcfg.enable_churn = churn_specified ? enable_churn : true;
+        lcfg.profile = active_preset;
+        lcfg.max_tick_p99_ms = max_tick_p99_ms;
+        lcfg.max_bw_kbps = max_bw_kbps;
+        if (imp_args.has_seed) {
+            lcfg.seed = imp_args.seed;
+        }
+        if (imp_args.has_latency || imp_args.has_jitter || imp_args.has_burst_loss ||
+            imp_args.has_reorder || imp_args.has_dup || imp_args.has_bw ||
+            imp_args.has_mtu || imp_args.has_blackout || imp_args.has_seed) {
+            lcfg.has_custom_impairment = true;
+            lcfg.custom_impairment = imp_args.build_profile(active_preset);
+        }
+
+        auto res = stratum::network::run_net_scale_load(lcfg);
+        if (!res.has_value()) {
+            return fail_net_test(1, "net-test scale-load failed: " + res.error().message);
+        }
+        const stratum::network::NetScaleLoadReport& rep = *res;
+        if (emit_json) {
+            const std::string out = stratum::network::net_scale_load_report_to_json(rep, 2);
+            std::fwrite(out.data(), 1, out.size(), stdout);
+            std::fputc('\n', stdout);
+        } else {
+            std::printf(
+                "StratumNetScaleLoad | status=%s | transport=%s | profile=%s | peak_clients=%u/%u | "
+                "connects=%llu | disconnects=%llu | reconnects=%llu | tick_p50=%.3fms | tick_p95=%.3fms | tick_p99=%.3fms | "
+                "aoi_cull=%.1f%% | delta_comp=%.1f%% | tx_avg=%.1fkbps | tx_peak=%.1fkbps | throttled=%llu | "
+                "lag_ok=%llu | lag_rej=%llu | resyncs=%llu | blackout_rec=%llu | ghosts=%u | leaks=%u | live_bytes=%llu\n",
+                rep.passed ? "ok" : "fail",
+                rep.transport.c_str(),
+                rep.profile.c_str(),
+                rep.peak_clients,
+                rep.configured_clients,
+                static_cast<unsigned long long>(rep.total_connects),
+                static_cast<unsigned long long>(rep.total_disconnects),
+                static_cast<unsigned long long>(rep.total_reconnects),
+                rep.server_tick_p50_ms,
+                rep.server_tick_p95_ms,
+                rep.server_tick_p99_ms,
+                rep.aoi_cull_ratio * 100.0,
+                rep.delta_compression_ratio * 100.0,
+                rep.avg_client_tx_kbps,
+                rep.peak_client_tx_kbps,
+                static_cast<unsigned long long>(rep.bw_throttled_packets),
+                static_cast<unsigned long long>(rep.lag_comp_hits_verified),
+                static_cast<unsigned long long>(rep.lag_comp_hits_rejected),
+                static_cast<unsigned long long>(rep.baseline_resyncs),
+                static_cast<unsigned long long>(rep.blackout_recoveries),
+                rep.ghost_entities_remaining,
+                rep.leaked_client_slots,
+                static_cast<unsigned long long>(rep.live_bytes));
+            if (!rep.passed && !rep.failure_reason.empty()) {
+                std::fprintf(stderr, "Failure reason: %s\n", rep.failure_reason.c_str());
+            }
+        }
+        return rep.passed ? 0 : 1;
+    }
+
     const auto prof = imp_args.build_profile(active_preset);
     if (duration_ms == 0u) {
         duration_ms = (prof.blackout_duration_sec > 0.0)

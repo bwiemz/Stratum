@@ -309,7 +309,7 @@ if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/
                 STRATUM_AETHER_PLUGIN_PATH="$<TARGET_FILE:aether_game_plugin>"
             )
         endif()
-        foreach(_aether_soak_test IN ITEMS test_soak_stability_cpu test_soak_stability_gpu)
+        foreach(_aether_soak_test IN ITEMS test_soak_stability_cpu test_soak_stability_gpu test_multiplayer_scale_load)
             if(TARGET ${_aether_soak_test} AND TARGET aether_citadel)
                 add_dependencies(${_aether_soak_test} aether_citadel aether_game_plugin)
                 target_compile_definitions(${_aether_soak_test} PRIVATE

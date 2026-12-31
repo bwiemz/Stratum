@@ -48,6 +48,50 @@ struct LagCompRaycastResult {
     Quat target_rewound_rotation{Quat::identity()};
 };
 
+enum class LagCompRejectReason : uint8_t {
+    None = 0,
+    InvalidInput = 1,
+    FutureTimestamp = 2,
+    ExpiredTimestamp = 3,
+    OccludedByWorld = 4,
+    Miss = 5
+};
+
+struct LagCompHitRequest {
+    Vec3 origin{0.0f, 0.0f, 0.0f};
+    Vec3 direction{0.0f, 0.0f, 1.0f};
+    float max_dist = 100.0f;
+    float hit_radius = 0.0f; // 0 = exact raycast; >0 = swept-sphere / inflated hit check
+    uint32_t shooter_net_id = 0;
+    uint32_t expected_target_net_id = 0; // 0 = any tracked target
+    bool use_shot_tick = false;
+    uint32_t shot_tick = 0;
+    uint32_t current_server_tick = 0;
+    double tick_dt_sec = 0.05;
+    bool use_shot_time = false;
+    double shot_time_sec = 0.0;
+    double server_time_sec = 0.0;
+    double client_rtt_sec = 0.0;
+    double interp_delay_sec = 0.0;
+    uint32_t max_rewind_ticks = 0; // 0 = derive from max_rewind_sec / tick_dt_sec (clamped <= kHistoryCapacity)
+    physics::QueryFilter filter{};
+};
+
+struct LagCompHitResult {
+    bool valid_request = false;
+    bool hit = false;
+    LagCompRejectReason reject_reason = LagCompRejectReason::None;
+    uint32_t hit_net_id = 0;
+    uint32_t rewound_tick = 0;
+    double rewound_time_sec = 0.0;
+    double rewind_delta_sec = 0.0;
+    float distance = 0.0f;
+    Vec3 point{0.0f, 0.0f, 0.0f};
+    Vec3 normal{0.0f, 1.0f, 0.0f};
+    Float3 target_rewound_position{0.0f, 0.0f, 0.0f};
+    Quat target_rewound_rotation{Quat::identity()};
+};
+
 class LagCompensationHistory {
 public:
     static constexpr size_t kHistoryCapacity = 64u;
@@ -88,6 +132,17 @@ public:
     [[nodiscard]] bool sample_pose(uint32_t net_id,
                                    double target_time_sec,
                                    HistoricalPose& out_pose) const noexcept;
+
+    // Strict pose sampling: rejects NaN/Inf and timestamps outside the recorded history window.
+    [[nodiscard]] bool sample_pose_strict(uint32_t net_id,
+                                          double target_time_sec,
+                                          HistoricalPose& out_pose) const noexcept;
+
+    // Authoritative server-side hit validation supporting raycast & swept-sphere hit checks at the
+    // shooter's compensated server tick or timestamp, strictly rejecting NaN/Inf/future/expired inputs.
+    [[nodiscard]] LagCompHitResult verify_lag_compensated_hit(
+        const LagCompHitRequest& req,
+        const physics::PhysicsWorld* physics = nullptr) const;
 
     // Rewinds historical poses to (server_time_sec - clamp(client_rtt_sec*0.5 + interp_delay_sec, 0, max_rewind_sec))
     // and executes a deterministic raycast against historical collider shapes + optional static
