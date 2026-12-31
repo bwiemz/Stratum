@@ -17,6 +17,7 @@
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/test_harness.hpp"
+#include "../support/vulkan_validation.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -55,27 +56,6 @@ struct TempDirGuard {
         fs::remove_all(path, ec);
     }
 };
-
-bool ensure_host_vvl_layer_path() {
-    rhi::VulkanLayerAvailability avail = rhi::probe_vulkan_validation_layers();
-    if (avail.validation_layer_available) {
-        return true;
-    }
-    static constexpr const char* kHostVvlDir = "/home/brandon/Android/Sdk/emulator/lib64/vulkan/layers";
-    std::error_code ec;
-    const fs::path manifest = fs::path(kHostVvlDir) / "VkLayer_khronos_validation.json";
-    if (fs::is_regular_file(manifest, ec) && !ec) {
-#if !defined(_WIN32)
-        setenv("VK_ADD_LAYER_PATH", kHostVvlDir, 1);
-        if (!std::getenv("VK_LAYER_PATH") || std::getenv("VK_LAYER_PATH")[0] == '\0') {
-            setenv("VK_LAYER_PATH", kHostVvlDir, 1);
-        }
-#endif
-        avail = rhi::probe_vulkan_validation_layers();
-        return avail.validation_layer_available;
-    }
-    return false;
-}
 
 MaterialGraph make_advanced_v2_material(std::string_view name) {
     MaterialGraph g{};
@@ -594,7 +574,7 @@ void run_gpu_material_debug_pass(const rhi::VkDeviceSelection& dev_sel,
 
 STRATUM_TEST(material_shader_debug_gpu_multigpu_vvl_syncval) {
     TempDirGuard tmp("mat_dbg_gpu");
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
 
     // Enumerate available Vulkan physical devices (GPU0 NVIDIA Blackwell & GPU1 AMD RADV when present)
     const auto gpus_res = rhi::enumerate_vulkan_devices();

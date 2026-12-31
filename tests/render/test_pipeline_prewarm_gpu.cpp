@@ -16,6 +16,7 @@
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/test_harness.hpp"
+#include "../support/vulkan_validation.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -63,27 +64,6 @@ struct NvmeTempDir {
         fs::remove_all(path, ec);
     }
 };
-
-bool ensure_vvl_layer_path() {
-    rhi::VulkanLayerAvailability avail = rhi::probe_vulkan_validation_layers();
-    if (avail.validation_layer_available) {
-        return true;
-    }
-    static constexpr const char* kHostVvlDir = "/home/brandon/Android/Sdk/emulator/lib64/vulkan/layers";
-    std::error_code ec;
-    const fs::path manifest = fs::path(kHostVvlDir) / "VkLayer_khronos_validation.json";
-    if (fs::is_regular_file(manifest, ec) && !ec) {
-#if !defined(_WIN32)
-        ::setenv("VK_ADD_LAYER_PATH", kHostVvlDir, 1);
-        if (!std::getenv("VK_LAYER_PATH") || std::getenv("VK_LAYER_PATH")[0] == '\0') {
-            ::setenv("VK_LAYER_PATH", kHostVvlDir, 1);
-        }
-#endif
-        avail = rhi::probe_vulkan_validation_layers();
-        return avail.validation_layer_available;
-    }
-    return false;
-}
 
 bool env_flag_on(const char* name) noexcept {
     const char* v = std::getenv(name);
@@ -195,7 +175,7 @@ void corrupt_files_with_extension(const fs::path& dir, std::string_view ext) {
 } // namespace
 
 STRATUM_TEST(gpu_cold_vs_warm_cache_hit_rate_and_corrupt_recovery) {
-    const bool vvl_avail = ensure_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
     const bool want_vvl = vvl_avail || env_flag_on("STRATUM_REQUIRE_VK_VALIDATION");
     const bool want_sync = vvl_avail && env_flag_on("STRATUM_VK_SYNC_VALIDATION");
 
@@ -355,7 +335,7 @@ STRATUM_TEST(gpu_cold_vs_warm_cache_hit_rate_and_corrupt_recovery) {
 }
 
 STRATUM_TEST(gpu_live_async_hotswap_fallback_to_compiled_and_deferred_pso_destroy) {
-    const bool vvl_avail = ensure_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
     const bool want_vvl = vvl_avail || env_flag_on("STRATUM_REQUIRE_VK_VALIDATION");
     const bool want_sync = vvl_avail && env_flag_on("STRATUM_VK_SYNC_VALIDATION");
 
@@ -614,7 +594,7 @@ STRATUM_TEST(gpu_live_async_hotswap_fallback_to_compiled_and_deferred_pso_destro
 
 #if defined(STRATUM_CLI_PATH) && defined(STRATUM_AETHER_CITADEL_PATH)
 STRATUM_TEST(gpu_cli_prewarm_cache_and_aether_citadel_cold_warm_check) {
-    (void)ensure_vvl_layer_path();
+    (void)test::ensure_validation_layer();
     NvmeTempDir tmp("aether_prewarm");
     const fs::path cli_exe(STRATUM_CLI_PATH);
     const fs::path aether_exe(STRATUM_AETHER_CITADEL_PATH);

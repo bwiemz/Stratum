@@ -12,6 +12,7 @@
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 #include "stratum/world/pcg_environment.hpp"
+#include "../support/vulkan_validation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -50,27 +52,6 @@ struct TempDirGuard {
         fs::remove_all(path, ec);
     }
 };
-
-bool ensure_host_vvl_layer_path() {
-    rhi::VulkanLayerAvailability avail = rhi::probe_vulkan_validation_layers();
-    if (avail.validation_layer_available) {
-        return true;
-    }
-    static constexpr const char* kHostVvlDir = "/home/brandon/Android/Sdk/emulator/lib64/vulkan/layers";
-    std::error_code ec;
-    const fs::path manifest = fs::path(kHostVvlDir) / "VkLayer_khronos_validation.json";
-    if (fs::is_regular_file(manifest, ec) && !ec) {
-#if !defined(_WIN32)
-        setenv("VK_ADD_LAYER_PATH", kHostVvlDir, 1);
-        if (!std::getenv("VK_LAYER_PATH") || std::getenv("VK_LAYER_PATH")[0] == '\0') {
-            setenv("VK_LAYER_PATH", kHostVvlDir, 1);
-        }
-#endif
-        avail = rhi::probe_vulkan_validation_layers();
-        return avail.validation_layer_available;
-    }
-    return false;
-}
 
 test::PpmImage rgba8_to_ppm(const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) {
     test::PpmImage img{};
@@ -301,7 +282,7 @@ void build_hero_shadow_terrain_scene(ecs::World& world,
 }
 
 STRATUM_TEST(lwc_gpu_scene_parity_0_2km_10km_100km_vvl_syncval) {
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
 
     auto render_at = [&](const WorldCoord3& base_world,
                          bool attach_double_world_coords,
@@ -420,8 +401,53 @@ STRATUM_TEST(lwc_gpu_scene_parity_0_2km_10km_100km_vvl_syncval) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+struct VelocityMatch {
+    double max_diff = 0.0;       // Largest same-pixel difference
+    size_t edge_pixels = 0u;     // Differ at the same pixel but equal a direct neighbour in the reference
+    size_t unmatched_pixels = 0u; // Match nothing nearby: a real velocity error
+};
+
+// Compares two RG32F velocity images. Rebasing the origin changes the last bits of vertex positions, so a pixel on
+// a silhouette can land on the other surface and show that surface's velocity. Such a pixel equals one of its
+// neighbours in the reference; a wrong motion vector does not.
+VelocityMatch match_velocity(const std::vector<float>& ref, const std::vector<float>& img,
+                             uint32_t width, uint32_t height, double tolerance) {
+    VelocityMatch out{};
+    if (ref.size() != img.size() || ref.size() != static_cast<size_t>(width) * height * 2u) {
+        out.unmatched_pixels = std::numeric_limits<size_t>::max();
+        return out;
+    }
+    for (int32_t y = 0; y < static_cast<int32_t>(height); ++y) {
+        for (int32_t x = 0; x < static_cast<int32_t>(width); ++x) {
+            const size_t at = (static_cast<size_t>(y) * width + static_cast<size_t>(x)) * 2u;
+            auto diff_to = [&](int32_t rx, int32_t ry) {
+                const size_t r = (static_cast<size_t>(ry) * width + static_cast<size_t>(rx)) * 2u;
+                const double du = std::abs(static_cast<double>(img[at]) - static_cast<double>(ref[r]));
+                const double dv = std::abs(static_cast<double>(img[at + 1u]) - static_cast<double>(ref[r + 1u]));
+                return std::isfinite(du) && std::isfinite(dv) ? std::max(du, dv)
+                                                              : std::numeric_limits<double>::infinity();
+            };
+            const double same = diff_to(x, y);
+            out.max_diff = std::max(out.max_diff, same);
+            if (same <= tolerance) continue;
+            bool neighbour = false;
+            for (int32_t dy = -1; dy <= 1 && !neighbour; ++dy) {
+                for (int32_t dx = -1; dx <= 1 && !neighbour; ++dx) {
+                    const int32_t rx = x + dx;
+                    const int32_t ry = y + dy;
+                    if (rx < 0 || ry < 0 || rx >= static_cast<int32_t>(width) || ry >= static_cast<int32_t>(height)) continue;
+                    neighbour = diff_to(rx, ry) <= tolerance;
+                }
+            }
+            if (neighbour) ++out.edge_pixels;
+            else ++out.unmatched_pixels;
+        }
+    }
+    return out;
+}
+
 STRATUM_TEST(lwc_gpu_midrun_rebase_nextgen_taa_zero_velocity_spike) {
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
 
     auto run_taa_sequence = [&](uint32_t rebase_count_on_frame3,
                                 bool move_scene,
@@ -535,30 +561,30 @@ STRATUM_TEST(lwc_gpu_midrun_rebase_nextgen_taa_zero_velocity_spike) {
 
         STRATUM_EXPECT_EQ(vel_base.size(), vel_rebased.size());
         STRATUM_EXPECT_EQ(vel_base.size(), vel_multi_rebased.size());
-        double max_vel_diff = 0.0;
-        double max_multi_vel_diff = 0.0;
         double max_abs_base_vel = 0.0;
-        for (size_t i = 0u; i < vel_base.size(); ++i) {
-            STRATUM_EXPECT_TRUE(std::isfinite(vel_rebased[i]));
-            STRATUM_EXPECT_TRUE(std::isfinite(vel_multi_rebased[i]));
-            max_abs_base_vel = std::max(max_abs_base_vel, std::abs(static_cast<double>(vel_base[i])));
-            max_vel_diff = std::max(max_vel_diff, std::abs(static_cast<double>(vel_rebased[i] - vel_base[i])));
-            max_multi_vel_diff = std::max(max_multi_vel_diff, std::abs(static_cast<double>(vel_multi_rebased[i] - vel_base[i])));
+        for (const float v : vel_base) {
+            max_abs_base_vel = std::max(max_abs_base_vel, std::abs(static_cast<double>(v)));
         }
+        const VelocityMatch single = match_velocity(vel_base, vel_rebased, 480u, 270u, 1e-4);
+        const VelocityMatch multi = match_velocity(vel_base, vel_multi_rebased, 480u, 270u, 1e-4);
+        // At most 0.05% of the pixels may resolve to the other side of an edge.
+        constexpr size_t kMaxEdgePixels = 480u * 270u / 2000u;
         const test::ImageCompareMetrics cm = test::compare_images(img_rebased, img_base);
         const double psnr = std::isfinite(cm.psnr_db) ? cm.psnr_db : 120.0;
-        std::printf("[LWC TAA Rebase Moving] base_vel=%.6f vel_max_diff=%.6f PSNR=%.2f dB SSIM=%.6f\n",
-                    max_abs_base_vel, max_vel_diff, psnr, cm.ssim);
+        std::printf("[LWC TAA Rebase Moving] base_vel=%.6f vel_max_diff=%.6f edge_pixels=%zu PSNR=%.2f dB SSIM=%.6f\n",
+                    max_abs_base_vel, single.max_diff, single.edge_pixels, psnr, cm.ssim);
         STRATUM_EXPECT_TRUE(max_abs_base_vel > 1e-4); // Proves real motion vectors were active!
-        STRATUM_EXPECT_TRUE(max_vel_diff <= 1e-3);
+        STRATUM_EXPECT_EQ(single.unmatched_pixels, 0u);
+        STRATUM_EXPECT_TRUE(single.edge_pixels <= kMaxEdgePixels);
         STRATUM_EXPECT_TRUE(psnr >= 45.0);
         STRATUM_EXPECT_TRUE(cm.ssim >= 0.995);
 
         const test::ImageCompareMetrics cm2 = test::compare_images(img_multi_rebased, img_base);
         const double psnr2 = std::isfinite(cm2.psnr_db) ? cm2.psnr_db : 120.0;
-        std::printf("[LWC TAA Multi-Rebase x2 Moving] vel_max_diff=%.6f PSNR=%.2f dB SSIM=%.6f\n",
-                    max_multi_vel_diff, psnr2, cm2.ssim);
-        STRATUM_EXPECT_TRUE(max_multi_vel_diff <= 1e-3);
+        std::printf("[LWC TAA Multi-Rebase x2 Moving] vel_max_diff=%.6f edge_pixels=%zu PSNR=%.2f dB SSIM=%.6f\n",
+                    multi.max_diff, multi.edge_pixels, psnr2, cm2.ssim);
+        STRATUM_EXPECT_EQ(multi.unmatched_pixels, 0u);
+        STRATUM_EXPECT_TRUE(multi.edge_pixels <= kMaxEdgePixels);
         STRATUM_EXPECT_TRUE(psnr2 >= 45.0);
         STRATUM_EXPECT_TRUE(cm2.ssim >= 0.995);
     }
@@ -568,7 +594,7 @@ STRATUM_TEST(lwc_gpu_midrun_rebase_nextgen_taa_zero_velocity_spike) {
 
 STRATUM_TEST(lwc_gpu_pcg_4x4km_streaming_rebase_live_render) {
     TempDirGuard tmp("lwc_gpu_pcg4k");
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
 
     {
         world::PcgEnvironmentSpec spec = world::make_pcg_preset_4x4km(42015ULL);
@@ -678,7 +704,7 @@ STRATUM_TEST(lwc_gpu_pcg_4x4km_streaming_rebase_live_render) {
 
 STRATUM_TEST(lwc_gpu_cli_validate_lwc_vulkan) {
 #if defined(STRATUM_CLI_PATH) && !defined(_WIN32)
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
     std::string cmd = std::string("'") + STRATUM_CLI_PATH +
                       "' validate-lwc --backend vulkan --gpu 1 --distances 0,2000,10000,100000 --json";
     if (vvl_avail) {

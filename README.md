@@ -64,6 +64,8 @@ Built **100% externally** against a relocated installed Stratum CMake SDK (`find
 | **Accelerated 4.0-Hour Stability Soak (`864,000` ticks)** | `1280 × 720` GPU0 Vulkan (`389.8 s` wall) | `victory=true`, `61,422` ECS entities recycled, `0` physics wraps | **`rss_drift +1.13 MiB`**, **`tracked_drift 0.000 MiB`**, **`vram_drift 0.000 MiB`** (`203.55 MiB`, 15 slabs), **`p99_ratio 0.97x`** | **`0 / 0`**, `live_bytes=0` |
 | **Cross-FPS Determinism & Odd-Tick Parity** | `30 / 60 / 120 FPS` + `179 @ 30 FPS` | Exact `300` ticks (`0x33b3de904d2e3ea4` bit-identical across 30/60/120 FPS, GCC/Clang, & Vulkan/Software) & exact `179` ticks | DET2 save/reload (`--verify-save-reload`) bit-exact incl. Retarget + `.stvfx` | `0 / 0`, `live_bytes=0` |
 
+> **Note on the `0 SyncVal` results above:** they were recorded with the validation layer's default settings, which do not check shader reads and writes. The engine now turns that check on (`syncval_shader_accesses_heuristic`), which exposed missing barriers that have since been fixed.
+
 ---
 
 ## Quick Start

@@ -87,7 +87,9 @@ stratum_core
   1. **Dead-pass culling** (backwards liveness reachability from marked outputs and side-effect passes).
   2. **Exact lifetime interval computation** `[first_pass, last_pass]`.
   3. **Transient memory aliasing** (packs non-overlapping transient resources at shared heap offsets, measurable via `alias_savings_bytes()`).
-  4. **`synchronization2` barrier batching** (`vkCmdPipelineBarrier2`).
+  4. **`synchronization2` barrier batching** (`vkCmdPipelineBarrier2`). The graph remembers every stage that has read a resource since its last write, so a later write waits for all of them and each new reader stage waits for that write.
+- Passes are wrapped in debug-utils labels, and validation messages end with `[pass: <name>]`.
+- Dispatches recorded outside the graph use `rhi::cmd_compute_write_barrier()` (`include/stratum/rhi/vk_barriers.hpp`). `rhi::declare_disjoint_compute_writes()` marks dispatches that write separate ranges of one buffer: the validation layer tracks whole buffers, so without it they are reported as overlapping. It records a barrier only while validation is active.
 
 ### Baseline & Next-Gen GPU-Driven PBR Pipelines (`shaders/`)
 All GLSL 460 shaders are compiled to SPIR-V at build time by `glslc` via `cmake/StratumShaders.cmake` and embedded directly as `uint32_t` arrays (100% CWD-independent). The `RenderGraph` per-slot graph is cached and compiled only on init, resize, or feature-toggle change:

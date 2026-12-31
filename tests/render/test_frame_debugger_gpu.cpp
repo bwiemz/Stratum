@@ -13,6 +13,7 @@
 #include "stratum/runtime/engine_runtime.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/test/test_harness.hpp"
+#include "../support/vulkan_validation.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -50,27 +51,6 @@ struct TempDirGuard {
         std::filesystem::remove_all(dir, ec);
     }
 };
-
-bool ensure_vvl_syncval_available() {
-    rhi::VulkanLayerAvailability avail = rhi::probe_vulkan_validation_layers();
-    if (avail.validation_layer_available && avail.sync_validation_available) {
-        return true;
-    }
-#if !defined(_WIN32)
-    static constexpr const char* kHostVvlDir = "/home/brandon/Android/Sdk/emulator/lib64/vulkan/layers";
-    std::error_code ec;
-    const std::filesystem::path manifest = std::filesystem::path(kHostVvlDir) / "VkLayer_khronos_validation.json";
-    if (std::filesystem::is_regular_file(manifest, ec) && !ec) {
-        setenv("VK_ADD_LAYER_PATH", kHostVvlDir, 1);
-        if (!std::getenv("VK_LAYER_PATH") || std::getenv("VK_LAYER_PATH")[0] == '\0') {
-            setenv("VK_LAYER_PATH", kHostVvlDir, 1);
-        }
-        avail = rhi::probe_vulkan_validation_layers();
-        return avail.validation_layer_available && avail.sync_validation_available;
-    }
-#endif
-    return false;
-}
 
 std::filesystem::path source_root() {
 #if defined(STRATUM_SOURCE_DIR)
@@ -167,6 +147,84 @@ void verify_png_non_blank(const std::filesystem::path& png_path) {
 
 } // namespace
 
+// A resource read by two stages in a row needs a barrier for each, and the next writer has to wait for both.
+STRATUM_TEST(render_graph_synchronizes_every_reader_stage) {
+    render::RenderGraph rg;
+    const auto color = rg.create_image(render::RGImageDesc{
+        .name = "Color", .width = 64u, .height = 64u, .format = VK_FORMAT_R16G16B16A16_SFLOAT
+    });
+    const auto args = rg.create_buffer(render::RGBufferDesc{.name = "Args", .size = 256u});
+    const auto ldr = rg.create_image(render::RGImageDesc{
+        .name = "Ldr", .width = 64u, .height = 64u, .format = VK_FORMAT_R8G8B8A8_UNORM
+    });
+    const auto out_img = rg.create_image(render::RGImageDesc{
+        .name = "Out", .width = 64u, .height = 64u, .format = VK_FORMAT_R8G8B8A8_UNORM
+    });
+    rg.mark_output(color);
+    rg.mark_output(ldr);
+    rg.mark_output(out_img);
+
+    rg.add_compute_pass("Write", [&](render::RGPassBuilder& b) {
+        b.write(color, render::RGUsage::StorageWrite);
+        b.write(args, render::RGUsage::StorageWrite);
+    }, nullptr);
+    rg.add_graphics_pass("FragmentRead", [&](render::RGPassBuilder& b) {
+        b.read(color, render::RGUsage::ShaderRead);
+        b.read(args, render::RGUsage::StorageRead);
+        b.read(args, render::RGUsage::IndirectRead);
+        b.write(ldr, render::RGUsage::ColorAttachment);
+    }, nullptr);
+    rg.add_compute_pass("ComputeRead", [&](render::RGPassBuilder& b) {
+        b.read(color, render::RGUsage::ShaderRead);
+        b.read(args, render::RGUsage::StorageRead);
+        b.write(out_img, render::RGUsage::StorageWrite);
+    }, nullptr);
+    rg.add_compute_pass("Rewrite", [&](render::RGPassBuilder& b) {
+        b.write(color, render::RGUsage::StorageWrite);
+    }, nullptr);
+
+    STRATUM_EXPECT_TRUE(rg.compile(nullptr).has_value());
+    core::FrameDebugCapture cap{};
+    rg.inspect_capture(cap, true, true);
+    STRATUM_EXPECT_EQ(cap.passes.size(), 4u);
+
+    const auto find = [&](std::string_view pass, std::string_view resource) {
+        std::vector<core::FrameDebugBarrier> found;
+        for (const auto& p : cap.passes) {
+            if (p.name != pass) continue;
+            for (const auto& b : p.barriers) {
+                if (b.resource_name == resource) found.push_back(b);
+            }
+        }
+        return found;
+    };
+    const auto has = [](const std::string& text, std::string_view part) {
+        return text.find(part) != std::string::npos;
+    };
+
+    // Two uses in one pass share one barrier that covers both stages.
+    const auto args_first = find("FragmentRead", "Args");
+    STRATUM_EXPECT_EQ(args_first.size(), 1u);
+    if (args_first.size() == 1u) {
+        STRATUM_EXPECT_TRUE(has(args_first[0].dst_stage, "DRAW_INDIRECT"));
+        STRATUM_EXPECT_TRUE(has(args_first[0].dst_stage, "FRAGMENT_SHADER"));
+    }
+    for (const char* resource : {"Color", "Args"}) {
+        const auto second = find("ComputeRead", resource);
+        STRATUM_EXPECT_EQ(second.size(), 1u);
+        if (second.size() == 1u) {
+            STRATUM_EXPECT_TRUE(has(second[0].src_stage, "FRAGMENT_SHADER"));
+            STRATUM_EXPECT_TRUE(has(second[0].dst_stage, "COMPUTE_SHADER"));
+        }
+    }
+    const auto rewrite = find("Rewrite", "Color");
+    STRATUM_EXPECT_EQ(rewrite.size(), 1u);
+    if (rewrite.size() == 1u) {
+        STRATUM_EXPECT_TRUE(has(rewrite[0].src_stage, "FRAGMENT_SHADER"));
+        STRATUM_EXPECT_TRUE(has(rewrite[0].src_stage, "COMPUTE_SHADER"));
+    }
+}
+
 STRATUM_TEST(virtual_render_graph_dag_barriers_and_aliasing_capture) {
     render::RenderGraph rg;
     const auto shadow = rg.create_image(render::RGImageDesc{
@@ -256,7 +314,7 @@ STRATUM_TEST(virtual_render_graph_dag_barriers_and_aliasing_capture) {
 
 STRATUM_TEST(live_vulkan_frame_capture_and_memory_diff_all_gpus) {
     TempDirGuard tmp("live_vk");
-    const bool has_vvl = ensure_vvl_syncval_available();
+    const bool has_vvl = test::ensure_validation_layer(true);
     const bool require_vvl = has_vvl || (std::getenv("STRATUM_REQUIRE_VK_VALIDATION") != nullptr);
 
     auto dev_res = rhi::enumerate_vulkan_devices();
@@ -633,7 +691,7 @@ STRATUM_TEST(cli_mcp_and_editor_frame_debugger_integration) {
 
     // 4. Editor [Frame Debug] + [Memory] panels open at narrower 960x600 with VVL/SyncVal + full preview cycle!
     {
-        const bool has_vvl = ensure_vvl_syncval_available();
+        const bool has_vvl = test::ensure_validation_layer(true);
         struct ScopedSyncValEnv {
             bool had_prev = false;
             std::string prev;

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <mutex>
 #include <sstream>
@@ -420,20 +421,36 @@ inline int run_all_tests() {
 
     detail::RssWatchdog rss_watchdog(max_rss_mib);
 
+    // STRATUM_TEST_FILTER=<text> runs only the cases whose name contains <text>.
+    const char* env_filter = std::getenv("STRATUM_TEST_FILTER");
+    const std::string filter = (env_filter != nullptr) ? env_filter : "";
+
     uint32_t passed = 0;
     uint32_t failed = 0;
+    uint32_t skipped = 0;
 
     for (const TestCase& tc : test_registry()) {
+        if (!filter.empty() && std::string_view(tc.name).find(filter) == std::string_view::npos) {
+            ++skipped;
+            continue;
+        }
         std::vector<TestFailure> failures;
         failures.reserve(16u);
         const detail::ProcessRss rss_before = detail::read_process_rss_kib();
+        const auto started = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(failure_mutex());
             current_test_name().store(tc.name, std::memory_order_release);
             current_failure_count().store(0u, std::memory_order_relaxed);
             current_failures() = &failures;
         }
-        tc.fn();
+        try {
+            tc.fn();
+        } catch (const std::exception& e) {
+            detail::record_failure("<uncaught exception>", 0, e.what());
+        }
+        const auto elapsed_ms = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count());
         size_t total_failures = 0u;
         {
             std::lock_guard<std::mutex> lock(failure_mutex());
@@ -468,10 +485,10 @@ inline int run_all_tests() {
         }
 
         if (failures.empty() && total_failures == 0u) {
-            std::printf("[PASS] %s\n", tc.name);
+            std::printf("[PASS] %s (%lld ms)\n", tc.name, elapsed_ms);
             ++passed;
         } else {
-            std::printf("[FAIL] %s\n", tc.name);
+            std::printf("[FAIL] %s (%lld ms)\n", tc.name, elapsed_ms);
             for (const TestFailure& f : failures) {
                 std::printf("  %s:%d: %s\n", f.file, f.line, f.message.c_str());
             }
@@ -483,6 +500,9 @@ inline int run_all_tests() {
             }
             ++failed;
         }
+        // stdout is fully buffered when CTest captures it, and a suite that is killed for a timeout would lose
+        // the results it already has.
+        std::fflush(stdout);
     }
 
     rss_watchdog.stop();
@@ -504,6 +524,11 @@ inline int run_all_tests() {
 
     std::printf("\nSummary: %u passed, %u failed (%zu total)\n",
                 passed, failed, test_registry().size());
+    if (skipped > 0u) {
+        std::printf("%u case(s) skipped by STRATUM_TEST_FILTER='%s'\n", skipped, filter.c_str());
+        // A filter that matches nothing must not look like a passing suite.
+        if (passed + failed == 0u) return 1;
+    }
     return failed == 0 ? 0 : 1;
 }
 

@@ -9,6 +9,7 @@
 #include "stratum/rhi/vk_rhi_backend.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/test/test_harness.hpp"
+#include "../support/vulkan_validation.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -90,37 +91,6 @@ struct TempDirGuard {
         std::filesystem::remove_all(dir, ec);
     }
 };
-
-bool ensure_host_vvl_syncval(std::string& out_layer_dir) {
-    out_layer_dir.clear();
-    rhi::VulkanLayerAvailability avail = rhi::probe_vulkan_validation_layers();
-    if (avail.validation_layer_available && avail.sync_validation_available) {
-        if (const char* p = std::getenv("VK_ADD_LAYER_PATH"); p && p[0] != '\0') {
-            out_layer_dir = p;
-        } else if (const char* p2 = std::getenv("VK_LAYER_PATH"); p2 && p2[0] != '\0') {
-            out_layer_dir = p2;
-        }
-        return true;
-    }
-
-    static constexpr const char* kHostVvlDir = "/home/brandon/Android/Sdk/emulator/lib64/vulkan/layers";
-    std::error_code ec;
-    const std::filesystem::path manifest = std::filesystem::path(kHostVvlDir) / "VkLayer_khronos_validation.json";
-    if (std::filesystem::is_regular_file(manifest, ec) && !ec) {
-#if !defined(_WIN32)
-        setenv("VK_ADD_LAYER_PATH", kHostVvlDir, 1);
-        if (!std::getenv("VK_LAYER_PATH") || std::getenv("VK_LAYER_PATH")[0] == '\0') {
-            setenv("VK_LAYER_PATH", kHostVvlDir, 1);
-        }
-#endif
-        avail = rhi::probe_vulkan_validation_layers();
-        if (avail.validation_layer_available && avail.sync_validation_available) {
-            out_layer_dir = kHostVvlDir;
-            return true;
-        }
-    }
-    return false;
-}
 
 std::filesystem::path find_cli_path() {
 #if defined(STRATUM_CLI_PATH)
@@ -282,7 +252,7 @@ int run_process_capture(const std::vector<std::string>& args,
 
 STRATUM_TEST(DualGpuMultiBackendValidationAndCrossGpuParityUnderSyncVal) {
     std::string vvl_dir;
-    const bool have_vvl = ensure_host_vvl_syncval(vvl_dir);
+    const bool have_vvl = test::ensure_validation_layer(true, &vvl_dir);
 
     auto enum_res = rhi::enumerate_vulkan_devices();
     STRATUM_EXPECT_TRUE(enum_res.has_value());
@@ -424,7 +394,7 @@ STRATUM_TEST(DualGpuMultiBackendValidationAndCrossGpuParityUnderSyncVal) {
 
 STRATUM_TEST(CliValidateRenderAndMcpRenderValidateHardware) {
     std::string vvl_dir;
-    const bool have_vvl = ensure_host_vvl_syncval(vvl_dir);
+    const bool have_vvl = test::ensure_validation_layer(true, &vvl_dir);
     TempDirGuard tmp("cli_mcp");
 
     // 1. Live CLI `stratum validate-render --all-gpus --backend all --sync-validation --strict --json`

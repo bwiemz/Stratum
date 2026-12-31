@@ -19,6 +19,7 @@
 #include "stratum/rhi/vk_rhi_backend.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/test/test_harness.hpp"
+#include "../support/vulkan_validation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,28 +40,6 @@ using namespace stratum;
 using namespace stratum::render;
 
 namespace {
-
-// Ensures Khronos VVL 1.4.350 layer path is discoverable on host hardware.
-bool ensure_host_vvl_layer_path() {
-    rhi::VulkanLayerAvailability avail = rhi::probe_vulkan_validation_layers();
-    if (avail.validation_layer_available && avail.sync_validation_available) {
-        return true;
-    }
-#if !defined(_WIN32)
-    static constexpr const char* kHostVvlDir = "/home/brandon/Android/Sdk/emulator/lib64/vulkan/layers";
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(
-            std::filesystem::path(kHostVvlDir) / "VkLayer_khronos_validation.json", ec) && !ec) {
-        setenv("VK_ADD_LAYER_PATH", kHostVvlDir, 1);
-        if (!std::getenv("VK_LAYER_PATH") || std::getenv("VK_LAYER_PATH")[0] == '\0') {
-            setenv("VK_LAYER_PATH", kHostVvlDir, 1);
-        }
-        avail = rhi::probe_vulkan_validation_layers();
-        return avail.validation_layer_available && avail.sync_validation_available;
-    }
-#endif
-    return avail.validation_layer_available;
-}
 
 struct TempDirGuard {
     std::filesystem::path dir;
@@ -768,7 +747,7 @@ struct ScopedEnvVar {
 // All 6 Quality Modes + All 4 Requested Backends + Live Mock-ABI GPU Dispatch!
 // ============================================================================
 STRATUM_TEST(upscaler_gpu_multi_gpu_all_presets_backends_and_live_mock_abi) {
-    const bool vvl_ready = ensure_host_vvl_layer_path();
+    const bool vvl_ready = test::ensure_validation_layer();
     const auto gpus = select_target_gpus();
     STRATUM_EXPECT_FALSE(gpus.empty());
 
@@ -957,7 +936,7 @@ STRATUM_TEST(upscaler_gpu_multi_gpu_all_presets_backends_and_live_mock_abi) {
 // Anti-Ghosting on Moving Transparents/Particles, Camera-Cut Reset & PNG Dump
 // ============================================================================
 STRATUM_TEST(upscaler_gpu_quality_psnr_reactive_antighosting_and_camera_cut) {
-    const bool vvl_ready = ensure_host_vvl_layer_path();
+    const bool vvl_ready = test::ensure_validation_layer();
     const char* dump_env = std::getenv("STRATUM_UPSCALER_DUMP_DIR");
     const std::filesystem::path dump_dir = (dump_env && dump_env[0] != '\0')
         ? std::filesystem::path(dump_env)
@@ -1321,7 +1300,7 @@ STRATUM_TEST(upscaler_gpu_cli_mcp_and_live_games_integration) {
 // reconfigure reset, and upscale_reset_pending_ preservation on disabled frames.
 // ============================================================================
 STRATUM_TEST(upscaler_gpu_all_four_fault_injection_same_frame_fallback_and_circuit_breaker) {
-    const bool vvl_ready = ensure_host_vvl_layer_path();
+    const bool vvl_ready = test::ensure_validation_layer();
     const auto gpus = select_target_gpus();
     STRATUM_EXPECT_FALSE(gpus.empty());
 

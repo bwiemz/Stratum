@@ -8,6 +8,7 @@
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 #include "stratum/world/pcg_environment.hpp"
+#include "../support/vulkan_validation.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -45,27 +46,6 @@ struct TempDirGuard {
         fs::remove_all(path, ec);
     }
 };
-
-bool ensure_host_vvl_layer_path() {
-    rhi::VulkanLayerAvailability avail = rhi::probe_vulkan_validation_layers();
-    if (avail.validation_layer_available) {
-        return true;
-    }
-    static constexpr const char* kHostVvlDir = "/home/brandon/Android/Sdk/emulator/lib64/vulkan/layers";
-    std::error_code ec;
-    const fs::path manifest = fs::path(kHostVvlDir) / "VkLayer_khronos_validation.json";
-    if (fs::is_regular_file(manifest, ec) && !ec) {
-#if !defined(_WIN32)
-        setenv("VK_ADD_LAYER_PATH", kHostVvlDir, 1);
-        if (!std::getenv("VK_LAYER_PATH") || std::getenv("VK_LAYER_PATH")[0] == '\0') {
-            setenv("VK_LAYER_PATH", kHostVvlDir, 1);
-        }
-#endif
-        avail = rhi::probe_vulkan_validation_layers();
-        return avail.validation_layer_available;
-    }
-    return false;
-}
 
 struct ImageMetrics {
     uint64_t non_finite_count = 0ULL;
@@ -123,7 +103,7 @@ ImageMetrics analyze_ldr_rgba8(const std::vector<uint8_t>& rgba8) noexcept {
 
 STRATUM_TEST(pcg_multibiome_live_vulkan_render) {
     TempDirGuard tmp("pcg_gpu_direct");
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
 
     const fs::path ppm_full_a = tmp.path / "pcg_full_a.ppm";
     const fs::path ppm_full_b = tmp.path / "pcg_full_b.ppm";
@@ -238,7 +218,7 @@ STRATUM_TEST(pcg_multibiome_live_vulkan_render) {
 
 STRATUM_TEST(pcg_baked_streaming_cells_vulkan_render) {
     TempDirGuard tmp("pcg_gpu_stream");
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
 
     {
         const PcgEnvironmentSpec spec = make_pcg_preset_demo(77015ULL);

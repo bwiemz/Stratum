@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -450,7 +451,8 @@ public:
         if (!res) return JsonValue{};
         const bool is_err = res->find("isError") && res->find("isError")->bool_val;
         if (expect_ok) {
-            STRATUM_EXPECT_FALSE(is_err);
+            // Callers read the result right away, so stop the test here with the tool's own message
+            if (is_err) throw std::runtime_error(std::string(name) + " failed: " + scene::dump_json(*res, 0));
         } else {
             STRATUM_EXPECT_TRUE(is_err);
         }

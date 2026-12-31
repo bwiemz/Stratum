@@ -110,6 +110,9 @@ struct PerfBudgetProfile {
     std::string description;
     std::string source_path;
     double debug_time_scale = 1.0; // Multiplier applied to time budgets only on Debug builds when > 1.0
+    // Largest STRATUM_PERF_HOST_TIME_SCALE this profile accepts. That variable lets a slow shared CI host relax
+    // time budgets; reports show the applied scale. 1.0 (the default) ignores the variable.
+    double max_host_time_scale = 1.0;
     std::vector<PerfBudgetMatcher> matchers;
     std::vector<ScenePerfBudget> scenes;
 

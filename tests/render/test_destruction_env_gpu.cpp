@@ -9,6 +9,7 @@
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/test_harness.hpp"
 #include "stratum/world/destruction.hpp"
+#include "../support/vulkan_validation.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -46,27 +47,6 @@ struct TempDirGuard {
         fs::remove_all(path, ec);
     }
 };
-
-bool ensure_host_vvl_layer_path() {
-    rhi::VulkanLayerAvailability avail = rhi::probe_vulkan_validation_layers();
-    if (avail.validation_layer_available) {
-        return true;
-    }
-    static constexpr const char* kHostVvlDir = "/home/brandon/Android/Sdk/emulator/lib64/vulkan/layers";
-    std::error_code ec;
-    const fs::path manifest = fs::path(kHostVvlDir) / "VkLayer_khronos_validation.json";
-    if (fs::is_regular_file(manifest, ec) && !ec) {
-#if !defined(_WIN32)
-        setenv("VK_ADD_LAYER_PATH", kHostVvlDir, 1);
-        if (!std::getenv("VK_LAYER_PATH") || std::getenv("VK_LAYER_PATH")[0] == '\0') {
-            setenv("VK_LAYER_PATH", kHostVvlDir, 1);
-        }
-#endif
-        avail = rhi::probe_vulkan_validation_layers();
-        return avail.validation_layer_available;
-    }
-    return false;
-}
 
 struct ImageMetrics {
     uint64_t non_finite_count = 0ULL;
@@ -136,7 +116,7 @@ Quat make_camera_look_at(Vec3 eye, Vec3 target) noexcept {
 
 STRATUM_TEST(destruction_fracture_foliage_bend_and_ripples_gpu_vvl) {
     TempDirGuard tmp("destr_gpu");
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
 
     const fs::path ppm_intact = tmp.path / "intact.ppm";
     const fs::path ppm_bent_only = tmp.path / "bent_foliage_only.ppm";
@@ -446,7 +426,7 @@ STRATUM_TEST(lwc_camera_relative_foliage_bend_gpu_vvl) {
     const fs::path ppm_unbent = tmp.path / "lwc_unbent.ppm";
     const fs::path ppm_bent   = tmp.path / "lwc_bent.ppm";
 
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
 
     {
         render::RendererConfig rcfg{};

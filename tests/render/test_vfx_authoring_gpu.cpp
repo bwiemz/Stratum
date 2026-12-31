@@ -11,6 +11,7 @@
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/test_harness.hpp"
+#include "../support/vulkan_validation.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -23,28 +24,6 @@ namespace fs = std::filesystem;
 using namespace stratum;
 
 namespace {
-
-// Dynamically locates host Khronos VVL layer when present so macOS MoltenVK without LunarG SDK stays green.
-bool ensure_host_vvl_layer_path() {
-    rhi::VulkanLayerAvailability avail = rhi::probe_vulkan_validation_layers();
-    if (avail.validation_layer_available) {
-        return true;
-    }
-    static constexpr const char* kHostVvlDir = "/home/brandon/Android/Sdk/emulator/lib64/vulkan/layers";
-    std::error_code ec;
-    const fs::path manifest = fs::path(kHostVvlDir) / "VkLayer_khronos_validation.json";
-    if (fs::is_regular_file(manifest, ec) && !ec) {
-#if !defined(_WIN32)
-        setenv("VK_ADD_LAYER_PATH", kHostVvlDir, 1);
-        if (!std::getenv("VK_LAYER_PATH") || std::getenv("VK_LAYER_PATH")[0] == '\0') {
-            setenv("VK_LAYER_PATH", kHostVvlDir, 1);
-        }
-#endif
-        avail = rhi::probe_vulkan_validation_layers();
-        return avail.validation_layer_available;
-    }
-    return false;
-}
 
 struct NvmeTempDir {
     fs::path path;
@@ -208,7 +187,7 @@ std::vector<uint8_t> render_vfx_scene(bool enable_vfx,
                                       bool enable_mesh,
                                       render::ParticleGpuStats* out_stats = nullptr,
                                       bool lwc_camera_relative = false) {
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
     ecs::World world;
     assets::AssetRegistry assets;
 
@@ -337,7 +316,7 @@ STRATUM_TEST(vfx_gpu_lwc_camera_relative_rendering) {
 }
 
 STRATUM_TEST(vfx_editor_inspector_drawer_960x600_and_1280x720) {
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
     NvmeTempDir tmp("ed_vfx");
     const fs::path scene_path = tmp.path / "ed.stscene";
     const fs::path vfx_path = tmp.path / "fx.stvfx";

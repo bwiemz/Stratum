@@ -20,6 +20,11 @@ concurrency:
   group: stratum-ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Hosted runners share their CPUs with other jobs, so software-rendered frame times vary from run to run.
+  # Only profiles that set max_host_time_scale honour this; memory, leak and GPU budgets never do.
+  STRATUM_PERF_HOST_TIME_SCALE: "2"
+
 jobs:
   cpu-matrix:
     name: CPU-Only (${{ matrix.compiler }} / ${{ matrix.build_type }})
@@ -58,7 +63,7 @@ jobs:
             ${EXTRA_FLAGS:+"$EXTRA_FLAGS"}
 
       - name: Build CPU-only targets
-        run: cmake --build build-cpu -j4
+        run: cmake --build build-cpu -j4 -- -k 0
 
       - name: Verify CPU-only Aether Citadel and CLI binaries have zero Vulkan/SDL3/GL/EGL deps
         run: |
@@ -174,7 +179,7 @@ jobs:
       - name: Build ${{ matrix.preset }}
         env:
           CXX: ${{ matrix.cxx }}
-        run: cmake --build --preset "${{ matrix.preset }}" -j4
+        run: cmake --build --preset "${{ matrix.preset }}" -j4 -- -k 0
 
       - name: Lower ASLR entropy for Sanitizer compatibility on Linux 6.8+
         run: sudo sysctl -w vm.mmap_rnd_bits=28
@@ -304,13 +309,28 @@ jobs:
           sudo ldconfig
           pkg-config --modversion sdl3
 
+      - name: Resolve Mesa Lavapipe ICD manifest
+        run: |
+          # Mesa >= 25.2 installs lvp_icd.json; older releases install lvp_icd.<arch>.json.
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          if [[ ${#icds[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one Lavapipe ICD manifest, found ${#icds[@]}: ${icds[*]:-none}"
+            ls -la /usr/share/vulkan/icd.d || true
+            exit 1
+          fi
+          echo "Lavapipe ICD: ${icds[0]}"
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+
       - name: Verify headless Vulkan (Lavapipe) ICD and Khronos validation layer
-        env:
-          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
         run: |
           set -o pipefail
           test -f "$VK_DRIVER_FILES"
-          vulkaninfo --summary | tee /dev/stderr | grep -q "VK_LAYER_KHRONOS_validation"
+          # Capture first: `| tee | grep -q` can fail with SIGPIPE under pipefail once grep exits early.
+          vulkaninfo --summary > vulkaninfo.txt 2>&1 || { cat vulkaninfo.txt; echo "::error::vulkaninfo failed"; exit 1; }
+          cat vulkaninfo.txt
+          grep -q "VK_LAYER_KHRONOS_validation" vulkaninfo.txt || { echo "::error::VK_LAYER_KHRONOS_validation is not installed"; exit 1; }
+          grep -qi "llvmpipe" vulkaninfo.txt || { echo "::error::Lavapipe device was not enumerated"; exit 1; }
 
       - name: Configure ${{ matrix.preset }}
         env:
@@ -320,7 +340,7 @@ jobs:
       - name: Build ${{ matrix.preset }}
         env:
           CXX: ${{ matrix.cxx }}
-        run: cmake --build --preset "${{ matrix.preset }}" -j4
+        run: cmake --build --preset "${{ matrix.preset }}" -j4 -- -k 0
 
       - name: Run full ctest suite with Vulkan validation layers required
         env:
@@ -329,7 +349,6 @@ jobs:
           STRATUM_VK_SYNC_VALIDATION: "1"
           STRATUM_REQUIRE_OPENGL: "1"
           STRATUM_SOFTWARE_GPU: "1"
-          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           LIBGL_ALWAYS_SOFTWARE: "1"
           EGL_PLATFORM: surfaceless
           STRATUM_SOAK_FRAMES: ${{ github.event.inputs.soak_frames }}
@@ -392,7 +411,6 @@ jobs:
         env:
           STRATUM_REQUIRE_VK_VALIDATION: "1"
           STRATUM_SOFTWARE_GPU: "1"
-          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           LIBGL_ALWAYS_SOFTWARE: "1"
           EGL_PLATFORM: surfaceless
         run: |
@@ -412,7 +430,6 @@ jobs:
           STRATUM_VK_SYNC_VALIDATION: "1"
           STRATUM_REQUIRE_OPENGL: "1"
           STRATUM_SOFTWARE_GPU: "1"
-          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           LIBGL_ALWAYS_SOFTWARE: "1"
           EGL_PLATFORM: surfaceless
         run: |
@@ -459,7 +476,6 @@ jobs:
         if: matrix.preset == 'gcc-release'
         env:
           STRATUM_SOFTWARE_GPU: "1"
-          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           LIBGL_ALWAYS_SOFTWARE: "1"
           EGL_PLATFORM: surfaceless
         run: |
@@ -545,9 +561,20 @@ jobs:
           sudo ldconfig
           pkg-config --modversion sdl3
 
+      - name: Resolve Mesa Lavapipe ICD manifest
+        run: |
+          # Mesa >= 25.2 installs lvp_icd.json; older releases install lvp_icd.<arch>.json.
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          if [[ ${#icds[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one Lavapipe ICD manifest, found ${#icds[@]}: ${icds[*]:-none}"
+            ls -la /usr/share/vulkan/icd.d || true
+            exit 1
+          fi
+          echo "Lavapipe ICD: ${icds[0]}"
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+
       - name: Verify headless Vulkan (Lavapipe) ICD and driver-only LSan suppressions
-        env:
-          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
         run: |
           set -o pipefail
           test -f "$VK_DRIVER_FILES"
@@ -556,7 +583,11 @@ jobs:
             echo "ERROR: cmake/lsan_gpu.supp must NEVER suppress stratum, <unknown module>, or wildcard *!"
             exit 1
           fi
-          vulkaninfo --summary | tee /dev/stderr | grep -q "VK_LAYER_KHRONOS_validation"
+          # Capture first: `| tee | grep -q` can fail with SIGPIPE under pipefail once grep exits early.
+          vulkaninfo --summary > vulkaninfo.txt 2>&1 || { cat vulkaninfo.txt; echo "::error::vulkaninfo failed"; exit 1; }
+          cat vulkaninfo.txt
+          grep -q "VK_LAYER_KHRONOS_validation" vulkaninfo.txt || { echo "::error::VK_LAYER_KHRONOS_validation is not installed"; exit 1; }
+          grep -qi "llvmpipe" vulkaninfo.txt || { echo "::error::Lavapipe device was not enumerated"; exit 1; }
 
       - name: Configure gcc-gpu-asan-ubsan
         env:
@@ -566,7 +597,7 @@ jobs:
       - name: Build gcc-gpu-asan-ubsan
         env:
           CXX: g++
-        run: cmake --build --preset gcc-gpu-asan-ubsan -j4
+        run: cmake --build --preset gcc-gpu-asan-ubsan -j4 -- -k 0
 
       - name: Lower ASLR entropy for Sanitizer compatibility on Linux 6.8+
         run: sudo sysctl -w vm.mmap_rnd_bits=28
@@ -576,7 +607,6 @@ jobs:
           CXX: g++
           STRATUM_REQUIRE_OPENGL: "1"
           STRATUM_SOFTWARE_GPU: "1"
-          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           LIBGL_ALWAYS_SOFTWARE: "1"
           EGL_PLATFORM: surfaceless
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:strict_string_checks=1:protect_shadow_gap=0
@@ -667,7 +697,7 @@ jobs:
 
       - name: Build Windows MSVC (${{ matrix.preset }})
         shell: cmd
-        run: cmake --build --preset ${{ matrix.preset }} -j4
+        run: cmake --build --preset ${{ matrix.preset }} -j4 -- -k 0
 
       - name: Run Windows MSVC CPU-Only test suite (includes MSVC plugin compile+load, SDK relocation, PE import audit, crash RSS, soak & visual regression)
         shell: cmd
@@ -758,7 +788,7 @@ jobs:
           cmake --preset macos-release -DCMAKE_PREFIX_PATH="$BREW_PREFIX"
 
       - name: Build macos-release
-        run: cmake --build --preset macos-release -j4
+        run: cmake --build --preset macos-release -j4 -- -k 0
 
       - name: Inspect Mach-O linkage and backend capabilities on macOS
         run: |

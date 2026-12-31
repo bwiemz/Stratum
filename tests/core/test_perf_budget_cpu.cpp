@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -167,6 +168,23 @@ core::PerfBudgetSample measure_live_game_simulation_sample(const std::filesystem
     return sample;
 }
 
+class ScopedHostTimeScale {
+public:
+    explicit ScopedHostTimeScale(const char* value) { set(value); }
+    ~ScopedHostTimeScale() { set(""); }
+    ScopedHostTimeScale(const ScopedHostTimeScale&) = delete;
+    ScopedHostTimeScale& operator=(const ScopedHostTimeScale&) = delete;
+
+private:
+    static void set(const char* value) {
+#if defined(_WIN32)
+        (void)::_putenv_s("STRATUM_PERF_HOST_TIME_SCALE", value);
+#else
+        (void)::setenv("STRATUM_PERF_HOST_TIME_SCALE", value, 1);
+#endif
+    }
+};
+
 } // namespace
 
 STRATUM_TEST(perf_budget_shipped_profiles_load_and_match_hardware) {
@@ -177,6 +195,11 @@ STRATUM_TEST(perf_budget_shipped_profiles_load_and_match_hardware) {
 
     const auto& profiles = *profiles_res;
     STRATUM_EXPECT_TRUE(profiles.size() >= 4u);
+
+    // A slow host may only relax software rendering, never a real GPU's budgets
+    for (const core::PerfBudgetProfile& p : profiles) {
+        STRATUM_EXPECT_NEAR(p.max_host_time_scale, p.profile_id == "software_cpu" ? 4.0 : 1.0, 1e-9);
+    }
 
     // 1. GPU0 NVIDIA RTX PRO 4500 Blackwell (Vulkan exact PCI match)
     {
@@ -500,6 +523,41 @@ STRATUM_TEST(perf_budget_strict_violation_detection_all_metrics) {
     expect_single_fail("avg_frame_ms", [](auto& s) { s.avg_frame_ms = std::numeric_limits<double>::quiet_NaN(); });
     expect_single_fail("p99_frame_ms", [](auto& s) { s.p99_frame_ms = std::numeric_limits<double>::infinity(); });
     expect_single_fail("peak_vram_mib", [](auto& s) { s.peak_vram_mib = -1.0; });
+
+    // Host scaling needs a profile that allows it, is capped by that profile and never touches memory
+    {
+        core::PerfBudgetProfile shared_host = *prof_res;
+        shared_host.max_host_time_scale = 4.0;
+        core::PerfBudgetSample slow = good;
+        slow.avg_frame_ms = 1.80;
+        slow.p50_frame_ms = 1.70;
+        slow.p95_frame_ms = 2.10;
+        slow.p99_frame_ms = 2.50;
+        core::PerfBudgetSample slow_and_fat = slow;
+        slow_and_fat.peak_ram_mib = 405.0;
+        const std::array<core::PerfBudgetSample, 1> slow_samples{slow};
+        const std::array<core::PerfBudgetSample, 1> fat_samples{slow_and_fat};
+        core::PerfBudgetSample slow_gpu = slow;
+        slow_gpu.avg_gpu_ms = 0.51;
+        const std::array<core::PerfBudgetSample, 1> gpu_samples{slow_gpu};
+        auto scale_for = [&](const char* value, const core::PerfBudgetProfile& p) {
+            const ScopedHostTimeScale env(value);
+            return core::evaluate_perf_budget(hw, p, slow_samples);
+        };
+        STRATUM_EXPECT_NEAR(scale_for("3", shared_host).applied_time_scale, 3.0, 1e-9);
+        STRATUM_EXPECT_TRUE(scale_for("3", shared_host).passed);
+        STRATUM_EXPECT_NEAR(scale_for("50", shared_host).applied_time_scale, 4.0, 1e-9);
+        STRATUM_EXPECT_FALSE(scale_for("3", *prof_res).passed);
+        for (const char* bad : {"0.1", "-3", "nan", "inf", "3x", "fast"}) {
+            STRATUM_EXPECT_NEAR(scale_for(bad, shared_host).applied_time_scale, 1.0, 1e-9);
+            STRATUM_EXPECT_FALSE(scale_for(bad, shared_host).passed);
+        }
+        const ScopedHostTimeScale env("3");
+        STRATUM_EXPECT_FALSE(core::evaluate_perf_budget(hw, shared_host, fat_samples).passed);
+        const auto gpu_rep = core::evaluate_perf_budget(hw, shared_host, gpu_samples);
+        STRATUM_EXPECT_EQ(gpu_rep.checks_failed, 1u);
+        STRATUM_EXPECT_TRUE(!gpu_rep.violations.empty() && gpu_rep.violations[0].metric == "avg_gpu_ms");
+    }
 
     // 4. Debug time scaling applies ONLY to time metrics, NEVER to RAM/VRAM/leaks!
     {

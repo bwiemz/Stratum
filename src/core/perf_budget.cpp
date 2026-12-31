@@ -15,6 +15,8 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace stratum::core {
@@ -1054,6 +1056,7 @@ Result<PerfBudgetProfile> parse_perf_budget_profile_json(std::string_view json_t
                                          "display_name",
                                          "description",
                                          "debug_time_scale",
+                                         "max_host_time_scale",
                                          "match",
                                          "matchers",
                                          "scenes"},
@@ -1107,6 +1110,14 @@ Result<PerfBudgetProfile> parse_perf_budget_profile_json(std::string_view json_t
                 ErrorCode::ParseError, "Budget 'debug_time_scale' must be a positive finite number"));
         }
         prof.debug_time_scale = dts->number_val;
+    }
+
+    if (const MiniJson* hts = jres->find("max_host_time_scale"); hts && !hts->is_null()) {
+        if (!hts->is_number() || !std::isfinite(hts->number_val) || hts->number_val < 1.0) {
+            return std::unexpected(make_error(
+                ErrorCode::ParseError, "Budget 'max_host_time_scale' must be a finite number of at least 1"));
+        }
+        prof.max_host_time_scale = hts->number_val;
     }
 
     const MiniJson* match_obj = jres->find("match");
@@ -1337,6 +1348,21 @@ PerfBudgetMatchResult match_perf_budget_profile(const HardwareFingerprint& hw,
     return best;
 }
 
+namespace {
+
+// Unusable values leave the budgets as they are, so a typo can only make the check stricter.
+double host_time_scale(const PerfBudgetProfile& profile) {
+    const char* env = std::getenv("STRATUM_PERF_HOST_TIME_SCALE");
+    if (env == nullptr || env[0] == '\0') return 1.0;
+    double value = 0.0;
+    const char* end = env + std::string_view(env).size();
+    const auto res = from_chars_fp(env, end, value);
+    if (res.ec != std::errc{} || res.ptr != end || !std::isfinite(value) || value <= 1.0) return 1.0;
+    return std::min(value, profile.max_host_time_scale);
+}
+
+} // namespace
+
 PerfBudgetReport evaluate_perf_budget(const HardwareFingerprint& hw,
                                       const PerfBudgetProfile& profile,
                                       std::span<const PerfBudgetSample> samples) {
@@ -1365,11 +1391,13 @@ PerfBudgetReport evaluate_perf_budget(const HardwareFingerprint& hw,
     report.match.tier = mr.matched ? mr.tier : PerfBudgetMatchTier::None;
     report.match.score = mr.matched ? mr.score : 0;
 
-    const double time_scale =
+    const double debug_scale =
         (is_debug_build_type(report.hardware.build_type) && profile.debug_time_scale > 1.0)
             ? profile.debug_time_scale
             : 1.0;
-    report.applied_time_scale = time_scale;
+    // A slow host CPU is no excuse for a slow GPU, so GPU limits only get the Debug factor.
+    const double cpu_scale = debug_scale * host_time_scale(profile);
+    report.applied_time_scale = cpu_scale;
 
     if (samples.empty()) {
         report.passed = false;
@@ -1470,20 +1498,18 @@ PerfBudgetReport evaluate_perf_budget(const HardwareFingerprint& hw,
             sres.checks.push_back(std::move(c));
         };
 
-        auto check_limit = [&](std::string_view metric, double actual, double raw_limit, bool scale_time) {
+        auto check_limit = [&](std::string_view metric, double actual, double raw_limit, double scale) {
             if (raw_limit <= 0.0) return;
-            const double eff_limit = scale_time ? (raw_limit * time_scale) : raw_limit;
-            record_check(metric, actual, eff_limit, false);
+            record_check(metric, actual, raw_limit * scale, false);
         };
 
         // For metrics that cannot truly be zero: a zero means the caller never measured it.
-        auto check_measured_limit = [&](std::string_view metric, double actual, double raw_limit, bool scale_time) {
+        auto check_measured_limit = [&](std::string_view metric, double actual, double raw_limit, double scale) {
             if (raw_limit > 0.0 && actual == 0.0) {
-                record_check(metric, actual, scale_time ? (raw_limit * time_scale) : raw_limit, false,
-                             PerfBudgetCheckKind::Unmeasured);
+                record_check(metric, actual, raw_limit * scale, false, PerfBudgetCheckKind::Unmeasured);
                 return;
             }
-            check_limit(metric, actual, raw_limit, scale_time);
+            check_limit(metric, actual, raw_limit, scale);
         };
 
         // Sample counts gate everything derived from them. Timings without enough samples behind
@@ -1501,29 +1527,29 @@ PerfBudgetReport evaluate_perf_budget(const HardwareFingerprint& hw,
 
         const bool frames_sufficient = check_sample_count("measured_frames", sample.measured_frames, "frame(s)");
         if (frames_sufficient) {
-            check_measured_limit("avg_frame_ms", sample.avg_frame_ms, budget->max_avg_frame_ms, true);
-            check_measured_limit("p50_frame_ms", sample.p50_frame_ms, budget->max_p50_frame_ms, true);
-            check_measured_limit("p95_frame_ms", sample.p95_frame_ms, budget->max_p95_frame_ms, true);
-            check_measured_limit("p99_frame_ms", sample.p99_frame_ms, budget->max_p99_frame_ms, true);
+            check_measured_limit("avg_frame_ms", sample.avg_frame_ms, budget->max_avg_frame_ms, cpu_scale);
+            check_measured_limit("p50_frame_ms", sample.p50_frame_ms, budget->max_p50_frame_ms, cpu_scale);
+            check_measured_limit("p95_frame_ms", sample.p95_frame_ms, budget->max_p95_frame_ms, cpu_scale);
+            check_measured_limit("p99_frame_ms", sample.p99_frame_ms, budget->max_p99_frame_ms, cpu_scale);
 
-            check_measured_limit("avg_cpu_ms", sample.avg_cpu_ms, budget->max_cpu_frame_ms, true);
-            check_measured_limit("p50_cpu_ms", sample.p50_cpu_ms, budget->max_p50_cpu_ms, true);
-            check_measured_limit("p95_cpu_ms", sample.p95_cpu_ms, budget->max_p95_cpu_ms, true);
-            check_measured_limit("p99_cpu_ms", sample.p99_cpu_ms, budget->max_p99_cpu_ms, true);
+            check_measured_limit("avg_cpu_ms", sample.avg_cpu_ms, budget->max_cpu_frame_ms, cpu_scale);
+            check_measured_limit("p50_cpu_ms", sample.p50_cpu_ms, budget->max_p50_cpu_ms, cpu_scale);
+            check_measured_limit("p95_cpu_ms", sample.p95_cpu_ms, budget->max_p95_cpu_ms, cpu_scale);
+            check_measured_limit("p99_cpu_ms", sample.p99_cpu_ms, budget->max_p99_cpu_ms, cpu_scale);
         }
 
         const bool has_gpu_limit = budget->max_gpu_frame_ms > 0.0 || budget->max_p50_gpu_ms > 0.0 ||
                                    budget->max_p95_gpu_ms > 0.0 || budget->max_p99_gpu_ms > 0.0;
         if (has_gpu_limit &&
             check_sample_count("measured_gpu_frames", sample.measured_gpu_frames, "GPU-timed frame(s)")) {
-            check_measured_limit("avg_gpu_ms", sample.avg_gpu_ms, budget->max_gpu_frame_ms, true);
-            check_measured_limit("p50_gpu_ms", sample.p50_gpu_ms, budget->max_p50_gpu_ms, true);
-            check_measured_limit("p95_gpu_ms", sample.p95_gpu_ms, budget->max_p95_gpu_ms, true);
-            check_measured_limit("p99_gpu_ms", sample.p99_gpu_ms, budget->max_p99_gpu_ms, true);
+            check_measured_limit("avg_gpu_ms", sample.avg_gpu_ms, budget->max_gpu_frame_ms, debug_scale);
+            check_measured_limit("p50_gpu_ms", sample.p50_gpu_ms, budget->max_p50_gpu_ms, debug_scale);
+            check_measured_limit("p95_gpu_ms", sample.p95_gpu_ms, budget->max_p95_gpu_ms, debug_scale);
+            check_measured_limit("p99_gpu_ms", sample.p99_gpu_ms, budget->max_p99_gpu_ms, debug_scale);
         }
 
-        check_measured_limit("peak_ram_mib", sample.peak_ram_mib, budget->max_peak_ram_mib, false);
-        check_limit("peak_vram_mib", sample.peak_vram_mib, budget->max_peak_vram_mib, false);
+        check_measured_limit("peak_ram_mib", sample.peak_ram_mib, budget->max_peak_ram_mib, 1.0);
+        check_limit("peak_vram_mib", sample.peak_vram_mib, budget->max_peak_vram_mib, 1.0);
         if (budget->max_draw_calls > 0u) {
             record_check("draw_calls",
                          static_cast<double>(sample.draw_calls),

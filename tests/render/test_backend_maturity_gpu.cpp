@@ -16,6 +16,7 @@
 #include "stratum/rhi/vk_device.hpp"
 #include "stratum/terrain/terrain_data.hpp"
 #include "stratum/test/test_harness.hpp"
+#include "../support/vulkan_validation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -50,25 +51,6 @@ struct ScopedNvmeScratch {
         std::filesystem::remove_all(dir, ec);
     }
 };
-
-void ensure_vvl_layer_path_if_present() {
-    const char* cur = std::getenv("VK_ADD_LAYER_PATH");
-    if (cur && cur[0] != '\0') return;
-    static constexpr const char* kCandidates[] = {
-        "/home/brandon/Android/Sdk/emulator/lib64/vulkan/layers",
-        "/usr/share/vulkan/explicit_layer.d"
-    };
-    for (const char* p : kCandidates) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(std::filesystem::path(p) / "VkLayer_khronos_validation.json", ec)) {
-#if !defined(_WIN32)
-            setenv("VK_ADD_LAYER_PATH", p, 0);
-            setenv("VK_LAYER_PATH", p, 0);
-#endif
-            return;
-        }
-    }
-}
 
 assets::TextureData make_normal_map(uint32_t w = 64u, uint32_t h = 64u) {
     assets::TextureData td{};
@@ -385,7 +367,7 @@ double compute_mad(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b)
 } // namespace
 
 STRATUM_TEST(CrossBackendVisualParity_VulkanGpu0Gpu1_OpenGL46_Software) {
-    ensure_vvl_layer_path_if_present();
+    (void)test::ensure_validation_layer();
     constexpr uint32_t kW = 640u;
     constexpr uint32_t kH = 360u;
 
