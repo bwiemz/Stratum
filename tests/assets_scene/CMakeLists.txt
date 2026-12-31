@@ -250,6 +250,29 @@ target_compile_definitions(test_second_sdk_game_cpu
 
 add_test(NAME test_second_sdk_game_cpu COMMAND test_second_sdk_game_cpu)
 
+add_executable(test_flagship_vertical_slice_cpu
+    test_flagship_vertical_slice_cpu.cpp
+)
+
+target_link_libraries(test_flagship_vertical_slice_cpu
+    PRIVATE
+        stratum_rhi_core
+        stratum_scene_cli
+        stratum_editor_core
+        stratum_runtime_cpu
+)
+
+target_compile_definitions(test_flagship_vertical_slice_cpu
+    PRIVATE
+        STRATUM_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
+        STRATUM_TEST_CMAKE_GENERATOR="${CMAKE_GENERATOR}"
+        STRATUM_TEST_BUILD_CONFIG="$<CONFIG>"
+)
+
+add_test(NAME test_flagship_vertical_slice_cpu COMMAND test_flagship_vertical_slice_cpu)
+
 add_executable(test_deploy_verification
     test_deploy_verification.cpp
 )

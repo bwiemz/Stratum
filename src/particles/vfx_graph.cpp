@@ -112,7 +112,7 @@ std::string json_escape(std::string_view s) {
 
 std::string format_f32(float v) {
     const float clean = (v == 0.0f) ? 0.0f : v;
-    return std::format("{:.6g}", clean);
+    return std::format("{:.9g}", clean);
 }
 
 std::string format_f3(Float3 v) {
@@ -1741,10 +1741,10 @@ void VfxGraphInstance::spawn_particle_in_stage(
             break;
         }
         case VfxEmitterShape::Box: {
-            local_pos = Vec3(
-                (pcg_unorm(rng) * 2.0f - 1.0f) * s.box_extents.x,
-                (pcg_unorm(rng) * 2.0f - 1.0f) * s.box_extents.y,
-                (pcg_unorm(rng) * 2.0f - 1.0f) * s.box_extents.z);
+            const float bx = (pcg_unorm(rng) * 2.0f - 1.0f) * s.box_extents.x;
+            const float by = (pcg_unorm(rng) * 2.0f - 1.0f) * s.box_extents.y;
+            const float bz = (pcg_unorm(rng) * 2.0f - 1.0f) * s.box_extents.z;
+            local_pos = Vec3(bx, by, bz);
             local_dir = perturb_dir(base_dir, radians(s.spread_deg), rng);
             break;
         }
@@ -1787,10 +1787,10 @@ void VfxGraphInstance::spawn_particle_in_stage(
     if (s.render_mode == VfxRenderMode::Mesh && slot < rt.mesh_states.size()) {
         VfxMeshParticleState& ms = rt.mesh_states[slot];
         ms.rotation = quat_from_axis_angle_safe(sample_sphere_dir(rng), init_rot);
-        ms.angular_vel = Vec3(
-            pcg_range(rng, s.mesh.spin_min.x, s.mesh.spin_max.x),
-            pcg_range(rng, s.mesh.spin_min.y, s.mesh.spin_max.y),
-            pcg_range(rng, s.mesh.spin_min.z, s.mesh.spin_max.z));
+        const float sx = pcg_range(rng, s.mesh.spin_min.x, s.mesh.spin_max.x);
+        const float sy = pcg_range(rng, s.mesh.spin_min.y, s.mesh.spin_max.y);
+        const float sz = pcg_range(rng, s.mesh.spin_min.z, s.mesh.spin_max.z);
+        ms.angular_vel = Vec3(sx, sy, sz);
         ms.scale = init_size;
     }
 

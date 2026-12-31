@@ -1,0 +1,32 @@
+scene "AetherFrontiers_ShrineProp" {
+  version: 2
+  settings {
+    gravity: [0, -9.81, 0],
+    ambient: [0.16, 0.20, 0.26],
+    sky_hdr: "proc://sky_citadel",
+    ibl_intensity: 1.15,
+    fog_density: 0.004,
+    fog_height_falloff: 0.08,
+    fog_start: 80.0,
+    fog_color: [0.52, 0.64, 0.78]
+  }
+
+  camera "ShrinePreviewCam" { pos: [0.0, 5.2, 11.0], look_at: [0.0, 1.8, 0.0], fov: 50, near: 0.1, far: 1200, primary: true }
+
+  light "FrontierSun" { type: directional, dir: [0.46, -0.78, -0.42], color: [1.0, 0.94, 0.84], intensity: 3.4, cast_shadows: true }
+  light "ShrineBeaconLight" { type: point, pos: [0.0, 3.4, 0.0], color: [0.22, 0.88, 1.0], intensity: 42.0, range: 28.0, cast_shadows: true }
+
+  entity "ShrinePlinth" {
+    pos: [0.0, 0.4, 0.0], scale: [3.2, 0.8, 3.2]
+    mesh: "proc://cube"
+    material: { albedo: [0.42, 0.44, 0.48, 1.0], metallic: 0.22, roughness: 0.58 }
+    physics: { body: static, mass: 0, shape: box, half_extents: [1.6, 0.4, 1.6], restitution: 0.1, friction: 0.8, collision_layer: 1, collision_mask: 63 }
+  }
+  entity "ShrineCrystalCore" {
+    pos: [0.0, 2.2, 0.0], scale: [0.95, 2.4, 0.95]
+    mesh: "proc://cylinder"
+    material: { albedo: [0.18, 0.82, 0.98, 1.0], metallic: 0.35, roughness: 0.16, emissive: 2.8 }
+    material_graph: "../materials/aether_vanguard.stmat"
+    script: { uri: "../scripts/frontier_rules.stscript", kind: "vm", enabled: true }
+  }
+}

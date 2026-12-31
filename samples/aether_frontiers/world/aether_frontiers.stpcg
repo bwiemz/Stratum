@@ -1,0 +1,410 @@
+{
+  "schema_version": 1,
+  "name": "Stratum_4x4km_Highlands",
+  "seed": 42015,
+  "world_size_m": 4000,
+  "resolution": 513,
+  "height_scale_m": 240,
+  "macro": {
+    "octaves": 6,
+    "base_frequency": 0.000750000006519258,
+    "lacunarity": 2.049999952316284,
+    "gain": 0.5,
+    "ridge_weight": 0.3799999952316284,
+    "warp_strength_m": 180,
+    "temperature_scale": 0.00044999999227002263,
+    "moisture_scale": 0.0005000000237487257,
+    "sea_level_m": 18,
+    "alpine_altitude_m": 148
+  },
+  "erosion": {
+    "enabled": true,
+    "hydraulic_droplets": 40000,
+    "max_droplet_steps": 48,
+    "inertia": 0.11999999731779099,
+    "sediment_capacity_factor": 4,
+    "min_sediment_capacity": 0.009999999776482582,
+    "erode_speed": 0.3499999940395355,
+    "deposit_speed": 0.3499999940395355,
+    "evaporate_speed": 0.019999999552965164,
+    "gravity": 4,
+    "erosion_brush_radius": 2,
+    "thermal_iterations": 24,
+    "talus_angle_deg": 36,
+    "thermal_rate": 0.44999998807907104
+  },
+  "splines": [
+    {
+      "name": "AetherRiver",
+      "kind": "river",
+      "control_points_xz": [
+        [
+          -1750,
+          -1100
+        ],
+        [
+          -980,
+          -620
+        ],
+        [
+          -260,
+          -120
+        ],
+        [
+          180,
+          260
+        ],
+        [
+          620,
+          920
+        ],
+        [
+          1450,
+          1650
+        ]
+      ],
+      "half_width_m": 22,
+      "blend_width_m": 34,
+      "carve_depth_m": 8,
+      "exclusion_margin_m": 8,
+      "samples_per_segment": 24,
+      "place_roadside_lanterns": false,
+      "lantern_spacing_m": 60
+    },
+    {
+      "name": "KingsHighway",
+      "kind": "road",
+      "control_points_xz": [
+        [
+          -1350,
+          -720
+        ],
+        [
+          -680,
+          -420
+        ],
+        [
+          -120,
+          -80
+        ],
+        [
+          320,
+          160
+        ],
+        [
+          720,
+          480
+        ],
+        [
+          1420,
+          840
+        ]
+      ],
+      "half_width_m": 8,
+      "blend_width_m": 16,
+      "carve_depth_m": 0,
+      "exclusion_margin_m": 5,
+      "samples_per_segment": 24,
+      "place_roadside_lanterns": true,
+      "lantern_spacing_m": 140
+    },
+    {
+      "name": "HighlandTrail",
+      "kind": "road",
+      "control_points_xz": [
+        [
+          -680,
+          -420
+        ],
+        [
+          -840,
+          60
+        ],
+        [
+          -1020,
+          580
+        ],
+        [
+          -1240,
+          1180
+        ]
+      ],
+      "half_width_m": 6,
+      "blend_width_m": 12,
+      "carve_depth_m": 0,
+      "exclusion_margin_m": 4,
+      "samples_per_segment": 20,
+      "place_roadside_lanterns": false,
+      "lantern_spacing_m": 60
+    }
+  ],
+  "settlements": [
+    {
+      "name": "Riverwatch",
+      "center_xz": [
+        -680,
+        -420
+      ],
+      "radius_m": 95,
+      "blend_margin_m": 42,
+      "exclusion_margin_m": 8,
+      "plaza_radius_m": 24,
+      "ring_road_width_m": 9,
+      "use_explicit_elevation": false,
+      "target_elevation_m": 0,
+      "building_count": 16,
+      "wall_segment_count": 16,
+      "lantern_count": 12,
+      "npc_spawn_count": 10,
+      "seed_offset": 101
+    },
+    {
+      "name": "MesaOutpost",
+      "center_xz": [
+        720,
+        480
+      ],
+      "radius_m": 85,
+      "blend_margin_m": 38,
+      "exclusion_margin_m": 8,
+      "plaza_radius_m": 20,
+      "ring_road_width_m": 8,
+      "use_explicit_elevation": false,
+      "target_elevation_m": 0,
+      "building_count": 14,
+      "wall_segment_count": 14,
+      "lantern_count": 10,
+      "npc_spawn_count": 8,
+      "seed_offset": 202
+    }
+  ],
+  "scatter_rules": [
+    {
+      "name": "PineTrees",
+      "category": "tree",
+      "mesh_uri": "proc://pine_tree",
+      "albedo": [
+        0.1599999964237213,
+        0.36000001430511475,
+        0.14000000059604645,
+        1
+      ],
+      "roughness": 0.8199999928474426,
+      "metallic": 0,
+      "allowed_biomes": [
+        "temperate_forest",
+        "river_valley",
+        "coastal_wetland"
+      ],
+      "min_height_m": 4,
+      "max_height_m": 165,
+      "min_slope_deg": 0,
+      "max_slope_deg": 30,
+      "min_spacing_m": 28,
+      "density": 0.8799999952316284,
+      "density_noise_freq": 0.0024999999441206455,
+      "density_noise_threshold": 0.25,
+      "min_scale": 1.600000023841858,
+      "max_scale": 2.799999952316284,
+      "align_to_normal": 0.20000000298023224,
+      "wind_strength": 0.11999999731779099,
+      "wind_frequency": 1.2999999523162842,
+      "cull_distance_m": 650,
+      "max_instances": 9000,
+      "cast_shadows": true,
+      "double_sided": true,
+      "respect_exclusion_mask": true,
+      "seed_offset": 1
+    },
+    {
+      "name": "Boulders",
+      "category": "boulder",
+      "mesh_uri": "proc://sphere",
+      "albedo": [
+        0.4399999976158142,
+        0.4300000071525574,
+        0.4099999964237213,
+        1
+      ],
+      "roughness": 0.8600000143051147,
+      "metallic": 0,
+      "allowed_biomes": [
+        "alpine_peak",
+        "arid_mesa",
+        "temperate_forest"
+      ],
+      "min_height_m": -10000,
+      "max_height_m": 10000,
+      "min_slope_deg": 2,
+      "max_slope_deg": 42,
+      "min_spacing_m": 52,
+      "density": 0.7200000286102295,
+      "density_noise_freq": 0.003000000026077032,
+      "density_noise_threshold": 0.30000001192092896,
+      "min_scale": 1.2000000476837158,
+      "max_scale": 3.200000047683716,
+      "align_to_normal": 0.6499999761581421,
+      "wind_strength": 0,
+      "wind_frequency": 1.2999999523162842,
+      "cull_distance_m": 500,
+      "max_instances": 2400,
+      "cast_shadows": true,
+      "double_sided": true,
+      "respect_exclusion_mask": true,
+      "seed_offset": 2
+    },
+    {
+      "name": "CliffSpires",
+      "category": "cliff_prop",
+      "mesh_uri": "proc://monolith",
+      "albedo": [
+        0.36000001430511475,
+        0.3700000047683716,
+        0.4099999964237213,
+        1
+      ],
+      "roughness": 0.800000011920929,
+      "metallic": 0,
+      "allowed_biomes": [
+        "alpine_peak",
+        "arid_mesa"
+      ],
+      "min_height_m": -10000,
+      "max_height_m": 10000,
+      "min_slope_deg": 16,
+      "max_slope_deg": 70,
+      "min_spacing_m": 70,
+      "density": 0.6499999761581421,
+      "density_noise_freq": 0.0020000000949949026,
+      "density_noise_threshold": 0.20000000298023224,
+      "min_scale": 1.5,
+      "max_scale": 3,
+      "align_to_normal": 0.3499999940395355,
+      "wind_strength": 0,
+      "wind_frequency": 1.2999999523162842,
+      "cull_distance_m": 750,
+      "max_instances": 1000,
+      "cast_shadows": true,
+      "double_sided": true,
+      "respect_exclusion_mask": true,
+      "seed_offset": 3
+    },
+    {
+      "name": "GrassClusters",
+      "category": "grass_cluster",
+      "mesh_uri": "proc://grass_tuft",
+      "albedo": [
+        0.23999999463558197,
+        0.5,
+        0.17000000178813934,
+        1
+      ],
+      "roughness": 0.7799999713897705,
+      "metallic": 0,
+      "allowed_biomes": [
+        "temperate_forest",
+        "river_valley",
+        "coastal_wetland"
+      ],
+      "min_height_m": 2,
+      "max_height_m": 135,
+      "min_slope_deg": 0,
+      "max_slope_deg": 28,
+      "min_spacing_m": 24,
+      "density": 0.8500000238418579,
+      "density_noise_freq": 0.004000000189989805,
+      "density_noise_threshold": 0.2199999988079071,
+      "min_scale": 1,
+      "max_scale": 1.7999999523162842,
+      "align_to_normal": 0.6499999761581421,
+      "wind_strength": 0.2199999988079071,
+      "wind_frequency": 1.7999999523162842,
+      "cull_distance_m": 260,
+      "max_instances": 10000,
+      "cast_shadows": true,
+      "double_sided": true,
+      "respect_exclusion_mask": true,
+      "seed_offset": 4
+    },
+    {
+      "name": "AncientRuins",
+      "category": "ruin",
+      "mesh_uri": "proc://cube",
+      "albedo": [
+        0.5799999833106995,
+        0.5400000214576721,
+        0.46000000834465027,
+        1
+      ],
+      "roughness": 0.8399999737739563,
+      "metallic": 0,
+      "allowed_biomes": [
+        "arid_mesa",
+        "temperate_forest",
+        "alpine_peak"
+      ],
+      "min_height_m": -10000,
+      "max_height_m": 10000,
+      "min_slope_deg": 0,
+      "max_slope_deg": 20,
+      "min_spacing_m": 180,
+      "density": 0.550000011920929,
+      "density_noise_freq": 0.001500000013038516,
+      "density_noise_threshold": 0.3499999940395355,
+      "min_scale": 2.4000000953674316,
+      "max_scale": 4.5,
+      "align_to_normal": 0.15000000596046448,
+      "wind_strength": 0,
+      "wind_frequency": 1.2999999523162842,
+      "cull_distance_m": 800,
+      "max_instances": 240,
+      "cast_shadows": true,
+      "double_sided": true,
+      "respect_exclusion_mask": true,
+      "seed_offset": 5
+    },
+    {
+      "name": "RoadsideLanterns",
+      "category": "roadside_lantern",
+      "mesh_uri": "proc://cylinder",
+      "albedo": [
+        0.9599999785423279,
+        0.7799999713897705,
+        0.36000001430511475,
+        1
+      ],
+      "roughness": 0.3499999940395355,
+      "metallic": 0,
+      "allowed_biomes": [],
+      "min_height_m": -10000,
+      "max_height_m": 10000,
+      "min_slope_deg": 0,
+      "max_slope_deg": 32,
+      "min_spacing_m": 110,
+      "density": 1,
+      "density_noise_freq": 0,
+      "density_noise_threshold": 0,
+      "min_scale": 1.100000023841858,
+      "max_scale": 1.2999999523162842,
+      "align_to_normal": 0,
+      "wind_strength": 0,
+      "wind_frequency": 1.2999999523162842,
+      "cull_distance_m": 450,
+      "max_instances": 300,
+      "cast_shadows": true,
+      "double_sided": true,
+      "respect_exclusion_mask": true,
+      "seed_offset": 6
+    }
+  ],
+  "partition": {
+    "cells_x": 4,
+    "cells_z": 4,
+    "load_radius_m": 1150,
+    "unload_radius_m": 1400,
+    "hlod_radius_m": 2600,
+    "max_commits_per_frame": 2,
+    "tile_resolution": 0,
+    "generate_hlod": true
+  }
+}

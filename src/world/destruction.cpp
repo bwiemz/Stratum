@@ -1389,10 +1389,10 @@ Result<DestructionImpactResult> DestructionSystem::apply_impact_damage(
         const float eff_impulse = blast_impulse * imp_scale * std::clamp(ch.mass_fraction * 4.0f, 0.35f, 1.5f);
         const Vec3 lift(0.0f, is_collapsed ? 0.18f : 0.42f, 0.0f);
         const Vec3 impulse_vec = normalize(radial + tangent * (0.28f * tang_sign) + lift) * eff_impulse;
-        const Vec3 ang_vel(
-            crng.next_range(-4.5f, 4.5f),
-            crng.next_range(-5.5f, 5.5f),
-            crng.next_range(-4.5f, 4.5f));
+        const float ang_x = crng.next_range(-4.5f, 4.5f);
+        const float ang_y = crng.next_range(-5.5f, 5.5f);
+        const float ang_z = crng.next_range(-4.5f, 4.5f);
+        const Vec3 ang_vel(ang_x, ang_y, ang_z);
 
         const uint64_t debris_id = next_debris_id_++;
         const ecs::Entity de = world.create_entity();

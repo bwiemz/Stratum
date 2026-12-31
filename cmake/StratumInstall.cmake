@@ -207,6 +207,8 @@ if(_stratum_install_build_deps)
         test_sdk_relocation
         test_second_sdk_game_cpu
         test_second_sdk_game
+        test_flagship_vertical_slice_cpu
+        test_flagship_vertical_slice
     )
         if(TARGET "${_reloc_test}")
             add_dependencies("${_reloc_test}" ${_stratum_install_build_deps})

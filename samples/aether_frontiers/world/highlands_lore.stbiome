@@ -1,0 +1,6 @@
+# Aether Frontiers: Shattered Horizons — 4x4 km Biome Lore Manifest
+world: aether_frontiers_4x4km
+biomes: AlpinePeak,TemperateForest,RiverValley,AridMesa,CoastalWetland
+settlement_0: Riverwatch (-680, -420)
+settlement_1: MesaOutpost (720, 480)
+target_characters: 64

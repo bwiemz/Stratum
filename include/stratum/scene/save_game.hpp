@@ -69,6 +69,8 @@ inline constexpr uint32_t kMaxSaveFractureChunks = 256u;
 inline constexpr uint32_t kMaxSaveDebris = 4096u;
 inline constexpr uint32_t kMaxSaveFoliageBends = 256u;
 inline constexpr uint32_t kMaxSaveSurfaceRipples = 128u;
+inline constexpr uint32_t kMaxSaveVfxGraphs = 64u;
+inline constexpr uint32_t kMaxSaveVfxStages = 32u;
 
 enum class SaveFormat : uint8_t {
     Binary = 0, // Compact binary `.stsave`
@@ -1106,11 +1108,86 @@ struct SaveParticleNameBurst {
     bool operator==(const SaveParticleNameBurst&) const = default;
 };
 
+struct SaveVfxMeshParticleState {
+    Quat rotation{Quat::identity()};
+    Float3 angular_vel{0.0f, 0.0f, 0.0f};
+    float scale = 0.2f;
+
+    constexpr bool operator==(const SaveVfxMeshParticleState&) const = default;
+};
+
+struct SaveVfxPendingBurst {
+    uint32_t count = 0u;
+    uint32_t depth = 0u;
+    bool has_override_pos = false;
+    Float3 override_pos{0.0f, 0.0f, 0.0f};
+    bool has_inherited_vel = false;
+    Float3 inherited_vel{0.0f, 0.0f, 0.0f};
+    float speed_scale = 1.0f;
+
+    constexpr bool operator==(const SaveVfxPendingBurst&) const = default;
+};
+
+struct SaveVfxStageOverride {
+    bool has_spawn_rate_scale = false;
+    float spawn_rate_scale = 1.0f;
+    bool has_curl_strength = false;
+    float curl_strength = 0.0f;
+    bool has_soft_fade_dist = false;
+    float soft_fade_dist = 0.0f;
+    bool has_sub_emitters_enabled = false;
+    bool sub_emitters_enabled = true;
+
+    constexpr bool operator==(const SaveVfxStageOverride&) const = default;
+};
+
+struct SaveVfxStageRuntime {
+    SaveVfxStageOverride live_override{};
+    uint32_t ring_cursor = 0u;
+    uint32_t tick_index = 0u;
+    float elapsed_sec = 0.0f;
+    float spawn_accum = 0.0f;
+    float uv_scroll_offset = 0.0f;
+    uint64_t total_spawned = 0ULL;
+    uint64_t collision_count = 0ULL;
+    uint64_t sub_emit_count = 0ULL;
+    uint32_t alive_count = 0u;
+    uint32_t fired_burst_mask = 0u;
+    uint32_t texture_bindless_id = 0u;
+    uint64_t mesh_asset_id = 0ULL;
+    std::vector<SaveParticleRecord> particles;
+    std::vector<uint32_t> particle_depths;
+    std::vector<SaveVfxMeshParticleState> mesh_states;
+    std::vector<SaveVfxPendingBurst> pending_bursts;
+    std::vector<SaveParticleRibbonPoint> ribbon_points;
+
+    bool operator==(const SaveVfxStageRuntime&) const = default;
+};
+
+struct SaveVfxGraphBinding {
+    EntityId entity_id{};
+    std::string entity_name;
+    std::string source_uri;
+    std::string asset_json;
+    Float3 origin_pos{0.0f, 0.0f, 0.0f};
+    Quat origin_rot{Quat::identity()};
+    float elapsed_sec = 0.0f;
+    uint32_t reload_generation = 0u;
+    uint32_t failed_reload_count = 0u;
+    std::string last_reload_error;
+    bool initialized = false;
+    std::vector<SaveVfxStageRuntime> stages;
+
+    bool operator==(const SaveVfxGraphBinding&) const = default;
+};
+
 struct SaveParticleSystemState {
     uint64_t session_rng_seed = 0ULL;
     std::vector<SaveParticleEmitterRuntime> emitters;
     std::vector<SaveParticleEntityBurst> pre_sync_entity_bursts;
     std::vector<SaveParticleNameBurst> pre_sync_name_bursts;
+    // P2 Rank 18 data-driven .stvfx multi-stage graph snapshots (DET2 feature bit 3 + JSON)
+    std::vector<SaveVfxGraphBinding> vfx_graphs{};
 
     bool operator==(const SaveParticleSystemState&) const = default;
 };

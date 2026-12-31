@@ -106,6 +106,20 @@
       "require_zero_live_bytes": true
     },
     {
+      "scene": "aether_frontiers",
+      "backend": "vulkan",
+      "max_avg_frame_ms": 8.33,
+      "max_p50_frame_ms": 8.33,
+      "max_p95_frame_ms": 12.50,
+      "max_p99_frame_ms": 18.00,
+      "max_cpu_frame_ms": 8.33,
+      "max_gpu_frame_ms": 6.50,
+      "max_peak_ram_mib": 768.0,
+      "max_peak_vram_mib": 512.0,
+      "max_draw_calls": 4000,
+      "require_zero_live_bytes": true
+    },
+    {
       "scene": "*",
       "backend": "vulkan",
       "max_avg_frame_ms": 16.67,

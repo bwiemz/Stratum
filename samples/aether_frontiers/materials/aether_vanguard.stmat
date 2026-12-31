@@ -1,0 +1,65 @@
+material "AetherFrontiersVanguardShader" {
+  version: 2
+  alpha_mode: "opaque"
+  alpha_cutoff: 0.5
+
+  node 1 "AetherCyan" {
+    kind: ConstantColor
+    pos: [80, 100]
+    color: [0.14, 0.78, 0.98, 1.0]
+  }
+
+  node 2 "SunlitAmber" {
+    kind: ConstantColor
+    pos: [80, 240]
+    color: [0.98, 0.68, 0.20, 1.0]
+  }
+
+  node 3 "EdgeFresnel" {
+    kind: Fresnel
+    pos: [80, 380]
+    power: 2.3
+    bias: 0.14
+  }
+
+  # External plugin material node registered by AetherFrontiersPlugin!
+  node 4 "PluginAetherPulse" {
+    kind: Custom
+    pos: [360, 220]
+    custom_type: "FrontiersAetherPulse"
+    a: 3.4
+    t: 0.30
+  }
+
+  node 5 "EmissiveScale" {
+    kind: Math
+    pos: [600, 300]
+    op: Mul
+    a: 0.0
+    b: 1.45
+  }
+
+  node 6 "Master" {
+    kind: MasterPBR
+    pos: [840, 220]
+    base_color: [0.18, 0.70, 0.92]
+    metallic: 0.38
+    roughness: 0.20
+    ao: 1.0
+    emissive: [0.0, 0.0, 0.0]
+    clearcoat: 0.95
+    clearcoat_roughness: 0.08
+    sheen: 0.30
+    sheen_color: [0.76, 0.94, 1.0]
+    subsurface: 0.40
+    subsurface_color: [0.16, 0.76, 0.98]
+    opacity: 1.0
+  }
+
+  link 1.rgb -> 4.a
+  link 2.rgb -> 4.b
+  link 3.value -> 4.t
+  link 4.out -> 6.BaseColor
+  link 4.out -> 5.a
+  link 5.out -> 6.Emissive
+}

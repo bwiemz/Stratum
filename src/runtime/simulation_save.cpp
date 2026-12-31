@@ -4,6 +4,7 @@
 #include "stratum/core/hash.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/particles/vfx_graph.hpp"
 #include "stratum/physics/cloth_sim.hpp"
 #include "stratum/physics/hair_sim.hpp"
 #include "stratum/scene/material_graph.hpp"
@@ -678,12 +679,82 @@ scene::SaveParticleSystemState to_save_particles(const particles::ParticleSystem
             scene::SaveParticleBurst{b.count, b.has_override_pos, b.override_pos.to_float3()}
         });
     }
+    out.vfx_graphs.reserve(snap.vfx_graphs.size());
+    for (const auto& sg : snap.vfx_graphs) {
+        if (!sg.graph_snapshot) continue;
+        const auto& gs = *std::static_pointer_cast<const particles::VfxGraphInstance::Snapshot>(sg.graph_snapshot);
+        scene::SaveVfxGraphBinding dst{};
+        dst.entity_id = scene::EntityId{sg.pid_hi, sg.pid_lo};
+        dst.entity_name = sg.entity_name;
+        dst.source_uri = sg.source_uri;
+        dst.asset_json = gs.initialized ? particles::serialize_stvfx_json(gs.asset, false) : std::string{};
+        dst.origin_pos = gs.origin_pos.to_float3();
+        dst.origin_rot = gs.origin_rot;
+        dst.elapsed_sec = gs.elapsed_sec;
+        dst.reload_generation = gs.reload_generation;
+        dst.failed_reload_count = gs.failed_reload_count;
+        dst.last_reload_error = gs.last_reload_error;
+        dst.initialized = gs.initialized;
+        dst.stages.reserve(gs.stages.size());
+        for (const auto& rt : gs.stages) {
+            scene::SaveVfxStageRuntime s{};
+            s.live_override.has_spawn_rate_scale = rt.live_override.spawn_rate_scale.has_value();
+            s.live_override.spawn_rate_scale = rt.live_override.spawn_rate_scale.value_or(1.0f);
+            s.live_override.has_curl_strength = rt.live_override.curl_strength.has_value();
+            s.live_override.curl_strength = rt.live_override.curl_strength.value_or(0.0f);
+            s.live_override.has_soft_fade_dist = rt.live_override.soft_fade_dist.has_value();
+            s.live_override.soft_fade_dist = rt.live_override.soft_fade_dist.value_or(0.0f);
+            s.live_override.has_sub_emitters_enabled = rt.live_override.sub_emitters_enabled.has_value();
+            s.live_override.sub_emitters_enabled = rt.live_override.sub_emitters_enabled.value_or(true);
+            s.ring_cursor = rt.ring_cursor;
+            s.tick_index = rt.tick_index;
+            s.elapsed_sec = rt.elapsed_sec;
+            s.spawn_accum = rt.spawn_accum;
+            s.uv_scroll_offset = rt.uv_scroll_offset;
+            s.total_spawned = rt.total_spawned;
+            s.collision_count = rt.collision_count;
+            s.sub_emit_count = rt.sub_emit_count;
+            s.alive_count = rt.alive_count;
+            s.fired_burst_mask = rt.fired_burst_mask;
+            s.texture_bindless_id = rt.texture_bindless_id;
+            s.mesh_asset_id = rt.mesh_asset_id;
+            s.particles.reserve(rt.particles.size());
+            for (const auto& p : rt.particles) {
+                s.particles.push_back(scene::SaveParticleRecord{
+                    p.pos_age, p.vel_lifetime, p.color, p.size_rot_ang_flags
+                });
+            }
+            s.particle_depths.assign(rt.particle_depths.begin(), rt.particle_depths.end());
+            s.mesh_states.reserve(rt.mesh_states.size());
+            for (const auto& ms : rt.mesh_states) {
+                s.mesh_states.push_back(scene::SaveVfxMeshParticleState{
+                    ms.rotation, ms.angular_vel.to_float3(), ms.scale
+                });
+            }
+            s.pending_bursts.reserve(rt.pending_bursts.size());
+            for (const auto& pb : rt.pending_bursts) {
+                s.pending_bursts.push_back(scene::SaveVfxPendingBurst{
+                    pb.count, pb.depth, pb.has_override_pos, pb.override_pos.to_float3(),
+                    pb.has_inherited_vel, pb.inherited_vel.to_float3(), pb.speed_scale
+                });
+            }
+            const auto& rpts = rt.ribbon.points();
+            s.ribbon_points.reserve(rpts.size());
+            for (const auto& rp : rpts) {
+                s.ribbon_points.push_back(scene::SaveParticleRibbonPoint{
+                    rp.position.to_float3(), rp.age, rp.max_age
+                });
+            }
+            dst.stages.push_back(std::move(s));
+        }
+        out.vfx_graphs.push_back(std::move(dst));
+    }
     return out;
 }
 
-particles::ParticleSystemSnapshot from_save_particles(const scene::SaveParticleSystemState& src,
-                                                      const ecs::World& world,
-                                                      const scene::EntityMap& emap) {
+Result<particles::ParticleSystemSnapshot> from_save_particles(const scene::SaveParticleSystemState& src,
+                                                              const ecs::World& world,
+                                                              const scene::EntityMap& emap) {
     particles::ParticleSystemSnapshot out{};
     out.session_rng_seed = src.session_rng_seed;
     out.emitters.reserve(src.emitters.size());
@@ -751,6 +822,122 @@ particles::ParticleSystemSnapshot from_save_particles(const scene::SaveParticleS
         out.pre_sync_name_bursts.emplace_back(
             nb.entity_name,
             particles::PendingBurst{nb.burst.count, nb.burst.has_override_pos, Vec3(nb.burst.override_pos)});
+    }
+    out.vfx_graphs.reserve(src.vfx_graphs.size());
+    for (const auto& sv : src.vfx_graphs) {
+        if (!sv.initialized) {
+            continue;
+        }
+        if (sv.asset_json.empty()) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError, "Initialized saved vfx_graph missing asset_json"));
+        }
+        auto parsed_asset = particles::parse_stvfx_json(sv.asset_json);
+        if (!parsed_asset) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "Corrupt saved vfx_graph asset_json: " + parsed_asset.error().message));
+        }
+        if (sv.stages.size() != parsed_asset->stages.size()) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                "Saved vfx_graph stage count does not match asset definition"));
+        }
+        particles::ParticleSystemSnapshot::SavedVfxGraph sg{};
+        sg.pid_hi = sv.entity_id.hi;
+        sg.pid_lo = sv.entity_id.lo;
+        sg.entity_name = sv.entity_name;
+        sg.source_uri = sv.source_uri;
+        sg.entity = pid_to_entity(world, emap, sv.entity_id);
+        if (!sg.entity.is_valid() && !sv.entity_name.empty()) {
+            if (auto it = emap.entities.find(sv.entity_name);
+                it != emap.entities.end() && world.is_alive(it->second)) {
+                sg.entity = it->second;
+            }
+        }
+        auto gs = std::make_shared<particles::VfxGraphInstance::Snapshot>();
+        gs->asset = std::move(*parsed_asset);
+        gs->origin_pos = Vec3(sv.origin_pos);
+        gs->origin_rot = sv.origin_rot;
+        gs->elapsed_sec = sv.elapsed_sec;
+        gs->reload_generation = sv.reload_generation;
+        gs->failed_reload_count = sv.failed_reload_count;
+        gs->last_reload_error = sv.last_reload_error;
+        gs->initialized = sv.initialized;
+        gs->stages.reserve(sv.stages.size());
+        for (size_t si = 0u; si < sv.stages.size(); ++si) {
+            const auto& ss = sv.stages[si];
+            const auto& stage_cfg = gs->asset.stages[si];
+            const uint32_t cap = stage_cfg.max_particles;
+            if (ss.particles.size() != cap ||
+                ss.particle_depths.size() != cap ||
+                (stage_cfg.render_mode == particles::VfxRenderMode::Mesh && ss.mesh_states.size() != cap) ||
+                ss.alive_count > cap ||
+                !std::isfinite(ss.elapsed_sec) || ss.elapsed_sec < 0.0f ||
+                !std::isfinite(ss.spawn_accum) || ss.spawn_accum < 0.0f ||
+                !std::isfinite(ss.uv_scroll_offset)) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    "Saved vfx_graph stage state violates capacity or numeric bounds"));
+            }
+            particles::VfxStageRuntime rt{};
+            rt.stage = stage_cfg;
+            if (ss.live_override.has_spawn_rate_scale) rt.live_override.spawn_rate_scale = ss.live_override.spawn_rate_scale;
+            if (ss.live_override.has_curl_strength) rt.live_override.curl_strength = ss.live_override.curl_strength;
+            if (ss.live_override.has_soft_fade_dist) rt.live_override.soft_fade_dist = ss.live_override.soft_fade_dist;
+            if (ss.live_override.has_sub_emitters_enabled) rt.live_override.sub_emitters_enabled = ss.live_override.sub_emitters_enabled;
+            rt.ring_cursor = ss.ring_cursor;
+            rt.tick_index = ss.tick_index;
+            rt.elapsed_sec = ss.elapsed_sec;
+            rt.spawn_accum = ss.spawn_accum;
+            rt.uv_scroll_offset = ss.uv_scroll_offset;
+            rt.total_spawned = ss.total_spawned;
+            rt.collision_count = ss.collision_count;
+            rt.sub_emit_count = ss.sub_emit_count;
+            rt.alive_count = ss.alive_count;
+            rt.fired_burst_mask = ss.fired_burst_mask;
+            rt.texture_bindless_id = ss.texture_bindless_id;
+            rt.mesh_asset_id = ss.mesh_asset_id;
+            rt.particles.reserve(ss.particles.size());
+            for (const auto& p : ss.particles) {
+                particles::GpuParticle gp{};
+                gp.pos_age = p.pos_age;
+                gp.vel_lifetime = p.vel_lifetime;
+                gp.color = p.color;
+                gp.size_rot_ang_flags = p.size_rot_ang_flags;
+                rt.particles.push_back(gp);
+            }
+            rt.particle_depths.assign(ss.particle_depths.begin(), ss.particle_depths.end());
+            rt.mesh_states.reserve(ss.mesh_states.size());
+            for (const auto& ms : ss.mesh_states) {
+                rt.mesh_states.push_back(particles::VfxMeshParticleState{
+                    ms.rotation, Vec3(ms.angular_vel), ms.scale
+                });
+            }
+            rt.pending_bursts.reserve(ss.pending_bursts.size());
+            for (const auto& pb : ss.pending_bursts) {
+                rt.pending_bursts.push_back(particles::VfxPendingBurst{
+                    pb.count, pb.depth, pb.has_override_pos, Vec3(pb.override_pos),
+                    pb.has_inherited_vel, Vec3(pb.inherited_vel), pb.speed_scale
+                });
+            }
+            if (!ss.ribbon_points.empty()) {
+                std::vector<particles::RibbonPoint> rpts;
+                rpts.reserve(ss.ribbon_points.size());
+                for (const auto& rp : ss.ribbon_points) {
+                    if (!std::isfinite(rp.age) || rp.age < 0.0f ||
+                        !std::isfinite(rp.max_age) || rp.max_age <= 0.0f) {
+                        return std::unexpected(make_error(
+                            ErrorCode::ValidationError, "Saved vfx_graph ribbon point has invalid age/max_age"));
+                    }
+                    rpts.push_back(particles::RibbonPoint{Vec3(rp.position), rp.age, rp.max_age});
+                }
+                rt.ribbon.set_points(rpts);
+            }
+            gs->stages.push_back(std::move(rt));
+        }
+        sg.graph_snapshot = std::move(gs);
+        out.vfx_graphs.push_back(std::move(sg));
     }
     return out;
 }
@@ -3788,6 +3975,18 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
         env_interaction_.clear();
     }
 
+    // Phase 5d: Pre-validate & stage Rank 18 particle / .stvfx graph snapshots BEFORE Atomic Commit
+    // so any corrupt .stvfx JSON or stage/capacity mismatch triggers a clean transactional rollback!
+    std::optional<particles::ParticleSystemSnapshot> staged_particles;
+    if (config_.enable_particles && save.particles.has_value()) {
+        auto pres = from_save_particles(*save.particles, world_, entity_map_);
+        if (!pres) {
+            rollback_to_checkpoint();
+            return std::unexpected(pres.error());
+        }
+        staged_particles = std::move(*pres);
+    }
+
     // =========================================================================
     // ATOMIC COMMIT (Infallible post-restore finalization — Phases 1–5 ALL OK!)
     // =========================================================================
@@ -3917,8 +4116,8 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
         streamer_->prune_dead_entities();
     }
     if (config_.enable_particles) {
-        if (save.particles.has_value()) {
-            particles_.restore_snapshot(from_save_particles(*save.particles, world_, entity_map_), world_);
+        if (staged_particles.has_value()) {
+            particles_.restore_snapshot(*staged_particles, world_);
             if (host_hooks && host_hooks->reset_gpu_particles) {
                 host_hooks->reset_gpu_particles();
             }
@@ -3962,14 +4161,18 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
     if (host_hooks && host_hooks->reset_gpu_cloth_and_atmosphere) {
         host_hooks->reset_gpu_cloth_and_atmosphere();
     }
-    // Second-pass Rank 8 HandIK target_entity resolution & post-propagation procedural IK refresh
+    // Second-pass Rank 8 HandIK target_entity resolution & post-propagation procedural IK / retarget refresh
     // (all entities & propagated world transforms now exist!).
     if (anim_) {
         bool any_adv_anim = false;
         for (const scene::SaveEntitySnapshot& se : save.entities) {
-            if (!se.skinned_mesh || !se.skinned_mesh->advanced_anim) continue;
+            if (!se.skinned_mesh) continue;
             const ecs::Entity target = pid_to_entity(world_, entity_map_, se.id);
             if (!target.is_valid()) continue;
+            if (anim_->has_entity_retargeter(target)) {
+                any_adv_anim = true;
+            }
+            if (!se.skinned_mesh->advanced_anim) continue;
             const auto& adv = *se.skinned_mesh->advanced_anim;
             any_adv_anim = true;
             if (!adv.hand_iks.empty()) {

@@ -1,0 +1,100 @@
+behavior_tree "FrontiersSquadBehavior" {
+  version: 1
+  root: 16
+
+  node 16 "SquadRoot" {
+    kind: Sequence
+    children: [13, 1]
+  }
+
+  node 1 "SquadDecision" {
+    kind: Selector
+    children: [2, 7]
+  }
+
+  node 2 "HasHeroTarget" {
+    kind: Condition
+    children: [3]
+    key: "has_target"
+    op: ==
+    value: Bool true
+  }
+
+  node 3 "EngageVanguard" {
+    kind: Sequence
+    children: [4, 5, 6]
+  }
+
+  node 4 "SetCombatMode" {
+    kind: SetBlackboard
+    key: "mode"
+    value: String "engage_vanguard"
+  }
+
+  node 5 "CloseDistance" {
+    kind: MoveTo
+    target_key: "target_pos"
+    target_pos: [0.0, 0.0, 0.0]
+    arrival_tolerance: 1.40
+    speed_scale: 1.10
+  }
+
+  node 6 "StrikeCooldown" {
+    kind: Cooldown
+    children: [11]
+    cooldown: 0.35
+  }
+
+  node 7 "PatrolSettlement" {
+    kind: Sequence
+    children: [8, 9, 10]
+  }
+
+  node 8 "SetPatrolMode" {
+    kind: SetBlackboard
+    key: "mode"
+    value: String "patrol_settlement"
+  }
+
+  node 9 "MoveToPost" {
+    kind: MoveTo
+    target_key: "patrol_pos"
+    target_pos: [0.0, 0.0, 0.0]
+    arrival_tolerance: 1.60
+    speed_scale: 0.90
+  }
+
+  node 10 "PatrolCooldown" {
+    kind: Cooldown
+    children: [12]
+    cooldown: 0.30
+  }
+
+  node 11 "CombatPause" {
+    kind: Wait
+    duration: 0.12
+  }
+
+  node 12 "PatrolPause" {
+    kind: Wait
+    duration: 0.15
+  }
+
+  # Custom plugin BT leaf ("FrontiersSquadFlank") with clean fallback when --no-plugin is active
+  node 13 "FrontiersFlankPluginHook" {
+    kind: Selector
+    children: [14, 15]
+  }
+
+  node 14 "FrontiersFlankLeaf" {
+    kind: CustomLeaf
+    custom_type: "FrontiersSquadFlank"
+    arg: "zone" = "mesa_outpost_ridge"
+  }
+
+  node 15 "FrontiersFlankFallback" {
+    kind: SetBlackboard
+    key: "frontiers_flank_fallback"
+    value: Bool true
+  }
+}

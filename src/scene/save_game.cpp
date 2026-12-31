@@ -98,7 +98,8 @@ constexpr uint8_t kDet2EntValidMask  = 0x3Fu;
 constexpr uint32_t kDet2FeatBitV2Sequence     = 1u << 0;
 constexpr uint32_t kDet2FeatBitWorldOrigin    = 1u << 1;
 constexpr uint32_t kDet2FeatBitDestructionEnv = 1u << 2;
-constexpr uint32_t kDet2FeatValidMask         = 0x07u;
+constexpr uint32_t kDet2FeatBitVfxGraphs      = 1u << 3;
+constexpr uint32_t kDet2FeatValidMask         = 0x0Fu;
 
 constexpr uint32_t kMaxSaveAdvAnimJoints = 256u;
 
@@ -422,6 +423,10 @@ struct ByteReader {
     return data.destruction_env.has_value() && !data.destruction_env->is_empty();
 }
 
+[[nodiscard]] bool has_vfx_graphs_extension(const SaveGameData& data) noexcept {
+    return data.particles.has_value() && !data.particles->vfx_graphs.empty();
+}
+
 [[nodiscard]] bool has_determinism_extensions(const SaveGameData& data) noexcept {
     if (data.meta.prefab_spawn_seq != 0ULL ||
         data.meta.physics_rng_state != 0ULL ||
@@ -430,6 +435,7 @@ struct ByteReader {
         has_v2_sequence_extensions(data) ||
         has_world_origin_extension(data) ||
         has_destruction_env_extension(data) ||
+        has_vfx_graphs_extension(data) ||
         !data.physics_active_pairs.empty() ||
         !data.physics_joints.empty() ||
         data.particles.has_value() ||
@@ -1507,6 +1513,29 @@ void canonicalize_save_copy(SaveGameData& data) {
             em.spawn_accum = canonical_f32(em.spawn_accum);
             em.burst_timer = canonical_f32(em.burst_timer);
         }
+        std::sort(ps.vfx_graphs.begin(), ps.vfx_graphs.end(),
+                  [](const SaveVfxGraphBinding& a, const SaveVfxGraphBinding& b) noexcept {
+                      if (a.entity_id != b.entity_id) return a.entity_id < b.entity_id;
+                      if (a.entity_name != b.entity_name) return a.entity_name < b.entity_name;
+                      return a.source_uri < b.source_uri;
+                  });
+        for (auto& vg : ps.vfx_graphs) {
+            vg.elapsed_sec = canonical_f32(vg.elapsed_sec);
+            for (auto& st : vg.stages) {
+                st.live_override.spawn_rate_scale = canonical_f32(st.live_override.spawn_rate_scale);
+                st.live_override.curl_strength = canonical_f32(st.live_override.curl_strength);
+                st.live_override.soft_fade_dist = canonical_f32(st.live_override.soft_fade_dist);
+                st.elapsed_sec = canonical_f32(st.elapsed_sec);
+                st.spawn_accum = canonical_f32(st.spawn_accum);
+                st.uv_scroll_offset = canonical_f32(st.uv_scroll_offset);
+                for (auto& ms : st.mesh_states) {
+                    ms.scale = canonical_f32(ms.scale);
+                }
+                for (auto& pb : st.pending_bursts) {
+                    pb.speed_scale = canonical_f32(pb.speed_scale);
+                }
+            }
+        }
     }
 
     if (data.crowd) {
@@ -1953,7 +1982,8 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
         const bool emit_v2_seq = has_v2_sequence_extensions(data);
         const bool emit_world_origin = has_world_origin_extension(data);
         const bool emit_destruction_env = has_destruction_env_extension(data);
-        const uint32_t det2_ver = (emit_world_origin || emit_destruction_env)
+        const bool emit_vfx_graphs = has_vfx_graphs_extension(data);
+        const uint32_t det2_ver = (emit_world_origin || emit_destruction_env || emit_vfx_graphs)
             ? 3u
             : (emit_v2_seq ? 2u : 1u);
         write_u32_le(out, kDeterminismExtSectionTag);
@@ -2316,12 +2346,13 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
             }
         }
 
-        // 7j. Rank 12 v2 cinematic sequence state, Rank 16 LWC WorldOriginState, & Rank 17 DestructionEnv
+        // 7j. Rank 12 v2 cinematic sequence state, Rank 16 LWC WorldOriginState, Rank 17 DestructionEnv, & Rank 18 VfxGraphs
         if (det2_ver >= 3u) {
             uint32_t feat_bits = 0u;
             if (emit_v2_seq) feat_bits |= kDet2FeatBitV2Sequence;
             if (emit_world_origin) feat_bits |= kDet2FeatBitWorldOrigin;
             if (emit_destruction_env) feat_bits |= kDet2FeatBitDestructionEnv;
+            if (emit_vfx_graphs) feat_bits |= kDet2FeatBitVfxGraphs;
             write_u32_le(out, feat_bits);
         }
         if (emit_v2_seq && data.meta.active_sequence) {
@@ -2482,6 +2513,80 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
                 write_f32_le(out, sr.decay);
                 write_f32_le(out, sr.age_sec);
                 write_u32_le(out, sr.ripple_id);
+            }
+        }
+        if (emit_vfx_graphs && data.particles) {
+            const auto& vgs = data.particles->vfx_graphs;
+            write_u32_le(out, static_cast<uint32_t>(vgs.size()));
+            for (const auto& vg : vgs) {
+                write_entity_id_le(out, vg.entity_id);
+                write_string_le(out, vg.entity_name);
+                write_string_le(out, vg.source_uri);
+                write_string_le(out, vg.asset_json);
+                write_f3_le(out, vg.origin_pos);
+                write_quat_le(out, vg.origin_rot);
+                write_f32_le(out, vg.elapsed_sec);
+                write_u32_le(out, vg.reload_generation);
+                write_u32_le(out, vg.failed_reload_count);
+                write_string_le(out, vg.last_reload_error);
+                write_u8(out, vg.initialized ? 1u : 0u);
+                write_u32_le(out, static_cast<uint32_t>(vg.stages.size()));
+                for (const auto& st : vg.stages) {
+                    const uint8_t ov_mask =
+                        (st.live_override.has_spawn_rate_scale ? 1u : 0u) |
+                        (st.live_override.has_curl_strength ? 2u : 0u) |
+                        (st.live_override.has_soft_fade_dist ? 4u : 0u) |
+                        (st.live_override.has_sub_emitters_enabled ? 8u : 0u);
+                    write_u8(out, ov_mask);
+                    write_f32_le(out, st.live_override.spawn_rate_scale);
+                    write_f32_le(out, st.live_override.curl_strength);
+                    write_f32_le(out, st.live_override.soft_fade_dist);
+                    write_u8(out, st.live_override.sub_emitters_enabled ? 1u : 0u);
+                    write_u32_le(out, st.ring_cursor);
+                    write_u32_le(out, st.tick_index);
+                    write_f32_le(out, st.elapsed_sec);
+                    write_f32_le(out, st.spawn_accum);
+                    write_f32_le(out, st.uv_scroll_offset);
+                    write_u64_le(out, st.total_spawned);
+                    write_u64_le(out, st.collision_count);
+                    write_u64_le(out, st.sub_emit_count);
+                    write_u32_le(out, st.alive_count);
+                    write_u32_le(out, st.fired_burst_mask);
+                    write_u32_le(out, st.texture_bindless_id);
+                    write_u64_le(out, st.mesh_asset_id);
+
+                    write_u32_le(out, static_cast<uint32_t>(st.particles.size()));
+                    for (const auto& p : st.particles) {
+                        write_f4_le(out, p.pos_age);
+                        write_f4_le(out, p.vel_lifetime);
+                        write_f4_le(out, p.color);
+                        write_f4_le(out, p.size_rot_ang_flags);
+                    }
+                    write_u32_le(out, static_cast<uint32_t>(st.particle_depths.size()));
+                    for (uint32_t d : st.particle_depths) write_u32_le(out, d);
+                    write_u32_le(out, static_cast<uint32_t>(st.mesh_states.size()));
+                    for (const auto& ms : st.mesh_states) {
+                        write_quat_le(out, ms.rotation);
+                        write_f3_le(out, ms.angular_vel);
+                        write_f32_le(out, ms.scale);
+                    }
+                    write_u32_le(out, static_cast<uint32_t>(st.pending_bursts.size()));
+                    for (const auto& pb : st.pending_bursts) {
+                        write_u32_le(out, pb.count);
+                        write_u32_le(out, pb.depth);
+                        write_u8(out, pb.has_override_pos ? 1u : 0u);
+                        write_f3_le(out, pb.override_pos);
+                        write_u8(out, pb.has_inherited_vel ? 1u : 0u);
+                        write_f3_le(out, pb.inherited_vel);
+                        write_f32_le(out, pb.speed_scale);
+                    }
+                    write_u32_le(out, static_cast<uint32_t>(st.ribbon_points.size()));
+                    for (const auto& rp : st.ribbon_points) {
+                        write_f3_le(out, rp.position);
+                        write_f32_le(out, rp.age);
+                        write_f32_le(out, rp.max_age);
+                    }
+                }
             }
         }
     }
@@ -3897,6 +4002,135 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
                     }
                 }
                 out.destruction_env = std::move(de);
+            }
+            if ((det2_feat_bits & kDet2FeatBitVfxGraphs) != 0u) {
+                if (!out.particles.has_value()) {
+                    out.particles.emplace();
+                }
+                uint32_t vg_cnt = 0u;
+                if (!r.read_u32_le(vg_cnt) || vg_cnt > kMaxSaveVfxGraphs || !r.has_at_least(vg_cnt, 64u)) {
+                    return fail("Corrupt DET2 vfx_graphs count");
+                }
+                auto& vgs = out.particles->vfx_graphs;
+                vgs.resize(vg_cnt);
+                for (uint32_t vi = 0u; vi < vg_cnt; ++vi) {
+                    auto& vg = vgs[vi];
+                    uint32_t st_cnt = 0u;
+                    if (!r.read_entity_id_le(vg.entity_id) ||
+                        !r.read_string_le(vg.entity_name) ||
+                        !r.read_string_le(vg.source_uri) ||
+                        !r.read_string_le(vg.asset_json) ||
+                        !r.read_f3_le(vg.origin_pos) ||
+                        !r.read_quat_le(vg.origin_rot) ||
+                        !r.read_f32_le(vg.elapsed_sec) ||
+                        !r.read_u32_le(vg.reload_generation) ||
+                        !r.read_u32_le(vg.failed_reload_count) ||
+                        !r.read_string_le(vg.last_reload_error) ||
+                        !r.read_bool(vg.initialized) ||
+                        !r.read_u32_le(st_cnt) || st_cnt > kMaxSaveVfxStages ||
+                        !r.has_at_least(st_cnt, 64u)) {
+                        return fail("Corrupt DET2 vfx_graph header");
+                    }
+                    vg.stages.resize(st_cnt);
+                    for (uint32_t si = 0u; si < st_cnt; ++si) {
+                        auto& st = vg.stages[si];
+                        uint8_t ov_mask = 0u;
+                        uint32_t p_cnt = 0u;
+                        uint32_t d_cnt = 0u;
+                        uint32_t m_cnt = 0u;
+                        uint32_t pb_cnt = 0u;
+                        uint32_t rp_cnt = 0u;
+                        if (!r.read_u8(ov_mask) || (ov_mask & ~0x0Fu) != 0u ||
+                            !r.read_f32_le(st.live_override.spawn_rate_scale) ||
+                            !r.read_f32_le(st.live_override.curl_strength) ||
+                            !r.read_f32_le(st.live_override.soft_fade_dist) ||
+                            !r.read_bool(st.live_override.sub_emitters_enabled) ||
+                            !r.read_u32_le(st.ring_cursor) ||
+                            !r.read_u32_le(st.tick_index) ||
+                            !r.read_f32_le(st.elapsed_sec) ||
+                            !r.read_f32_le(st.spawn_accum) ||
+                            !r.read_f32_le(st.uv_scroll_offset) ||
+                            !r.read_u64_le(st.total_spawned) ||
+                            !r.read_u64_le(st.collision_count) ||
+                            !r.read_u64_le(st.sub_emit_count) ||
+                            !r.read_u32_le(st.alive_count) ||
+                            !r.read_u32_le(st.fired_burst_mask) ||
+                            !r.read_u32_le(st.texture_bindless_id) ||
+                            !r.read_u64_le(st.mesh_asset_id)) {
+                            return fail("Corrupt DET2 vfx_graph stage header");
+                        }
+                        st.live_override.has_spawn_rate_scale = (ov_mask & 1u) != 0u;
+                        st.live_override.has_curl_strength = (ov_mask & 2u) != 0u;
+                        st.live_override.has_soft_fade_dist = (ov_mask & 4u) != 0u;
+                        st.live_override.has_sub_emitters_enabled = (ov_mask & 8u) != 0u;
+
+                        if (!r.read_u32_le(p_cnt) || p_cnt > kMaxSaveParticlesPerEmitter ||
+                            !r.has_at_least(p_cnt, 64u)) {
+                            return fail("Corrupt DET2 vfx_graph particles count");
+                        }
+                        st.particles.resize(p_cnt);
+                        for (uint32_t pi = 0u; pi < p_cnt; ++pi) {
+                            if (!r.read_f4_le(st.particles[pi].pos_age) ||
+                                !r.read_f4_le(st.particles[pi].vel_lifetime) ||
+                                !r.read_f4_le(st.particles[pi].color) ||
+                                !r.read_f4_le(st.particles[pi].size_rot_ang_flags)) {
+                                return fail("Corrupt DET2 vfx_graph particle record");
+                            }
+                        }
+                        if (!r.read_u32_le(d_cnt) || d_cnt > kMaxSaveParticlesPerEmitter ||
+                            !r.has_at_least(d_cnt, 4u)) {
+                            return fail("Corrupt DET2 vfx_graph particle_depths count");
+                        }
+                        st.particle_depths.resize(d_cnt);
+                        for (uint32_t di = 0u; di < d_cnt; ++di) {
+                            if (!r.read_u32_le(st.particle_depths[di])) {
+                                return fail("Corrupt DET2 vfx_graph particle_depth");
+                            }
+                        }
+                        if (!r.read_u32_le(m_cnt) || m_cnt > kMaxSaveParticlesPerEmitter ||
+                            !r.has_at_least(m_cnt, 32u)) {
+                            return fail("Corrupt DET2 vfx_graph mesh_states count");
+                        }
+                        st.mesh_states.resize(m_cnt);
+                        for (uint32_t mi = 0u; mi < m_cnt; ++mi) {
+                            if (!r.read_quat_le(st.mesh_states[mi].rotation) ||
+                                !r.read_f3_le(st.mesh_states[mi].angular_vel) ||
+                                !r.read_f32_le(st.mesh_states[mi].scale)) {
+                                return fail("Corrupt DET2 vfx_graph mesh_state");
+                            }
+                        }
+                        if (!r.read_u32_le(pb_cnt) || pb_cnt > kMaxSavePendingEvents ||
+                            !r.has_at_least(pb_cnt, 38u)) {
+                            return fail("Corrupt DET2 vfx_graph pending_bursts count");
+                        }
+                        st.pending_bursts.resize(pb_cnt);
+                        for (uint32_t bi = 0u; bi < pb_cnt; ++bi) {
+                            auto& pb = st.pending_bursts[bi];
+                            if (!r.read_u32_le(pb.count) ||
+                                !r.read_u32_le(pb.depth) ||
+                                !r.read_bool(pb.has_override_pos) ||
+                                !r.read_f3_le(pb.override_pos) ||
+                                !r.read_bool(pb.has_inherited_vel) ||
+                                !r.read_f3_le(pb.inherited_vel) ||
+                                !r.read_f32_le(pb.speed_scale)) {
+                                return fail("Corrupt DET2 vfx_graph pending_burst");
+                            }
+                        }
+                        if (!r.read_u32_le(rp_cnt) || rp_cnt > kMaxSaveRibbonPoints ||
+                            !r.has_at_least(rp_cnt, 20u)) {
+                            return fail("Corrupt DET2 vfx_graph ribbon_points count");
+                        }
+                        st.ribbon_points.resize(rp_cnt);
+                        for (uint32_t ri = 0u; ri < rp_cnt; ++ri) {
+                            auto& rp = st.ribbon_points[ri];
+                            if (!r.read_f3_le(rp.position) ||
+                                !r.read_f32_le(rp.age) ||
+                                !r.read_f32_le(rp.max_age)) {
+                                return fail("Corrupt DET2 vfx_graph ribbon_point");
+                            }
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -6087,6 +6321,61 @@ Status validate_save_data(const SaveGameData& data) {
                 }
             }
         }
+        if (ps.vfx_graphs.size() > kMaxSaveVfxGraphs) {
+            return fail("VFX graph snapshot count exceeds bounds");
+        }
+        for (const auto& vg : ps.vfx_graphs) {
+            if (vg.entity_name.size() > kMaxSaveStringBytes ||
+                vg.source_uri.size() > kMaxSaveStringBytes ||
+                vg.asset_json.size() > kMaxSaveStringBytes ||
+                vg.last_reload_error.size() > kMaxSaveStringBytes ||
+                (vg.initialized && vg.asset_json.empty()) ||
+                !is_finite_f3(vg.origin_pos) || !is_valid_quat(vg.origin_rot) ||
+                !is_finite_f(vg.elapsed_sec) || vg.elapsed_sec < 0.0f ||
+                vg.stages.size() > kMaxSaveVfxStages) {
+                return fail("Invalid vfx_graph entry in save data");
+            }
+            for (const auto& st : vg.stages) {
+                if (!is_finite_f(st.live_override.spawn_rate_scale) ||
+                    !is_finite_f(st.live_override.curl_strength) ||
+                    !is_finite_f(st.live_override.soft_fade_dist) ||
+                    !is_finite_f(st.elapsed_sec) || st.elapsed_sec < 0.0f ||
+                    !is_finite_f(st.spawn_accum) || st.spawn_accum < 0.0f ||
+                    !is_finite_f(st.uv_scroll_offset) ||
+                    st.particles.size() > kMaxSaveParticlesPerEmitter ||
+                    st.particle_depths.size() != st.particles.size() ||
+                    st.mesh_states.size() > kMaxSaveParticlesPerEmitter ||
+                    st.pending_bursts.size() > kMaxSavePendingEvents ||
+                    st.ribbon_points.size() > kMaxSaveRibbonPoints ||
+                    st.alive_count > st.particles.size()) {
+                    return fail("Invalid vfx_graph stage in save data");
+                }
+                for (const auto& p : st.particles) {
+                    if (!is_finite_f4(p.pos_age) || !is_finite_f4(p.vel_lifetime) ||
+                        !is_finite_f4(p.color) || !is_finite_f4(p.size_rot_ang_flags)) {
+                        return fail("Non-finite vfx_graph particle record");
+                    }
+                }
+                for (const auto& ms : st.mesh_states) {
+                    if (!is_valid_quat(ms.rotation) || !is_finite_f3(ms.angular_vel) ||
+                        !is_finite_f(ms.scale) || ms.scale <= 0.0f) {
+                        return fail("Invalid vfx_graph mesh_state");
+                    }
+                }
+                for (const auto& pb : st.pending_bursts) {
+                    if (!is_finite_f3(pb.override_pos) || !is_finite_f3(pb.inherited_vel) ||
+                        !is_finite_f(pb.speed_scale) || pb.speed_scale < 0.0f) {
+                        return fail("Invalid vfx_graph pending_burst");
+                    }
+                }
+                for (const auto& rp : st.ribbon_points) {
+                    if (!is_finite_f3(rp.position) || !is_finite_f(rp.age) || rp.age < 0.0f ||
+                        !is_finite_f(rp.max_age) || rp.max_age <= 0.0f) {
+                        return fail("Invalid vfx_graph ribbon_point");
+                    }
+                }
+            }
+        }
     }
 
     if (data.crowd) {
@@ -7176,6 +7465,97 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
             jnb.push_back(std::move(o));
         }
         jps.set("pre_sync_name_bursts", std::move(jnb));
+        if (!ps.vfx_graphs.empty()) {
+            JsonValue jvgs = JsonValue::make_array();
+            for (const auto& vg : ps.vfx_graphs) {
+                JsonValue o = JsonValue::make_object();
+                o.set("entity_id", vg.entity_id.is_valid() ? vg.entity_id.to_string() : std::string{});
+                o.set("entity_name", vg.entity_name);
+                o.set("source_uri", vg.source_uri);
+                o.set("asset_json", vg.asset_json);
+                o.set("origin_pos", f3_to_json(vg.origin_pos));
+                o.set("origin_rot", quat_to_json(vg.origin_rot));
+                o.set("elapsed_sec", static_cast<double>(canonical_f32(vg.elapsed_sec)));
+                o.set("reload_generation", static_cast<uint64_t>(vg.reload_generation));
+                o.set("failed_reload_count", static_cast<uint64_t>(vg.failed_reload_count));
+                o.set("last_reload_error", vg.last_reload_error);
+                o.set("initialized", vg.initialized);
+                JsonValue jst = JsonValue::make_array();
+                for (const auto& st : vg.stages) {
+                    JsonValue so = JsonValue::make_object();
+                    JsonValue jov = JsonValue::make_object();
+                    jov.set("has_spawn_rate_scale", st.live_override.has_spawn_rate_scale);
+                    jov.set("spawn_rate_scale", static_cast<double>(canonical_f32(st.live_override.spawn_rate_scale)));
+                    jov.set("has_curl_strength", st.live_override.has_curl_strength);
+                    jov.set("curl_strength", static_cast<double>(canonical_f32(st.live_override.curl_strength)));
+                    jov.set("has_soft_fade_dist", st.live_override.has_soft_fade_dist);
+                    jov.set("soft_fade_dist", static_cast<double>(canonical_f32(st.live_override.soft_fade_dist)));
+                    jov.set("has_sub_emitters_enabled", st.live_override.has_sub_emitters_enabled);
+                    jov.set("sub_emitters_enabled", st.live_override.sub_emitters_enabled);
+                    so.set("live_override", std::move(jov));
+                    so.set("ring_cursor", static_cast<uint64_t>(st.ring_cursor));
+                    so.set("tick_index", static_cast<uint64_t>(st.tick_index));
+                    so.set("elapsed_sec", static_cast<double>(canonical_f32(st.elapsed_sec)));
+                    so.set("spawn_accum", static_cast<double>(canonical_f32(st.spawn_accum)));
+                    so.set("uv_scroll_offset", static_cast<double>(canonical_f32(st.uv_scroll_offset)));
+                    so.set("total_spawned", st.total_spawned);
+                    so.set("collision_count", st.collision_count);
+                    so.set("sub_emit_count", st.sub_emit_count);
+                    so.set("alive_count", static_cast<uint64_t>(st.alive_count));
+                    so.set("fired_burst_mask", static_cast<uint64_t>(st.fired_burst_mask));
+                    so.set("texture_bindless_id", static_cast<uint64_t>(st.texture_bindless_id));
+                    so.set("mesh_asset_id", st.mesh_asset_id);
+                    JsonValue jp = JsonValue::make_array();
+                    for (const auto& p : st.particles) {
+                        JsonValue po = JsonValue::make_object();
+                        po.set("pos_age", f4_to_json(p.pos_age));
+                        po.set("vel_lifetime", f4_to_json(p.vel_lifetime));
+                        po.set("color", f4_to_json(p.color));
+                        po.set("size_rot_ang_flags", f4_to_json(p.size_rot_ang_flags));
+                        jp.push_back(std::move(po));
+                    }
+                    so.set("particles", std::move(jp));
+                    JsonValue jd = JsonValue::make_array();
+                    for (uint32_t d : st.particle_depths) jd.push_back(static_cast<uint64_t>(d));
+                    so.set("particle_depths", std::move(jd));
+                    JsonValue jm = JsonValue::make_array();
+                    for (const auto& ms : st.mesh_states) {
+                        JsonValue mo = JsonValue::make_object();
+                        mo.set("rotation", quat_to_json(ms.rotation));
+                        mo.set("angular_vel", f3_to_json(ms.angular_vel));
+                        mo.set("scale", static_cast<double>(canonical_f32(ms.scale)));
+                        jm.push_back(std::move(mo));
+                    }
+                    so.set("mesh_states", std::move(jm));
+                    JsonValue jpb = JsonValue::make_array();
+                    for (const auto& pb : st.pending_bursts) {
+                        JsonValue pbo = JsonValue::make_object();
+                        pbo.set("count", static_cast<uint64_t>(pb.count));
+                        pbo.set("depth", static_cast<uint64_t>(pb.depth));
+                        pbo.set("has_override_pos", pb.has_override_pos);
+                        pbo.set("override_pos", f3_to_json(pb.override_pos));
+                        pbo.set("has_inherited_vel", pb.has_inherited_vel);
+                        pbo.set("inherited_vel", f3_to_json(pb.inherited_vel));
+                        pbo.set("speed_scale", static_cast<double>(canonical_f32(pb.speed_scale)));
+                        jpb.push_back(std::move(pbo));
+                    }
+                    so.set("pending_bursts", std::move(jpb));
+                    JsonValue jrp = JsonValue::make_array();
+                    for (const auto& rp : st.ribbon_points) {
+                        JsonValue rpo = JsonValue::make_object();
+                        rpo.set("position", f3_to_json(rp.position));
+                        rpo.set("age", static_cast<double>(canonical_f32(rp.age)));
+                        rpo.set("max_age", static_cast<double>(canonical_f32(rp.max_age)));
+                        jrp.push_back(std::move(rpo));
+                    }
+                    so.set("ribbon_points", std::move(jrp));
+                    jst.push_back(std::move(so));
+                }
+                o.set("stages", std::move(jst));
+                jvgs.push_back(std::move(o));
+            }
+            jps.set("vfx_graphs", std::move(jvgs));
+        }
         root.set("particles", std::move(jps));
     }
     if (data.crowd) {
@@ -8578,6 +8958,129 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
                     !json_to_str(o.find("entity_name"), ps.pre_sync_name_bursts[i].entity_name) ||
                     !json_to_burst(o.find("burst"), ps.pre_sync_name_bursts[i].burst)) {
                     return fail("Invalid JSON pre_sync_name_burst");
+                }
+            }
+        }
+        if (const JsonValue* jvgs = jps->find("vfx_graphs")) {
+            if (!jvgs->is_array() || jvgs->array_val.size() > kMaxSaveVfxGraphs) {
+                return fail("Invalid JSON particles.vfx_graphs");
+            }
+            ps.vfx_graphs.resize(jvgs->array_val.size());
+            for (size_t vi = 0u; vi < jvgs->array_val.size(); ++vi) {
+                const JsonValue& o = jvgs->array_val[vi];
+                auto& vg = ps.vfx_graphs[vi];
+                if (!o.is_object() ||
+                    !json_to_entity_id(o.find("entity_id"), vg.entity_id, true) ||
+                    !json_to_str(o.find("entity_name"), vg.entity_name) ||
+                    !json_to_str(o.find("source_uri"), vg.source_uri) ||
+                    !json_to_str(o.find("asset_json"), vg.asset_json) ||
+                    !json_to_f3(o.find("origin_pos"), vg.origin_pos) ||
+                    !json_to_quat(o.find("origin_rot"), vg.origin_rot) ||
+                    !json_to_f32(o.find("elapsed_sec"), vg.elapsed_sec) ||
+                    !json_to_u32(o.find("reload_generation"), vg.reload_generation) ||
+                    !json_to_u32(o.find("failed_reload_count"), vg.failed_reload_count) ||
+                    !json_to_str(o.find("last_reload_error"), vg.last_reload_error) ||
+                    !json_to_bool(o.find("initialized"), vg.initialized)) {
+                    return fail("Invalid JSON vfx_graph entry");
+                }
+                const JsonValue* jst = o.find("stages");
+                if (!jst || !jst->is_array() || jst->array_val.size() > kMaxSaveVfxStages) {
+                    return fail("Invalid JSON vfx_graph.stages");
+                }
+                vg.stages.resize(jst->array_val.size());
+                for (size_t si = 0u; si < jst->array_val.size(); ++si) {
+                    const JsonValue& so = jst->array_val[si];
+                    auto& st = vg.stages[si];
+                    const JsonValue* jov = so.find("live_override");
+                    if (!so.is_object() || !jov || !jov->is_object() ||
+                        !json_to_bool(jov->find("has_spawn_rate_scale"), st.live_override.has_spawn_rate_scale) ||
+                        !json_to_f32(jov->find("spawn_rate_scale"), st.live_override.spawn_rate_scale) ||
+                        !json_to_bool(jov->find("has_curl_strength"), st.live_override.has_curl_strength) ||
+                        !json_to_f32(jov->find("curl_strength"), st.live_override.curl_strength) ||
+                        !json_to_bool(jov->find("has_soft_fade_dist"), st.live_override.has_soft_fade_dist) ||
+                        !json_to_f32(jov->find("soft_fade_dist"), st.live_override.soft_fade_dist) ||
+                        !json_to_bool(jov->find("has_sub_emitters_enabled"), st.live_override.has_sub_emitters_enabled) ||
+                        !json_to_bool(jov->find("sub_emitters_enabled"), st.live_override.sub_emitters_enabled) ||
+                        !json_to_u32(so.find("ring_cursor"), st.ring_cursor) ||
+                        !json_to_u32(so.find("tick_index"), st.tick_index) ||
+                        !json_to_f32(so.find("elapsed_sec"), st.elapsed_sec) ||
+                        !json_to_f32(so.find("spawn_accum"), st.spawn_accum) ||
+                        !json_to_f32(so.find("uv_scroll_offset"), st.uv_scroll_offset) ||
+                        !json_to_u64(so.find("total_spawned"), st.total_spawned) ||
+                        !json_to_u64(so.find("collision_count"), st.collision_count) ||
+                        !json_to_u64(so.find("sub_emit_count"), st.sub_emit_count) ||
+                        !json_to_u32(so.find("alive_count"), st.alive_count) ||
+                        !json_to_u32(so.find("fired_burst_mask"), st.fired_burst_mask) ||
+                        !json_to_u32(so.find("texture_bindless_id"), st.texture_bindless_id) ||
+                        !json_to_u64(so.find("mesh_asset_id"), st.mesh_asset_id)) {
+                        return fail("Invalid JSON vfx_graph stage header");
+                    }
+                    if (const JsonValue* jp = so.find("particles")) {
+                        if (!jp->is_array() || jp->array_val.size() > kMaxSaveParticlesPerEmitter) return fail("Invalid JSON vfx_graph particles");
+                        st.particles.resize(jp->array_val.size());
+                        for (size_t pi = 0u; pi < jp->array_val.size(); ++pi) {
+                            const JsonValue& po = jp->array_val[pi];
+                            if (!po.is_object() ||
+                                !json_to_f4(po.find("pos_age"), st.particles[pi].pos_age) ||
+                                !json_to_f4(po.find("vel_lifetime"), st.particles[pi].vel_lifetime) ||
+                                !json_to_f4(po.find("color"), st.particles[pi].color) ||
+                                !json_to_f4(po.find("size_rot_ang_flags"), st.particles[pi].size_rot_ang_flags)) {
+                                return fail("Invalid JSON vfx_graph particle");
+                            }
+                        }
+                    }
+                    if (const JsonValue* jd = so.find("particle_depths")) {
+                        if (!jd->is_array() || jd->array_val.size() > kMaxSaveParticlesPerEmitter) return fail("Invalid JSON vfx_graph particle_depths");
+                        st.particle_depths.resize(jd->array_val.size());
+                        for (size_t di = 0u; di < jd->array_val.size(); ++di) {
+                            if (!json_to_u32(&jd->array_val[di], st.particle_depths[di])) return fail("Invalid JSON vfx_graph particle_depth");
+                        }
+                    }
+                    if (const JsonValue* jm = so.find("mesh_states")) {
+                        if (!jm->is_array() || jm->array_val.size() > kMaxSaveParticlesPerEmitter) return fail("Invalid JSON vfx_graph mesh_states");
+                        st.mesh_states.resize(jm->array_val.size());
+                        for (size_t mi = 0u; mi < jm->array_val.size(); ++mi) {
+                            const JsonValue& mo = jm->array_val[mi];
+                            if (!mo.is_object() ||
+                                !json_to_quat(mo.find("rotation"), st.mesh_states[mi].rotation) ||
+                                !json_to_f3(mo.find("angular_vel"), st.mesh_states[mi].angular_vel) ||
+                                !json_to_f32(mo.find("scale"), st.mesh_states[mi].scale)) {
+                                return fail("Invalid JSON vfx_graph mesh_state");
+                            }
+                        }
+                    }
+                    if (const JsonValue* jpb = so.find("pending_bursts")) {
+                        if (!jpb->is_array() || jpb->array_val.size() > kMaxSavePendingEvents) return fail("Invalid JSON vfx_graph pending_bursts");
+                        st.pending_bursts.resize(jpb->array_val.size());
+                        for (size_t bi = 0u; bi < jpb->array_val.size(); ++bi) {
+                            const JsonValue& pbo = jpb->array_val[bi];
+                            auto& pb = st.pending_bursts[bi];
+                            if (!pbo.is_object() ||
+                                !json_to_u32(pbo.find("count"), pb.count) ||
+                                !json_to_u32(pbo.find("depth"), pb.depth) ||
+                                !json_to_bool(pbo.find("has_override_pos"), pb.has_override_pos) ||
+                                !json_to_f3(pbo.find("override_pos"), pb.override_pos) ||
+                                !json_to_bool(pbo.find("has_inherited_vel"), pb.has_inherited_vel) ||
+                                !json_to_f3(pbo.find("inherited_vel"), pb.inherited_vel) ||
+                                !json_to_f32(pbo.find("speed_scale"), pb.speed_scale)) {
+                                return fail("Invalid JSON vfx_graph pending_burst");
+                            }
+                        }
+                    }
+                    if (const JsonValue* jrp = so.find("ribbon_points")) {
+                        if (!jrp->is_array() || jrp->array_val.size() > kMaxSaveRibbonPoints) return fail("Invalid JSON vfx_graph ribbon_points");
+                        st.ribbon_points.resize(jrp->array_val.size());
+                        for (size_t ri = 0u; ri < jrp->array_val.size(); ++ri) {
+                            const JsonValue& rpo = jrp->array_val[ri];
+                            auto& rp = st.ribbon_points[ri];
+                            if (!rpo.is_object() ||
+                                !json_to_f3(rpo.find("position"), rp.position) ||
+                                !json_to_f32(rpo.find("age"), rp.age) ||
+                                !json_to_f32(rpo.find("max_age"), rp.max_age)) {
+                                return fail("Invalid JSON vfx_graph ribbon_point");
+                            }
+                        }
+                    }
                 }
             }
         }

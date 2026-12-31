@@ -1,0 +1,18 @@
+let resonance_ticks = 0
+let shrine_charge = 0
+
+on_init {
+    resonance_ticks = 1
+    shrine_charge = 15
+}
+
+on_update {
+    resonance_ticks += 1
+    shrine_charge += 28 * dt
+    if shrine_charge > 100 {
+        shrine_charge = 100
+    }
+    if resonance_ticks <= 90 {
+        add_pos(0.0, 0.18 * dt, 0.0)
+    }
+}

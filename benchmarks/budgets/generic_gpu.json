@@ -87,6 +87,19 @@
       "require_zero_live_bytes": true
     },
     {
+      "scene": "aether_frontiers",
+      "max_avg_frame_ms": 65.00,
+      "max_p50_frame_ms": 65.00,
+      "max_p95_frame_ms": 95.00,
+      "max_p99_frame_ms": 135.00,
+      "max_cpu_frame_ms": 65.00,
+      "max_gpu_frame_ms": 60.00,
+      "max_peak_ram_mib": 1024.0,
+      "max_peak_vram_mib": 512.0,
+      "max_draw_calls": 16000,
+      "require_zero_live_bytes": true
+    },
+    {
       "scene": "*",
       "max_avg_frame_ms": 40.00,
       "max_p50_frame_ms": 40.00,

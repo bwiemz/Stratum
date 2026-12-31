@@ -711,6 +711,49 @@ bool AnimationSystemCpu::evaluate_entity_pose(ecs::Entity entity, ecs::World& wo
         update_entity_tracked_bytes(inst);
     }
 
+    const Mat4 entity_wm = entity_world_matrix_for(entity, world);
+    // Live Cross-Skeleton Retargeting evaluation (mirrors update() without advancing clip time)
+    if (inst.retarget.has_value() && inst.retarget->enabled && inst.retarget->mapping.is_valid()) {
+        EntityRetargetBinding& rb = *inst.retarget;
+        bool retargeted_ok = false;
+        if (rb.source_entity.is_valid()) {
+            auto src_it = entities_.find(rb.source_entity.packed());
+            if (src_it != entities_.end()) {
+                if (const SkinnedMeshAsset* src_asset = get_skinned_asset(src_it->second.asset_id)) {
+                    const auto& src_pose = !src_it->second.local_pose.empty()
+                        ? src_it->second.local_pose
+                        : src_it->second.base_pose;
+                    if (src_pose.size() >= src_asset->skeleton.joint_count()) {
+                        inst.last_retarget_stats = retarget_pose(
+                            rb.mapping, src_asset->skeleton, src_pose, asset->skeleton, inst.base_pose);
+                        retargeted_ok = inst.last_retarget_stats.valid;
+                    }
+                }
+            }
+        } else if (const SkinnedMeshAsset* src_asset = get_skinned_asset(rb.source_asset_id)) {
+            if (rb.source_clip_index < src_asset->clips.size()) {
+                if (sm) {
+                    rb.time_sec = sm->time_sec;
+                }
+                std::vector<PoseTrs> src_pose(src_asset->skeleton.joint_count());
+                src_asset->skeleton.fill_rest_pose(src_pose);
+                src_asset->clips[rb.source_clip_index].sample_pose(rb.time_sec, rb.looping, src_pose);
+                inst.last_retarget_stats = retarget_pose(
+                    rb.mapping, src_asset->skeleton, src_pose, asset->skeleton, inst.base_pose);
+                retargeted_ok = inst.last_retarget_stats.valid;
+            }
+        }
+        if (retargeted_ok) {
+            for (const auto& [tidx, wval] : inst.morph_overrides) {
+                if (tidx < inst.morph_weights.size()) {
+                    inst.morph_weights[tidx] = wval;
+                }
+            }
+            solve_entity_ik_and_skin(asset->skeleton, inst, entity_wm, world, 0.0f, true);
+            return true;
+        }
+    }
+
     RootMotionDelta dummy_rm = RootMotionDelta::identity();
     if (!inst.layers.empty()) {
         evaluate_anim_layers(
@@ -760,14 +803,14 @@ bool AnimationSystemCpu::evaluate_entity_pose(ecs::Entity entity, ecs::World& wo
             inst.morph_weights[tidx] = wval;
         }
     }
-    const Mat4 entity_wm = entity_world_matrix_for(entity, world);
+    const Mat4 entity_wm_post = entity_world_matrix_for(entity, world);
     if (inst.motion_matcher.has_value() && inst.motion_matcher->is_valid() &&
         inst.motion_matcher->is_enabled()) {
         const float bw = inst.motion_matcher->blend_weight();
         if (bw > 1e-5f) {
             std::vector<PoseTrs> mm_pose(jcount);
             inst.motion_matcher->evaluate_current_pose(
-                asset->skeleton, asset->clips, mm_pose, entity_wm, false);
+                asset->skeleton, asset->clips, mm_pose, entity_wm_post, false);
             if (inst.inertializer.enabled && inst.inertializer.active) {
                 inst.inertializer.apply_offsets(mm_pose);
             }
@@ -775,7 +818,7 @@ bool AnimationSystemCpu::evaluate_entity_pose(ecs::Entity entity, ecs::World& wo
                 FootLockSolver fl_copy = inst.motion_matcher->foot_lock();
                 fl_copy.update_and_solve(
                     0.0f, inst.motion_matcher->left_foot_planted(), inst.motion_matcher->right_foot_planted(),
-                    entity_wm, asset->skeleton, mm_pose, true);
+                    entity_wm_post, asset->skeleton, mm_pose, true);
             }
             if (bw >= 0.9999f) {
                 inst.base_pose = mm_pose;
@@ -786,7 +829,7 @@ bool AnimationSystemCpu::evaluate_entity_pose(ecs::Entity entity, ecs::World& wo
     } else if (inst.inertializer.enabled && inst.inertializer.active) {
         inst.inertializer.apply_offsets(inst.base_pose);
     }
-    solve_entity_ik_and_skin(asset->skeleton, inst, entity_wm, world, 0.0f, true);
+    solve_entity_ik_and_skin(asset->skeleton, inst, entity_wm_post, world, 0.0f, true);
     return true;
 }
 
@@ -1810,6 +1853,34 @@ void AnimationSystemCpu::refresh_ik_and_skin_matrices(ecs::World& world, float p
             if (tidx < inst.morph_weights.size()) {
                 inst.morph_weights[tidx] = wval;
             }
+        }
+        if (inst.retarget.has_value() && inst.retarget->enabled && inst.retarget->mapping.is_valid()) {
+            EntityRetargetBinding& rb = *inst.retarget;
+            if (rb.source_entity.is_valid()) {
+                auto src_it = entities_.find(rb.source_entity.packed());
+                if (src_it != entities_.end()) {
+                    if (const SkinnedMeshAsset* src_asset = get_skinned_asset(src_it->second.asset_id)) {
+                        const auto& src_pose = !src_it->second.local_pose.empty()
+                            ? src_it->second.local_pose
+                            : src_it->second.base_pose;
+                        if (src_pose.size() >= src_asset->skeleton.joint_count()) {
+                            inst.last_retarget_stats = retarget_pose(
+                                rb.mapping, src_asset->skeleton, src_pose, asset->skeleton, inst.base_pose);
+                        }
+                    }
+                }
+            } else if (const SkinnedMeshAsset* src_asset = get_skinned_asset(rb.source_asset_id)) {
+                if (rb.source_clip_index < src_asset->clips.size()) {
+                    rb.time_sec = sm.time_sec;
+                    std::vector<PoseTrs> src_pose(src_asset->skeleton.joint_count());
+                    src_asset->skeleton.fill_rest_pose(src_pose);
+                    src_asset->clips[rb.source_clip_index].sample_pose(rb.time_sec, rb.looping, src_pose);
+                    inst.last_retarget_stats = retarget_pose(
+                        rb.mapping, src_asset->skeleton, src_pose, asset->skeleton, inst.base_pose);
+                }
+            }
+            solve_entity_ik_and_skin(asset->skeleton, inst, entity_wm, world, eff_ik_dt, true);
+            continue;
         }
         if (inst.anim_graph && inst.anim_graph->is_valid()) {
             inst.anim_graph->solve_ik_only(
