@@ -10,6 +10,8 @@ add_library(stratum_animation_core STATIC
     inertializer.cpp
     motion_matching.cpp
     procedural_ik.cpp
+    retargeter.cpp
+    control_rig.cpp
     root_motion.cpp
     layers.cpp
     gltf_skin.cpp

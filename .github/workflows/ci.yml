@@ -88,6 +88,7 @@ jobs:
           ctest --test-dir build-cpu -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_upscaler_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_motion_matching_and_ik"
+          ctest --test-dir build-cpu -N | grep -q "test_retarget_control_rig_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_multiplayer_impairment"
           ctest --test-dir build-cpu -N | grep -q "test_multiplayer_scale_load"
           ctest --test-dir build-cpu -N | grep -q "test_plugin"
@@ -186,6 +187,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_upscaler_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_motion_matching_and_ik"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_retarget_control_rig_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_multiplayer_impairment"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_multiplayer_scale_load"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
@@ -332,6 +334,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_pipeline_prewarm_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_cinematic_sequencer_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_motion_matching_and_ik"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_retarget_control_rig_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_multiplayer_impairment"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_multiplayer_scale_load"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
@@ -569,6 +572,7 @@ jobs:
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_upscaler_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_upscaler_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_motion_matching_and_ik"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_retarget_control_rig_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_multiplayer_impairment"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_multiplayer_scale_load"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_runtime"
@@ -640,6 +644,7 @@ jobs:
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_cinematic_sequencer_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_upscaler_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_motion_matching_and_ik" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_retarget_control_rig_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_multiplayer_impairment" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_multiplayer_scale_load" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_plugin" || exit /b 1
@@ -726,6 +731,7 @@ jobs:
           ctest --preset macos-release -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset macos-release -N | grep -q "test_upscaler_cpu"
           ctest --preset macos-release -N | grep -q "test_motion_matching_and_ik"
+          ctest --preset macos-release -N | grep -q "test_retarget_control_rig_cpu"
           ctest --preset macos-release -N | grep -q "test_multiplayer_impairment"
           ctest --preset macos-release -N | grep -q "test_multiplayer_scale_load"
           ctest --preset macos-release -N | grep -q "test_crash_reporter"

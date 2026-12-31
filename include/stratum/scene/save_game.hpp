@@ -512,6 +512,51 @@ struct SaveHandIkEntry {
     constexpr bool operator==(const SaveHandIkEntry&) const = default;
 };
 
+struct SaveControlRigSpringState {
+    uint32_t node_id = 0u;
+    bool initialized = false;
+    Float3 tip_pos{0.0f, 0.0f, 0.0f};
+    Float3 tip_vel{0.0f, 0.0f, 0.0f};
+    Float3 last_anchor_pos{0.0f, 0.0f, 0.0f};
+    uint64_t accum_ticks = 0ULL;
+    uint64_t step_count = 0ULL;
+
+    constexpr bool operator==(const SaveControlRigSpringState&) const = default;
+};
+
+struct SaveControlRigAimState {
+    uint32_t node_id = 0u;
+    bool initialized = false;
+    float current_yaw_rad = 0.0f;
+    float current_pitch_rad = 0.0f;
+
+    constexpr bool operator==(const SaveControlRigAimState&) const = default;
+};
+
+struct SaveControlRigOverride {
+    uint32_t node_id = 0u;
+    bool has_target_pos = false;
+    Float3 target_pos{0.0f, 0.0f, 0.0f};
+    bool has_pole_vector = false;
+    Float3 pole_vector{0.0f, 0.0f, 1.0f};
+    bool has_weight = false;
+    float weight = 1.0f;
+    bool has_floor_height = false;
+    float floor_height = 0.0f;
+
+    constexpr bool operator==(const SaveControlRigOverride&) const = default;
+};
+
+struct SaveControlRigState {
+    uint64_t graph_hash = 0ULL;
+    bool enabled = true;
+    std::vector<SaveControlRigSpringState> springs{};
+    std::vector<SaveControlRigAimState> aims{};
+    std::vector<SaveControlRigOverride> overrides{};
+
+    bool operator==(const SaveControlRigState&) const = default;
+};
+
 struct SaveAdvancedAnimState {
     std::optional<SaveMotionMatcherState> motion_matcher{};
     std::optional<SaveInertializerState> inertializer{};
@@ -525,6 +570,9 @@ struct SaveAdvancedAnimState {
     std::optional<SaveFootPlacementState> graph_foot_placement{};
     std::vector<SaveAimIkEntry> graph_aim_iks{};
     std::vector<SaveHandIkEntry> graph_hand_iks{};
+
+    // Optional P2 Rank 13 Control Rig deterministic runtime state (DET2 bit 10 + JSON)
+    std::optional<SaveControlRigState> control_rig{};
 
     bool operator==(const SaveAdvancedAnimState&) const = default;
 };

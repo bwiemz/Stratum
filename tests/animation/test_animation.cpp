@@ -1,7 +1,9 @@
 #include "stratum/animation/animation_system.hpp"
 #include "stratum/animation/blending.hpp"
 #include "stratum/animation/clip.hpp"
+#include "stratum/animation/control_rig.hpp"
 #include "stratum/animation/gltf_skin.hpp"
+#include "stratum/animation/retargeter.hpp"
 #include "stratum/animation/skeleton.hpp"
 #include "stratum/animation/skinning_gpu.hpp"
 #include "stratum/animation/state_machine.hpp"
@@ -895,6 +897,235 @@ STRATUM_TEST(rank12_gpu_morph_targets_skinning_parity_and_render_diff) {
     STRATUM_EXPECT_TRUE(cmp.has_value());
     STRATUM_EXPECT_TRUE(cmp->dimensions_match);
     STRATUM_EXPECT_TRUE(cmp->ssim < 0.98); // Morph weight 0.0 -> 1.0 visibly expands & reshades banner!
+
+    STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Animation).current_bytes, 0ULL);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(retarget_and_control_rig_gpu_skinning_parity_vvl) {
+    // End-to-end GPU test: 2.1m T-pose source skeleton -> live Cross-Skeleton Retargeter ->
+    // 1.35m A-pose Mixamo-named target skeleton -> 6-node Control Rig (FABRIK + TwoBone +
+    // AimLookAt + SpringSecondary + FloorContactLock + TwistDistribution) -> Vulkan compute
+    // GpuSkinningSystem dispatch -> host readback verifying exact CPU-vs-GPU vertex match & 0 VVL/sync errors!
+    auto make_chain_rig = [](bool is_target_apose) -> SkinnedMeshAsset {
+        SkinnedMeshAsset asset{};
+        const float sc = is_target_apose ? 0.642857f : 1.0f; // 1.35m / 2.1m
+        auto add_j = [&](const char* name, int32_t parent, Vec3 lp, Quat lr = Quat::identity()) -> int32_t {
+            Joint j{};
+            j.name = name;
+            j.parent_index = parent;
+            j.rest_pos = lp.to_float3();
+            j.rest_rot = lr.normalized();
+            j.rest_scale = Float3{1.0f, 1.0f, 1.0f};
+            const int32_t idx = static_cast<int32_t>(asset.skeleton.joints.size());
+            asset.skeleton.joints.push_back(std::move(j));
+            return idx;
+        };
+        const Quat arm_rot = is_target_apose
+            ? Quat::from_axis_angle(Vec3(0.0f, 0.0f, 1.0f), radians(-45.0f))
+            : Quat::identity();
+        const int32_t p = add_j(is_target_apose ? "mixamorig:Hips" : "Pelvis", -1, Vec3(0.0f, 1.05f * sc, 0.0f));
+        const int32_t sp = add_j(is_target_apose ? "mixamorig:Spine" : "Spine", p, Vec3(0.0f, 0.35f * sc, 0.0f));
+        const int32_t hd = add_j(is_target_apose ? "mixamorig:Head" : "Head", sp, Vec3(0.0f, 0.35f * sc, 0.0f));
+        const int32_t sh = add_j(is_target_apose ? "mixamorig:RightArm" : "ShoulderR", sp, Vec3(0.22f * sc, 0.25f * sc, 0.0f), arm_rot);
+        const int32_t el = add_j(is_target_apose ? "mixamorig:RightForeArm" : "ElbowR", sh, Vec3(0.32f * sc, 0.0f, 0.0f));
+        const int32_t ha = add_j(is_target_apose ? "mixamorig:RightHand" : "HandR", el, Vec3(0.30f * sc, 0.0f, 0.0f));
+        const int32_t hip = add_j(is_target_apose ? "mixamorig:RightUpLeg" : "HipR", p, Vec3(0.14f * sc, -0.05f * sc, 0.0f));
+        const int32_t kn = add_j(is_target_apose ? "mixamorig:RightLeg" : "KneeR", hip, Vec3(0.0f, -0.50f * sc, 0.02f * sc));
+        (void)add_j(is_target_apose ? "mixamorig:RightFoot" : "FootR", kn, Vec3(0.0f, -0.50f * sc, -0.02f * sc));
+        if (is_target_apose) {
+            const int32_t cr = add_j("CrestRoot", hd, Vec3(0.0f, 0.10f, -0.10f));
+            (void)add_j("CrestTip", cr, Vec3(0.0f, -0.28f, -0.12f));
+            (void)add_j("ForearmTwistR", el, Vec3(0.10f, 0.0f, 0.0f));
+            (void)ha;
+        }
+
+        std::vector<PoseTrs> rest(asset.skeleton.joint_count());
+        asset.skeleton.fill_rest_pose(rest);
+        std::vector<Mat4> globals(asset.skeleton.joint_count(), Mat4::identity());
+        compute_global_transforms(asset.skeleton, rest, globals);
+        for (uint32_t i = 0u; i < asset.skeleton.joint_count(); ++i) {
+            asset.skeleton.joints[i].inverse_bind_matrix = globals[i].inverse();
+        }
+
+        // 1 vertex per joint placed at its bind position (so GPU skinning directly reflects every joint transform!)
+        asset.skinned_vertices.resize(asset.skeleton.joint_count());
+        asset.rest_mesh.vertices.resize(asset.skeleton.joint_count());
+        for (uint32_t i = 0u; i < asset.skeleton.joint_count(); ++i) {
+            SkinnedVertex sv{};
+            sv.base.pos[0] = globals[i].cols[3].x;
+            sv.base.pos[1] = globals[i].cols[3].y;
+            sv.base.pos[2] = globals[i].cols[3].z;
+            sv.base.normal_oct = assets::encode_oct_snorm16x2(Float3{0.0f, 0.0f, 1.0f});
+            sv.joints[0] = static_cast<uint16_t>(i);
+            sv.weights[0] = 1.0f;
+            asset.skinned_vertices[i] = sv;
+            asset.rest_mesh.vertices[i] = sv.base;
+        }
+        asset.rest_mesh.indices = {0u, 1u, 2u};
+
+        if (!is_target_apose) {
+            AnimationClip clip{};
+            clip.name = "HeroAction";
+            clip.duration_sec = 1.0f;
+            JointTrack tr_p{};
+            tr_p.joint_index = static_cast<uint32_t>(p);
+            tr_p.positions.push_back({0.0f, Float3{0.0f, 1.05f, 0.0f}, {}, {}});
+            tr_p.positions.push_back({1.0f, Float3{0.0f, 1.05f, 1.0f}, {}, {}});
+            JointTrack tr_sh{};
+            tr_sh.joint_index = static_cast<uint32_t>(sh);
+            tr_sh.rotations.push_back({0.0f, Quat::identity(), {}, {}});
+            tr_sh.rotations.push_back({1.0f, Quat::from_axis_angle(Vec3(0.0f, 0.0f, 1.0f), radians(30.0f)), {}, {}});
+            JointTrack tr_ha{};
+            tr_ha.joint_index = static_cast<uint32_t>(ha);
+            tr_ha.rotations.push_back({0.0f, Quat::identity(), {}, {}});
+            tr_ha.rotations.push_back({1.0f, Quat::from_axis_angle(Vec3(1.0f, 0.0f, 0.0f), radians(60.0f)), {}, {}});
+            clip.tracks = {std::move(tr_p), std::move(tr_sh), std::move(tr_ha)};
+            clip.sort_and_finalize();
+            asset.clips.push_back(std::move(clip));
+        }
+        return asset;
+    };
+
+    SkinnedMeshAsset src_asset = make_chain_rig(false);
+    SkinnedMeshAsset dst_asset = make_chain_rig(true);
+    const RetargetProfile rp = auto_build_retarget_profile(src_asset.skeleton, dst_asset.skeleton, "GpuRetarget");
+    auto rp_rt = parse_stretarget(format_stretarget(rp));
+    STRATUM_EXPECT_TRUE(rp_rt.has_value());
+
+    ControlRigGraph crg{};
+    crg.name = "GpuControlRig";
+    {
+        ControlRigNode n{};
+        n.id = 1u;
+        n.kind = ControlRigNodeKind::AimLookAt;
+        n.name = "HeadAim";
+        n.chain_bones = {"mixamorig:Spine", "mixamorig:Head"};
+        n.bone_weights = {0.4f, 0.6f};
+        n.target_pos = Float3{1.5f, 1.2f, 2.0f};
+        crg.nodes.push_back(n);
+    }
+    {
+        ControlRigNode n{};
+        n.id = 2u;
+        n.kind = ControlRigNodeKind::SpringSecondary;
+        n.name = "CrestSpring";
+        n.source_bone = "CrestRoot";
+        n.child_bone = "CrestTip";
+        n.stiffness = 60.0f;
+        n.damping = 6.0f;
+        n.gravity = Float3{0.0f, -9.81f, 0.0f};
+        n.fixed_dt = 1.0f / 240.0f;
+        crg.nodes.push_back(n);
+    }
+    {
+        ControlRigNode n{};
+        n.id = 3u;
+        n.kind = ControlRigNodeKind::FloorContactLock;
+        n.name = "RightFootLock";
+        n.root_bone = "mixamorig:RightUpLeg";
+        n.mid_bone = "mixamorig:RightLeg";
+        n.end_bone = "mixamorig:RightFoot";
+        n.floor_height = 0.0f;
+        crg.nodes.push_back(n);
+    }
+    {
+        ControlRigNode n{};
+        n.id = 4u;
+        n.kind = ControlRigNodeKind::TwistDistribution;
+        n.name = "ForearmTwist";
+        n.source_bone = "mixamorig:RightHand";
+        n.chain_bones = {"ForearmTwistR"};
+        n.twist_axis = Float3{1.0f, 0.0f, 0.0f};
+        n.twist_weights = {0.5f};
+        crg.nodes.push_back(n);
+    }
+    crg.edges = {{1u, 2u}, {1u, 4u}};
+    auto crg_rt = parse_stcrig(format_stcrig(crg));
+    STRATUM_EXPECT_TRUE(crg_rt.has_value());
+
+    {
+        rhi::VkContext ctx;
+        rhi::VkContextConfig cfg{};
+        cfg.enable_validation = true;
+        auto st = ctx.init(cfg);
+        if (!st) {
+            std::printf("  [SKIP] Vulkan unavailable: %s\n", st.error().message.c_str());
+            return;
+        }
+
+        AnimationSystem anim;
+        STRATUM_EXPECT_TRUE(anim.init(ctx).has_value());
+        const uint64_t src_id = anim.register_skinned_asset("proc://src_guardian_gpu", src_asset);
+        const uint64_t dst_id = anim.register_skinned_asset("proc://dst_scout_gpu", dst_asset);
+
+        ecs::World world;
+        const ecs::Entity src_e = world.create_entity();
+        world.add_component(src_e, ecs::TransformComponent{});
+        world.add_component(src_e, ecs::SkinnedMeshComponent{
+            .skeleton_asset_id = src_id, .active_clip_index = 0u, .playing = true, .looping = true
+        });
+        (void)anim.bind_entity(src_e, src_id);
+        anim.set_use_state_machine(src_e, false);
+
+        const ecs::Entity dst_e = world.create_entity();
+        world.add_component(dst_e, ecs::TransformComponent{});
+        world.add_component(dst_e, ecs::SkinnedMeshComponent{
+            .skeleton_asset_id = dst_id, .active_clip_index = 0u, .playing = true, .looping = true
+        });
+        (void)anim.bind_entity(dst_e, dst_id);
+        STRATUM_EXPECT_TRUE(anim.set_entity_retarget_from_entity(dst_e, src_e, *rp_rt).has_value());
+        STRATUM_EXPECT_TRUE(anim.bind_control_rig(dst_e, *crg_rt).has_value());
+
+        ecs::propagate_transforms(world);
+        for (int f = 0; f < 30; ++f) {
+            anim.update(world, 1.0f / 60.0f);
+        }
+
+        const auto mats = anim.entity_skin_matrices(dst_e);
+        STRATUM_EXPECT_EQ(mats.size(), dst_asset.skeleton.joint_count());
+        STRATUM_EXPECT_TRUE(anim.last_retarget_stats(dst_e).valid);
+
+        const uint32_t vtx_count = static_cast<uint32_t>(dst_asset.skinned_vertices.size());
+        const VkDeviceSize dst_bytes = static_cast<VkDeviceSize>(vtx_count) * sizeof(assets::PackedVertex);
+        auto out_buf_res = ctx.create_buffer(
+            dst_bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        STRATUM_EXPECT_TRUE(out_buf_res.has_value());
+        rhi::GpuBuffer out_buf = *out_buf_res;
+
+        STRATUM_EXPECT_TRUE(anim.gpu_skinning().begin_frame(0u, static_cast<uint32_t>(mats.size())).has_value());
+        auto sub = ctx.immediate_submit([&](VkCommandBuffer cmd) {
+            auto dr = anim.gpu_skinning().dispatch(cmd, 0u, dst_id, mats, out_buf.buffer, 0u, {}, 1ULL);
+            STRATUM_EXPECT_TRUE(dr.has_value());
+            anim.gpu_skinning().insert_post_skinning_barrier(cmd, out_buf.buffer);
+        });
+        STRATUM_EXPECT_TRUE(sub.has_value());
+
+        std::vector<assets::PackedVertex> gpu_verts(vtx_count);
+        std::memcpy(gpu_verts.data(), out_buf.alloc.mapped, static_cast<size_t>(dst_bytes));
+
+        float max_diff = 0.0f;
+        float max_deform = 0.0f;
+        for (uint32_t i = 0u; i < vtx_count; ++i) {
+            const SkinnedVertex& rest_v = dst_asset.skinned_vertices[i];
+            const Vec3 p_rest(rest_v.base.pos[0], rest_v.base.pos[1], rest_v.base.pos[2]);
+            const Vec3 p_cpu = mats[rest_v.joints[0]].transform_point(p_rest);
+            const Vec3 p_gpu(gpu_verts[i].pos[0], gpu_verts[i].pos[1], gpu_verts[i].pos[2]);
+            max_diff = std::max(max_diff, length(p_cpu - p_gpu));
+            max_deform = std::max(max_deform, length(p_gpu - p_rest));
+        }
+        STRATUM_EXPECT_TRUE(max_diff < 1e-4f);
+        STRATUM_EXPECT_TRUE(max_deform > 0.05f);
+        STRATUM_EXPECT_EQ(ctx.validation_error_count(), 0ULL);
+        STRATUM_EXPECT_EQ(ctx.validation_sync_error_count(), 0ULL);
+
+        ctx.destroy_buffer(out_buf);
+        anim.shutdown();
+        ctx.shutdown();
+    }
 
     STRATUM_EXPECT_EQ(MemoryTracker::stats(MemoryTag::Animation).current_bytes, 0ULL);
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);

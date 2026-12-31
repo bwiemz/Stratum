@@ -377,7 +377,8 @@ struct ByteReader {
     return adv.motion_matcher.has_value() || adv.inertializer.has_value() ||
            adv.foot_placement.has_value() || !adv.aim_iks.empty() || !adv.hand_iks.empty() ||
            adv.graph_motion_matcher.has_value() || adv.graph_inertializer.has_value() ||
-           adv.graph_foot_placement.has_value() || !adv.graph_aim_iks.empty() || !adv.graph_hand_iks.empty();
+           adv.graph_foot_placement.has_value() || !adv.graph_aim_iks.empty() || !adv.graph_hand_iks.empty() ||
+           adv.control_rig.has_value();
 }
 
 [[nodiscard]] uint8_t entity_det2_mask(const SaveEntitySnapshot& ent) noexcept {
@@ -800,6 +801,86 @@ bool read_hand_ik_le(ByteReader& r, SaveHandIkEntry& h) {
            r.read_bool(h.clamped);
 }
 
+constexpr uint32_t kMaxSaveControlRigNodes = 256u;
+
+void write_control_rig_le(SceneVector<uint8_t>& out, const SaveControlRigState& cr) {
+    write_u64_le(out, cr.graph_hash);
+    write_u8(out, cr.enabled ? 1u : 0u);
+    write_u32_le(out, static_cast<uint32_t>(cr.springs.size()));
+    for (const SaveControlRigSpringState& s : cr.springs) {
+        write_u32_le(out, s.node_id);
+        write_u8(out, s.initialized ? 1u : 0u);
+        write_f3_le(out, s.tip_pos);
+        write_f3_le(out, s.tip_vel);
+        write_f3_le(out, s.last_anchor_pos);
+        write_u64_le(out, s.accum_ticks);
+        write_u64_le(out, s.step_count);
+    }
+    write_u32_le(out, static_cast<uint32_t>(cr.aims.size()));
+    for (const SaveControlRigAimState& a : cr.aims) {
+        write_u32_le(out, a.node_id);
+        write_u8(out, a.initialized ? 1u : 0u);
+        write_f32_le(out, a.current_yaw_rad);
+        write_f32_le(out, a.current_pitch_rad);
+    }
+    write_u32_le(out, static_cast<uint32_t>(cr.overrides.size()));
+    for (const SaveControlRigOverride& ov : cr.overrides) {
+        write_u32_le(out, ov.node_id);
+        uint8_t omask = 0u;
+        if (ov.has_target_pos) omask |= (1u << 0);
+        if (ov.has_pole_vector) omask |= (1u << 1);
+        if (ov.has_weight) omask |= (1u << 2);
+        if (ov.has_floor_height) omask |= (1u << 3);
+        write_u8(out, omask);
+        if (ov.has_target_pos) write_f3_le(out, ov.target_pos);
+        if (ov.has_pole_vector) write_f3_le(out, ov.pole_vector);
+        if (ov.has_weight) write_f32_le(out, ov.weight);
+        if (ov.has_floor_height) write_f32_le(out, ov.floor_height);
+    }
+}
+
+bool read_control_rig_le(ByteReader& r, SaveControlRigState& cr) {
+    if (!r.read_u64_le(cr.graph_hash) || !r.read_bool(cr.enabled)) return false;
+    uint32_t n_springs = 0u;
+    if (!r.read_u32_le(n_springs) || n_springs > kMaxSaveControlRigNodes || !r.has_at_least(n_springs, 57u)) return false;
+    cr.springs.resize(n_springs);
+    for (uint32_t i = 0u; i < n_springs; ++i) {
+        auto& s = cr.springs[i];
+        if (!r.read_u32_le(s.node_id) || !r.read_bool(s.initialized) ||
+            !r.read_f3_le(s.tip_pos) || !r.read_f3_le(s.tip_vel) || !r.read_f3_le(s.last_anchor_pos) ||
+            !r.read_u64_le(s.accum_ticks) || !r.read_u64_le(s.step_count)) {
+            return false;
+        }
+    }
+    uint32_t n_aims = 0u;
+    if (!r.read_u32_le(n_aims) || n_aims > kMaxSaveControlRigNodes || !r.has_at_least(n_aims, 13u)) return false;
+    cr.aims.resize(n_aims);
+    for (uint32_t i = 0u; i < n_aims; ++i) {
+        auto& a = cr.aims[i];
+        if (!r.read_u32_le(a.node_id) || !r.read_bool(a.initialized) ||
+            !r.read_f32_le(a.current_yaw_rad) || !r.read_f32_le(a.current_pitch_rad)) {
+            return false;
+        }
+    }
+    uint32_t n_ov = 0u;
+    if (!r.read_u32_le(n_ov) || n_ov > kMaxSaveControlRigNodes || !r.has_at_least(n_ov, 5u)) return false;
+    cr.overrides.resize(n_ov);
+    for (uint32_t i = 0u; i < n_ov; ++i) {
+        auto& ov = cr.overrides[i];
+        uint8_t omask = 0u;
+        if (!r.read_u32_le(ov.node_id) || !r.read_u8(omask) || (omask & ~0x0Fu) != 0u) return false;
+        ov.has_target_pos = (omask & (1u << 0)) != 0u;
+        ov.has_pole_vector = (omask & (1u << 1)) != 0u;
+        ov.has_weight = (omask & (1u << 2)) != 0u;
+        ov.has_floor_height = (omask & (1u << 3)) != 0u;
+        if (ov.has_target_pos && !r.read_f3_le(ov.target_pos)) return false;
+        if (ov.has_pole_vector && !r.read_f3_le(ov.pole_vector)) return false;
+        if (ov.has_weight && !r.read_f32_le(ov.weight)) return false;
+        if (ov.has_floor_height && !r.read_f32_le(ov.floor_height)) return false;
+    }
+    return true;
+}
+
 void write_adv_anim_le(SceneVector<uint8_t>& out, const SaveAdvancedAnimState& adv) {
     uint16_t flags = 0u;
     if (adv.motion_matcher) flags |= (1u << 0);
@@ -812,6 +893,7 @@ void write_adv_anim_le(SceneVector<uint8_t>& out, const SaveAdvancedAnimState& a
     if (adv.graph_foot_placement) flags |= (1u << 7);
     if (!adv.graph_aim_iks.empty()) flags |= (1u << 8);
     if (!adv.graph_hand_iks.empty()) flags |= (1u << 9);
+    if (adv.control_rig) flags |= (1u << 10);
     write_u16_le(out, flags);
     if (adv.motion_matcher) write_motion_matcher_le(out, *adv.motion_matcher);
     if (adv.inertializer) write_inertializer_le(out, *adv.inertializer);
@@ -835,11 +917,14 @@ void write_adv_anim_le(SceneVector<uint8_t>& out, const SaveAdvancedAnimState& a
         write_u32_le(out, static_cast<uint32_t>(adv.graph_hand_iks.size()));
         for (const auto& h : adv.graph_hand_iks) write_hand_ik_le(out, h);
     }
+    if (adv.control_rig) {
+        write_control_rig_le(out, *adv.control_rig);
+    }
 }
 
 bool read_adv_anim_le(ByteReader& r, SaveAdvancedAnimState& adv) {
     uint16_t flags = 0u;
-    if (!r.read_u16_le(flags) || (flags & ~0x03FFu) != 0u) return false;
+    if (!r.read_u16_le(flags) || (flags & ~0x07FFu) != 0u) return false;
     if ((flags & (1u << 0)) != 0u) {
         SaveMotionMatcherState m{};
         if (!read_motion_matcher_le(r, m)) return false;
@@ -901,6 +986,11 @@ bool read_adv_anim_le(ByteReader& r, SaveAdvancedAnimState& adv) {
         for (uint32_t i = 0u; i < cnt; ++i) {
             if (!read_hand_ik_le(r, adv.graph_hand_iks[i])) return false;
         }
+    }
+    if ((flags & (1u << 10)) != 0u) {
+        SaveControlRigState cr{};
+        if (!read_control_rig_le(r, cr)) return false;
+        adv.control_rig = std::move(cr);
     }
     return true;
 }
@@ -1001,6 +1091,24 @@ void canonicalize_hand_ik(SaveHandIkEntry& h) noexcept {
     h.last_final_error = canonical_f32(h.last_final_error);
 }
 
+void canonicalize_control_rig(SaveControlRigState& cr) noexcept {
+    for (auto& s : cr.springs) {
+        canonicalize_f3(s.tip_pos);
+        canonicalize_f3(s.tip_vel);
+        canonicalize_f3(s.last_anchor_pos);
+    }
+    for (auto& a : cr.aims) {
+        a.current_yaw_rad = canonical_f32(a.current_yaw_rad);
+        a.current_pitch_rad = canonical_f32(a.current_pitch_rad);
+    }
+    for (auto& ov : cr.overrides) {
+        canonicalize_f3(ov.target_pos);
+        canonicalize_f3(ov.pole_vector);
+        ov.weight = canonical_f32(ov.weight);
+        ov.floor_height = canonical_f32(ov.floor_height);
+    }
+}
+
 void canonicalize_adv_anim(SaveAdvancedAnimState& adv) noexcept {
     if (adv.motion_matcher) canonicalize_motion_matcher(*adv.motion_matcher);
     if (adv.inertializer) canonicalize_inertializer(*adv.inertializer);
@@ -1012,6 +1120,7 @@ void canonicalize_adv_anim(SaveAdvancedAnimState& adv) noexcept {
     if (adv.graph_foot_placement) canonicalize_foot_placement(*adv.graph_foot_placement);
     for (auto& a : adv.graph_aim_iks) canonicalize_aim_ik(a);
     for (auto& h : adv.graph_hand_iks) canonicalize_hand_ik(h);
+    if (adv.control_rig) canonicalize_control_rig(*adv.control_rig);
 }
 
 void canonicalize_anim_sm(SaveAnimSmState& sm) {
@@ -4057,6 +4166,126 @@ bool json_to_hand_ik(const JsonValue* v, SaveHandIkEntry& h) {
            json_to_bool(v->find("clamped"), h.clamped);
 }
 
+JsonValue control_rig_state_to_json(const SaveControlRigState& cr) {
+    JsonValue o = JsonValue::make_object();
+    o.set("graph_hash", std::to_string(cr.graph_hash));
+    o.set("enabled", cr.enabled);
+    JsonValue sarr = JsonValue::make_array();
+    for (const auto& s : cr.springs) {
+        JsonValue jo = JsonValue::make_object();
+        jo.set("node_id", s.node_id);
+        jo.set("initialized", s.initialized);
+        jo.set("tip_pos", f3_to_json(s.tip_pos));
+        jo.set("tip_vel", f3_to_json(s.tip_vel));
+        jo.set("last_anchor_pos", f3_to_json(s.last_anchor_pos));
+        jo.set("accum_ticks", std::to_string(s.accum_ticks));
+        jo.set("step_count", std::to_string(s.step_count));
+        sarr.push_back(std::move(jo));
+    }
+    o.set("springs", std::move(sarr));
+    JsonValue aarr = JsonValue::make_array();
+    for (const auto& a : cr.aims) {
+        JsonValue jo = JsonValue::make_object();
+        jo.set("node_id", a.node_id);
+        jo.set("initialized", a.initialized);
+        jo.set("current_yaw_rad", a.current_yaw_rad);
+        jo.set("current_pitch_rad", a.current_pitch_rad);
+        aarr.push_back(std::move(jo));
+    }
+    o.set("aims", std::move(aarr));
+    JsonValue oarr = JsonValue::make_array();
+    for (const auto& ov : cr.overrides) {
+        JsonValue jo = JsonValue::make_object();
+        jo.set("node_id", ov.node_id);
+        if (ov.has_target_pos) jo.set("target_pos", f3_to_json(ov.target_pos));
+        if (ov.has_pole_vector) jo.set("pole_vector", f3_to_json(ov.pole_vector));
+        if (ov.has_weight) jo.set("weight", ov.weight);
+        if (ov.has_floor_height) jo.set("floor_height", ov.floor_height);
+        oarr.push_back(std::move(jo));
+    }
+    o.set("overrides", std::move(oarr));
+    return o;
+}
+
+bool json_to_control_rig_state(const JsonValue* v, SaveControlRigState& cr) {
+    if (!v || !v->is_object()) return false;
+    auto parse_u64_field = [](const JsonValue* jv, uint64_t& out) noexcept -> bool {
+        if (!jv) return false;
+        if (jv->is_string()) {
+            uint64_t parsed = 0ULL;
+            auto [ptr, ec] = std::from_chars(jv->string_val.data(), jv->string_val.data() + jv->string_val.size(), parsed);
+            if (ec != std::errc{} || ptr != jv->string_val.data() + jv->string_val.size()) return false;
+            out = parsed;
+            return true;
+        }
+        return json_to_u64(jv, out);
+    };
+    if (!parse_u64_field(v->find("graph_hash"), cr.graph_hash) ||
+        !json_to_bool(v->find("enabled"), cr.enabled)) {
+        return false;
+    }
+    if (const JsonValue* js = v->find("springs")) {
+        if (!js->is_array() || js->array_val.size() > kMaxSaveControlRigNodes) return false;
+        cr.springs.resize(js->array_val.size());
+        for (size_t i = 0u; i < js->array_val.size(); ++i) {
+            const JsonValue& e = js->array_val[i];
+            if (!e.is_object()) return false;
+            auto& s = cr.springs[i];
+            if (!json_to_u32(e.find("node_id"), s.node_id) ||
+                !json_to_bool(e.find("initialized"), s.initialized) ||
+                !json_to_f3(e.find("tip_pos"), s.tip_pos) ||
+                !json_to_f3(e.find("tip_vel"), s.tip_vel) ||
+                !json_to_f3(e.find("last_anchor_pos"), s.last_anchor_pos) ||
+                !parse_u64_field(e.find("accum_ticks"), s.accum_ticks) ||
+                !parse_u64_field(e.find("step_count"), s.step_count)) {
+                return false;
+            }
+        }
+    }
+    if (const JsonValue* ja = v->find("aims")) {
+        if (!ja->is_array() || ja->array_val.size() > kMaxSaveControlRigNodes) return false;
+        cr.aims.resize(ja->array_val.size());
+        for (size_t i = 0u; i < ja->array_val.size(); ++i) {
+            const JsonValue& e = ja->array_val[i];
+            if (!e.is_object()) return false;
+            auto& a = cr.aims[i];
+            if (!json_to_u32(e.find("node_id"), a.node_id) ||
+                !json_to_bool(e.find("initialized"), a.initialized) ||
+                !json_to_f32(e.find("current_yaw_rad"), a.current_yaw_rad) ||
+                !json_to_f32(e.find("current_pitch_rad"), a.current_pitch_rad)) {
+                return false;
+            }
+        }
+    }
+    if (const JsonValue* jo = v->find("overrides")) {
+        if (!jo->is_array() || jo->array_val.size() > kMaxSaveControlRigNodes) return false;
+        cr.overrides.resize(jo->array_val.size());
+        for (size_t i = 0u; i < jo->array_val.size(); ++i) {
+            const JsonValue& e = jo->array_val[i];
+            if (!e.is_object()) return false;
+            auto& ov = cr.overrides[i];
+            if (!json_to_u32(e.find("node_id"), ov.node_id)) return false;
+            if (const JsonValue* jt = e.find("target_pos")) {
+                if (!json_to_f3(jt, ov.target_pos)) return false;
+                ov.has_target_pos = true;
+            }
+            if (const JsonValue* jp = e.find("pole_vector")) {
+                if (!json_to_f3(jp, ov.pole_vector)) return false;
+                ov.has_pole_vector = true;
+            }
+            if (const JsonValue* jw = e.find("weight")) {
+                if (!json_to_f32(jw, ov.weight)) return false;
+                ov.has_weight = true;
+            }
+            if (const JsonValue* jf = e.find("floor_height")) {
+                if (!json_to_f32(jf, ov.floor_height)) return false;
+                ov.has_floor_height = true;
+            }
+        }
+    }
+    return true;
+}
+
 JsonValue adv_anim_to_json(const SaveAdvancedAnimState& adv) {
     JsonValue o = JsonValue::make_object();
     if (adv.motion_matcher) o.set("motion_matcher", motion_matcher_to_json(*adv.motion_matcher));
@@ -4084,6 +4313,9 @@ JsonValue adv_anim_to_json(const SaveAdvancedAnimState& adv) {
         JsonValue arr = JsonValue::make_array();
         for (const auto& h : adv.graph_hand_iks) arr.push_back(hand_ik_to_json(h));
         o.set("graph_hand_iks", std::move(arr));
+    }
+    if (adv.control_rig) {
+        o.set("control_rig", control_rig_state_to_json(*adv.control_rig));
     }
     return o;
 }
@@ -4147,6 +4379,11 @@ bool json_to_adv_anim(const JsonValue* v, SaveAdvancedAnimState& adv) {
         for (size_t i = 0u; i < j->array_val.size(); ++i) {
             if (!json_to_hand_ik(&j->array_val[i], adv.graph_hand_iks[i])) return false;
         }
+    }
+    if (const JsonValue* j = v->find("control_rig")) {
+        SaveControlRigState cr{};
+        if (!json_to_control_rig_state(j, cr)) return false;
+        adv.control_rig = std::move(cr);
     }
     return true;
 }
@@ -4259,6 +4496,31 @@ bool validate_adv_anim_state(const SaveAdvancedAnimState& adv) noexcept {
     if (adv.graph_aim_iks.size() > kMaxSaveAnimIks || adv.graph_hand_iks.size() > kMaxSaveAnimIks) return false;
     for (const auto& a : adv.graph_aim_iks) if (!ok_aim(a)) return false;
     for (const auto& h : adv.graph_hand_iks) if (!ok_hand(h)) return false;
+
+    if (adv.control_rig) {
+        const auto& cr = *adv.control_rig;
+        if (cr.springs.size() > kMaxSaveControlRigNodes ||
+            cr.aims.size() > kMaxSaveControlRigNodes ||
+            cr.overrides.size() > kMaxSaveControlRigNodes) {
+            return false;
+        }
+        constexpr uint64_t kMaxSaveControlRigAccumTicks = 10ULL * 1440000ULL;
+        for (const auto& s : cr.springs) {
+            if (!is_finite_f3(s.tip_pos) || !is_finite_f3(s.tip_vel) || !is_finite_f3(s.last_anchor_pos) ||
+                s.accum_ticks > kMaxSaveControlRigAccumTicks) {
+                return false;
+            }
+        }
+        for (const auto& a : cr.aims) {
+            if (!is_finite_f(a.current_yaw_rad) || !is_finite_f(a.current_pitch_rad)) return false;
+        }
+        for (const auto& ov : cr.overrides) {
+            if (ov.has_target_pos && !is_finite_f3(ov.target_pos)) return false;
+            if (ov.has_pole_vector && !is_finite_f3(ov.pole_vector)) return false;
+            if (ov.has_weight && !ok_unit(ov.weight)) return false;
+            if (ov.has_floor_height && !is_finite_f(ov.floor_height)) return false;
+        }
+    }
     return true;
 }
 

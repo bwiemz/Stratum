@@ -1,12 +1,14 @@
 #pragma once
 
 #include "stratum/animation/anim_graph.hpp"
+#include "stratum/animation/control_rig.hpp"
 #include "stratum/animation/gltf_skin.hpp"
 #include "stratum/animation/ik.hpp"
 #include "stratum/animation/inertializer.hpp"
 #include "stratum/animation/layers.hpp"
 #include "stratum/animation/motion_matching.hpp"
 #include "stratum/animation/procedural_ik.hpp"
+#include "stratum/animation/retargeter.hpp"
 #include "stratum/animation/root_motion.hpp"
 #include "stratum/animation/state_machine.hpp"
 #include "stratum/assets/asset_registry.hpp"
@@ -147,6 +149,37 @@ public:
 
     void clear_procedural_ik(ecs::Entity entity) noexcept;
 
+    // --- P2 Rank 13 Cross-Skeleton Retargeter & Procedural Control Rig ---
+    struct EntityRetargetBinding {
+        ecs::Entity source_entity = ecs::Entity::null(); // live pose source entity (optional)
+        uint64_t source_asset_id = 0u;                   // source skinned asset (required if source_entity is null)
+        uint32_t source_clip_index = 0u;                 // clip index when sampling from source_asset_id directly
+        float time_sec = 0.0f;
+        bool looping = true;
+        bool enabled = true;
+        CompiledRetargetMapping mapping{};
+    };
+
+    [[nodiscard]] Status set_entity_retarget_from_entity(ecs::Entity dst_entity,
+                                                         ecs::Entity src_entity,
+                                                         const RetargetProfile& profile);
+    [[nodiscard]] Status set_entity_retarget_from_asset(ecs::Entity dst_entity,
+                                                        uint64_t src_asset_id,
+                                                        uint32_t src_clip_index,
+                                                        const RetargetProfile& profile,
+                                                        bool looping = true);
+    void clear_entity_retargeter(ecs::Entity entity) noexcept;
+    [[nodiscard]] bool has_entity_retargeter(ecs::Entity entity) const noexcept;
+    [[nodiscard]] const EntityRetargetBinding* get_entity_retargeter(ecs::Entity entity) const noexcept;
+    [[nodiscard]] RetargetPoseStats last_retarget_stats(ecs::Entity entity) const noexcept;
+
+    [[nodiscard]] Status bind_control_rig(ecs::Entity entity, const ControlRigGraph& graph);
+    void bind_compiled_control_rig(ecs::Entity entity, CompiledControlRig compiled);
+    void clear_control_rig(ecs::Entity entity) noexcept;
+    [[nodiscard]] ControlRigInstance* get_control_rig(ecs::Entity entity) noexcept;
+    [[nodiscard]] const ControlRigInstance* get_control_rig(ecs::Entity entity) const noexcept;
+    [[nodiscard]] bool has_control_rig(ecs::Entity entity) const noexcept;
+
     // --- Rank 12 Root Motion ---
     void set_root_motion_config(ecs::Entity entity, RootMotionConfig config);
     [[nodiscard]] RootMotionConfig root_motion_config(ecs::Entity entity) const noexcept;
@@ -227,6 +260,9 @@ public:
         std::vector<HandIkConfig> hand_iks;
         std::vector<HandIkState> hand_ik_states;
         std::vector<HandIkResult> hand_ik_results;
+        std::optional<EntityRetargetBinding> retarget;
+        RetargetPoseStats last_retarget_stats{};
+        std::optional<ControlRigInstance> control_rig;
     };
 
     struct SkinnedAssetSnapshot {
@@ -278,6 +314,9 @@ protected:
         std::vector<HandIkConfig> hand_iks;
         std::vector<HandIkState> hand_ik_states;
         std::vector<HandIkResult> hand_ik_results;
+        std::optional<EntityRetargetBinding> retarget;
+        RetargetPoseStats last_retarget_stats{};
+        std::optional<ControlRigInstance> control_rig;
         uint64_t tracked_bytes = 0;
 
         [[nodiscard]] bool has_advanced_anim_state() const noexcept {

@@ -69,7 +69,11 @@ void AnimationSystemCpu::update_entity_tracked_bytes(EntityAnimState& inst) {
         static_cast<uint64_t>(inst.morph_weights.size()) * sizeof(float) +
         static_cast<uint64_t>(inst.inertializer.offsets.size()) * sizeof(InertializerJointOffset) +
         static_cast<uint64_t>(inst.inertializer.prev_output_pose.size()) * sizeof(PoseTrs) +
-        static_cast<uint64_t>(inst.inertializer.prev_output_vel.size()) * sizeof(JointVelocity);
+        static_cast<uint64_t>(inst.inertializer.prev_output_vel.size()) * sizeof(JointVelocity) +
+        (inst.control_rig.has_value()
+            ? static_cast<uint64_t>(inst.control_rig->node_count()) *
+                  (sizeof(ControlRigSpringBoneState) + sizeof(ControlRigAimState) + sizeof(ControlRigTargetOverride))
+            : 0ULL);
     if (new_bytes > inst.tracked_bytes) {
         const uint64_t diff = new_bytes - inst.tracked_bytes;
         MemoryTracker::record_alloc(MemoryTag::Animation, diff);
@@ -120,6 +124,9 @@ void AnimationSystemCpu::solve_entity_ik_and_skin(const Skeleton& skel,
             inst.hand_ik_results[i] = HandContactSolver::solve(
                 skel, inst.local_pose, entity_world_matrix,
                 inst.hand_iks[i], inst.hand_ik_states[i], proc_ik_dt, &world);
+        }
+        if (inst.control_rig.has_value() && inst.control_rig->is_valid() && inst.control_rig->is_enabled()) {
+            inst.control_rig->evaluate(skel, inst.local_pose, proc_ik_dt, entity_world_matrix);
         }
     }
     compute_skin_matrices(skel, inst.local_pose, inst.skin_matrices);
@@ -252,6 +259,9 @@ AnimationStateMachine& AnimationSystemCpu::bind_entity(ecs::Entity entity, uint6
     inst.hand_iks.clear();
     inst.hand_ik_states.clear();
     inst.hand_ik_results.clear();
+    inst.retarget.reset();
+    inst.last_retarget_stats = RetargetPoseStats{};
+    inst.control_rig.reset();
 
     if (const SkinnedMeshAsset* asset = get_skinned_asset(asset_id)) {
         const uint32_t jcount = asset->skeleton.joint_count();
@@ -324,6 +334,9 @@ std::vector<AnimationSystemCpu::EntityAnimSnapshot> AnimationSystemCpu::capture_
         s.hand_iks = inst.hand_iks;
         s.hand_ik_states = inst.hand_ik_states;
         s.hand_ik_results = inst.hand_ik_results;
+        s.retarget = inst.retarget;
+        s.last_retarget_stats = inst.last_retarget_stats;
+        s.control_rig = inst.control_rig;
         out.push_back(std::move(s));
     }
     return out;
@@ -372,6 +385,9 @@ void AnimationSystemCpu::restore_entity_snapshot(ecs::Entity target, const Entit
     inst.hand_iks = snap.hand_iks;
     inst.hand_ik_states = snap.hand_ik_states;
     inst.hand_ik_results = snap.hand_ik_results;
+    inst.retarget = snap.retarget;
+    inst.last_retarget_stats = snap.last_retarget_stats;
+    inst.control_rig = snap.control_rig;
     inst.tracked_bytes = 0u;
     if (const SkinnedMeshAsset* asset = get_skinned_asset(inst.asset_id)) {
         inst.state_machine.bind(&asset->skeleton, asset->clips);
@@ -643,6 +659,9 @@ bool AnimationSystemCpu::evaluate_anim_graph_pose(ecs::Entity entity, ecs::World
         inst.hand_ik_results[i] = HandContactSolver::solve(
             asset->skeleton, inst.local_pose, entity_wm,
             inst.hand_iks[i], inst.hand_ik_states[i], 0.0f, &world);
+    }
+    if (inst.control_rig.has_value() && inst.control_rig->is_valid() && inst.control_rig->is_enabled()) {
+        inst.control_rig->evaluate(asset->skeleton, inst.local_pose, 0.0f, entity_wm);
     }
     compute_skin_matrices(asset->skeleton, inst.local_pose, inst.skin_matrices);
     if (sm) {
@@ -1086,6 +1105,147 @@ void AnimationSystemCpu::clear_procedural_ik(ecs::Entity entity) noexcept {
     }
 }
 
+Status AnimationSystemCpu::set_entity_retarget_from_entity(ecs::Entity dst_entity,
+                                                           ecs::Entity src_entity,
+                                                           const RetargetProfile& profile) {
+    if (!dst_entity.is_valid() || !src_entity.is_valid() || dst_entity == src_entity) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid retarget source/target entities"));
+    }
+    auto dst_it = entities_.find(dst_entity.packed());
+    auto src_it = entities_.find(src_entity.packed());
+    if (dst_it == entities_.end() || src_it == entities_.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Source or target entity not bound to skinned asset"));
+    }
+    const SkinnedMeshAsset* src_asset = get_skinned_asset(src_it->second.asset_id);
+    const SkinnedMeshAsset* dst_asset = get_skinned_asset(dst_it->second.asset_id);
+    if (!src_asset || !dst_asset) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Skinned asset missing for retarget entities"));
+    }
+    auto compiled = compile_retarget_profile(profile, src_asset->skeleton, dst_asset->skeleton);
+    if (!compiled) {
+        return std::unexpected(compiled.error());
+    }
+    EntityRetargetBinding binding{};
+    binding.source_entity = src_entity;
+    binding.source_asset_id = src_it->second.asset_id;
+    binding.enabled = true;
+    binding.mapping = std::move(*compiled);
+    dst_it->second.retarget = std::move(binding);
+    dst_it->second.last_retarget_stats = RetargetPoseStats{};
+    return {};
+}
+
+Status AnimationSystemCpu::set_entity_retarget_from_asset(ecs::Entity dst_entity,
+                                                          uint64_t src_asset_id,
+                                                          uint32_t src_clip_index,
+                                                          const RetargetProfile& profile,
+                                                          bool looping) {
+    auto dst_it = entities_.find(dst_entity.packed());
+    if (dst_it == entities_.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Target entity not bound to skinned asset"));
+    }
+    const SkinnedMeshAsset* src_asset = get_skinned_asset(src_asset_id);
+    const SkinnedMeshAsset* dst_asset = get_skinned_asset(dst_it->second.asset_id);
+    if (!src_asset || !dst_asset) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Source or target skinned asset missing"));
+    }
+    if (src_clip_index >= src_asset->clips.size()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Source clip index out of range"));
+    }
+    auto compiled = compile_retarget_profile(profile, src_asset->skeleton, dst_asset->skeleton);
+    if (!compiled) {
+        return std::unexpected(compiled.error());
+    }
+    EntityRetargetBinding binding{};
+    binding.source_entity = ecs::Entity::null();
+    binding.source_asset_id = src_asset_id;
+    binding.source_clip_index = src_clip_index;
+    binding.time_sec = 0.0f;
+    binding.looping = looping;
+    binding.enabled = true;
+    binding.mapping = std::move(*compiled);
+    dst_it->second.retarget = std::move(binding);
+    dst_it->second.last_retarget_stats = RetargetPoseStats{};
+    return {};
+}
+
+void AnimationSystemCpu::clear_entity_retargeter(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it != entities_.end()) {
+        it->second.retarget.reset();
+        it->second.last_retarget_stats = RetargetPoseStats{};
+    }
+}
+
+bool AnimationSystemCpu::has_entity_retargeter(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    return (it != entities_.end() && it->second.retarget.has_value() &&
+            it->second.retarget->enabled && it->second.retarget->mapping.is_valid());
+}
+
+const AnimationSystemCpu::EntityRetargetBinding* AnimationSystemCpu::get_entity_retargeter(
+    ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || !it->second.retarget.has_value()) return nullptr;
+    return &(*it->second.retarget);
+}
+
+RetargetPoseStats AnimationSystemCpu::last_retarget_stats(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    return (it != entities_.end()) ? it->second.last_retarget_stats : RetargetPoseStats{};
+}
+
+Status AnimationSystemCpu::bind_control_rig(ecs::Entity entity, const ControlRigGraph& graph) {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Entity is not bound to a skeleton asset"));
+    }
+    const SkinnedMeshAsset* asset = get_skinned_asset(it->second.asset_id);
+    if (!asset || asset->skeleton.joints.empty()) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "Bound skeleton asset not found"));
+    }
+    auto compiled = compile_control_rig(graph, asset->skeleton);
+    if (!compiled) {
+        return std::unexpected(compiled.error());
+    }
+    bind_compiled_control_rig(entity, std::move(*compiled));
+    return {};
+}
+
+void AnimationSystemCpu::bind_compiled_control_rig(ecs::Entity entity, CompiledControlRig compiled) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    inst.control_rig.emplace(std::move(compiled));
+    update_entity_tracked_bytes(inst);
+}
+
+void AnimationSystemCpu::clear_control_rig(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it != entities_.end() && it->second.control_rig.has_value()) {
+        it->second.control_rig.reset();
+        update_entity_tracked_bytes(it->second);
+    }
+}
+
+ControlRigInstance* AnimationSystemCpu::get_control_rig(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || !it->second.control_rig.has_value() || !it->second.control_rig->is_valid()) {
+        return nullptr;
+    }
+    return &(*it->second.control_rig);
+}
+
+const ControlRigInstance* AnimationSystemCpu::get_control_rig(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || !it->second.control_rig.has_value() || !it->second.control_rig->is_valid()) {
+        return nullptr;
+    }
+    return &(*it->second.control_rig);
+}
+
+bool AnimationSystemCpu::has_control_rig(ecs::Entity entity) const noexcept {
+    return get_control_rig(entity) != nullptr;
+}
+
 void AnimationSystemCpu::set_root_motion_config(ecs::Entity entity, RootMotionConfig config) {
     EntityAnimState& inst = entities_[entity.packed()];
     inst.root_motion_cfg = config;
@@ -1238,6 +1398,14 @@ void AnimationSystemCpu::update(ecs::World& world, float dt) {
                   return (a.index != b.index) ? (a.index < b.index) : (a.generation < b.generation);
               });
 
+    // Partition so entities without live entity-to-entity retarget sources update BEFORE retarget targets
+    std::stable_partition(ordered_entities.begin(), ordered_entities.end(),
+                          [&](ecs::Entity e) noexcept {
+                              auto it = entities_.find(e.packed());
+                              return it == entities_.end() || !it->second.retarget.has_value() ||
+                                     !it->second.retarget->enabled || !it->second.retarget->source_entity.is_valid();
+                          });
+
     for (ecs::Entity e : ordered_entities) {
         auto* sm_ptr = world.get<ecs::SkinnedMeshComponent>(e);
         if (!sm_ptr) {
@@ -1271,6 +1439,50 @@ void AnimationSystemCpu::update(ecs::World& world, float dt) {
         const Mat4 entity_wm = entity_world_matrix_for(e, world);
         const bool solve_proc_now = !defer_procedural_ik_to_post_physics_;
         RootMotionDelta step_rm = RootMotionDelta::identity();
+
+        // Live Cross-Skeleton Retargeting path (entity-to-entity OR source-asset clip -> target skeleton -> ControlRig -> GPU skinning!)
+        if (inst.retarget.has_value() && inst.retarget->enabled && inst.retarget->mapping.is_valid()) {
+            EntityRetargetBinding& rb = *inst.retarget;
+            bool retargeted_ok = false;
+            if (rb.source_entity.is_valid()) {
+                auto src_it = entities_.find(rb.source_entity.packed());
+                if (src_it != entities_.end()) {
+                    if (const SkinnedMeshAsset* src_asset = get_skinned_asset(src_it->second.asset_id)) {
+                        const auto& src_pose = !src_it->second.local_pose.empty()
+                            ? src_it->second.local_pose
+                            : src_it->second.base_pose;
+                        if (src_pose.size() >= src_asset->skeleton.joint_count()) {
+                            inst.last_retarget_stats = retarget_pose(
+                                rb.mapping, src_asset->skeleton, src_pose, asset->skeleton, inst.base_pose);
+                            retargeted_ok = inst.last_retarget_stats.valid;
+                        }
+                    }
+                }
+            } else if (const SkinnedMeshAsset* src_asset = get_skinned_asset(rb.source_asset_id)) {
+                if (rb.source_clip_index < src_asset->clips.size()) {
+                    if (sm.playing) {
+                        rb.time_sec += dt * sm.speed;
+                    }
+                    sm.time_sec = rb.time_sec;
+                    std::vector<PoseTrs> src_pose(src_asset->skeleton.joint_count());
+                    src_asset->skeleton.fill_rest_pose(src_pose);
+                    src_asset->clips[rb.source_clip_index].sample_pose(rb.time_sec, rb.looping, src_pose);
+                    inst.last_retarget_stats = retarget_pose(
+                        rb.mapping, src_asset->skeleton, src_pose, asset->skeleton, inst.base_pose);
+                    retargeted_ok = inst.last_retarget_stats.valid;
+                }
+            }
+            if (retargeted_ok) {
+                for (const auto& [tidx, wval] : inst.morph_overrides) {
+                    if (tidx < inst.morph_weights.size()) {
+                        inst.morph_weights[tidx] = wval;
+                    }
+                }
+                solve_entity_ik_and_skin(asset->skeleton, inst, entity_wm, world,
+                                         solve_proc_now ? eff_dt : 0.0f, solve_proc_now);
+                continue;
+            }
+        }
 
         if (inst.anim_graph && inst.anim_graph->is_valid()) {
             inst.anim_graph->step(
@@ -1355,6 +1567,9 @@ void AnimationSystemCpu::update(ecs::World& world, float dt) {
                     inst.hand_ik_results[i] = HandContactSolver::solve(
                         asset->skeleton, inst.local_pose, entity_wm,
                         inst.hand_iks[i], inst.hand_ik_states[i], eff_dt, &world);
+                }
+                if (inst.control_rig.has_value() && inst.control_rig->is_valid() && inst.control_rig->is_enabled()) {
+                    inst.control_rig->evaluate(asset->skeleton, inst.local_pose, eff_dt, entity_wm);
                 }
             }
             compute_skin_matrices(asset->skeleton, inst.local_pose, inst.skin_matrices);
@@ -1490,6 +1705,14 @@ void AnimationSystemCpu::refresh_ik_and_skin_matrices(ecs::World& world, float p
                   return (a.index != b.index) ? (a.index < b.index) : (a.generation < b.generation);
               });
 
+    // Partition so entities without live entity-to-entity retarget sources update BEFORE retarget targets
+    std::stable_partition(ordered_entities.begin(), ordered_entities.end(),
+                          [&](ecs::Entity e) noexcept {
+                              auto it = entities_.find(e.packed());
+                              return it == entities_.end() || !it->second.retarget.has_value() ||
+                                     !it->second.retarget->enabled || !it->second.retarget->source_entity.is_valid();
+                          });
+
     for (ecs::Entity e : ordered_entities) {
         const auto* sm_ptr = world.get<ecs::SkinnedMeshComponent>(e);
         if (!sm_ptr) continue;
@@ -1542,6 +1765,9 @@ void AnimationSystemCpu::refresh_ik_and_skin_matrices(ecs::World& world, float p
                 inst.hand_ik_results[i] = HandContactSolver::solve(
                     asset->skeleton, inst.local_pose, entity_wm,
                     inst.hand_iks[i], inst.hand_ik_states[i], eff_ik_dt, &world);
+            }
+            if (inst.control_rig.has_value() && inst.control_rig->is_valid() && inst.control_rig->is_enabled()) {
+                inst.control_rig->evaluate(asset->skeleton, inst.local_pose, eff_ik_dt, entity_wm);
             }
             compute_skin_matrices(asset->skeleton, inst.local_pose, inst.skin_matrices);
             continue;
@@ -1899,6 +2125,10 @@ uint64_t AnimationSystemCpu::compute_state_hash(const ecs::World* world) const n
                         mix_u64(h, inst->hand_ik_states[hi].compute_state_hash());
                     }
                 }
+            }
+            if (inst->control_rig.has_value() && inst->control_rig->is_valid()) {
+                mix_u8(h, 0xCBu);
+                mix_u64(h, inst->control_rig->compute_state_hash());
             }
         }
     } catch (...) {

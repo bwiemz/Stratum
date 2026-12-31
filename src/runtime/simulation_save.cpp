@@ -481,6 +481,58 @@ void from_save_hand(const scene::SaveHandIkEntry& s,
     st.clamped = s.clamped;
 }
 
+scene::SaveControlRigState to_save_cr(const animation::ControlRigRuntimeState& s) {
+    scene::SaveControlRigState o{};
+    o.graph_hash = s.graph_hash;
+    o.enabled = s.enabled;
+    o.springs.reserve(s.springs.size());
+    for (const auto& sp : s.springs) {
+        o.springs.push_back(scene::SaveControlRigSpringState{
+            sp.node_id, sp.initialized, sp.tip_pos, sp.tip_vel, sp.last_anchor_pos, sp.accum_ticks, sp.step_count
+        });
+    }
+    o.aims.reserve(s.aims.size());
+    for (const auto& a : s.aims) {
+        o.aims.push_back(scene::SaveControlRigAimState{
+            a.node_id, a.initialized, a.current_yaw_rad, a.current_pitch_rad
+        });
+    }
+    o.overrides.reserve(s.overrides.size());
+    for (const auto& ov : s.overrides) {
+        o.overrides.push_back(scene::SaveControlRigOverride{
+            ov.node_id, ov.has_target_pos, ov.target_pos, ov.has_pole_vector, ov.pole_vector,
+            ov.has_weight, ov.weight, ov.has_floor_height, ov.floor_height
+        });
+    }
+    return o;
+}
+
+animation::ControlRigRuntimeState from_save_cr(const scene::SaveControlRigState& s) {
+    animation::ControlRigRuntimeState o{};
+    o.graph_hash = s.graph_hash;
+    o.enabled = s.enabled;
+    o.springs.reserve(s.springs.size());
+    for (const auto& sp : s.springs) {
+        o.springs.push_back(animation::ControlRigSpringBoneState{
+            sp.node_id, sp.initialized, sp.tip_pos, sp.tip_vel, sp.last_anchor_pos, sp.accum_ticks, sp.step_count
+        });
+    }
+    o.aims.reserve(s.aims.size());
+    for (const auto& a : s.aims) {
+        o.aims.push_back(animation::ControlRigAimState{
+            a.node_id, a.initialized, a.current_yaw_rad, a.current_pitch_rad
+        });
+    }
+    o.overrides.reserve(s.overrides.size());
+    for (const auto& ov : s.overrides) {
+        o.overrides.push_back(animation::ControlRigTargetOverride{
+            ov.node_id, ov.has_target_pos, ov.target_pos, ov.has_pole_vector, ov.pole_vector,
+            ov.has_weight, ov.weight, ov.has_floor_height, ov.floor_height
+        });
+    }
+    return o;
+}
+
 animation::AnimationStateMachine::StateSnapshot from_save_sm(const scene::SaveAnimSmState& s) {
     animation::AnimationStateMachine::StateSnapshot out{};
     out.current_state = s.current_state;
@@ -1017,6 +1069,10 @@ Result<scene::SaveGameData> SimulationSession::capture_save_data(
             for (size_t hi = 0u; hi < hcfgs.size(); ++hi) {
                 const animation::HandIkState st = (hi < hsts.size()) ? hsts[hi] : animation::HandIkState{};
                 adv.hand_iks.push_back(to_save_hand(hcfgs[hi], st, world_));
+                has_adv = true;
+            }
+            if (const auto* cr = anim_->get_control_rig(e)) {
+                adv.control_rig = to_save_cr(cr->capture_state());
                 has_adv = true;
             }
         }
@@ -2429,10 +2485,20 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
                         }
                         anim_->set_entity_hand_iks(e, hcfgs, hsts);
                     }
+                    if (adv.control_rig.has_value()) {
+                        if (auto* cr = anim_->get_control_rig(e)) {
+                            cr->restore_state(from_save_cr(*adv.control_rig));
+                        }
+                    } else if (auto* cr = anim_->get_control_rig(e)) {
+                        cr->reset_state();
+                    }
                 } else {
                     anim_->clear_motion_matcher(e);
                     anim_->disable_inertializer(e);
                     anim_->clear_procedural_ik(e);
+                    if (auto* cr = anim_->get_control_rig(e)) {
+                        cr->reset_state();
+                    }
                 }
             };
 
