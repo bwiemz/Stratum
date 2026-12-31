@@ -60,7 +60,9 @@ struct GameplaySoakConfig {
     double max_tracked_drift_mib = 1.0;
     double max_vram_drift_mib = 16.0;
     double max_vram_fragmentation_pct = 35.0;
-    double max_p99_ratio = 2.5;               // late_p99_tick_ms / early_p99_tick_ms
+    // late_p99_tick_ms / early_p99_tick_ms. From 1 up, the rise must also exceed what 10 ms of scheduler delay can add
+    // to the P99 of a sample window: 3.3 ms for 200-tick windows, negligible in long runs.
+    double max_p99_ratio = 2.5;
     uint64_t catastrophic_rss_limit_mib = 4096ULL;
     uint64_t max_absolute_iterations = 2000000ULL;
     bool require_zero_teardown_leaks = true;

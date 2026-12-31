@@ -537,6 +537,36 @@ STRATUM_TEST(gameplay_soak_negative_fault_injection_drift_leak_p99_rss_nan) {
         STRATUM_EXPECT_TRUE(saw_p99);
     }
 
+    // 4c. Short windows: one scheduler burst is not degradation, a slowdown larger than a burst is
+    {
+        auto passes = [](uint64_t window_ticks, double early_ms, double late_ms, double max_ratio) {
+            auto rep = make_synthetic_passing_report();
+            for (size_t i = 0u; i < rep.samples.size(); ++i) {
+                rep.samples[i].sim_ticks = window_ticks * (i + 1u);
+                rep.samples[i].p99_tick_ms = (i < 3u) ? early_ms : late_ms;
+            }
+            rep.warmup_ticks = window_ticks;
+            stratum::runtime::GameplaySoakConfig cfg{};
+            cfg.max_p99_ratio = max_ratio;
+            rep.drift = stratum::runtime::compute_gameplay_soak_drift(
+                rep.samples, rep.warmup_ticks, 0ULL, false, 32.0);
+            rep.violations.clear();
+            stratum::runtime::evaluate_gameplay_soak_gates(rep, cfg);
+            return rep.passed;
+        };
+        // Recorded in a run that shared its CPU: 0.13 ms ticks, ratio 9.6
+        STRATUM_EXPECT_TRUE(passes(240ULL, 0.1337, 1.2825, 4.0));
+        STRATUM_EXPECT_FALSE(passes(240ULL, 0.1337, 4.0, 4.0));
+        STRATUM_EXPECT_FALSE(passes(80ULL, 0.1337, 6.0, 4.0));
+        // Over windows of a long soak the same rise is a real slowdown
+        STRATUM_EXPECT_FALSE(passes(36000ULL, 0.1337, 1.2825, 4.0));
+        STRATUM_EXPECT_TRUE(passes(36000ULL, 0.1337, 0.2, 4.0));
+        // A limit below 1 is judged on the ratio alone, also when the late ticks are faster
+        STRATUM_EXPECT_FALSE(passes(240ULL, 0.1, 0.1, 0.5));
+        STRATUM_EXPECT_FALSE(passes(240ULL, 0.1, 0.08, 0.5));
+        STRATUM_EXPECT_TRUE(passes(240ULL, 0.1, 0.04, 0.5));
+    }
+
     // 5. Invalid, overflowing, and over-cap config parameters rejected with InvalidArgument (never truncated/UB)
     {
         stratum::runtime::GameplaySoakConfig bad{};

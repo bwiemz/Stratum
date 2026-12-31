@@ -21,6 +21,7 @@
 #include "stratum/scripting/script_vm.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -110,7 +111,10 @@ const char* memory_tag_name(MemoryTag tag) noexcept {
 }
 
 double compute_ols_slope_kb_per_1k_frames(
-    std::span<const std::pair<double, double>> frame_bytes_samples) noexcept {
+    std::span<const std::pair<double, double>> frame_bytes_samples, double* std_error) noexcept {
+    if (std_error != nullptr) {
+        *std_error = 0.0;
+    }
     if (frame_bytes_samples.size() < 2u) {
         return 0.0;
     }
@@ -136,7 +140,39 @@ double compute_ols_slope_kb_per_1k_frames(
         return 0.0;
     }
     const double bytes_per_frame = s_xy / s_xx;
+    if (std_error != nullptr && frame_bytes_samples.size() > 2u) {
+        double residual_sq = 0.0;
+        for (const auto& [x, y] : frame_bytes_samples) {
+            const double r = (y - y_bar) - bytes_per_frame * (x - x_bar);
+            residual_sq += r * r;
+        }
+        *std_error = (std::sqrt(residual_sq / (n - 2.0) / s_xx) * 1000.0) / kBytesPerKiB;
+    }
     return (bytes_per_frame * 1000.0) / kBytesPerKiB;
+}
+
+// One-sided 95% Student t quantile for a line fitted through `samples` points.
+double slope_confidence_factor(size_t samples) noexcept {
+    constexpr std::array<double, 10> kT95{6.314, 2.920, 2.353, 2.132, 2.015, 1.943, 1.895, 1.860, 1.833, 1.812};
+    if (samples < 3u) return 0.0;
+    const size_t dof = samples - 2u;
+    return dof <= kT95.size() ? kT95[dof - 1u] : 1.812;
+}
+
+// Standard error that ordinary RSS noise can put on a slope fitted at these frames. Runs without a leak scattered
+// by 0.6 to 1.4 MiB around their line on a software GPU.
+double rss_noise_slope_error_kb_per_1k(std::span<const SoakSample* const> samples) noexcept {
+    constexpr double kNoiseKiB = 2048.0;
+    if (samples.size() < 3u) return 0.0;
+    double mean = 0.0;
+    for (const SoakSample* s : samples) mean += static_cast<double>(s->frame);
+    mean /= static_cast<double>(samples.size());
+    double s_xx = 0.0;
+    for (const SoakSample* s : samples) {
+        const double dx = static_cast<double>(s->frame) - mean;
+        s_xx += dx * dx;
+    }
+    return s_xx > 1e-12 ? kNoiseKiB / std::sqrt(s_xx) * 1000.0 : 0.0;
 }
 
 uint64_t audit_world_finite(
@@ -318,7 +354,8 @@ SoakReport SoakAnalyzer::finalize(uint64_t leaked_bytes_after_teardown) const {
         rep.final_rss_mb = static_cast<double>(last.rss_bytes) / kBytesPerMiB;
         rep.peak_rss_mb = static_cast<double>(peak_rss) / kBytesPerMiB;
         rep.rss_growth_mb = rep.final_rss_mb - rep.warmup_rss_mb;
-        rep.rss_slope_kb_per_1k_frames = compute_ols_slope_kb_per_1k_frames(rss_pts);
+        rep.rss_slope_kb_per_1k_frames =
+            compute_ols_slope_kb_per_1k_frames(rss_pts, &rep.rss_slope_std_error_kb_per_1k);
         rep.rss_driver_step_mb = 0.0;
         rep.rss_steady_growth_mb = rep.rss_growth_mb;
         rep.rss_steady_slope_kb_per_1k_frames = rep.rss_slope_kb_per_1k_frames;
@@ -602,7 +639,15 @@ SoakReport SoakAnalyzer::finalize(uint64_t leaked_bytes_after_teardown) const {
             "rss_growth_mb=" + format_double(rep.rss_growth_mb, 3) +
             " exceeds max_rss_growth_mb=" + format_double(config_.max_rss_growth_mb, 3));
     }
-    if (config_.max_rss_slope_kb_per_1k > 0.0 && gated_rss_slope_kb_per_1k > config_.max_rss_slope_kb_per_1k) {
+    // The OS moves RSS by 1 to 2 MiB between samples. Over a short run that noise alone fits a slope far above
+    // the limit, so the slope must exceed it with 95% confidence. The allowance never exceeds what such noise can
+    // cause: a leak that arrives in steps also scatters around the line and must not excuse itself. Long runs have
+    // a negligible allowance; growth and tracked memory are always judged exactly.
+    const double rss_slope_error =
+        std::min(rep.rss_slope_std_error_kb_per_1k, rss_noise_slope_error_kb_per_1k(post));
+    const double rss_slope_lower_bound =
+        gated_rss_slope_kb_per_1k - slope_confidence_factor(post.size()) * rss_slope_error;
+    if (config_.max_rss_slope_kb_per_1k > 0.0 && rss_slope_lower_bound > config_.max_rss_slope_kb_per_1k) {
         rep.violations.push_back(
             "rss_slope_kb_per_1k_frames=" + format_double(rep.rss_slope_kb_per_1k_frames, 2) +
             " exceeds max_rss_slope_kb_per_1k=" + format_double(config_.max_rss_slope_kb_per_1k, 2));
@@ -1396,6 +1441,7 @@ scene::JsonValue soak_report_to_json(const SoakReport& report) {
     root.set("peak_rss_mb", report.peak_rss_mb);
     root.set("rss_growth_mb", report.rss_growth_mb);
     root.set("rss_slope_kb_per_1k_frames", report.rss_slope_kb_per_1k_frames);
+    root.set("rss_slope_std_error_kb_per_1k", report.rss_slope_std_error_kb_per_1k);
     root.set("rss_driver_step_mb", report.rss_driver_step_mb);
     root.set("rss_steady_growth_mb", report.rss_steady_growth_mb);
     root.set("rss_steady_slope_kb_per_1k_frames", report.rss_steady_slope_kb_per_1k_frames);
@@ -2088,6 +2134,24 @@ double median_small(std::vector<double> vals) noexcept {
     return 0.5 * (vals[mid - 1u] + vals[mid]);
 }
 
+// How far 10 ms of scheduler delay can raise the P99 of a sample window. The delay either lands on one tick, which
+// moves the P99 only if that tick is next to it, or is spread over every tick from the P99 upward: 5 ms for 80-tick
+// windows, 3.3 ms for 200 and 0.03 ms for the windows of a four-hour soak.
+double p99_noise_allowance_ms(std::span<const SoakSamplePoint> samples) noexcept {
+    constexpr double kDelayMs = 10.0;
+    double window_ticks = 1.0;
+    if (samples.size() >= 2u && samples.back().sim_ticks > samples.front().sim_ticks) {
+        window_ticks = std::max(1.0, static_cast<double>(samples.back().sim_ticks - samples.front().sim_ticks) /
+                                         static_cast<double>(samples.size() - 1u));
+    }
+    // Same interpolation as percentile_sorted_values().
+    const double position = 0.99 * (window_ticks - 1.0);
+    const double ticks_from_p99 = window_ticks - std::floor(position);
+    const double spread = kDelayMs / ticks_from_p99;
+    const double single = ticks_from_p99 <= 2.0 ? kDelayMs * (position - std::floor(position)) : 0.0;
+    return std::max(spread, single);
+}
+
 bool contains_det2_tag(std::span<const uint8_t> bytes) noexcept {
     if (bytes.size() < 4u) return false;
     for (size_t i = 0u; i + 4u <= bytes.size(); ++i) {
@@ -2668,9 +2732,14 @@ void evaluate_gameplay_soak_gates(GameplaySoakReport& report, const GameplaySoak
         }
     }
 
+    // A tick can take 0.1 ms, so a ratio alone would call a single preemption in a short run a slowdown. A limit
+    // below 1 asks for a speed-up and is judged on the ratio alone.
+    const bool p99_rise_exceeds_noise =
+        config.max_p99_ratio < 1.0 ||
+        report.drift.late_p99_tick_ms > report.drift.early_p99_tick_ms + p99_noise_allowance_ms(report.samples);
     if (config.max_p99_ratio > 0.0 &&
         (report.drift.early_p99_tick_ms > 0.0 || report.drift.late_p99_tick_ms > 1e-6) &&
-        report.drift.p99_degradation_ratio > config.max_p99_ratio) {
+        report.drift.p99_degradation_ratio > config.max_p99_ratio && p99_rise_exceeds_noise) {
         report.violations.push_back(
             "p99_degradation_ratio=" + fmt_f64(report.drift.p99_degradation_ratio, 3) +
             " (early=" + fmt_f64(report.drift.early_p99_tick_ms, 4) +

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <string>
 #include <utility>
 #include <vector>
@@ -415,6 +416,41 @@ STRATUM_TEST(rank8_invalid_warmup_and_insufficient_samples_rejected) {
         STRATUM_EXPECT_TRUE(saw_insufficient);
     }
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(soak_rss_slope_needs_more_than_sampling_noise) {
+    auto run = [](std::initializer_list<std::pair<uint32_t, double>> rss_mib) {
+        stratum::test::SoakConfig cfg{};
+        cfg.frames = 1200u;
+        cfg.warmup_frames = 40u;
+        cfg.max_rss_growth_mb = 48.0;
+        cfg.max_rss_slope_kb_per_1k = 8192.0;
+        stratum::test::SoakAnalyzer an;
+        an.begin(cfg);
+        for (const auto& [frame, mib] : rss_mib) {
+            stratum::test::SoakSample s{};
+            s.frame = frame;
+            s.rss_bytes = static_cast<uint64_t>(mib * 1024.0 * 1024.0);
+            s.peak_rss_bytes = s.rss_bytes;
+            an.record_sample_raw(s);
+        }
+        return an.finalize(0ULL);
+    };
+    // Recorded on llvmpipe: RSS wobbles by 1 to 2 MiB, yet the fitted slope is 2.5 times the limit
+    const auto noise = run({{40u, 628.20}, {60u, 629.20}, {80u, 628.38}, {100u, 629.16}, {119u, 630.23}});
+    STRATUM_EXPECT_TRUE(noise.rss_slope_kb_per_1k_frames > 8192.0);
+    STRATUM_EXPECT_TRUE(noise.rss_slope_std_error_kb_per_1k > 0.0);
+    STRATUM_EXPECT_TRUE(noise.passed);
+    STRATUM_EXPECT_TRUE(run({{40u, 637.99}, {60u, 636.17}, {80u, 639.03}, {100u, 641.07}, {119u, 640.05}}).passed);
+    // The same average slope without the noise is a leak, however short the run
+    const auto leak = run({{40u, 628.2}, {60u, 628.6}, {80u, 629.0}, {100u, 629.4}, {119u, 629.8}});
+    STRATUM_EXPECT_FALSE(leak.passed);
+    // Leaks that arrive in steps scatter far from the fitted line; that must not count as noise
+    STRATUM_EXPECT_FALSE(run({{40u, 600.0}, {60u, 610.0}, {80u, 640.0}}).passed);
+    STRATUM_EXPECT_FALSE(run({{40u, 600.0}, {60u, 600.0}, {80u, 600.0}, {100u, 600.0}, {119u, 640.0}}).passed);
+    // So is a slope just above the limit with the same noise over a long run
+    const auto slow = run({{40u, 628.2}, {240u, 631.4}, {440u, 632.6}, {640u, 635.6}, {840u, 636.8}, {1040u, 640.1}, {1199u, 641.0}});
+    STRATUM_EXPECT_FALSE(slow.passed);
 }
 
 STRATUM_TEST(rank8_gpu_driver_step_guard_strict_vs_monotonic_leaks) {
