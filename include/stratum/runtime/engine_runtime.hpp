@@ -226,6 +226,24 @@ public:
     [[nodiscard]] WorldStreamer* world_streamer() noexcept { return sim_.world_streamer(); }
     [[nodiscard]] const WorldStreamer* world_streamer() const noexcept { return sim_.world_streamer(); }
 
+    // P2 Rank 16 Large-World Coordinates & Atomic Floating-Origin Rebasing (CPU-only parity)
+    [[nodiscard]] Status set_world_origin_config(const WorldOriginConfig& cfg) {
+        return sim_.set_world_origin_config(cfg);
+    }
+    [[nodiscard]] const WorldOriginConfig& world_origin_config() const noexcept {
+        return sim_.world_origin_config();
+    }
+    [[nodiscard]] const WorldOriginState& world_origin() const noexcept { return sim_.world_origin(); }
+    [[nodiscard]] Result<WorldOriginRebaseEvent> rebase_world_origin(WorldCoord3 new_origin_world_m) {
+        return sim_.rebase_world_origin(new_origin_world_m);
+    }
+    [[nodiscard]] Result<bool> maybe_rebase_world_origin(Vec3 focus_local,
+                                                         WorldOriginRebaseEvent* out_event = nullptr) {
+        return sim_.maybe_rebase_world_origin(focus_local, out_event);
+    }
+    void set_navmesh(nav::NavMesh* navmesh) noexcept { sim_.set_navmesh(navmesh); }
+    [[nodiscard]] nav::NavMesh* navmesh() noexcept { return sim_.navmesh(); }
+
     void set_rng_seed(uint64_t seed) noexcept { sim_.set_rng_seed(seed); }
     [[nodiscard]] uint64_t rng_seed() const noexcept { return sim_.rng_seed(); }
     void reset_simulation_for_play() noexcept { sim_.reset_simulation_for_play(); }
@@ -659,6 +677,24 @@ public:
     void detach_world_partition() noexcept;
     [[nodiscard]] WorldStreamer* world_streamer() noexcept { return sim_.world_streamer(); }
     [[nodiscard]] const WorldStreamer* world_streamer() const noexcept { return sim_.world_streamer(); }
+
+    // P2 Rank 16 Large-World Coordinates & Atomic Floating-Origin Rebasing (auto-syncs Renderer prev transforms)
+    [[nodiscard]] Status set_world_origin_config(const WorldOriginConfig& cfg) {
+        return sim_.set_world_origin_config(cfg);
+    }
+    [[nodiscard]] const WorldOriginConfig& world_origin_config() const noexcept {
+        return sim_.world_origin_config();
+    }
+    [[nodiscard]] const WorldOriginState& world_origin() const noexcept { return sim_.world_origin(); }
+    [[nodiscard]] Result<WorldOriginRebaseEvent> rebase_world_origin(WorldCoord3 new_origin_world_m) {
+        return sim_.rebase_world_origin(new_origin_world_m);
+    }
+    [[nodiscard]] Result<bool> maybe_rebase_world_origin(Vec3 focus_local,
+                                                         WorldOriginRebaseEvent* out_event = nullptr) {
+        return sim_.maybe_rebase_world_origin(focus_local, out_event);
+    }
+    void set_navmesh(nav::NavMesh* navmesh) noexcept { sim_.set_navmesh(navmesh); }
+    [[nodiscard]] nav::NavMesh* navmesh() noexcept { return sim_.navmesh(); }
 
     // Rank 19 Save-Game Serialization (.stsave / .stsave.json) with Rank 3 Transactional Restoration.
     void set_rng_seed(uint64_t seed) noexcept { sim_.set_rng_seed(seed); }

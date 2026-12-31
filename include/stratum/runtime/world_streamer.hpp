@@ -3,6 +3,7 @@
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/core/job_system.hpp"
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/world.hpp"
@@ -138,6 +139,12 @@ public:
     void set_deterministic_sync(bool enable) noexcept { config_.deterministic_sync = enable; }
     [[nodiscard]] bool deterministic_sync() const noexcept { return config_.deterministic_sync; }
 
+    // Floating-origin support: keeps cell grid coordinates anchored in true world space across rebases
+    // without spuriously unloading/reloading active cells.
+    void set_world_origin(WorldCoord3 origin_world_m) noexcept { world_origin_ = origin_world_m; }
+    [[nodiscard]] WorldCoord3 world_origin() const noexcept { return world_origin_; }
+    void rebase_origin(WorldCoord3 new_origin_world_m, Vec3 local_shift) noexcept;
+
     // Streaming source management (e.g., player/camera positions)
     void set_sources(std::span<const scene::StreamingSource> sources);
     void set_primary_source(Vec3 world_pos, float radius_scale = 1.0f);
@@ -255,6 +262,7 @@ private:
         AssetDecodeCache* decode_cache = nullptr);
 
     void migrate_moving_entities();
+    [[nodiscard]] Vec3 local_to_grid_world_vec3(Vec3 local_pos) const noexcept;
     [[nodiscard]] bool is_cell_volume_forced(const scene::WorldCellDesc& cell) const noexcept;
     [[nodiscard]] float compute_cell_effective_distance(scene::GridCoord coord) const noexcept;
     [[nodiscard]] bool has_live_hlod(CellRuntime& cell) noexcept;
@@ -319,6 +327,7 @@ private:
 
     uint64_t next_generation_ = 1u;
     uint64_t update_frame_ = 0ULL;
+    WorldCoord3 world_origin_{0.0, 0.0, 0.0};
     WorldStreamerStats stats_{};
     std::string last_error_;
     bool initialized_ = false;

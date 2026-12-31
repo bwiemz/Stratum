@@ -470,4 +470,28 @@ if(NOT STRATUM_NO_VULKAN)
     )
 
     add_test(NAME test_pcg_environment_gpu COMMAND test_pcg_environment_gpu)
+
+    add_executable(test_large_world_coords_gpu
+        test_large_world_coords_gpu.cpp
+    )
+
+    target_compile_features(test_large_world_coords_gpu PRIVATE cxx_std_23)
+
+    target_link_libraries(test_large_world_coords_gpu
+        PRIVATE
+            stratum_world
+            stratum_runtime
+            stratum_render
+    )
+
+    target_compile_definitions(test_large_world_coords_gpu
+        PRIVATE
+            STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+            STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+            STRATUM_CLI_PATH="$<TARGET_FILE:stratum_cli>"
+    )
+
+    add_dependencies(test_large_world_coords_gpu stratum_cli)
+
+    add_test(NAME test_large_world_coords_gpu COMMAND test_large_world_coords_gpu)
 endif()

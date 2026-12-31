@@ -1263,6 +1263,62 @@ void PhysicsWorld::clear_contact_cache() noexcept {
     last_step_events_.clear();
 }
 
+void PhysicsWorld::rebase_origin(Vec3 local_shift) noexcept {
+    if (!std::isfinite(local_shift.x) || !std::isfinite(local_shift.y) || !std::isfinite(local_shift.z)) {
+        return;
+    }
+    if (local_shift.x == 0.0f && local_shift.y == 0.0f && local_shift.z == 0.0f) {
+        return;
+    }
+
+    for (BodySlot& slot : slots_) {
+        if (!slot.alive) {
+            continue;
+        }
+        Body& b = slot.body;
+        b.position += local_shift;
+        b.last_synced_pos = Float3{
+            b.last_synced_pos.x + local_shift.x,
+            b.last_synced_pos.y + local_shift.y,
+            b.last_synced_pos.z + local_shift.z
+        };
+        if (b.collider.type != ecs::ShapeType::Plane && !b.tight_aabb.is_empty()) {
+            b.tight_aabb.min += local_shift;
+            b.tight_aabb.max += local_shift;
+        }
+    }
+
+    bvh_.rebase_origin(local_shift);
+
+    for (JointSlot& js : joint_slots_) {
+        if (!js.alive) {
+            continue;
+        }
+        // Static world-anchored joints (body_b == kInvalidBody) store their world anchor in local_anchor_b.
+        if (js.joint.idx_b == UINT32_MAX) {
+            js.joint.desc.local_anchor_b += local_shift;
+        }
+    }
+
+    for (size_t i = 0u; i < cache_prev_.occ.size(); ++i) {
+        if (cache_prev_.occ[i] == 0u) {
+            continue;
+        }
+        CachedManifold& m = cache_prev_.entries[i].value;
+        const uint32_t cnt = std::min(m.point_count, kMaxManifoldPoints);
+        for (uint32_t p = 0u; p < cnt; ++p) {
+            m.points[p].position += local_shift;
+        }
+    }
+
+    for (ActivePairRecord& rec : prev_active_pairs_) {
+        rec.point += local_shift;
+    }
+    for (ContactEvent& ev : last_step_events_) {
+        ev.point += local_shift;
+    }
+}
+
 RaycastHit PhysicsWorld::raycast(Vec3 origin, Vec3 dir, float max_dist) const {
     QueryFilter filter{};
     filter.include_triggers = true; // Preserve backward-compatible default raycast behavior

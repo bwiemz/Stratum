@@ -77,6 +77,8 @@ public:
     void set_voice_gain(VoiceHandle handle, float volume, float pitch = 1.0f);
     void set_listener_pose(const AudioPose& pose, float gain = 1.0f);
     void set_master_volume(float volume);
+    // Atomically shifts cached velocity baselines, listener pose, and active 3D emitters on origin rebase.
+    void rebase_origin(Vec3 local_shift);
     [[nodiscard]] bool is_voice_active(VoiceHandle handle) const noexcept;
 
     // Decouples ECS voice completion & playhead progression from OS hardware audio callback jitter.

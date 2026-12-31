@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/core/error.hpp"
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/physics/physics_world.hpp"
@@ -147,6 +148,7 @@ struct SimulationStateHashContext {
     const plugin::PluginManager* plugins = nullptr;
     const std::unordered_map<std::string, float>* controller_vy = nullptr;
     std::optional<uint64_t> prefab_spawn_seq;
+    const WorldOriginState* world_origin = nullptr;
 
     // Optional animation state hash provider (accepts AnimationSystem in full runtime builds
     // or AnimGraphInstance / AnimationStateMachine in CPU-only builds without pulling

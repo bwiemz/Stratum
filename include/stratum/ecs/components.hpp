@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/world.hpp"
@@ -53,6 +54,12 @@ struct TransformComponent {
     Float3 scale{1.0f, 1.0f, 1.0f};
     Mat4 world_matrix{Mat4::identity()};
     bool dirty = true;
+};
+
+// Optional double-precision canonical world coordinate for camera-relative GPU rendering
+// and floating-origin tracking at +/-2 km .. +/-10,000 km.
+struct WorldCoordComponent {
+    WorldCoord3 position{0.0, 0.0, 0.0};
 };
 
 struct HierarchyComponent {

@@ -549,6 +549,25 @@ uint64_t compute_simulation_state_hash(const SimulationStateHashContext& ctx) no
         fnv_mix_u64(h, kSubsystemTagPrefabSeq);
         fnv_mix_u64(h, *ctx.prefab_spawn_seq);
     }
+    if (ctx.world_origin != nullptr && !ctx.world_origin->is_default_origin()) {
+        constexpr uint64_t kSubsystemTagWorldOrigin = 0x574F524C444F5247ULL; // "WORLDORG"
+        fnv_mix_u64(h, kSubsystemTagWorldOrigin);
+        auto mix_f64 = [&](double d) noexcept {
+            if (std::isnan(d)) {
+                fnv_mix_u64(h, 0x7FF8000000000000ULL);
+                return;
+            }
+            if (d == 0.0) d = 0.0;
+            fnv_mix_u64(h, std::bit_cast<uint64_t>(d));
+        };
+        mix_f64(ctx.world_origin->origin_world_m.x);
+        mix_f64(ctx.world_origin->origin_world_m.y);
+        mix_f64(ctx.world_origin->origin_world_m.z);
+        fnv_mix_u64(h, static_cast<uint64_t>(ctx.world_origin->sector_x));
+        fnv_mix_u64(h, static_cast<uint64_t>(ctx.world_origin->sector_y));
+        fnv_mix_u64(h, static_cast<uint64_t>(ctx.world_origin->sector_z));
+        fnv_mix_u64(h, ctx.world_origin->rebase_count);
+    }
     return h;
 }
 

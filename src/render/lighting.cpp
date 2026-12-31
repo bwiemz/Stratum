@@ -484,11 +484,54 @@ float eval_exponential_height_fog(Vec3 cam_pos,
 }
 
 void extract_world_lighting(const ecs::World& world,
-                            FrameLightingExtract& out) {
+                            FrameLightingExtract& out,
+                            bool camera_relative,
+                            WorldCoord3 cam_world_m,
+                            WorldCoord3 world_origin_m) {
     out.lights.clear();
     out.local_shadows.clear();
     out.environment = ecs::EnvironmentComponent{};
     out.has_environment = false;
+
+    auto resolve_light_pos = [&](ecs::Entity e, const ecs::TransformComponent& tf) noexcept -> Vec3 {
+        if (!camera_relative) {
+            return tf.dirty ? Vec3(tf.position) : tf.world_matrix.cols[3].xyz();
+        }
+        std::array<ecs::Entity, 64> chain{};
+        size_t chain_len = 0u;
+        ecs::Entity cur = e;
+        ecs::Entity wc_anchor = ecs::Entity::null();
+        const ecs::WorldCoordComponent* anchor_wc = nullptr;
+        while (cur.is_valid() && chain_len < chain.size()) {
+            if (const auto* wc = world.get<ecs::WorldCoordComponent>(cur)) {
+                wc_anchor = cur;
+                anchor_wc = wc;
+                break;
+            }
+            chain[chain_len++] = cur;
+            const auto* hc = world.get<ecs::HierarchyComponent>(cur);
+            if (!hc || !hc->parent.is_valid() || !world.is_alive(hc->parent)) {
+                break;
+            }
+            cur = hc->parent;
+        }
+        if (anchor_wc != nullptr) {
+            Mat4 rel_m = Mat4::identity();
+            if (const auto* atf = world.get<ecs::TransformComponent>(wc_anchor)) {
+                rel_m = Mat4::trs(Vec3::zero(), atf->rotation, Vec3(atf->scale));
+            }
+            for (size_t k = chain_len; k > 0u; --k) {
+                if (const auto* ctf = world.get<ecs::TransformComponent>(chain[k - 1u])) {
+                    rel_m = rel_m * Mat4::trs(Vec3(ctf->position), ctf->rotation, Vec3(ctf->scale));
+                }
+            }
+            const WorldCoord3 ent_world = anchor_wc->position + WorldCoord3(rel_m.cols[3].xyz());
+            return world_to_local(ent_world, cam_world_m);
+        }
+        const Vec3 local_pos = tf.dirty ? Vec3(tf.position) : tf.world_matrix.cols[3].xyz();
+        const WorldCoord3 ent_world = local_to_world(local_pos, world_origin_m);
+        return world_to_local(ent_world, cam_world_m);
+    };
 
     world.each<ecs::EnvironmentComponent>(
         [&](ecs::Entity, const ecs::EnvironmentComponent& env) {
@@ -525,9 +568,9 @@ void extract_world_lighting(const ecs::World& world,
 
     // 1. Point lights
     world.each<ecs::TransformComponent, ecs::PointLightComponent>(
-        [&](ecs::Entity, const ecs::TransformComponent& tf, const ecs::PointLightComponent& pl) {
+        [&](ecs::Entity e, const ecs::TransformComponent& tf, const ecs::PointLightComponent& pl) {
             if (out.lights.size() >= kMaxLights || pl.intensity <= 0.0f || pl.range <= 0.0f) return;
-            const Vec3 pos = tf.dirty ? Vec3(tf.position) : tf.world_matrix.cols[3].xyz();
+            const Vec3 pos = resolve_light_pos(e, tf);
             const uint32_t lidx = static_cast<uint32_t>(out.lights.size());
 
             int32_t shadow_base = -1;
@@ -551,9 +594,9 @@ void extract_world_lighting(const ecs::World& world,
 
     // 2. Spot lights
     world.each<ecs::TransformComponent, ecs::SpotLightComponent>(
-        [&](ecs::Entity, const ecs::TransformComponent& tf, const ecs::SpotLightComponent& sl) {
+        [&](ecs::Entity e, const ecs::TransformComponent& tf, const ecs::SpotLightComponent& sl) {
             if (out.lights.size() >= kMaxLights || sl.intensity <= 0.0f || sl.range <= 0.0f) return;
-            const Vec3 pos = tf.dirty ? Vec3(tf.position) : tf.world_matrix.cols[3].xyz();
+            const Vec3 pos = resolve_light_pos(e, tf);
             const Vec3 dir = (length_sq(Vec3(sl.direction)) > 1e-8f)
                 ? normalize(Vec3(sl.direction))
                 : Vec3(0.0f, -1.0f, 0.0f);
@@ -584,9 +627,9 @@ void extract_world_lighting(const ecs::World& world,
 
     // 3. Rectangular Area lights
     world.each<ecs::TransformComponent, ecs::AreaLightComponent>(
-        [&](ecs::Entity, const ecs::TransformComponent& tf, const ecs::AreaLightComponent& al) {
+        [&](ecs::Entity e, const ecs::TransformComponent& tf, const ecs::AreaLightComponent& al) {
             if (out.lights.size() >= kMaxLights || al.intensity <= 0.0f || al.range <= 0.0f) return;
-            const Vec3 pos = tf.dirty ? Vec3(tf.position) : tf.world_matrix.cols[3].xyz();
+            const Vec3 pos = resolve_light_pos(e, tf);
             Vec3 r = Vec3(al.right);
             Vec3 u = Vec3(al.up);
             Vec3 n = cross(r, u);

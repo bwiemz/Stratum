@@ -759,7 +759,10 @@ Status FoliageRenderer::prepare_frame(
     float shader_time_sec,
     const std::unordered_map<uint64_t, uint32_t>& asset_to_gpu_mesh,
     std::span<const GpuMeshDesc> gpu_mesh_descs,
-    const std::unordered_map<uint64_t, uint32_t>& asset_to_bindless_slot) {
+    const std::unordered_map<uint64_t, uint32_t>& asset_to_bindless_slot,
+    bool camera_relative,
+    WorldCoord3 cam_world_m,
+    WorldCoord3 world_origin_m) {
     if (!initialized_) return {};
     const uint32_t slot = frame_slot % kMaxFramesInFlight;
     SlotBuffers& sb = slots_[slot];
@@ -794,6 +797,21 @@ Status FoliageRenderer::prepare_frame(
         std::memcpy(&bits, &f, sizeof(bits));
         mix_u64(bits);
     };
+    auto mix_f64 = [&](double d) noexcept {
+        uint64_t bits = 0u;
+        std::memcpy(&bits, &d, sizeof(bits));
+        mix_u64(bits);
+    };
+
+    mix_u64(camera_relative ? 1u : 0u);
+    if (camera_relative) {
+        mix_f64(cam_world_m.x);
+        mix_f64(cam_world_m.y);
+        mix_f64(cam_world_m.z);
+        mix_f64(world_origin_m.x);
+        mix_f64(world_origin_m.y);
+        mix_f64(world_origin_m.z);
+    }
 
     uint32_t active_entities = 0u;
     uint32_t active_layers = 0u;
@@ -811,6 +829,14 @@ Status FoliageRenderer::prepare_frame(
         mix_u64(fc.cast_shadows ? 1u : 0u);
         mix_f32(fc.global_wind_strength);
         mix_f32(fc.global_cull_scale);
+        if (camera_relative) {
+            if (const auto* wc = world.get<ecs::WorldCoordComponent>(e)) {
+                mix_u64(0x5743u);
+                mix_f64(wc->position.x);
+                mix_f64(wc->position.y);
+                mix_f64(wc->position.z);
+            }
+        }
 
         for (const auto& layer : fd->layers()) {
             if (!layer.desc.visible || layer.instances.empty()) continue;
@@ -868,10 +894,19 @@ Status FoliageRenderer::prepare_frame(
         cpu_layers_.reserve(active_layers);
         cpu_instances_.reserve(active_instances);
 
-        world.each<ecs::FoliageComponent>([&](ecs::Entity, const ecs::FoliageComponent& fc) {
+        world.each<ecs::FoliageComponent>([&](ecs::Entity e, const ecs::FoliageComponent& fc) {
             if (!fc.visible) return;
             auto fd = terrain::foliage_data_from_component(fc);
             if (!fd) return;
+
+            WorldCoord3 entity_world_delta = WorldCoord3::zero();
+            if (camera_relative) {
+                if (const auto* wc = world.get<ecs::WorldCoordComponent>(e)) {
+                    const auto* tf = world.get<ecs::TransformComponent>(e);
+                    const Vec3 local_tf = tf ? Vec3(tf->position) : Vec3::zero();
+                    entity_world_delta = wc->position - local_to_world(local_tf, world_origin_m);
+                }
+            }
 
             const float wind_scale = sanitize_clamped(fc.global_wind_strength, 0.0f, 100.0f, 1.0f);
             const float cull_scale = sanitize_clamped(fc.global_cull_scale, 0.01f, 100.0f, 1.0f);
@@ -937,6 +972,11 @@ Status FoliageRenderer::prepare_frame(
                     if (!std::isfinite(inst.scale) || inst.scale <= 0.0f) continue;
 
                     terrain::FoliageInstance safe_inst = inst;
+                    if (camera_relative) {
+                        const WorldCoord3 inst_world =
+                            local_to_world(Vec3(inst.position), world_origin_m) + entity_world_delta;
+                        safe_inst.position = world_to_local(inst_world, cam_world_m).to_float3();
+                    }
                     safe_inst.scale = std::clamp(inst.scale, 1e-4f, 1000.0f);
                     safe_inst.rotation = is_valid_quat(inst.rotation) ? normalize(inst.rotation) : Quat::identity();
 

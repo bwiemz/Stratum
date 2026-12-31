@@ -1,6 +1,7 @@
 add_library(stratum_core STATIC
     crash_reporter.cpp
     frame_debugger.cpp
+    large_world_coords.cpp
     log.cpp
     memory.cpp
     job_system.cpp

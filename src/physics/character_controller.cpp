@@ -42,6 +42,25 @@ void CharacterController::set_position(Vec3 pos) noexcept {
     has_last_ground_pose_ = false;
 }
 
+void CharacterController::rebase_origin(Vec3 local_shift) noexcept {
+    if (!std::isfinite(local_shift.x) || !std::isfinite(local_shift.y) || !std::isfinite(local_shift.z)) {
+        return;
+    }
+    if (local_shift.x == 0.0f && local_shift.y == 0.0f && local_shift.z == 0.0f) {
+        return;
+    }
+    position_ += local_shift;
+    if (has_last_ground_pose_) {
+        last_ground_pos_ += local_shift;
+    }
+    for (ActiveTrigger& at : prev_triggers_) {
+        at.point += local_shift;
+    }
+    for (ContactEvent& ev : last_trigger_events_) {
+        ev.point += local_shift;
+    }
+}
+
 void CharacterController::reset_state() noexcept {
     velocity_ = Vec3::zero();
     grounded_ = false;

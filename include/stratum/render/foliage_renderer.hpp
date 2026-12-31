@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/core/error.hpp"
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/rhi/vk_abi.hpp"
@@ -62,7 +63,10 @@ public:
         float shader_time_sec,
         const std::unordered_map<uint64_t, uint32_t>& asset_to_gpu_mesh,
         std::span<const GpuMeshDesc> gpu_mesh_descs,
-        const std::unordered_map<uint64_t, uint32_t>& asset_to_bindless_slot);
+        const std::unordered_map<uint64_t, uint32_t>& asset_to_bindless_slot,
+        bool camera_relative = false,
+        WorldCoord3 cam_world_m = WorldCoord3::zero(),
+        WorldCoord3 world_origin_m = WorldCoord3::zero());
 
     // Dispatches foliage_cull.comp (frustum + distance culling -> indirect count buffers) with barriers.
     void record_cull(VkCommandBuffer cmd,

@@ -661,6 +661,7 @@ Status WorldStreamer::init(const scene::WorldPartitionManifest& manifest,
     refresh_asset_db_snapshot();
     next_generation_ = 1u;
     update_frame_ = 0ULL;
+    world_origin_ = WorldCoord3::zero();
     stats_ = WorldStreamerStats{};
     stats_.total_cells = static_cast<uint32_t>(cells_.size());
     stats_.unloaded_cells = stats_.total_cells;
@@ -747,6 +748,7 @@ void WorldStreamer::shutdown() noexcept {
     manifest_ = scene::WorldPartitionManifest{};
     base_dir_.clear();
     last_error_.clear();
+    world_origin_ = WorldCoord3::zero();
     stats_ = WorldStreamerStats{};
 
     world_ = nullptr;
@@ -808,6 +810,24 @@ bool WorldStreamer::set_volume_enabled(std::string_view name, bool enabled) noex
     return found;
 }
 
+void WorldStreamer::rebase_origin(WorldCoord3 new_origin_world_m, Vec3 local_shift) noexcept {
+    if (!new_origin_world_m.is_finite() ||
+        !std::isfinite(local_shift.x) || !std::isfinite(local_shift.y) || !std::isfinite(local_shift.z)) {
+        return;
+    }
+    world_origin_ = new_origin_world_m;
+    for (scene::StreamingSource& src : sources_) {
+        src.position += local_shift;
+    }
+}
+
+Vec3 WorldStreamer::local_to_grid_world_vec3(Vec3 local_pos) const noexcept {
+    if (world_origin_ == WorldCoord3::zero()) {
+        return local_pos;
+    }
+    return local_to_world(local_pos, world_origin_).to_vec3_lossy();
+}
+
 bool WorldStreamer::is_cell_volume_forced(const scene::WorldCellDesc& cell) const noexcept {
     if (cell.always_loaded) return true;
     auto check_list = [&](const std::vector<scene::StreamingVolume>& vols) noexcept -> bool {
@@ -816,7 +836,7 @@ bool WorldStreamer::is_cell_volume_forced(const scene::WorldCellDesc& cell) cons
             if (!grid_.cell_intersects_aabb_xz(cell.coord, v.bounds)) continue;
             if (v.always_loaded) return true;
             for (const scene::StreamingSource& src : sources_) {
-                if (src.enabled && point_in_aabb_3d(src.position, v.bounds)) {
+                if (src.enabled && point_in_aabb_3d(local_to_grid_world_vec3(src.position), v.bounds)) {
                     return true;
                 }
             }
@@ -832,7 +852,7 @@ float WorldStreamer::compute_cell_effective_distance(scene::GridCoord coord) con
         if (!src.enabled) continue;
         const float rs = (std::isfinite(src.radius_scale) && src.radius_scale > 1e-3f)
             ? src.radius_scale : 1.0f;
-        const float d = grid_.distance_to_cell_xz(src.position, coord) / rs;
+        const float d = grid_.distance_to_cell_xz(local_to_grid_world_vec3(src.position), coord) / rs;
         if (d < best) best = d;
     }
     return best;
@@ -937,7 +957,7 @@ void WorldStreamer::migrate_moving_entities() {
         }
         const auto* tf = world_->get<ecs::TransformComponent>(e);
         if (!tf) continue;
-        const scene::GridCoord dst = grid_.world_to_cell(Vec3(tf->position));
+        const scene::GridCoord dst = grid_.world_to_cell(local_to_grid_world_vec3(Vec3(tf->position)));
         if (dst == cur_coord) continue;
 
         auto dst_it = cells_.find(dst);
@@ -1070,7 +1090,9 @@ void WorldStreamer::ensure_hlod_proxy(CellRuntime& cell) {
     world_->add_component(e, nc);
 
     ecs::TransformComponent tf{};
-    tf.position = cell.desc.hlod.center;
+    tf.position = (world_origin_ == WorldCoord3::zero())
+        ? cell.desc.hlod.center
+        : world_to_local(WorldCoord3(cell.desc.hlod.center), world_origin_).to_float3();
     tf.rotation = Quat::identity();
     tf.scale = cell.desc.hlod.scale;
     world_->add_component(e, tf);
@@ -1287,6 +1309,40 @@ Status WorldStreamer::commit_cell_payload(CellRuntime& cell,
         auto pit = local_by_name.find(se.parent);
         if (cit != local_by_name.end() && pit != local_by_name.end()) {
             ecs::attach_child(*world_, cit->second, pit->second);
+        }
+    }
+
+    // If the live world operates under a non-zero floating origin, shift newly spawned root
+    // cell entities (and newly loaded cell FoliageData) from disk world space into local space.
+    if (world_origin_ != WorldCoord3::zero()) {
+        std::unordered_set<const terrain::FoliageData*> shifted_foliage;
+        const Vec3 origin_shift(
+            -static_cast<float>(world_origin_.x),
+            -static_cast<float>(world_origin_.y),
+            -static_cast<float>(world_origin_.z));
+        for (ecs::Entity e : spawned) {
+            const auto* hc = world_->get<ecs::HierarchyComponent>(e);
+            const bool is_root = (!hc || !hc->parent.is_valid());
+            if (is_root) {
+                if (auto* tf = world_->get<ecs::TransformComponent>(e)) {
+                    tf->position = world_to_local(WorldCoord3(tf->position), world_origin_).to_float3();
+                    tf->dirty = true;
+                }
+            }
+            if (auto* fc = world_->get<ecs::FoliageComponent>(e)) {
+                if (auto fd = terrain::foliage_data_from_component(*fc)) {
+                    if (shifted_foliage.insert(fd.get()).second) {
+                        for (auto& layer : fd->layers()) {
+                            for (auto& inst : layer.instances) {
+                                inst.position.x += origin_shift.x;
+                                inst.position.y += origin_shift.y;
+                                inst.position.z += origin_shift.z;
+                            }
+                        }
+                        fd->bump_revision();
+                    }
+                }
+            }
         }
     }
 
@@ -1683,7 +1739,7 @@ Status WorldStreamer::update_impl(std::optional<uint64_t> explicit_frame) {
                 continue;
             }
             for (const scene::StreamingSource& src : sources_) {
-                if (src.enabled && point_in_aabb_3d(src.position, v.bounds)) {
+                if (src.enabled && point_in_aabb_3d(local_to_grid_world_vec3(src.position), v.bounds)) {
                     active_forced_volumes.push_back(&v);
                     break;
                 }
@@ -1752,11 +1808,12 @@ Status WorldStreamer::update_impl(std::optional<uint64_t> explicit_frame) {
 
         for (const scene::StreamingSource& src : sources_) {
             if (!src.enabled || !std::isfinite(src.position.x) || !std::isfinite(src.position.z)) continue;
+            const Vec3 src_w = local_to_grid_world_vec3(src.position);
             const float rs = (std::isfinite(src.radius_scale) && src.radius_scale > 1e-3f)
                 ? src.radius_scale : 1.0f;
             const float pad = max_base_r * rs + cs;
-            add_box_window(src.position.x - pad, src.position.z - pad,
-                           src.position.x + pad, src.position.z + pad, false);
+            add_box_window(src_w.x - pad, src_w.z - pad,
+                           src_w.x + pad, src_w.z + pad, false);
         }
         for (const scene::StreamingVolume* v : active_forced_volumes) {
             add_box_window(v->bounds.min.x, v->bounds.min.z,

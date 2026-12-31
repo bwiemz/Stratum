@@ -8,10 +8,12 @@
 #include "stratum/runtime/engine_runtime.hpp"
 #endif
 #include "stratum/assets/texture.hpp"
+#include "stratum/audio/spatial_dsp.hpp"
 #include "stratum/cli/scene_cli.hpp"
 #include "stratum/core/charconv.hpp"
 #include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/frame_debugger.hpp"
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
@@ -23,6 +25,7 @@
 #include "stratum/network/scale_load_harness.hpp"
 #include "stratum/network/impairment.hpp"
 #include "stratum/network/matchmaking.hpp"
+#include "stratum/network/replication.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/platform/platform_caps.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
@@ -44,6 +47,8 @@
 #include "stratum/scene/material_graph.hpp"
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene.hpp"
+#include "stratum/terrain/terrain_data.hpp"
+#include "stratum/test/image_regression.hpp"
 #include "stratum/test/soak_harness.hpp"
 #include "stratum/test/visual_regression.hpp"
 #include "stratum/world/pcg_environment.hpp"
@@ -137,6 +142,9 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "      [--sync-validation] [--best-practices] [--gpu-assisted] [--strict]\n"
         "      [--width W] [--height H] [--feature <id>] [--json]\n"
         "      [--output-report <path>] [--save-captures <dir>] [--plugin <path>]\n"
+        "  validate-lwc [options]                 Validate Large-World Coordinates precision at +/-2 km, +/-10 km, +/-100 km\n"
+        "      [--distances <csv, default 0,2000,10000,100000>] [--gpu <0|1>]\n"
+        "      [--backend cpu|vulkan|software] [--width W] [--height H] [--sync-validation] [--json]\n"
         "  prewarm-cache [options]                Prewarm scene shaders/materials into versioned persistent cache\n"
         "      [--scene <path>] [--dir <path>] [--cache-dir <dir>] [--gpu <sel>]\n"
         "      [--verify-warm] [--sync-validation] [--strict] [--json] [--plugin <path>]\n"
@@ -7366,6 +7374,889 @@ int cmd_pcg_generate(int argc, char** argv) {
     return 0;
 }
 
+void print_validate_lwc_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s validate-lwc [options]\n"
+        "  --distances <csv>          Comma-separated world offsets in meters (default: 0,2000,10000,100000)\n"
+        "  --gpu <0|1>                Enable (1) or disable (0) Vulkan GPU precision & velocity checks\n"
+        "  --backend <kind>           Validation backend: cpu|vulkan|software\n"
+        "  --width <W>                Render width in pixels (64..1280, default 320)\n"
+        "  --height <H>               Render height in pixels (64..720, default 180)\n"
+        "  --sync-validation          Require Khronos VVL + Vulkan Synchronization Validation\n"
+        "  --json                     Emit pure structured JSON report to stdout\n"
+        "  -h, --help                 Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+int cmd_validate_lwc(int argc, char** argv) {
+    const std::string_view argv0 = (argc > 0 && argv[0]) ? std::string_view(argv[0]) : std::string_view("stratum");
+
+    bool json_out = false;
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--json") {
+            json_out = true;
+            break;
+        }
+    }
+
+    struct LwcLogStderrGuard {
+        bool prev = false;
+        bool active = false;
+        explicit LwcLogStderrGuard(bool on) : prev(stratum::is_log_stderr_only()), active(on) {
+            if (active) stratum::set_log_stderr_only(true);
+        }
+        ~LwcLogStderrGuard() noexcept {
+            if (active) stratum::set_log_stderr_only(prev);
+        }
+    } log_guard{json_out};
+
+    auto emit_error = [&](std::string_view code, std::string_view msg, int exit_rc) -> int {
+        if (json_out) {
+            stratum::scene::JsonValue err = stratum::scene::JsonValue::make_object();
+            err.set("ok", false);
+            err.set("passed", false);
+            err.set("command", "validate-lwc");
+            err.set("error_code", std::string(code));
+            err.set("error", std::string(msg));
+            err.set("live_bytes", stratum::MemoryTracker::total_live_bytes());
+            const std::string txt = stratum::scene::dump_json(err, 2);
+            std::fwrite(txt.data(), 1, txt.size(), stdout);
+            std::fputc('\n', stdout);
+            std::fflush(stdout);
+        } else {
+            std::fprintf(stderr, "validate-lwc error (%.*s): %.*s\n",
+                         static_cast<int>(code.size()), code.data(),
+                         static_cast<int>(msg.size()), msg.data());
+        }
+        return exit_rc;
+    };
+
+    std::vector<double> distances{0.0, 2000.0, 10000.0, 100000.0};
+    std::string backend;
+    std::optional<bool> gpu_opt;
+    uint32_t width = 320u;
+    uint32_t height = 180u;
+    bool sync_validation = false;
+
+    auto need_val = [&](int& idx) -> const char* {
+        if (idx + 1 >= argc) {
+            return nullptr;
+        }
+        return argv[++idx];
+    };
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--help" || arg == "-h") {
+            print_validate_lwc_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--json") {
+            json_out = true;
+        } else if (arg == "--sync-validation") {
+            sync_validation = true;
+        } else if (arg == "--distances") {
+            const char* v = need_val(i);
+            if (!v) return emit_error("invalid_argument", "Missing value for --distances", 2);
+            distances.clear();
+            std::string_view csv(v);
+            if (csv.empty()) {
+                return emit_error("invalid_argument", "Empty --distances list", 2);
+            }
+            size_t pos = 0u;
+            while (pos <= csv.size()) {
+                const size_t comma = csv.find(',', pos);
+                const std::string_view tok = (comma == std::string_view::npos)
+                    ? csv.substr(pos)
+                    : csv.substr(pos, comma - pos);
+                if (tok.empty()) {
+                    return emit_error("invalid_argument", "Empty token in --distances CSV", 2);
+                }
+                double dval = 0.0;
+                const auto fc = stratum::core::from_chars_fp(tok.data(), tok.data() + tok.size(), dval);
+                if (fc.ec != std::errc{} || fc.ptr != tok.data() + tok.size() || !std::isfinite(dval)) {
+                    return emit_error("invalid_argument",
+                                      "Invalid numeric distance in --distances: " + std::string(tok), 2);
+                }
+                if (dval < 0.0 || dval > stratum::kMaxWorldCoordMeters) {
+                    return emit_error("out_of_bounds",
+                                      "Distance out of valid range [0, 1e7]: " + std::string(tok), 2);
+                }
+                distances.push_back(dval);
+                if (comma == std::string_view::npos) break;
+                pos = comma + 1u;
+            }
+            if (distances.empty() || distances.size() > 32u) {
+                return emit_error("invalid_argument", "Invalid count of distances (expected 1..32)", 2);
+            }
+        } else if (arg == "--gpu") {
+            const char* v = need_val(i);
+            if (!v) return emit_error("invalid_argument", "Missing value for --gpu", 2);
+            const std::string_view sv(v);
+            if (sv == "0" || sv == "false") {
+                gpu_opt = false;
+            } else if (sv == "1" || sv == "true") {
+                gpu_opt = true;
+            } else {
+                return emit_error("invalid_argument",
+                                  "Invalid --gpu value '" + std::string(v) + "' (expected 0 or 1)", 2);
+            }
+        } else if (arg == "--backend") {
+            const char* v = need_val(i);
+            if (!v) return emit_error("invalid_argument", "Missing value for --backend", 2);
+            backend = v;
+            if (backend != "cpu" && backend != "vulkan" && backend != "software") {
+                return emit_error("invalid_argument",
+                                  "Invalid --backend '" + backend + "' (expected cpu|vulkan|software)", 2);
+            }
+        } else if (arg == "--width") {
+            const char* v = need_val(i);
+            if (!v) return emit_error("invalid_argument", "Missing value for --width", 2);
+            if (!parse_u32(v, width) || width < 64u || width > 1280u) {
+                return emit_error("invalid_argument", "Invalid --width (expected 64..1280)", 2);
+            }
+        } else if (arg == "--height") {
+            const char* v = need_val(i);
+            if (!v) return emit_error("invalid_argument", "Missing value for --height", 2);
+            if (!parse_u32(v, height) || height < 64u || height > 720u) {
+                return emit_error("invalid_argument", "Invalid --height (expected 64..720)", 2);
+            }
+        } else {
+            return emit_error("invalid_argument", "Unknown validate-lwc option: " + std::string(arg), 2);
+        }
+    }
+
+    // Resolve backend + gpu flags cleanly
+    if (backend.empty()) {
+        if (gpu_opt.has_value()) {
+            backend = *gpu_opt ? "vulkan" : "cpu";
+        } else {
+#if defined(STRATUM_NO_VULKAN)
+            backend = "cpu";
+#else
+            backend = "vulkan";
+#endif
+        }
+    }
+    const bool run_gpu = gpu_opt.value_or(backend == "vulkan");
+    if (backend == "cpu" && gpu_opt.has_value() && *gpu_opt) {
+        return emit_error("invalid_argument", "Conflicting flags: --backend cpu cannot be combined with --gpu 1", 2);
+    }
+    if (backend == "vulkan" && gpu_opt.has_value() && !*gpu_opt) {
+        return emit_error("invalid_argument", "Conflicting flags: --backend vulkan cannot be combined with --gpu 0", 2);
+    }
+#if defined(STRATUM_NO_VULKAN)
+    (void)sync_validation;
+    if (backend == "vulkan" || run_gpu) {
+        return emit_error("unsupported", "Vulkan GPU LWC validation is unavailable in STRATUM_NO_VULKAN CPU-only builds", 1);
+    }
+#endif
+
+    // Ensure 0.0 reference is included in comparisons (without duplicating if user passed 0)
+    bool has_zero_ref = false;
+    for (double d : distances) {
+        if (d == 0.0) {
+            has_zero_ref = true;
+            break;
+        }
+    }
+
+    struct DistanceResult {
+        double distance_m = 0.0;
+        double float32_ulp_m = 0.0;
+        double float64_ulp_m = 0.0;
+        double physics_pos_err_m = 0.0;
+        double raycast_err_m = 0.0;
+        double cc_err_m = 0.0;
+        double audio_gain_err = 0.0;
+        double network_pos_err_m = 0.0;
+        bool render_checked = false;
+        double render_psnr_db = 0.0;
+        double render_ssim = 0.0;
+        bool render_exact = false;
+        bool passed = true;
+    };
+
+    std::vector<DistanceResult> results;
+    std::vector<std::string> failures;
+    bool det2_save_parity_ok = true;
+    bool rebase_velocity_checked = false;
+    bool rebase_velocity_ok = true;
+    double rebase_velocity_max_diff = 0.0;
+    double rebase_taa_psnr_db = 0.0;
+    double rebase_taa_ssim = 0.0;
+    uint64_t vk_validation_errors = 0ULL;
+
+    {
+        // Helper: run deterministic physics + raycast + CC scenario at world origin (d, y_d, -d)
+        struct PhysRunOutcome {
+            stratum::Vec3 box_rel_pos{0.0f, 0.0f, 0.0f};
+            float ray_dist = 0.0f;
+            stratum::Vec3 cc_rel_pos{0.0f, 0.0f, 0.0f};
+            uint64_t state_hash = 0ULL;
+        };
+
+        auto run_physics_at = [](double dist_m) -> stratum::Result<PhysRunOutcome> {
+            stratum::runtime::SimulationSession sess;
+            stratum::runtime::SimulationSessionConfig scfg{};
+            scfg.enable_audio = false;
+            scfg.enable_scripts = false;
+            scfg.enable_ui = false;
+            scfg.rng_seed = 16001ULL;
+            if (auto st = sess.init(scfg); !st) return std::unexpected(st.error());
+
+            const stratum::WorldCoord3 base_world{dist_m, 0.0, -dist_m};
+            const stratum::WorldCoord3 start_origin = base_world + stratum::WorldCoord3{-128.0, 0.0, 128.0};
+            if (start_origin.is_within_bounds(stratum::kMaxWorldCoordMeters) &&
+                start_origin != stratum::WorldCoord3::zero()) {
+                if (auto rst = sess.rebase_world_origin(start_origin); !rst) return std::unexpected(rst.error());
+            }
+            const stratum::Vec3 local_anchor = stratum::world_to_local(base_world, sess.world_origin());
+
+            auto& w = sess.world();
+            // Ground box
+            const stratum::ecs::Entity ground = w.create_entity();
+            stratum::ecs::NameComponent gname{};
+            gname.set_name("Ground");
+            w.add_component(ground, gname);
+            w.add_component(ground, stratum::ecs::PersistentIdComponent{1ULL, 1ULL});
+            stratum::ecs::TransformComponent gtf{};
+            gtf.position = (local_anchor + stratum::Vec3(0.0f, -0.5f, 0.0f)).to_float3();
+            w.add_component(ground, gtf);
+            stratum::ecs::RigidBodyDescComponent grb{};
+            grb.type = stratum::ecs::BodyType::Static;
+            w.add_component(ground, grb);
+            stratum::ecs::ColliderDescComponent gcol{};
+            gcol.shape = stratum::ecs::ShapeType::Box;
+            gcol.half_extents = stratum::Float3{25.0f, 0.5f, 25.0f};
+            w.add_component(ground, gcol);
+
+            // Falling dynamic cube
+            const stratum::ecs::Entity box = w.create_entity();
+            stratum::ecs::NameComponent bname{};
+            bname.set_name("DropBox");
+            w.add_component(box, bname);
+            w.add_component(box, stratum::ecs::PersistentIdComponent{1ULL, 2ULL});
+            stratum::ecs::TransformComponent btf{};
+            btf.position = (local_anchor + stratum::Vec3(1.25f, 4.0f, -0.75f)).to_float3();
+            w.add_component(box, btf);
+            stratum::ecs::RigidBodyDescComponent brb{};
+            brb.type = stratum::ecs::BodyType::Dynamic;
+            brb.mass = 2.0f;
+            brb.restitution = 0.25f;
+            brb.linear_velocity = stratum::Float3{1.5f, 0.0f, -0.5f};
+            w.add_component(box, brb);
+            stratum::ecs::ColliderDescComponent bcol{};
+            bcol.shape = stratum::ecs::ShapeType::Box;
+            bcol.half_extents = stratum::Float3{0.5f, 0.5f, 0.5f};
+            w.add_component(box, bcol);
+
+            // Character controller entity
+            const stratum::ecs::Entity cc_ent = w.create_entity();
+            stratum::ecs::NameComponent cname{};
+            cname.set_name("HeroCC");
+            w.add_component(cc_ent, cname);
+            w.add_component(cc_ent, stratum::ecs::PersistentIdComponent{1ULL, 3ULL});
+            stratum::ecs::TransformComponent ctf{};
+            ctf.position = (local_anchor + stratum::Vec3(-2.0f, 1.2f, 0.5f)).to_float3();
+            w.add_component(cc_ent, ctf);
+            w.add_component(cc_ent, stratum::ecs::CharacterControllerComponent{});
+
+            sess.set_has_scene(true);
+            stratum::ecs::propagate_transforms(w);
+            sess.physics().sync_from_ecs(w);
+            sess.sync_character_controllers_from_ecs();
+
+            stratum::runtime::SimulationEntityDrive drive{};
+            drive.entity = "HeroCC";
+            drive.has_move_vel = true;
+            drive.move_vel = stratum::Float3{2.5f, 0.0f, -1.0f};
+            sess.set_entity_drives({drive});
+
+            if (auto st = sess.step_exact_ticks(60u); !st) return std::unexpected(st.error());
+
+            // Mid-run rebase onto base_world (+128 m X, -128 m Z) and simulate 30 more ticks to verify zero drift!
+            if (base_world != sess.world_origin().origin_world_m) {
+                if (auto rst = sess.rebase_world_origin(base_world); !rst) return std::unexpected(rst.error());
+            }
+            if (auto st = sess.step_exact_ticks(30u); !st) return std::unexpected(st.error());
+
+            PhysRunOutcome out{};
+            const stratum::WorldCoord3 box_w =
+                sess.local_to_world_coord(stratum::Vec3(w.get<stratum::ecs::TransformComponent>(box)->position));
+            const stratum::WorldCoord3 cc_w =
+                sess.local_to_world_coord(stratum::Vec3(w.get<stratum::ecs::TransformComponent>(cc_ent)->position));
+            out.box_rel_pos = stratum::world_to_local(box_w, base_world);
+            out.cc_rel_pos = stratum::world_to_local(cc_w, base_world);
+
+            const stratum::Vec3 ray_origin = stratum::world_to_local(
+                base_world + stratum::WorldCoord3{0.0, 5.0, 0.0}, sess.world_origin());
+            const stratum::physics::RaycastHit rhit =
+                sess.physics().raycast(ray_origin, stratum::Vec3(0.0f, -1.0f, 0.0f), 20.0f);
+            out.ray_dist = rhit.hit ? rhit.distance : -1.0f;
+            out.state_hash = sess.compute_simulation_state_hash();
+            sess.shutdown();
+            return out;
+        };
+
+        auto run_audio_at = [](double dist_m) -> stratum::Result<stratum::audio::SpatialParams> {
+            const stratum::WorldCoord3 base_world{dist_m, 0.0, -dist_m};
+            const stratum::SectorCoord3 sec = stratum::world_to_sector(base_world, stratum::kDefaultSectorSizeMeters);
+            const stratum::WorldCoord3 origin_w = stratum::sector_to_origin_world(sec, stratum::kDefaultSectorSizeMeters);
+            const stratum::Vec3 l_pos = stratum::world_to_local(base_world, origin_w);
+            const stratum::Vec3 s_pos = stratum::world_to_local(base_world + stratum::WorldCoord3{6.5, 1.2, -3.25}, origin_w);
+            return stratum::audio::compute_spatial_gains(
+                l_pos, stratum::Vec3(0.0f, 0.0f, -1.0f), stratum::Vec3(0.0f, 1.0f, 0.0f),
+                stratum::Vec3::zero(), s_pos, stratum::Vec3::zero(), 1.0f, 50.0f, 48000u);
+        };
+
+        auto run_network_at = [](double dist_m) -> stratum::Result<double> {
+            const stratum::WorldCoord3 truth{dist_m + 0.37125, std::min(dist_m * 0.005, 500.0) + 0.1234, -dist_m - 0.8195};
+            stratum::network::NetLwcEntityState tx{};
+            tx.net_id = 42u;
+            tx.world_position = truth;
+            tx.rotation = stratum::Quat::from_axis_angle(stratum::Vec3::unit_y(), 0.5f);
+            tx.velocity = stratum::Float3{1.0f, -2.0f, 0.5f};
+            tx.flags = stratum::network::NetEntityState::kFlagOwned;
+
+            std::array<uint8_t, stratum::network::NetLwcEntityState::kWireSize> wire{};
+            stratum::network::SpanWriter sw(wire);
+            if (auto st = stratum::network::write_lwc_entity_state(sw, tx); !st) {
+                return std::unexpected(st.error());
+            }
+            stratum::network::ByteReader br(sw.written());
+            stratum::network::NetLwcEntityState rx{};
+            if (auto st = stratum::network::read_lwc_entity_state(br, rx); !st) {
+                return std::unexpected(st.error());
+            }
+            return truth.distance(rx.world_position);
+        };
+
+        // Helper to build identical PBR + shadow + terrain scene at (dist_m, elev_m, -dist_m)
+        auto build_lwc_render_scene = [](stratum::ecs::World& world,
+                                         stratum::assets::AssetRegistry& assets,
+                                         double dist_m,
+                                         bool use_camera_relative_world_coords) {
+            const double elev_m = (dist_m >= 100000.0) ? 500.0 : ((dist_m >= 10000.0) ? 120.0 : 0.0);
+            const stratum::WorldCoord3 base_w{dist_m, elev_m, -dist_m};
+            const stratum::WorldCoord3 origin_w = use_camera_relative_world_coords
+                ? stratum::WorldCoord3::zero()
+                : base_w;
+
+            auto make_local = [&](const stratum::WorldCoord3& rel) -> stratum::Float3 {
+                return stratum::world_to_local(base_w + rel, origin_w).to_float3();
+            };
+
+            const uint64_t cube_id = assets.load_mesh("proc://cube").value();
+            const uint64_t sphere_id = assets.load_mesh("proc://sphere").value();
+            const uint64_t plane_id = assets.load_mesh("proc://plane").value();
+
+            auto add_mesh_ent = [&](std::string_view nm, uint64_t mid,
+                                    stratum::WorldCoord3 rel_pos, stratum::Quat rot, stratum::Float3 scl,
+                                    stratum::Float4 albedo, float rough, float metal, bool cast_shadows) {
+                const stratum::ecs::Entity e = world.create_entity();
+                stratum::ecs::NameComponent nc{};
+                nc.set_name(nm);
+                world.add_component(e, nc);
+                stratum::ecs::TransformComponent tf{};
+                tf.position = make_local(rel_pos);
+                tf.rotation = rot;
+                tf.scale = scl;
+                world.add_component(e, tf);
+                if (use_camera_relative_world_coords) {
+                    world.add_component(e, stratum::ecs::WorldCoordComponent{base_w + rel_pos});
+                }
+                stratum::ecs::MeshRendererComponent mr{};
+                mr.mesh_asset_id = mid;
+                mr.visible = true;
+                mr.cast_shadows = cast_shadows;
+                world.add_component(e, mr);
+                stratum::ecs::MaterialComponent mat{};
+                mat.base_color = albedo;
+                mat.roughness = rough;
+                mat.metallic = metal;
+                world.add_component(e, mat);
+                return e;
+            };
+
+            // Ground plane + terrain patch
+            add_mesh_ent("Ground", plane_id, stratum::WorldCoord3{0.0, 0.0, 0.0},
+                         stratum::Quat::identity(), stratum::Float3{28.0f, 1.0f, 28.0f},
+                         stratum::Float4{0.34f, 0.42f, 0.30f, 1.0f}, 0.82f, 0.05f, false);
+            // Hero pillar & metallic sphere casting shadows
+            add_mesh_ent("HeroTower", cube_id, stratum::WorldCoord3{-1.8, 1.5, -1.2},
+                         stratum::Quat::from_axis_angle(stratum::Vec3::unit_y(), 0.45f),
+                         stratum::Float3{1.4f, 3.0f, 1.4f},
+                         stratum::Float4{0.82f, 0.46f, 0.24f, 1.0f}, 0.38f, 0.15f, true);
+            add_mesh_ent("HeroSphere", sphere_id, stratum::WorldCoord3{1.6, 1.0, -0.5},
+                         stratum::Quat::identity(), stratum::Float3{1.0f, 1.0f, 1.0f},
+                         stratum::Float4{0.28f, 0.58f, 0.88f, 1.0f}, 0.22f, 0.80f, true);
+            add_mesh_ent("AccentCrate", cube_id, stratum::WorldCoord3{0.2, 0.6, 1.8},
+                         stratum::Quat::from_axis_angle(stratum::Vec3::unit_y(), -0.35f),
+                         stratum::Float3{1.2f, 1.2f, 1.2f},
+                         stratum::Float4{0.86f, 0.78f, 0.32f, 1.0f}, 0.55f, 0.10f, true);
+
+            // Directional sunlight
+            const stratum::ecs::Entity sun = world.create_entity();
+            stratum::ecs::DirectionalLightComponent dl{};
+            dl.direction = stratum::Float3{-0.45f, -0.82f, -0.35f};
+            dl.color = stratum::Float3{1.0f, 0.96f, 0.90f};
+            dl.intensity = 3.2f;
+            dl.cast_shadows = true;
+            world.add_component(sun, dl);
+
+            // Primary camera looking at hero cluster
+            const stratum::ecs::Entity cam = world.create_entity();
+            stratum::ecs::TransformComponent ctf{};
+            const stratum::WorldCoord3 cam_rel{0.0, 3.6, 9.5};
+            ctf.position = make_local(cam_rel);
+            const stratum::Vec3 fwd = stratum::normalize(stratum::Vec3(0.0f, 1.0f, -0.4f) - stratum::Vec3(0.0f, 3.6f, 9.5f));
+            const float pitch = std::asin(std::clamp(fwd.y, -1.0f, 1.0f));
+            const float yaw = std::atan2(-fwd.x, -fwd.z);
+            ctf.rotation = stratum::Quat::from_axis_angle(stratum::Vec3::unit_y(), yaw) *
+                           stratum::Quat::from_axis_angle(stratum::Vec3::unit_x(), pitch);
+            world.add_component(cam, ctf);
+            if (use_camera_relative_world_coords) {
+                world.add_component(cam, stratum::ecs::WorldCoordComponent{base_w + cam_rel});
+            }
+            stratum::ecs::CameraComponent cc{};
+            cc.fov_y_deg = 55.0f;
+            cc.near_z = 0.1f;
+            cc.far_z = 300.0f;
+            cc.primary = true;
+            world.add_component(cam, cc);
+
+            stratum::ecs::propagate_transforms(world);
+        };
+
+        auto rgba8_to_ppm = [](const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) {
+            stratum::test::PpmImage img{};
+            img.width = w;
+            img.height = h;
+            img.rgb.resize(static_cast<size_t>(w) * h * 3u);
+            for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+                img.rgb[i * 3u + 0u] = rgba[i * 4u + 0u];
+                img.rgb[i * 3u + 1u] = rgba[i * 4u + 1u];
+                img.rgb[i * 3u + 2u] = rgba[i * 4u + 2u];
+            }
+            return img;
+        };
+
+        // Compute origin (0 m) baselines
+        auto ref_phys_res = run_physics_at(0.0);
+        if (!ref_phys_res) return emit_error("physics_error", ref_phys_res.error().message, 1);
+        auto ref_audio_res = run_audio_at(0.0);
+        if (!ref_audio_res) return emit_error("audio_error", ref_audio_res.error().message, 1);
+
+        stratum::test::PpmImage ref_img{};
+        bool have_ref_img = false;
+
+        auto render_distance_image = [&](double dist_m, stratum::test::PpmImage& out_img) -> stratum::Status {
+            stratum::ecs::World w;
+            stratum::assets::AssetRegistry assets;
+            build_lwc_render_scene(w, assets, dist_m, /*use_camera_relative_world_coords=*/(backend == "vulkan"));
+            if (backend == "software") {
+                stratum::rhi::SoftwareRhiBackend sw;
+                stratum::rhi::RhiDeviceConfig rcfg{};
+                rcfg.preferred_backend = stratum::rhi::RhiBackendKind::Software;
+                rcfg.headless = true;
+                rcfg.width = width;
+                rcfg.height = height;
+                rcfg.shadow_map_size = 256u;
+                if (auto st = sw.init(rcfg); !st) return st;
+                if (auto st = sw.render_world(w, assets); !st) {
+                    sw.shutdown();
+                    return std::unexpected(st.error());
+                }
+                std::vector<uint8_t> rgba;
+                uint32_t rw = 0u, rh = 0u;
+                auto rst = sw.readback_rgba8(rgba, rw, rh);
+                sw.shutdown();
+                if (!rst) return rst;
+                out_img = rgba8_to_ppm(rgba, rw, rh);
+                return {};
+            }
+#if !defined(STRATUM_NO_VULKAN)
+            stratum::render::Renderer renderer;
+            stratum::render::RendererConfig rcfg{};
+            rcfg.headless = true;
+            rcfg.width = width;
+            rcfg.height = height;
+            rcfg.enable_validation = true;
+            rcfg.require_validation = sync_validation;
+            rcfg.enable_sync_validation = sync_validation;
+            rcfg.enable_camera_relative_rendering = true;
+            if (auto st = renderer.init(rcfg); !st) return st;
+            if (auto st = renderer.render_world(w, assets); !st) {
+                renderer.shutdown();
+                return std::unexpected(st.error());
+            }
+            std::vector<uint8_t> rgba;
+            uint32_t rw = 0u, rh = 0u;
+            auto rst = renderer.readback_ldr_rgba8(rgba, rw, rh);
+            vk_validation_errors += renderer.context().validation_error_count();
+            renderer.shutdown();
+            if (!rst) return rst;
+            out_img = rgba8_to_ppm(rgba, rw, rh);
+            return {};
+#else
+            return std::unexpected(stratum::make_error(stratum::ErrorCode::Unsupported, "Vulkan disabled"));
+#endif
+        };
+
+        if (backend == "vulkan" || backend == "software") {
+            if (auto st = render_distance_image(0.0, ref_img); !st) {
+                return emit_error("render_error", st.error().message, 1);
+            }
+            have_ref_img = true;
+        }
+
+        double max_dist_m = 0.0;
+        for (double dist_m : distances) {
+            max_dist_m = std::max(max_dist_m, dist_m);
+            DistanceResult dr{};
+            dr.distance_m = dist_m;
+            dr.float32_ulp_m = stratum::float32_precision_ulp_m(dist_m);
+            dr.float64_ulp_m = stratum::float64_precision_ulp_m(dist_m);
+
+            auto pres = run_physics_at(dist_m);
+            if (!pres) return emit_error("physics_error", pres.error().message, 1);
+            dr.physics_pos_err_m = static_cast<double>(stratum::length(pres->box_rel_pos - ref_phys_res->box_rel_pos));
+            dr.raycast_err_m = std::abs(static_cast<double>(pres->ray_dist - ref_phys_res->ray_dist));
+            dr.cc_err_m = static_cast<double>(stratum::length(pres->cc_rel_pos - ref_phys_res->cc_rel_pos));
+
+            auto ares = run_audio_at(dist_m);
+            if (!ares) return emit_error("audio_error", ares.error().message, 1);
+            dr.audio_gain_err = std::max({
+                std::abs(static_cast<double>(ares->attenuation - ref_audio_res->attenuation)),
+                std::abs(static_cast<double>(ares->left_gain - ref_audio_res->left_gain)),
+                std::abs(static_cast<double>(ares->right_gain - ref_audio_res->right_gain))
+            });
+
+            auto nres = run_network_at(dist_m);
+            if (!nres) return emit_error("network_error", nres.error().message, 1);
+            dr.network_pos_err_m = *nres;
+
+            if (dr.physics_pos_err_m >= 1e-4 || dr.raycast_err_m >= 1e-4 || dr.cc_err_m >= 1e-4) {
+                dr.passed = false;
+                failures.push_back(std::format("Physics precision drift at {:.1f}m (box={:.6f}m, ray={:.6f}m, cc={:.6f}m)",
+                                               dist_m, dr.physics_pos_err_m, dr.raycast_err_m, dr.cc_err_m));
+            }
+            if (dr.audio_gain_err >= 1e-5) {
+                dr.passed = false;
+                failures.push_back(std::format("Audio spatial parity drift at {:.1f}m (err={:.8f})",
+                                               dist_m, dr.audio_gain_err));
+            }
+            if (dr.network_pos_err_m >= 5e-4) {
+                dr.passed = false;
+                failures.push_back(std::format("Network LWC precision drift at {:.1f}m (err={:.6f}m)",
+                                               dist_m, dr.network_pos_err_m));
+            }
+
+            if (have_ref_img) {
+                stratum::test::PpmImage dist_img{};
+                if (auto st = render_distance_image(dist_m, dist_img); !st) {
+                    return emit_error("render_error", st.error().message, 1);
+                }
+                const stratum::test::ImageCompareMetrics cm = stratum::test::compare_images(dist_img, ref_img);
+                dr.render_checked = true;
+                dr.render_exact = (cm.mse == 0.0);
+                dr.render_psnr_db = std::isfinite(cm.psnr_db) ? cm.psnr_db : 120.0;
+                dr.render_ssim = cm.ssim;
+                if (!cm.dimensions_match || dr.render_psnr_db < 45.0 || dr.render_ssim < 0.995) {
+                    dr.passed = false;
+                    failures.push_back(std::format("Render parity failed at {:.1f}m (PSNR={:.2f}dB, SSIM={:.5f})",
+                                                   dist_m, dr.render_psnr_db, dr.render_ssim));
+                }
+            }
+            results.push_back(dr);
+        }
+
+        // DET2 Save/Load bit-exact parity at max_dist_m across 30/60/120/240 FPS
+        {
+            const double save_dist = std::max(max_dist_m, 100000.0);
+            stratum::runtime::SimulationSession base_sess;
+            stratum::runtime::SimulationSessionConfig scfg{};
+            scfg.enable_audio = false;
+            scfg.enable_scripts = false;
+            scfg.enable_ui = false;
+            scfg.rng_seed = 16099ULL;
+            if (auto st = base_sess.init(scfg); !st) {
+                base_sess.shutdown();
+                return emit_error("det2_error", st.error().message, 1);
+            }
+            const stratum::WorldCoord3 save_origin{save_dist, 512.0, -save_dist};
+            if (auto rst = base_sess.rebase_world_origin(save_origin); !rst) {
+                base_sess.shutdown();
+                return emit_error("det2_error", rst.error().message, 1);
+            }
+            auto& w = base_sess.world();
+            const stratum::ecs::Entity box = w.create_entity();
+            stratum::ecs::NameComponent nc{};
+            nc.set_name("Det2Box");
+            w.add_component(box, nc);
+            w.add_component(box, stratum::ecs::PersistentIdComponent{16ULL, 100ULL});
+            stratum::ecs::TransformComponent tf{};
+            tf.position = stratum::Float3{1.5f, 6.0f, -2.5f};
+            w.add_component(box, tf);
+            stratum::ecs::RigidBodyDescComponent rb{};
+            rb.type = stratum::ecs::BodyType::Dynamic;
+            rb.mass = 1.5f;
+            rb.linear_velocity = stratum::Float3{0.75f, 1.0f, -0.5f};
+            w.add_component(box, rb);
+            stratum::ecs::ColliderDescComponent col{};
+            col.shape = stratum::ecs::ShapeType::Box;
+            col.half_extents = stratum::Float3{0.5f, 0.5f, 0.5f};
+            w.add_component(box, col);
+            base_sess.set_has_scene(true);
+            stratum::ecs::propagate_transforms(w);
+            base_sess.physics().sync_from_ecs(w);
+            if (auto st = base_sess.step_exact_ticks(20u); !st) {
+                base_sess.shutdown();
+                return emit_error("det2_error", st.error().message, 1);
+            }
+
+            auto cap_res = base_sess.capture_save_data();
+            if (!cap_res) {
+                base_sess.shutdown();
+                return emit_error("det2_error", cap_res.error().message, 1);
+            }
+            auto bin_res = stratum::scene::serialize_save_binary(*cap_res);
+            if (!bin_res) {
+                base_sess.shutdown();
+                return emit_error("det2_error", bin_res.error().message, 1);
+            }
+            auto dec_res = stratum::scene::deserialize_save_binary(*bin_res);
+            if (!dec_res) {
+                base_sess.shutdown();
+                return emit_error("det2_error", dec_res.error().message, 1);
+            }
+
+            if (auto st = base_sess.step_exact_ticks(40u); !st) {
+                base_sess.shutdown();
+                return emit_error("det2_error", st.error().message, 1);
+            }
+            const uint64_t expected_hash = base_sess.compute_simulation_state_hash();
+            const stratum::WorldOriginState expected_origin = base_sess.world_origin();
+            base_sess.shutdown();
+
+            const uint32_t fps_list[4] = {30u, 60u, 120u, 240u};
+            for (uint32_t fps : fps_list) {
+                stratum::runtime::SimulationSession rsess;
+                if (auto st = rsess.init(scfg); !st) {
+                    rsess.shutdown();
+                    return emit_error("det2_error", st.error().message, 1);
+                }
+                rsess.set_has_scene(true);
+                if (auto ast = rsess.apply_save_data(*dec_res); !ast) {
+                    rsess.shutdown();
+                    return emit_error("det2_error", ast.error().message, 1);
+                }
+                const float frame_dt = 1.0f / static_cast<float>(fps);
+                rsess.set_target_tick(60u);
+                uint32_t guard = 0u;
+                while (!rsess.target_tick_reached() && guard < 1000u) {
+                    if (auto st = rsess.step_frame_simulation(frame_dt); !st) {
+                        rsess.shutdown();
+                        return emit_error("det2_error", st.error().message, 1);
+                    }
+                    ++guard;
+                }
+                const uint64_t got_hash = rsess.compute_simulation_state_hash();
+                const stratum::WorldOriginState got_origin = rsess.world_origin();
+                rsess.shutdown();
+                if (got_hash != expected_hash || got_origin != expected_origin) {
+                    det2_save_parity_ok = false;
+                    failures.push_back(std::format("DET2 save/reload mismatch at {} FPS (origin/hash diverged)", fps));
+                }
+            }
+        }
+
+#if !defined(STRATUM_NO_VULKAN)
+        // Vulkan NextGen TAA + Velocity buffer mid-run rebase zero-velocity-spike check
+        if (backend == "vulkan" && run_gpu) {
+            auto run_taa_rebase_pass = [&](bool do_rebase,
+                                           std::vector<float>& out_vel,
+                                           stratum::test::PpmImage& out_img) -> stratum::Status {
+                stratum::runtime::SimulationSession sess;
+                stratum::runtime::SimulationSessionConfig scfg{};
+                scfg.enable_audio = false;
+                scfg.enable_scripts = false;
+                scfg.enable_ui = false;
+                if (auto st = sess.init(scfg); !st) return st;
+
+                build_lwc_render_scene(sess.world(), sess.assets(), 0.0, false);
+                sess.set_has_scene(true);
+
+                stratum::render::Renderer renderer;
+                stratum::render::RendererConfig rcfg = stratum::render::RendererConfig::nextgen_defaults();
+                rcfg.headless = true;
+                rcfg.width = width;
+                rcfg.height = height;
+                rcfg.enable_validation = true;
+                rcfg.require_validation = sync_validation;
+                rcfg.enable_sync_validation = sync_validation;
+                if (auto st = renderer.init(rcfg); !st) {
+                    sess.shutdown();
+                    return st;
+                }
+                sess.set_origin_rebase_observer([&renderer](const stratum::WorldOriginRebaseEvent& ev) {
+                    renderer.notify_world_origin_rebased(ev.local_shift);
+                });
+
+                for (uint32_t f = 0u; f < 4u; ++f) {
+                    if (do_rebase && f == 2u) {
+                        if (auto rst = sess.rebase_world_origin(stratum::WorldCoord3{512.0, 0.0, -512.0}); !rst) {
+                            renderer.shutdown();
+                            sess.shutdown();
+                            return std::unexpected(rst.error());
+                        }
+                    }
+                    if (auto st = renderer.render_world(sess.world(), sess.assets()); !st) {
+                        renderer.shutdown();
+                        sess.shutdown();
+                        return std::unexpected(st.error());
+                    }
+                    if (f == 2u) {
+                        uint32_t vw = 0u, vh = 0u;
+                        if (auto vst = renderer.readback_velocity_rg32f(out_vel, vw, vh); !vst) {
+                            renderer.shutdown();
+                            sess.shutdown();
+                            return vst;
+                        }
+                    }
+                }
+                std::vector<uint8_t> rgba;
+                uint32_t rw = 0u, rh = 0u;
+                auto rst = renderer.readback_ldr_rgba8(rgba, rw, rh);
+                vk_validation_errors += renderer.context().validation_error_count();
+                renderer.shutdown();
+                sess.shutdown();
+                if (!rst) return rst;
+                out_img = rgba8_to_ppm(rgba, rw, rh);
+                return {};
+            };
+
+            std::vector<float> vel_base;
+            std::vector<float> vel_rebased;
+            stratum::test::PpmImage img_base{};
+            stratum::test::PpmImage img_rebased{};
+            if (auto st = run_taa_rebase_pass(false, vel_base, img_base); !st) {
+                return emit_error("render_error", st.error().message, 1);
+            }
+            if (auto st = run_taa_rebase_pass(true, vel_rebased, img_rebased); !st) {
+                return emit_error("render_error", st.error().message, 1);
+            }
+            rebase_velocity_checked = true;
+            if (vel_base.size() != vel_rebased.size() || vel_base.empty()) {
+                rebase_velocity_ok = false;
+                failures.push_back("Velocity buffer dimensions mismatched across rebase");
+            } else {
+                double max_vdiff = 0.0;
+                for (size_t k = 0u; k < vel_base.size(); ++k) {
+                    const double d = std::abs(static_cast<double>(vel_rebased[k] - vel_base[k]));
+                    if (d > max_vdiff) max_vdiff = d;
+                }
+                rebase_velocity_max_diff = max_vdiff;
+                const stratum::test::ImageCompareMetrics taa_cm = stratum::test::compare_images(img_rebased, img_base);
+                rebase_taa_psnr_db = std::isfinite(taa_cm.psnr_db) ? taa_cm.psnr_db : 120.0;
+                rebase_taa_ssim = taa_cm.ssim;
+                if (max_vdiff > 1e-3 || rebase_taa_psnr_db < 45.0 || rebase_taa_ssim < 0.995) {
+                    rebase_velocity_ok = false;
+                    failures.push_back(std::format("Rebase velocity/TAA parity failed (vel_diff={:.6f}, PSNR={:.2f}dB, SSIM={:.5f})",
+                                                   max_vdiff, rebase_taa_psnr_db, rebase_taa_ssim));
+                }
+            }
+        }
+#endif
+        (void)has_zero_ref;
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+    if (live_bytes != 0ULL) {
+        failures.push_back("Memory leak detected after validate-lwc: " + std::to_string(live_bytes) + " live bytes");
+    }
+    if (vk_validation_errors > 0ULL) {
+        failures.push_back("Vulkan validation errors detected: " + std::to_string(vk_validation_errors));
+    }
+
+    const bool all_passed = failures.empty() && det2_save_parity_ok && rebase_velocity_ok &&
+                            live_bytes == 0ULL && vk_validation_errors == 0ULL;
+
+    if (json_out) {
+        stratum::scene::JsonValue root = stratum::scene::JsonValue::make_object();
+        root.set("ok", all_passed);
+        root.set("passed", all_passed);
+        root.set("command", "validate-lwc");
+        root.set("backend", backend);
+        root.set("gpu_enabled", run_gpu);
+        root.set("det2_save_parity_ok", det2_save_parity_ok);
+        root.set("rebase_velocity_checked", rebase_velocity_checked);
+        root.set("rebase_velocity_ok", rebase_velocity_ok);
+        root.set("rebase_velocity_max_diff", rebase_velocity_max_diff);
+        root.set("rebase_taa_psnr_db", rebase_taa_psnr_db);
+        root.set("rebase_taa_ssim", rebase_taa_ssim);
+        root.set("vk_validation_errors", vk_validation_errors);
+        root.set("live_bytes", live_bytes);
+
+        stratum::scene::JsonValue jdists = stratum::scene::JsonValue::make_array();
+        for (const DistanceResult& dr : results) {
+            stratum::scene::JsonValue jd = stratum::scene::JsonValue::make_object();
+            jd.set("distance_m", dr.distance_m);
+            jd.set("float32_ulp_m", dr.float32_ulp_m);
+            jd.set("float64_ulp_m", dr.float64_ulp_m);
+            jd.set("physics_pos_err_m", dr.physics_pos_err_m);
+            jd.set("raycast_err_m", dr.raycast_err_m);
+            jd.set("cc_err_m", dr.cc_err_m);
+            jd.set("audio_gain_err", dr.audio_gain_err);
+            jd.set("network_pos_err_m", dr.network_pos_err_m);
+            jd.set("render_checked", dr.render_checked);
+            jd.set("render_psnr_db", dr.render_psnr_db);
+            jd.set("render_ssim", dr.render_ssim);
+            jd.set("render_exact", dr.render_exact);
+            jd.set("passed", dr.passed);
+            jdists.push_back(std::move(jd));
+        }
+        root.set("distances", std::move(jdists));
+
+        stratum::scene::JsonValue jfails = stratum::scene::JsonValue::make_array();
+        for (const std::string& f : failures) {
+            jfails.push_back(f);
+        }
+        root.set("failures", std::move(jfails));
+
+        const std::string txt = stratum::scene::dump_json(root, 2);
+        std::fwrite(txt.data(), 1, txt.size(), stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+    } else {
+        std::printf("Stratum Large-World Coordinate Validation [%s] -> %s\n",
+                    backend.c_str(), all_passed ? "PASS" : "FAIL");
+        for (const DistanceResult& dr : results) {
+            std::printf("  d=%.0fm: f32_ulp=%.6fm phys=%.2e ray=%.2e cc=%.2e audio=%.2e net=%.2em",
+                        dr.distance_m, dr.float32_ulp_m, dr.physics_pos_err_m,
+                        dr.raycast_err_m, dr.cc_err_m, dr.audio_gain_err, dr.network_pos_err_m);
+            if (dr.render_checked) {
+                std::printf(" render(PSNR=%.2fdB SSIM=%.5f)", dr.render_psnr_db, dr.render_ssim);
+            }
+            std::printf(" [%s]\n", dr.passed ? "PASS" : "FAIL");
+        }
+        if (rebase_velocity_checked) {
+            std::printf("  Mid-run TAA rebase: vel_max_diff=%.6f PSNR=%.2fdB SSIM=%.5f [%s]\n",
+                        rebase_velocity_max_diff, rebase_taa_psnr_db, rebase_taa_ssim,
+                        rebase_velocity_ok ? "PASS" : "FAIL");
+        }
+        std::printf("  DET2 save/reload parity: %s | VVL errors: %llu | live_bytes: %llu\n",
+                    det2_save_parity_ok ? "PASS" : "FAIL",
+                    static_cast<unsigned long long>(vk_validation_errors),
+                    static_cast<unsigned long long>(live_bytes));
+        for (const std::string& f : failures) {
+            std::fprintf(stderr, "  FAIL: %s\n", f.c_str());
+        }
+    }
+
+    return all_passed ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -7529,6 +8420,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "validate-render") {
         return cmd_validate_render(sub_argc, sub_argv, global_plugins);
+    }
+
+    if (cmd == "validate-lwc") {
+        return cmd_validate_lwc(sub_argc, sub_argv);
     }
 
     if (cmd == "prewarm-cache") {

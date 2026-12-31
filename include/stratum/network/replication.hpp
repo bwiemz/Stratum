@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/core/error.hpp"
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/world.hpp"
@@ -69,6 +70,7 @@ public:
                 std::vector<uint32_t>* out_removed = nullptr) const;
 
     void clear() noexcept;
+    void rebase_origin(Vec3 local_shift) noexcept;
 
     [[nodiscard]] size_t snapshot_count() const noexcept { return snapshots_.size(); }
     [[nodiscard]] uint32_t latest_tick() const noexcept;
@@ -93,6 +95,7 @@ public:
         float default_view_radius = 100.0f;
         float aoi_exit_hysteresis = 0.10f; // Relative exit margin to prevent AOI boundary thrashing
         size_t mtu_bytes = kMaxPacketPayload;
+        bool use_lwc_wire_coords = false;  // Emit sector+local quantized WorldCoord3 snapshots (<0.01 mm at +/-100 km)
     };
 
     ReplicationServer() = default;
@@ -106,6 +109,8 @@ public:
 
     void set_config(const Config& cfg) noexcept { config_ = cfg; }
     [[nodiscard]] const Config& config() const noexcept { return config_; }
+    void set_world_origin(const WorldOriginState& origin) noexcept { world_origin_ = origin; }
+    [[nodiscard]] const WorldOriginState& world_origin() const noexcept { return world_origin_; }
 
     void receive_packets(double now_sec, ITransport& transport);
     void send_snapshots(double now_sec,
@@ -134,15 +139,24 @@ public:
     [[nodiscard]] uint64_t resync_requests_handled() const noexcept { return resync_requests_handled_; }
 
     void clear() noexcept;
+    void rebase_origin(Vec3 local_shift) noexcept;
 
 private:
     static constexpr size_t kMaxSentHistory = 32u;
+
+    using WorldCoordMap = std::unordered_map<
+        uint32_t,
+        WorldCoord3,
+        std::hash<uint32_t>,
+        std::equal_to<uint32_t>,
+        NetworkAllocator<std::pair<const uint32_t, WorldCoord3>>>;
 
     struct SentSnapshotRecord {
         uint16_t packet_seq = 0;
         uint32_t server_tick = 0;
         bool is_full_resync = false;
         NetworkVector<NetEntityState> full_view;
+        WorldCoordMap full_world_coords;
     };
 
     using StateMap = std::unordered_map<
@@ -169,6 +183,7 @@ private:
         ReliableChannel reliable_tx;
         AckTracker ack_rx;
         StateMap acked_states;
+        WorldCoordMap acked_world_coords;
         NetworkVector<SentSnapshotRecord> sent_snapshots;
     };
 
@@ -191,6 +206,7 @@ private:
     void remove_client(uint32_t client_id) noexcept;
 
     Config config_{};
+    WorldOriginState world_origin_{};
     uint32_t server_tick_ = 0;
     uint32_t next_client_id_ = 1;
     size_t last_snapshot_bytes_sent_ = 0;
@@ -247,19 +263,31 @@ public:
     [[nodiscard]] uint64_t full_resyncs_received() const noexcept { return full_resyncs_received_; }
     [[nodiscard]] size_t reliable_in_flight_count() const noexcept { return reliable_tx_.in_flight_count(); }
     [[nodiscard]] uint16_t last_acked_packet_seq() const noexcept { return ack_rx_.ack(); }
+    void set_world_origin(const WorldOriginState& origin);
+    [[nodiscard]] const WorldOriginState& world_origin() const noexcept { return world_origin_; }
     [[nodiscard]] const NetEntityState* latest_authoritative_state(uint32_t net_id) const noexcept;
+    [[nodiscard]] std::optional<WorldCoord3> latest_authoritative_world_coord(uint32_t net_id) const noexcept;
     [[nodiscard]] bool pop_reliable_message(std::vector<uint8_t>& out_payload);
     [[nodiscard]] const SnapshotInterpolator& interpolator() const noexcept { return interpolator_; }
     [[nodiscard]] SnapshotInterpolator& interpolator() noexcept { return interpolator_; }
 
     void clear() noexcept;
+    void rebase_origin(Vec3 local_shift) noexcept;
 
 private:
     static constexpr size_t kMaxBaselineHistory = 32u;
 
+    using LwcWorldMap = std::unordered_map<
+        uint32_t,
+        WorldCoord3,
+        std::hash<uint32_t>,
+        std::equal_to<uint32_t>,
+        NetworkAllocator<std::pair<const uint32_t, WorldCoord3>>>;
+
     struct ReconstructedTick {
         uint32_t tick = 0;
         NetworkVector<NetEntityState> states;
+        LwcWorldMap world_coords;
     };
 
     using AuthStateMap = std::unordered_map<
@@ -273,6 +301,7 @@ private:
     void send_resync_request(uint32_t missing_baseline_tick, double now_sec, ITransport& transport);
     const ReconstructedTick* find_baseline(uint32_t tick) const noexcept;
 
+    WorldOriginState world_origin_{};
     NetAddress server_addr_{};
     bool connecting_ = false;
     bool connected_ = false;
@@ -291,6 +320,7 @@ private:
     AckTracker ack_rx_;
     SnapshotInterpolator interpolator_;
     AuthStateMap latest_auth_states_;
+    LwcWorldMap latest_lwc_world_coords_;
     NetworkVector<ReconstructedTick> baseline_history_;
     NetworkVector<NetworkVector<uint8_t>> reliable_inbox_;
     NetworkVector<uint32_t> pending_removals_;

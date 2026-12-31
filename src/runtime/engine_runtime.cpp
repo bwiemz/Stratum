@@ -97,6 +97,12 @@ EngineRuntime::EngineRuntime() {
             renderer_.trigger_particle_burst(e, count, substep_idx);
         }
     });
+    sim_.set_origin_rebase_observer([this](const WorldOriginRebaseEvent& ev) {
+        if (renderer_.is_initialized()) {
+            renderer_.notify_world_origin_rebased(ev);
+            renderer_.set_world_origin(sim_.world_origin());
+        }
+    });
 }
 
 EngineRuntime::~EngineRuntime() {
@@ -666,6 +672,9 @@ void EngineRuntime::unload_active_scene() noexcept {
     }
 
     sim_.unload_active_scene();
+    if (renderer_.is_initialized()) {
+        renderer_.set_world_origin(sim_.world_origin());
+    }
 }
 
 Status EngineRuntime::load_scene_transactional(const std::filesystem::path& scene_path,
@@ -880,6 +889,7 @@ Result<scene::SaveRestoreResult> EngineRuntime::apply_save_data(
 
     auto res = sim_.apply_save_data(save, out_custom_bag, &gpu_hooks);
     if (res && renderer_.is_initialized()) {
+        renderer_.set_world_origin(sim_.world_origin());
         renderer_.set_cinematic_post_params(sim_.sequence_player().cinematic_post_params());
     }
     return res;

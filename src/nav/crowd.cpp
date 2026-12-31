@@ -930,4 +930,25 @@ uint64_t CrowdManager::compute_state_hash(const ecs::World* world) const noexcep
     return h;
 }
 
+void CrowdManager::rebase_origin(Vec3 local_shift) noexcept {
+    if (!std::isfinite(local_shift.x) || !std::isfinite(local_shift.y) || !std::isfinite(local_shift.z)) {
+        return;
+    }
+    if (local_shift.x == 0.0f && local_shift.y == 0.0f && local_shift.z == 0.0f) {
+        return;
+    }
+    for (CrowdAgent& ag : agents_) {
+        if (!ag.active) {
+            continue;
+        }
+        ag.position += local_shift;
+        if (ag.has_target) {
+            ag.target += local_shift;
+        }
+        for (NavWaypoint& wp : ag.path.waypoints) {
+            wp.position += local_shift;
+        }
+    }
+}
+
 } // namespace stratum::nav

@@ -62,6 +62,7 @@ public:
 
     void configure(const CharacterControllerDesc& desc);
     void set_position(Vec3 pos) noexcept;
+    void rebase_origin(Vec3 local_shift) noexcept;
     void set_yaw(float yaw_rad) noexcept { yaw_ = yaw_rad; }
 
     // Optional kinematic proxy body handle in PhysicsWorld to ignore during sweeps and keep synced.

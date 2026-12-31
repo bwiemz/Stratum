@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/world.hpp"
@@ -224,8 +225,14 @@ void assign_lights_to_clusters_cpu(
     float max_opacity = 0.95f) noexcept;
 
 // Extracts all Point/Spot/Area lights, local shadow atlas allocations, and EnvironmentComponent from ECS.
+// When `camera_relative` is true, each light resolves its double-precision world coordinate (preferring
+// WorldCoordComponent / ancestor WorldCoordComponent) and subtracts `cam_world_m` in double precision
+// BEFORE narrowing to float32 and constructing local shadow matrices!
 void extract_world_lighting(const ecs::World& world,
-                            FrameLightingExtract& out);
+                            FrameLightingExtract& out,
+                            bool camera_relative = false,
+                            WorldCoord3 cam_world_m = WorldCoord3::zero(),
+                            WorldCoord3 world_origin_m = WorldCoord3::zero());
 
 // Builds an orthonormal (right, up, normal) basis from an arbitrary area-light normal & hint axes.
 void orthonormalize_area_light_basis(Vec3& normal, Vec3& right, Vec3& up) noexcept;

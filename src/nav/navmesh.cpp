@@ -514,6 +514,8 @@ void NavMesh::clear() noexcept {
     tiles_.clear();
     off_mesh_links_.clear();
     active_obstacles_.clear();
+    build_origin_world_m_ = WorldCoord3::zero();
+    query_origin_world_m_ = WorldCoord3::zero();
     world_min_ = Vec3::zero();
     world_max_ = Vec3::zero();
     grid_w_ = 0;
@@ -1106,8 +1108,8 @@ void NavMesh::rebind_off_mesh_links() noexcept {
     for (OffMeshLink& link : off_mesh_links_) {
         const float r = std::max(link.radius, config_.cell_size * 1.5f);
         const Vec3 ext(r, std::max(config_.max_climb_height + 1.0f, 1.5f), r);
-        const NavPolyPoint sp = find_nearest_poly(link.start, ext);
-        const NavPolyPoint ep = find_nearest_poly(link.end, ext);
+        const NavPolyPoint sp = find_nearest_poly_navspace(link.start, ext);
+        const NavPolyPoint ep = find_nearest_poly_navspace(link.end, ext);
         link.start_poly = sp.valid ? sp.ref : kInvalidNavPoly;
         link.end_poly = ep.valid ? ep.ref : kInvalidNavPoly;
     }
@@ -1244,7 +1246,7 @@ uint32_t NavMesh::rebuild_tiles_in_bounds(Vec3 min_b, Vec3 max_b) {
     return static_cast<uint32_t>(dirty_list.size());
 }
 
-NavPolyPoint NavMesh::find_nearest_poly(Vec3 pos, Vec3 half_extents) const noexcept {
+NavPolyPoint NavMesh::find_nearest_poly_navspace(Vec3 pos, Vec3 half_extents) const noexcept {
     NavPolyPoint best{};
     if (!built_ || tiles_.empty()) {
         return best;
@@ -1291,15 +1293,31 @@ NavPolyPoint NavMesh::find_nearest_poly(Vec3 pos, Vec3 half_extents) const noexc
     return best;
 }
 
+NavPolyPoint NavMesh::find_nearest_poly(Vec3 pos, Vec3 half_extents) const noexcept {
+    const Vec3 off = query_origin_offset();
+    NavPolyPoint best = find_nearest_poly_navspace(pos + off, half_extents);
+    if (best.valid) {
+        best.point -= off;
+    }
+    return best;
+}
+
 bool NavMesh::sample_height(Vec3 pos, float& out_y, float max_vertical_dist) const noexcept {
-    const NavPolyPoint pt = find_nearest_poly(pos, Vec3(config_.cell_size * 0.5f, max_vertical_dist, config_.cell_size * 0.5f));
+    const Vec3 off = query_origin_offset();
+    const Vec3 nav_pos = pos + off;
+    const NavPolyPoint pt = find_nearest_poly_navspace(
+        nav_pos, Vec3(config_.cell_size * 0.5f, max_vertical_dist, config_.cell_size * 0.5f));
     if (!pt.valid) return false;
     const NavPoly* poly = get_poly(pt.ref);
-    if (!poly || !poly->contains_xz(pos.x, pos.z, 1e-3f)) {
+    if (!poly || !poly->contains_xz(nav_pos.x, nav_pos.z, 1e-3f)) {
         return false;
     }
-    out_y = poly->sample_y(pos.x, pos.z);
-    return std::abs(out_y - pos.y) <= max_vertical_dist;
+    const float nav_y = poly->sample_y(nav_pos.x, nav_pos.z);
+    if (std::abs(nav_y - nav_pos.y) > max_vertical_dist) {
+        return false;
+    }
+    out_y = nav_y - off.y;
+    return true;
 }
 
 bool NavMesh::is_point_walkable(Vec3 pos, float vertical_tolerance) const noexcept {

@@ -69,3 +69,30 @@ target_compile_definitions(test_perf_budget_cpu
 )
 
 add_test(NAME test_perf_budget_cpu COMMAND test_perf_budget_cpu)
+
+add_executable(test_large_world_coords_cpu
+    test_large_world_coords_cpu.cpp
+)
+
+target_compile_features(test_large_world_coords_cpu PRIVATE cxx_std_23)
+
+target_link_libraries(test_large_world_coords_cpu
+    PRIVATE
+        stratum_core
+        stratum_assets
+        stratum_scene
+        stratum_world
+        stratum_network
+        stratum_runtime_cpu
+)
+
+target_compile_definitions(test_large_world_coords_cpu
+    PRIVATE
+        STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_CLI_PATH="$<TARGET_FILE:stratum_cli>"
+)
+
+add_dependencies(test_large_world_coords_cpu stratum_cli)
+
+add_test(NAME test_large_world_coords_cpu COMMAND test_large_world_coords_cpu)

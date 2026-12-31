@@ -219,6 +219,22 @@ void SnapshotInterpolator::clear() noexcept {
     snapshots_.shrink_to_fit();
 }
 
+void SnapshotInterpolator::rebase_origin(Vec3 local_shift) noexcept {
+    if (!std::isfinite(local_shift.x) || !std::isfinite(local_shift.y) || !std::isfinite(local_shift.z)) {
+        return;
+    }
+    if (local_shift.x == 0.0f && local_shift.y == 0.0f && local_shift.z == 0.0f) {
+        return;
+    }
+    for (BufferedSnapshot& snap : snapshots_) {
+        for (NetEntityState& st : snap.states) {
+            st.position.x += local_shift.x;
+            st.position.y += local_shift.y;
+            st.position.z += local_shift.z;
+        }
+    }
+}
+
 uint32_t SnapshotInterpolator::latest_tick() const noexcept {
     return snapshots_.empty() ? 0u : snapshots_.back().server_tick;
 }
@@ -315,6 +331,7 @@ void ReplicationServer::process_ack_for_snapshots(ClientSession& client,
         for (const NetEntityState& s : acked_rec.full_view) {
             client.acked_states.insert_or_assign(s.net_id, s);
         }
+        client.acked_world_coords = acked_rec.full_world_coords;
         if (client.force_full_resync && newest_acked_tick >= client.resync_min_tick) {
             client.force_full_resync = false;
         }
@@ -502,6 +519,11 @@ void ReplicationServer::send_snapshots(double now_sec,
     NetworkVector<InterestEntity> interest_entities;
     std::unordered_map<uint32_t, size_t, std::hash<uint32_t>, std::equal_to<uint32_t>,
                        NetworkAllocator<std::pair<const uint32_t, size_t>>> id_to_idx;
+    std::unordered_map<uint32_t, WorldCoord3, std::hash<uint32_t>, std::equal_to<uint32_t>,
+                       NetworkAllocator<std::pair<const uint32_t, WorldCoord3>>> id_to_world_coord;
+
+    const bool use_lwc_wire = config_.use_lwc_wire_coords || !world_origin_.is_default_origin();
+    const size_t entity_wire_size = use_lwc_wire ? NetLwcEntityState::kWireSize : NetEntityState::kWireSize;
 
     world.each<ecs::NetworkIdentityComponent, ecs::TransformComponent>(
         [&](ecs::Entity e, const ecs::NetworkIdentityComponent& net, const ecs::TransformComponent& xf) {
@@ -512,6 +534,14 @@ void ReplicationServer::send_snapshots(double now_sec,
             state.net_id = net.net_id;
             state.position = xf.position;
             state.rotation = xf.rotation;
+
+            if (use_lwc_wire) {
+                WorldCoord3 wc = local_to_world(Vec3(xf.position), world_origin_);
+                if (const auto* wcomp = world.get<ecs::WorldCoordComponent>(e)) {
+                    wc = wcomp->position;
+                }
+                id_to_world_coord.emplace(net.net_id, wc);
+            }
 
             if (const auto* rb = world.get<ecs::RigidBodyDescComponent>(e)) {
                 state.velocity = rb->linear_velocity;
@@ -571,7 +601,7 @@ void ReplicationServer::send_snapshots(double now_sec,
                                          ? (max_payload - SnapshotHeader::kWireSize)
                                          : 0;
         const InterestClient ic{cid, client.view_position, client.view_radius};
-        interest_.query_relevant(ic, entity_budget, relevant_ids, NetEntityState::kWireSize);
+        interest_.query_relevant(ic, entity_budget, relevant_ids, entity_wire_size);
 
         // Force full resync if requested or if acked baseline fell beyond client's 32-tick history window
         const bool baseline_expired =
@@ -651,9 +681,50 @@ void ReplicationServer::send_snapshots(double now_sec,
                 auto prev_it = client.acked_states.find(net_id);
                 if (prev_it != client.acked_states.end() && prev_it->second.wire_equals(cur)) {
                     changed = false;
+                    if (use_lwc_wire) {
+                        auto cur_wit = id_to_world_coord.find(net_id);
+                        const WorldCoord3 cur_wc = (cur_wit != id_to_world_coord.end())
+                            ? cur_wit->second
+                            : local_to_world(Vec3(cur.position), world_origin_);
+                        auto prev_wit = client.acked_world_coords.find(net_id);
+                        if (prev_wit == client.acked_world_coords.end()) {
+                            changed = true;
+                        } else {
+                            SectorQuantizedCoord q_cur{};
+                            SectorQuantizedCoord q_prev{};
+                            const bool ok_cur =
+                                encode_sector_quantized_coord(cur_wc, q_cur, kDefaultSectorSizeMeters).has_value();
+                            const bool ok_prev =
+                                encode_sector_quantized_coord(prev_wit->second, q_prev, kDefaultSectorSizeMeters).has_value();
+                            if (!ok_cur || !ok_prev || q_cur != q_prev) {
+                                changed = true;
+                            }
+                        }
+                    }
                 }
             }
             if (changed) {
+                if (use_lwc_wire) {
+                    // Pre-validate LWC wire eligibility BEFORE SnapshotHeader entity_count is emitted!
+                    auto cur_wit = id_to_world_coord.find(net_id);
+                    const WorldCoord3 cur_wc = (cur_wit != id_to_world_coord.end())
+                        ? cur_wit->second
+                        : local_to_world(Vec3(cur.position), world_origin_);
+                    const bool vel_ok = std::isfinite(cur.velocity.x) &&
+                                        std::isfinite(cur.velocity.y) &&
+                                        std::isfinite(cur.velocity.z);
+                    const bool rot_ok = std::isfinite(cur.rotation.x) &&
+                                        std::isfinite(cur.rotation.y) &&
+                                        std::isfinite(cur.rotation.z) &&
+                                        std::isfinite(cur.rotation.w) &&
+                                        (cur.rotation.x * cur.rotation.x + cur.rotation.y * cur.rotation.y +
+                                         cur.rotation.z * cur.rotation.z + cur.rotation.w * cur.rotation.w) > 1e-24f;
+                    SectorQuantizedCoord q_chk{};
+                    if (!vel_ok || !rot_ok ||
+                        !encode_sector_quantized_coord(cur_wc, q_chk, kDefaultSectorSizeMeters).has_value()) {
+                        continue;
+                    }
+                }
                 delta_entities.push_back(cur);
             }
         }
@@ -666,12 +737,12 @@ void ReplicationServer::send_snapshots(double now_sec,
             reserved_removed_bytes = std::min(wanted_rem_bytes, max_reserved);
         }
         const size_t max_entities = (entity_budget > reserved_removed_bytes)
-                                        ? ((entity_budget - reserved_removed_bytes) / NetEntityState::kWireSize)
+                                        ? ((entity_budget - reserved_removed_bytes) / entity_wire_size)
                                         : 0u;
         if (delta_entities.size() > max_entities) {
             delta_entities.resize(max_entities);
         }
-        const size_t used_by_entities = delta_entities.size() * NetEntityState::kWireSize;
+        const size_t used_by_entities = delta_entities.size() * entity_wire_size;
         const size_t rem_bytes = (entity_budget > used_by_entities) ? (entity_budget - used_by_entities) : 0u;
         const size_t max_removed = rem_bytes / sizeof(uint32_t);
         if (removed_ids.size() > max_removed) {
@@ -680,14 +751,26 @@ void ReplicationServer::send_snapshots(double now_sec,
 
         // Build exact reconstructed full_view matching what the client will produce upon receiving this snapshot
         StateMap next_view_map;
+        WorldCoordMap next_wc_map;
         if (!use_full_snapshot && client.acked_tick != 0u) {
             next_view_map = client.acked_states;
+            if (use_lwc_wire) {
+                next_wc_map = client.acked_world_coords;
+            }
             for (uint32_t rid : removed_ids) {
                 next_view_map.erase(rid);
+                next_wc_map.erase(rid);
             }
         }
         for (const NetEntityState& s : delta_entities) {
             next_view_map.insert_or_assign(s.net_id, s);
+            if (use_lwc_wire) {
+                auto wit = id_to_world_coord.find(s.net_id);
+                const WorldCoord3 wc = (wit != id_to_world_coord.end())
+                    ? wit->second
+                    : local_to_world(Vec3(s.position), world_origin_);
+                next_wc_map.insert_or_assign(s.net_id, wc);
+            }
         }
         NetworkVector<NetEntityState> full_view;
         full_view.reserve(next_view_map.size());
@@ -709,7 +792,20 @@ void ReplicationServer::send_snapshots(double now_sec,
         (void)write_snapshot_header(w, sh);
 
         for (const NetEntityState& s : delta_entities) {
-            (void)write_entity_state(w, s);
+            if (use_lwc_wire) {
+                NetLwcEntityState lwc{};
+                lwc.net_id = s.net_id;
+                auto wit = id_to_world_coord.find(s.net_id);
+                lwc.world_position = (wit != id_to_world_coord.end())
+                    ? wit->second
+                    : local_to_world(Vec3(s.position), world_origin_);
+                lwc.rotation = s.rotation;
+                lwc.velocity = s.velocity;
+                lwc.flags = s.flags;
+                (void)write_lwc_entity_state(w, lwc, kDefaultSectorSizeMeters);
+            } else {
+                (void)write_entity_state(w, s);
+            }
         }
         for (uint32_t rid : removed_ids) {
             (void)w.write_u32_le(rid);
@@ -717,7 +813,7 @@ void ReplicationServer::send_snapshots(double now_sec,
 
         const uint16_t pkt_seq = client.reliable_tx.allocate_sequence();
         PacketHeader ph;
-        ph.type = PacketType::Snapshot;
+        ph.type = use_lwc_wire ? PacketType::SnapshotLwc : PacketType::Snapshot;
         ph.sequence = pkt_seq;
         ph.ack = client.ack_rx.ack();
         ph.ack_bits = client.ack_rx.ack_bits();
@@ -736,6 +832,7 @@ void ReplicationServer::send_snapshots(double now_sec,
         rec.server_tick = server_tick_;
         rec.is_full_resync = use_full_snapshot;
         rec.full_view = std::move(full_view);
+        rec.full_world_coords = std::move(next_wc_map);
         client.sent_snapshots.push_back(std::move(rec));
     }
 }
@@ -774,6 +871,7 @@ void ReplicationClient::clear() noexcept {
     ack_rx_.reset();
     interpolator_.clear();
     latest_auth_states_.clear();
+    latest_lwc_world_coords_.clear();
     baseline_history_.clear();
     baseline_history_.shrink_to_fit();
     reliable_inbox_.clear();
@@ -989,7 +1087,9 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
             continue;
         }
 
-        if (hdr.type == PacketType::Snapshot) {
+        if (hdr.type == PacketType::Snapshot || hdr.type == PacketType::SnapshotLwc) {
+            const bool is_lwc = (hdr.type == PacketType::SnapshotLwc);
+            const size_t wire_ent_size = is_lwc ? NetLwcEntityState::kWireSize : NetEntityState::kWireSize;
             ByteReader r(payload);
             SnapshotHeader sh{};
             if (!read_snapshot_header(r, sh)) {
@@ -1000,11 +1100,11 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
                 continue;
             }
 
-            if (static_cast<size_t>(sh.entity_count) > r.remaining() / NetEntityState::kWireSize) {
+            if (static_cast<size_t>(sh.entity_count) > r.remaining() / wire_ent_size) {
                 continue;
             }
             const size_t entity_bytes =
-                static_cast<size_t>(sh.entity_count) * NetEntityState::kWireSize;
+                static_cast<size_t>(sh.entity_count) * wire_ent_size;
             const size_t rem_after_entities = r.remaining() - entity_bytes;
             if (static_cast<size_t>(sh.removed_count) > rem_after_entities / sizeof(uint32_t)) {
                 continue;
@@ -1017,14 +1117,34 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
 
             NetworkVector<NetEntityState> delta_states;
             delta_states.reserve(sh.entity_count);
+            NetworkVector<std::pair<uint32_t, WorldCoord3>> delta_lwc_coords;
+            if (is_lwc) {
+                delta_lwc_coords.reserve(sh.entity_count);
+            }
             bool parse_ok = true;
             for (uint16_t i = 0; i < sh.entity_count; ++i) {
-                NetEntityState st;
-                if (!read_entity_state(r, st)) {
-                    parse_ok = false;
-                    break;
+                if (is_lwc) {
+                    NetLwcEntityState lwc{};
+                    if (!read_lwc_entity_state(r, lwc, kDefaultSectorSizeMeters)) {
+                        parse_ok = false;
+                        break;
+                    }
+                    NetEntityState st{};
+                    st.net_id = lwc.net_id;
+                    st.position = world_to_local(lwc.world_position, world_origin_).to_float3();
+                    st.rotation = lwc.rotation;
+                    st.velocity = lwc.velocity;
+                    st.flags = lwc.flags;
+                    delta_states.push_back(st);
+                    delta_lwc_coords.emplace_back(lwc.net_id, lwc.world_position);
+                } else {
+                    NetEntityState st;
+                    if (!read_entity_state(r, st)) {
+                        parse_ok = false;
+                        break;
+                    }
+                    delta_states.push_back(st);
                 }
-                delta_states.push_back(st);
             }
             if (!parse_ok) {
                 continue;
@@ -1048,6 +1168,7 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
             // If baseline_tick is missing (window overrun / blackout), do NOT corrupt latest_auth_states_
             // and do NOT ACK this snapshot — explicitly request a full resync instead!
             NetworkVector<NetEntityState> full_states;
+            LwcWorldMap full_world_coords;
             if (sh.baseline_tick != 0u) {
                 const ReconstructedTick* base = find_baseline(sh.baseline_tick);
                 if (!base) {
@@ -1057,6 +1178,7 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
                     continue;
                 }
                 full_states.assign(base->states.begin(), base->states.end());
+                full_world_coords = base->world_coords;
             }
 
             // Snapshot is valid, fresh, and reconstructable — NOW record received sequence & process ACKs!
@@ -1093,7 +1215,9 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
             // Remove destroyed or AOI-exited IDs
             for (uint32_t rid : removed_ids) {
                 std::erase_if(full_states, [rid](const NetEntityState& s) { return s.net_id == rid; });
+                full_world_coords.erase(rid);
                 latest_auth_states_.erase(rid);
+                latest_lwc_world_coords_.erase(rid);
                 pending_removals_.push_back(rid);
             }
 
@@ -1107,6 +1231,10 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
                 } else {
                     full_states.push_back(d);
                 }
+            }
+            for (const auto& [nid, wc] : delta_lwc_coords) {
+                latest_lwc_world_coords_.insert_or_assign(nid, wc);
+                full_world_coords.insert_or_assign(nid, wc);
             }
 
             last_server_tick_ = sh.server_tick;
@@ -1124,6 +1252,7 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
             ReconstructedTick rec;
             rec.tick = sh.server_tick;
             rec.states = full_states;
+            rec.world_coords = std::move(full_world_coords);
             baseline_history_.push_back(std::move(rec));
 
             interpolator_.push_snapshot(sh.server_tick, now_sec, full_states, removed_ids);
@@ -1141,12 +1270,52 @@ void ReplicationClient::poll(double now_sec, ITransport& transport) {
     }
 }
 
+void ReplicationClient::set_world_origin(const WorldOriginState& origin) {
+    const WorldCoord3 old_origin = world_origin_.origin_world_m;
+    world_origin_ = origin;
+    if (old_origin == origin.origin_world_m) {
+        return;
+    }
+    const Vec3 local_shift = world_to_local(old_origin, origin.origin_world_m);
+    for (auto& [nid, st] : latest_auth_states_) {
+        if (auto wit = latest_lwc_world_coords_.find(nid); wit != latest_lwc_world_coords_.end()) {
+            st.position = world_to_local(wit->second, world_origin_).to_float3();
+        } else {
+            st.position.x += local_shift.x;
+            st.position.y += local_shift.y;
+            st.position.z += local_shift.z;
+        }
+    }
+    for (ReconstructedTick& rec : baseline_history_) {
+        for (NetEntityState& st : rec.states) {
+            if (auto wit = rec.world_coords.find(st.net_id); wit != rec.world_coords.end()) {
+                st.position = world_to_local(wit->second, world_origin_).to_float3();
+            } else {
+                st.position.x += local_shift.x;
+                st.position.y += local_shift.y;
+                st.position.z += local_shift.z;
+            }
+        }
+    }
+    interpolator_.rebase_origin(local_shift);
+}
+
 const NetEntityState* ReplicationClient::latest_authoritative_state(uint32_t net_id) const noexcept {
     auto it = latest_auth_states_.find(net_id);
     if (it == latest_auth_states_.end()) {
         return nullptr;
     }
     return &it->second;
+}
+
+std::optional<WorldCoord3> ReplicationClient::latest_authoritative_world_coord(uint32_t net_id) const noexcept {
+    if (auto it = latest_lwc_world_coords_.find(net_id); it != latest_lwc_world_coords_.end()) {
+        return it->second;
+    }
+    if (auto it = latest_auth_states_.find(net_id); it != latest_auth_states_.end()) {
+        return local_to_world(Vec3(it->second.position), world_origin_);
+    }
+    return std::nullopt;
 }
 
 bool ReplicationClient::pop_reliable_message(std::vector<uint8_t>& out_payload) {
@@ -1246,6 +1415,14 @@ void ReplicationClient::apply_to_world(double render_time_sec,
             xf->position = s.position;
             xf->rotation = s.rotation;
             xf->dirty = true;
+        }
+        if (auto* wc = world.get<ecs::WorldCoordComponent>(target)) {
+            if (auto lwc_it = latest_lwc_world_coords_.find(s.net_id);
+                lwc_it != latest_lwc_world_coords_.end()) {
+                wc->position = lwc_it->second;
+            } else {
+                wc->position = local_to_world(Vec3(s.position), world_origin_);
+            }
         }
         if (auto* rb = world.get<ecs::RigidBodyDescComponent>(target)) {
             rb->linear_velocity = s.velocity;

@@ -8719,9 +8719,11 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     float far_z = 500.0f;
     bool cam_force_reset = false;
     bool found_primary_cam = false;
+    WorldCoord3 cam_world{0.0, 0.0, 0.0};
+    bool cam_has_world_coord = false;
 
     world.each<ecs::CameraComponent, ecs::TransformComponent>(
-        [&](ecs::Entity, const ecs::CameraComponent& cc, const ecs::TransformComponent& tf) {
+        [&](ecs::Entity e, const ecs::CameraComponent& cc, const ecs::TransformComponent& tf) {
             if (!found_primary_cam || cc.primary) {
                 const Mat4 wm = tf.dirty
                     ? Mat4::trs(Vec3(tf.position), tf.rotation, Vec3(1.0f))
@@ -8733,9 +8735,25 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 near_z = std::max(cc.near_z, 0.01f);
                 far_z = std::max(cc.far_z, near_z + 1.0f);
                 cam_force_reset = cc.force_history_reset;
+                if (const auto* wc = world.get<ecs::WorldCoordComponent>(e)) {
+                    cam_world = wc->position;
+                    cam_has_world_coord = true;
+                } else {
+                    cam_world = local_to_world(cam_pos, world_origin_);
+                    cam_has_world_coord = false;
+                }
                 found_primary_cam = true;
             }
         });
+    if (!found_primary_cam) {
+        cam_world = local_to_world(cam_pos, world_origin_);
+    }
+
+    const bool camera_relative_active = config_.enable_camera_relative_rendering || cam_has_world_coord;
+    const Vec3 gpu_cam_pos = camera_relative_active ? Vec3::zero() : cam_pos;
+    const Vec3 cam_world_delta = (camera_relative_active && has_prev_frame_)
+        ? world_to_local(cam_world, prev_cam_world_)
+        : Vec3::zero();
 
     Vec3 sun_dir = normalize(Vec3(-0.4f, -1.0f, -0.3f));
     Float3 sun_color{1.0f, 0.96f, 0.9f};
@@ -8765,7 +8783,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     // Extract Rank 11 local lights (point/spot/area), local shadow atlas slots, and environment settings
     // only when advanced lighting is active (unused in baseline PBR).
     if (adv_lighting) {
-        extract_world_lighting(world, lighting_extract_);
+        extract_world_lighting(world, lighting_extract_, camera_relative_active, cam_world, world_origin_.origin_world_m);
     } else {
         lighting_extract_.lights.clear();
         lighting_extract_.local_shadows.clear();
@@ -8958,9 +8976,49 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                 }
 
                 const ecs::TransformComponent& tf = tfs[i];
-                const Mat4 wm = tf.dirty
+                Mat4 wm = tf.dirty
                     ? Mat4::trs(Vec3(tf.position), tf.rotation, Vec3(tf.scale))
                     : tf.world_matrix;
+                if (camera_relative_active) {
+                    // Walk up HierarchyComponent chain (bounded to 64 levels) to find nearest WorldCoordComponent anchor.
+                    // Composing from anchor with zero translation preserves full float32 relative precision before
+                    // adding double-precision anchor WorldCoord3 and subtracting cam_world!
+                    std::array<ecs::Entity, 64> chain{};
+                    size_t chain_len = 0u;
+                    ecs::Entity cur = e;
+                    ecs::Entity wc_anchor = ecs::Entity::null();
+                    const ecs::WorldCoordComponent* anchor_wc = nullptr;
+                    while (cur.is_valid() && chain_len < chain.size()) {
+                        if (const auto* wc = world.get<ecs::WorldCoordComponent>(cur)) {
+                            wc_anchor = cur;
+                            anchor_wc = wc;
+                            break;
+                        }
+                        chain[chain_len++] = cur;
+                        const auto* hc = world.get<ecs::HierarchyComponent>(cur);
+                        if (!hc || !hc->parent.is_valid() || !world.is_alive(hc->parent)) {
+                            break;
+                        }
+                        cur = hc->parent;
+                    }
+                    if (anchor_wc != nullptr) {
+                        Mat4 rel_m = Mat4::identity();
+                        if (const auto* atf = world.get<ecs::TransformComponent>(wc_anchor)) {
+                            rel_m = Mat4::trs(Vec3::zero(), atf->rotation, Vec3(atf->scale));
+                        }
+                        for (size_t k = chain_len; k > 0u; --k) {
+                            if (const auto* ctf = world.get<ecs::TransformComponent>(chain[k - 1u])) {
+                                rel_m = rel_m * Mat4::trs(Vec3(ctf->position), ctf->rotation, Vec3(ctf->scale));
+                            }
+                        }
+                        const WorldCoord3 ent_world = anchor_wc->position + WorldCoord3(rel_m.cols[3].xyz());
+                        wm = rel_m;
+                        wm.cols[3] = Vec4(world_to_local(ent_world, cam_world), 1.0f);
+                    } else {
+                        const WorldCoord3 ent_world = local_to_world(wm.cols[3].xyz(), world_origin_);
+                        wm.cols[3] = Vec4(world_to_local(ent_world, cam_world), 1.0f);
+                    }
+                }
 
                 uint32_t mat_id = 0;
                 bool is_blend = false;
@@ -9062,12 +9120,19 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
                 GpuPrevTransform prev_t{};
                 if (track_prev_models) {
+                    const bool mode_matched = !has_prev_frame_ || (prev_frame_was_camera_relative_ == camera_relative_active);
                     if (e.index < prev_entity_model_slots_.size()) {
                         PrevEntityModelSlot& pslot = prev_entity_model_slots_[e.index];
-                        if (prev_prev_tag != 0u &&
+                        if (mode_matched &&
+                            prev_prev_tag != 0u &&
                             pslot.last_seen_frame == prev_prev_tag &&
                             pslot.generation == e.generation) {
                             std::memcpy(prev_t.model_rows, pslot.model_rows, sizeof(prev_t.model_rows));
+                            if (camera_relative_active) {
+                                prev_t.model_rows[3] -= cam_world_delta.x;
+                                prev_t.model_rows[7] -= cam_world_delta.y;
+                                prev_t.model_rows[11] -= cam_world_delta.z;
+                            }
                         } else {
                             std::memcpy(prev_t.model_rows, inst.model_rows, sizeof(prev_t.model_rows));
                         }
@@ -9095,7 +9160,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                         pd.draw.cast_shadows = mr.cast_shadows;
                         pd.draw.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
                         const Vec3 c(pd.draw.world_sphere.x, pd.draw.world_sphere.y, pd.draw.world_sphere.z);
-                        pd.dist_sq = length_sq(c - cam_pos);
+                        pd.dist_sq = length_sq(c - gpu_cam_pos);
                         pd.cast_shadows = mr.cast_shadows;
                         if (custom_mat_blend) {
                             pending_transparent.push_back(pd);
@@ -9117,7 +9182,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
                         pt.draw.custom_material_id = 0u;
                         pt.draw.world_sphere = transform_local_sphere(inst.model_rows, mdesc->sphere);
                         const Vec3 c(pt.draw.world_sphere.x, pt.draw.world_sphere.y, pt.draw.world_sphere.z);
-                        pt.dist_sq = length_sq(c - cam_pos);
+                        pt.dist_sq = length_sq(c - gpu_cam_pos);
                         pending_transparent.push_back(pt);
                     }
                     continue;
@@ -9274,9 +9339,23 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     const bool apply_jitter = legacy_taa_active || (upscale_active && !config_.upscaler_bilinear_only);
 
     const float aspect = static_cast<float>(config_.width) / static_cast<float>(config_.height);
-    const Mat4 view = Mat4::look_at(cam_pos, cam_pos + cam_fwd, cam_up);
+    const Mat4 view = camera_relative_active
+        ? camera_relative_view_matrix(cam_fwd, cam_up)
+        : Mat4::look_at(gpu_cam_pos, gpu_cam_pos + cam_fwd, cam_up);
     const Mat4 proj = Mat4::perspective_vk(radians(fov_deg), aspect, near_z, far_z);
     const Mat4 view_proj = proj * view;
+
+    const bool camera_mode_switched = has_prev_frame_ && (prev_frame_was_camera_relative_ != camera_relative_active);
+    const Mat4 effective_prev_view_proj = [&]() noexcept -> Mat4 {
+        if (!has_prev_frame_ || camera_mode_switched) {
+            return view_proj;
+        }
+        if (camera_relative_active) {
+            const Vec3 prev_rel_cam = -cam_world_delta;
+            return prev_proj_ * Mat4::look_at(prev_rel_cam, prev_rel_cam + prev_cam_fwd_, prev_cam_up_);
+        }
+        return prev_view_proj_;
+    }();
 
     Float2 curr_jitter_px{0.0f, 0.0f};
     float jx = 0.0f;
@@ -9294,12 +9373,15 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     const Mat4 jittered_view_proj = jittered_proj * view;
     const Frustum cam_frustum = Frustum::from_view_proj(view_proj);
 
-    const Vec3 shadow_focus = cam_pos + cam_fwd * 12.0f;
+    const Vec3 shadow_focus = gpu_cam_pos + cam_fwd * 12.0f;
     const Vec3 light_up = (std::abs(dot(sun_dir, Vec3(0.0f, 1.0f, 0.0f))) > 0.98f)
         ? Vec3(0.0f, 0.0f, 1.0f)
         : Vec3(0.0f, 1.0f, 0.0f);
     const float ext = config_.shadow_ortho_half_extent;
-    const Mat4 light_view = Mat4::look_at(shadow_focus - sun_dir * 60.0f, shadow_focus, light_up);
+    const Mat4 light_view = camera_relative_active
+        ? camera_relative_light_view_matrix(
+              cam_world + WorldCoord3(cam_fwd * 12.0f), cam_world, sun_dir, 60.0f, light_up)
+        : Mat4::look_at(shadow_focus - sun_dir * 60.0f, shadow_focus, light_up);
     const Mat4 light_proj = Mat4::ortho_vk(-ext, ext, -ext, ext, 0.5f, 160.0f);
     const Mat4 light_view_proj = light_proj * light_view;
     const Frustum light_frustum = Frustum::from_view_proj(light_view_proj);
@@ -9324,7 +9406,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         ubo.cam_frustum[i] = cam_frustum.planes[i];
         ubo.light_frustum[i] = light_frustum.planes[i];
     }
-    ubo.camera_pos = Float4{cam_pos.x, cam_pos.y, cam_pos.z, config_.exposure};
+    ubo.camera_pos = Float4{gpu_cam_pos.x, gpu_cam_pos.y, gpu_cam_pos.z, config_.exposure};
     ubo.sun_dir = Float4{sun_dir.x, sun_dir.y, sun_dir.z, sun_intensity};
     ubo.sun_color = Float4{sun_color.x, sun_color.y, sun_color.z, config_.shadow_bias};
     ubo.ambient_color = Float4{effective_ambient.x, effective_ambient.y, effective_ambient.z, shader_time_sec_};
@@ -9334,7 +9416,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     ubo.shadow_res = config_.shadow_map_size;
     ubo.inv_proj = proj.inverse();
     ubo.inv_view_proj = view_proj.inverse();
-    ubo.prev_view_proj = has_prev_frame_ ? prev_view_proj_ : view_proj;
+    ubo.prev_view_proj = effective_prev_view_proj;
     ubo.jittered_view_proj = jittered_view_proj;
     ubo.gi_origin = Float4{-32.0f, -4.0f, -32.0f, 2.0f};
     ubo.gi_extent = Float4{64.0f, 16.0f, 64.0f, static_cast<float>(frame_index_)};
@@ -9439,16 +9521,20 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
     // Prepare Rank 32 Physical Sky-Atmosphere & Volumetric Clouds UBO
     if (atmo_active) {
+        const float cam_jump_sq = camera_relative_active
+            ? length_sq(cam_world_delta)
+            : length_sq(cam_pos - prev_cam_pos_);
         const bool cam_cut = !has_prev_frame_ ||
-                             length_sq(cam_pos - prev_cam_pos_) > 64.0f ||
+                             camera_mode_switched ||
+                             cam_jump_sq > 64.0f ||
                              dot(cam_fwd, prev_cam_fwd_) < 0.75f;
         AtmosphereFrameInput atmo_in{};
         atmo_in.view = view;
         atmo_in.proj = proj;
         atmo_in.view_proj = view_proj;
         atmo_in.jittered_view_proj = jittered_view_proj;
-        atmo_in.prev_view_proj = has_prev_frame_ ? prev_view_proj_ : view_proj;
-        atmo_in.camera_pos = cam_pos;
+        atmo_in.prev_view_proj = effective_prev_view_proj;
+        atmo_in.camera_pos = gpu_cam_pos;
         atmo_in.camera_fwd = cam_fwd;
         atmo_in.near_z = near_z;
         atmo_in.far_z = far_z;
@@ -9475,7 +9561,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
     // Prepare Rank 17 CDLOD Terrain quadtree selection & GPU chunk buffers for this frame
     if (terrain_renderer_.is_initialized()) {
-        if (auto tst = terrain_renderer_.prepare_frame(world, slot, cam_pos, asset_to_bindless_slot_); !tst) {
+        if (auto tst = terrain_renderer_.prepare_frame(
+                world, slot, gpu_cam_pos, asset_to_bindless_slot_,
+                camera_relative_active, cam_world, world_origin_.origin_world_m); !tst) {
             return std::unexpected(tst.error());
         }
     }
@@ -9483,7 +9571,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     // Prepare Rank 23 GPU instanced foliage layers & instances for compute frustum + distance culling
     if (foliage_renderer_.is_initialized()) {
         if (auto fst = foliage_renderer_.prepare_frame(
-                world, slot, shader_time_sec_, asset_to_gpu_mesh_, cpu_mesh_descs_, asset_to_bindless_slot_); !fst) {
+                world, slot, shader_time_sec_, asset_to_gpu_mesh_, cpu_mesh_descs_, asset_to_bindless_slot_,
+                camera_relative_active, cam_world, world_origin_.origin_world_m); !fst) {
             return std::unexpected(fst.error());
         }
     }
@@ -9499,7 +9588,7 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
 
         bool pool_resized = false;
         if (auto pst = particle_renderer_.prepare_frame(
-                world, slot, p_steps, p_dt, p_grav, cam_pos,
+                world, slot, p_steps, p_dt, p_grav, gpu_cam_pos,
                 config_.enable_particles, ext_cpu, asset_to_bindless_slot_, pool_resized); !pst) {
             return std::unexpected(pst.error());
         }
@@ -9632,9 +9721,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     if (upscale_active) {
         CameraCutCheckInput cut_in{};
         cut_in.has_prev_frame = has_prev_frame_;
-        cut_in.explicit_reset = upscale_reset_pending_ || cam_force_reset;
-        cut_in.prev_pos = prev_cam_pos_;
-        cut_in.curr_pos = cam_pos;
+        cut_in.explicit_reset = upscale_reset_pending_ || cam_force_reset || camera_mode_switched;
+        cut_in.prev_pos = camera_relative_active ? Vec3::zero() : prev_cam_pos_;
+        cut_in.curr_pos = camera_relative_active ? cam_world_delta : cam_pos;
         cut_in.prev_fwd = prev_cam_fwd_;
         cut_in.curr_fwd = cam_fwd;
         cut_in.prev_fov_deg = prev_cam_fov_deg_;
@@ -9674,7 +9763,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
     prev_jitter_px_ = curr_jitter_px;
     prev_cam_pos_ = cam_pos;
     prev_cam_fwd_ = cam_fwd;
+    prev_cam_up_ = cam_up;
     prev_cam_fov_deg_ = fov_deg;
+    prev_cam_world_ = cam_world;
 
     // Sync external layouts & stages into cached RenderGraph and execute with zero per-frame allocs
     fr.graph.reset_transient_states();
@@ -10141,7 +10232,9 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         }
     }
 
+    prev_proj_ = proj;
     prev_view_proj_ = view_proj;
+    prev_frame_was_camera_relative_ = camera_relative_active;
     has_prev_frame_ = true;
 
     fr.query_submitted = true;
@@ -10707,6 +10800,211 @@ Status Renderer::readback_hdr_rgba32f(std::vector<float>& out_rgba32f,
     out_height = h;
     ctx_.destroy_buffer(staging);
     return {};
+}
+
+Status Renderer::readback_velocity_rg32f(std::vector<float>& out_rg32f,
+                                         uint32_t& out_width,
+                                         uint32_t& out_height) {
+    if (!initialized_) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Renderer not initialized"));
+    }
+    if (alt_backend_) {
+        return std::unexpected(make_error(ErrorCode::Unsupported,
+                                          "Velocity buffer readback is only supported on the Vulkan backend"));
+    }
+    if (!velocity_img_.is_valid() || velocity_img_.width == 0u || velocity_img_.height == 0u ||
+        velocity_state_.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Renderer velocity image is not valid or NextGen PBR was not rendered"));
+    }
+    if (velocity_img_.format != VK_FORMAT_R16G16_SFLOAT) {
+        return std::unexpected(make_error(ErrorCode::Unsupported,
+                                          "Renderer velocity image format is not VK_FORMAT_R16G16_SFLOAT"));
+    }
+
+    const auto& vk = ctx_.vk();
+    vk.device_wait_idle(ctx_.device());
+
+    const uint32_t w = velocity_img_.width;
+    const uint32_t h = velocity_img_.height;
+    const VkDeviceSize byte_size = static_cast<VkDeviceSize>(w) * h * 4ULL; // RG16F = 4 bytes/pixel
+
+    auto staging_res = ctx_.create_buffer(
+        byte_size,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        core::GpuMemoryCategory::Staging);
+    if (!staging_res) return std::unexpected(staging_res.error());
+    rhi::GpuBuffer staging = *staging_res;
+    if (!staging.alloc.mapped) {
+        ctx_.destroy_buffer(staging);
+        return std::unexpected(make_error(ErrorCode::VulkanError,
+                                          "Failed mapping staging buffer for velocity readback"));
+    }
+
+    const VkImageLayout prev_layout = velocity_state_.layout;
+    const VkPipelineStageFlags2 prev_stage = velocity_state_.stage;
+    const VkAccessFlags2 prev_access = velocity_state_.access;
+    const bool restore_layout =
+        (prev_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+         prev_layout != VK_IMAGE_LAYOUT_UNDEFINED);
+
+    Status st = ctx_.immediate_submit([&](VkCommandBuffer cmd) {
+        if (prev_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+            VkImageMemoryBarrier2 imb{};
+            imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            imb.srcStageMask = prev_stage == 0ULL ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : prev_stage;
+            imb.srcAccessMask = prev_stage == 0ULL ? 0ULL : prev_access;
+            imb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            imb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            imb.oldLayout = prev_layout;
+            imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imb.image = velocity_img_.image;
+            imb.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.imageMemoryBarrierCount = 1u;
+            dep.pImageMemoryBarriers = &imb;
+            vk.cmd_pipeline_barrier2(cmd, &dep);
+        }
+
+        VkBufferImageCopy region{};
+        region.imageSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+        region.imageExtent = VkExtent3D{w, h, 1u};
+        vk.cmd_copy_image_to_buffer(cmd, velocity_img_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    staging.buffer, 1u, &region);
+
+        if (restore_layout) {
+            VkImageMemoryBarrier2 post{};
+            post.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            post.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            post.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            post.dstStageMask = prev_stage == 0ULL ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : prev_stage;
+            post.dstAccessMask = prev_stage == 0ULL ? 0ULL : prev_access;
+            post.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            post.newLayout = prev_layout;
+            post.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            post.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            post.image = velocity_img_.image;
+            post.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.imageMemoryBarrierCount = 1u;
+            dep.pImageMemoryBarriers = &post;
+            vk.cmd_pipeline_barrier2(cmd, &dep);
+        }
+    });
+
+    if (!st) {
+        ctx_.destroy_buffer(staging);
+        return st;
+    }
+
+    if (restore_layout) {
+        velocity_state_ = RenderGraph::RGImageState{
+            prev_layout,
+            prev_stage == 0ULL ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : prev_stage,
+            prev_stage == 0ULL ? 0ULL : prev_access
+        };
+    } else {
+        velocity_state_ = RenderGraph::RGImageState{
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_READ_BIT
+        };
+    }
+    velocity_img_.layout = velocity_state_.layout;
+
+    const auto decode_f16 = [](uint16_t raw) noexcept -> float {
+        const uint32_t sign = static_cast<uint32_t>(raw >> 15u) << 31u;
+        const uint32_t exp = (raw >> 10u) & 0x1Fu;
+        uint32_t mant = raw & 0x3FFu;
+        if (exp == 0u) {
+            if (mant == 0u) {
+                return std::bit_cast<float>(sign);
+            }
+            uint32_t f32_exp = 113u;
+            while ((mant & 0x400u) == 0u) {
+                mant <<= 1u;
+                --f32_exp;
+            }
+            mant &= 0x3FFu;
+            return std::bit_cast<float>(sign | (f32_exp << 23u) | (mant << 13u));
+        }
+        if (exp == 31u) {
+            return std::bit_cast<float>(sign | 0x7F800000u | (mant << 13u));
+        }
+        return std::bit_cast<float>(sign | ((exp + 112u) << 23u) | (mant << 13u));
+    };
+
+    const size_t total_samples = static_cast<size_t>(w) * h * 2u;
+    out_rg32f.resize(total_samples);
+    const auto* hptr = static_cast<const uint16_t*>(staging.alloc.mapped);
+    for (size_t idx = 0u; idx < total_samples; ++idx) {
+        out_rg32f[idx] = decode_f16(hptr[idx]);
+    }
+    out_width = w;
+    out_height = h;
+    ctx_.destroy_buffer(staging);
+    return {};
+}
+
+void Renderer::notify_world_origin_rebased(Vec3 local_shift) noexcept {
+    if (!std::isfinite(local_shift.x) || !std::isfinite(local_shift.y) || !std::isfinite(local_shift.z)) {
+        return;
+    }
+    if (local_shift.x == 0.0f && local_shift.y == 0.0f && local_shift.z == 0.0f) {
+        return;
+    }
+    world_origin_.origin_world_m -= WorldCoord3(local_shift);
+    if (!prev_frame_was_camera_relative_) {
+        for (PrevEntityModelSlot& pslot : prev_entity_model_slots_) {
+            if (pslot.last_seen_frame != 0u) {
+                pslot.model_rows[3] += local_shift.x;
+                pslot.model_rows[7] += local_shift.y;
+                pslot.model_rows[11] += local_shift.z;
+            }
+        }
+        prev_cam_pos_ += local_shift;
+        if (has_prev_frame_) {
+            prev_view_proj_ = prev_proj_ * Mat4::look_at(prev_cam_pos_, prev_cam_pos_ + prev_cam_fwd_, prev_cam_up_);
+        }
+    }
+}
+
+void Renderer::notify_world_origin_rebased(const WorldOriginRebaseEvent& ev) noexcept {
+    const Vec3 local_shift = ev.local_shift;
+    if (!std::isfinite(local_shift.x) || !std::isfinite(local_shift.y) || !std::isfinite(local_shift.z)) {
+        return;
+    }
+    world_origin_.origin_world_m = ev.new_origin_world_m;
+    world_origin_.sector_x = ev.new_sector.x;
+    world_origin_.sector_y = ev.new_sector.y;
+    world_origin_.sector_z = ev.new_sector.z;
+    world_origin_.rebase_count = ev.rebase_count;
+    world_origin_.rebase_delta_world_m += ev.delta_world_m;
+    world_origin_.last_rebase_delta_world_m = ev.delta_world_m;
+    if (local_shift.x == 0.0f && local_shift.y == 0.0f && local_shift.z == 0.0f) {
+        return;
+    }
+    if (!prev_frame_was_camera_relative_) {
+        for (PrevEntityModelSlot& pslot : prev_entity_model_slots_) {
+            if (pslot.last_seen_frame != 0u) {
+                pslot.model_rows[3] += local_shift.x;
+                pslot.model_rows[7] += local_shift.y;
+                pslot.model_rows[11] += local_shift.z;
+            }
+        }
+        prev_cam_pos_ += local_shift;
+        if (has_prev_frame_) {
+            prev_view_proj_ = prev_proj_ * Mat4::look_at(prev_cam_pos_, prev_cam_pos_ + prev_cam_fwd_, prev_cam_up_);
+        }
+    }
 }
 
 Status Renderer::dump_ppm(const std::filesystem::path& out_path) {
@@ -12063,6 +12361,14 @@ void Renderer::shutdown() noexcept {
     lighting_extract_.has_environment = false;
     prev_entity_model_slots_.clear();
     prev_model_tracking_frame_ = 1u;
+    prev_proj_ = Mat4::identity();
+    prev_view_proj_ = Mat4::identity();
+    prev_cam_pos_ = Vec3::zero();
+    prev_cam_fwd_ = Vec3(0.0f, 0.0f, -1.0f);
+    prev_cam_up_ = Vec3(0.0f, 1.0f, 0.0f);
+    prev_cam_world_ = WorldCoord3::zero();
+    prev_frame_was_camera_relative_ = false;
+    world_origin_ = WorldOriginState{};
     synced_mesh_registry_id_ = 0u;
     synced_mesh_revision_ = 0u;
     synced_meshlets_enabled_ = false;

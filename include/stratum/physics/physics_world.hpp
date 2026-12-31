@@ -314,6 +314,10 @@ public:
 
     void clear() noexcept;
 
+    // Atomically translates all rigid bodies, BVH nodes, world-anchored joints, and cached
+    // warm-start contacts by `local_shift` without waking sleeping bodies or altering solver topology.
+    void rebase_origin(Vec3 local_shift) noexcept;
+
     // Deterministic 64-bit FNV-1a hash over gravity, alive physics bodies,
     // and joints for replay checkpoint verification.
     [[nodiscard]] uint64_t compute_state_hash() const noexcept;

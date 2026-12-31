@@ -360,4 +360,19 @@ uint32_t DynamicBvh::get_user_id(int32_t node_id) const {
     return nodes_[static_cast<size_t>(node_id)].user_id;
 }
 
+void DynamicBvh::rebase_origin(Vec3 local_shift) noexcept {
+    if (!std::isfinite(local_shift.x) || !std::isfinite(local_shift.y) || !std::isfinite(local_shift.z)) {
+        return;
+    }
+    if (local_shift.x == 0.0f && local_shift.y == 0.0f && local_shift.z == 0.0f) {
+        return;
+    }
+    for (Node& node : nodes_) {
+        if (node.height >= 0) {
+            node.fat_aabb.min += local_shift;
+            node.fat_aabb.max += local_shift;
+        }
+    }
+}
+
 } // namespace stratum::physics

@@ -12,6 +12,7 @@
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scripting/script_host.hpp"
 #include "stratum/scripting/script_vm.hpp"
+#include "stratum/terrain/foliage.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -787,6 +788,7 @@ Status SimulationSession::init(const SimulationSessionConfig& config) {
     }
 
     config_ = config;
+    world_origin_ = make_world_origin_state(world_origin_config_);
     rng_seed_ = config_.rng_seed;
     propagate_rng_seed_to_subsystems();
     clock_.configure(config_.clock);
@@ -954,6 +956,7 @@ void SimulationSession::unload_active_scene() noexcept {
     propagate_rng_seed_to_subsystems();
     clock_.reset_accumulator();
     input_buffer_.clear();
+    reset_world_origin();
     has_scene_ = false;
 }
 
@@ -1263,6 +1266,7 @@ SimulationStateHashContext SimulationSession::simulation_state_hash_context() co
     ctx.plugins = plugin_manager().has_state_hash_hooks() ? &plugin_manager() : nullptr;
     ctx.controller_vy = controller_vy_.empty() ? nullptr : &controller_vy_;
     ctx.prefab_spawn_seq = prefab_spawn_seq_;
+    ctx.world_origin = world_origin_.is_default_origin() ? nullptr : &world_origin_;
     ctx.set_anim(anim_.get());
     return ctx;
 }
@@ -3216,6 +3220,9 @@ Status SimulationSession::attach_world_partition(const scene::WorldPartitionMani
                              &entity_map_, job_system_.get(), std::move(cbs), config); !st) {
         return st;
     }
+    if (!world_origin_.is_default_origin()) {
+        next->set_world_origin(world_origin_.origin_world_m);
+    }
     streamer_ = std::move(next);
     return {};
 }
@@ -3286,6 +3293,194 @@ Result<plugin::LoadedPluginInfo> SimulationSession::reload_plugin(
         }
     }
     return res;
+}
+
+Status SimulationSession::set_world_origin_config(const WorldOriginConfig& cfg) {
+    if (auto vst = validate_world_origin_config(cfg); !vst) {
+        return vst;
+    }
+    world_origin_config_ = cfg;
+    world_origin_.sector_size_m = cfg.sector_size_m;
+    world_origin_.rebase_threshold_m = cfg.rebase_threshold_m;
+    world_origin_.rebase_y = cfg.rebase_y;
+    world_origin_.auto_rebase_enabled = cfg.auto_rebase_enabled;
+    const SectorCoord3 sec = world_to_sector(world_origin_.origin_world_m, cfg.sector_size_m);
+    world_origin_.sector_x = sec.x;
+    world_origin_.sector_y = sec.y;
+    world_origin_.sector_z = sec.z;
+    return {};
+}
+
+void SimulationSession::reset_world_origin() noexcept {
+    world_origin_ = make_world_origin_state(world_origin_config_);
+    if (streamer_ && streamer_->is_initialized()) {
+        streamer_->set_world_origin(WorldCoord3::zero());
+    }
+    if (navmesh_) {
+        navmesh_->set_query_origin_world(WorldCoord3::zero());
+    }
+}
+
+Result<WorldOriginRebaseEvent> SimulationSession::rebase_world_origin(WorldCoord3 new_origin_world_m) {
+    if (auto vst = validate_world_coord(new_origin_world_m, world_origin_config_.max_world_coord_m); !vst) {
+        return std::unexpected(vst.error());
+    }
+
+    const WorldCoord3 old_origin = world_origin_.origin_world_m;
+    const SectorCoord3 old_sector = world_origin_.sector();
+    const WorldCoord3 delta_world = new_origin_world_m - old_origin;
+
+    WorldOriginRebaseEvent ev{};
+    ev.old_origin_world_m = old_origin;
+    ev.new_origin_world_m = new_origin_world_m;
+    ev.delta_world_m = delta_world;
+    ev.local_shift = Vec3(
+        -static_cast<float>(delta_world.x),
+        -static_cast<float>(delta_world.y),
+        -static_cast<float>(delta_world.z));
+    ev.old_sector = old_sector;
+
+    if (delta_world == WorldCoord3::zero()) {
+        ev.new_sector = old_sector;
+        ev.rebase_count = world_origin_.rebase_count;
+        return ev;
+    }
+
+    // 1. Atomically shift all live ECS root TransformComponents in double precision & recompute world matrices.
+    world_.each<ecs::TransformComponent>([&](ecs::Entity e, ecs::TransformComponent& tf) {
+        const auto* hc = world_.get<ecs::HierarchyComponent>(e);
+        if (hc && hc->parent.is_valid()) {
+            return; // Children inherit parent transform
+        }
+        WorldCoord3 ent_world{};
+        if (const auto* wc = world_.get<ecs::WorldCoordComponent>(e)) {
+            ent_world = wc->position;
+        } else {
+            ent_world = local_to_world(Vec3(tf.position), old_origin);
+        }
+        tf.position = world_to_local(ent_world, new_origin_world_m).to_float3();
+        tf.dirty = true;
+    });
+    ecs::propagate_transforms(world_);
+
+    // 1b. Shift world-space FoliageData instances (deduplicated per shared_ptr target) & bump revision.
+    if (world_.has_any<ecs::FoliageComponent>()) {
+        std::unordered_set<const terrain::FoliageData*> shifted_foliage;
+        world_.each<ecs::FoliageComponent>([&](ecs::Entity, ecs::FoliageComponent& fc) {
+            if (auto fd = terrain::foliage_data_from_component(fc)) {
+                if (shifted_foliage.insert(fd.get()).second) {
+                    for (auto& layer : fd->layers()) {
+                        for (auto& inst : layer.instances) {
+                            inst.position.x += ev.local_shift.x;
+                            inst.position.y += ev.local_shift.y;
+                            inst.position.z += ev.local_shift.z;
+                        }
+                    }
+                    fd->bump_revision();
+                }
+            }
+        });
+    }
+
+    // 1c. Shift world-space NavAgent targets & AI patrol waypoints.
+    if (world_.has_any<ecs::NavAgentComponent>()) {
+        world_.each<ecs::NavAgentComponent>([&](ecs::Entity, ecs::NavAgentComponent& na) {
+            if (na.has_target) {
+                na.target.x += ev.local_shift.x;
+                na.target.y += ev.local_shift.y;
+                na.target.z += ev.local_shift.z;
+            }
+        });
+    }
+    if (world_.has_any<ecs::AiAgentComponent>()) {
+        world_.each<ecs::AiAgentComponent>([&](ecs::Entity, ecs::AiAgentComponent& ai_c) {
+            if (ai_c.has_patrol) {
+                ai_c.patrol_a.x += ev.local_shift.x;
+                ai_c.patrol_a.y += ev.local_shift.y;
+                ai_c.patrol_a.z += ev.local_shift.z;
+                ai_c.patrol_b.x += ev.local_shift.x;
+                ai_c.patrol_b.y += ev.local_shift.y;
+                ai_c.patrol_b.z += ev.local_shift.z;
+            }
+        });
+    }
+
+    // 2. Shift PhysicsWorld bodies, BVH, world-anchored joints, and warm-start contact cache.
+    physics_.rebase_origin(ev.local_shift);
+
+    // 3. Shift managed CharacterControllers (positions, moving-platform ground pose, trigger points).
+    for (auto& [_, cc] : controllers_) {
+        cc.rebase_origin(ev.local_shift);
+    }
+
+    // 4. Shift AudioSystem listener, active 3D emitters, and cached velocity baselines.
+    if (audio_ && audio_->is_initialized()) {
+        audio_->rebase_origin(ev.local_shift);
+    }
+
+    // 5. Shift active ParticleSystemCpu emitters, live world-space particles, ribbons, and pending bursts.
+    particles_.rebase_origin(ev.local_shift);
+
+    // 6. Update WorldStreamer origin & streaming sources so cell grid stays anchored in true world space.
+    if (streamer_ && streamer_->is_initialized()) {
+        streamer_->rebase_origin(new_origin_world_m, ev.local_shift);
+    }
+
+    // 7. Update NavMesh query origin offset & CrowdManager active agent paths/targets.
+    if (navmesh_) {
+        navmesh_->set_query_origin_world(new_origin_world_m);
+    }
+    if (crowd_) {
+        crowd_->rebase_origin(ev.local_shift);
+    }
+
+    // 8. Commit canonical WorldOriginState.
+    const SectorCoord3 new_sector = world_to_sector(new_origin_world_m, world_origin_.sector_size_m);
+    world_origin_.origin_world_m = new_origin_world_m;
+    world_origin_.sector_x = new_sector.x;
+    world_origin_.sector_y = new_sector.y;
+    world_origin_.sector_z = new_sector.z;
+    world_origin_.rebase_count += 1ULL;
+    world_origin_.rebase_delta_world_m += delta_world;
+    world_origin_.last_rebase_delta_world_m = delta_world;
+
+    ev.new_sector = new_sector;
+    ev.rebase_count = world_origin_.rebase_count;
+
+    // 9. Notify host Renderer observer so prev-frame entity transforms & prev_view_proj rebase cleanly!
+    if (origin_rebase_observer_) {
+        origin_rebase_observer_(ev);
+    }
+
+    return ev;
+}
+
+Result<bool> SimulationSession::maybe_rebase_world_origin(Vec3 focus_local,
+                                                          WorldOriginRebaseEvent* out_event) {
+    if (!std::isfinite(focus_local.x) || !std::isfinite(focus_local.y) || !std::isfinite(focus_local.z)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Non-finite focus_local in maybe_rebase_world_origin"));
+    }
+    const WorldCoord3 focus_world = local_to_world(focus_local, world_origin_);
+    if (!focus_world.is_within_bounds(world_origin_config_.max_world_coord_m)) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "focus_local resolves outside safe +/-10,000 km world coordinate bounds"));
+    }
+
+    WorldCoord3 target_origin{};
+    if (!should_rebase_world_origin(world_origin_, focus_local, target_origin,
+                                    world_origin_config_.max_world_coord_m)) {
+        return false;
+    }
+
+    auto res = rebase_world_origin(target_origin);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    if (out_event) {
+        *out_event = *res;
+    }
+    return true;
 }
 
 } // namespace stratum::runtime

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/core/error.hpp"
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/components.hpp"
@@ -1215,6 +1216,66 @@ struct SavePluginState {
     bool operator==(const SavePluginState&) const = default;
 };
 
+struct SaveWorldOriginState {
+    double origin_x = 0.0;
+    double origin_y = 0.0;
+    double origin_z = 0.0;
+    int64_t sector_x = 0;
+    int64_t sector_y = 0;
+    int64_t sector_z = 0;
+    double sector_size_m = kDefaultSectorSizeMeters;
+    double rebase_threshold_m = kDefaultRebaseThresholdMeters;
+    uint64_t rebase_count = 0ULL;
+    double rebase_delta_x = 0.0;
+    double rebase_delta_y = 0.0;
+    double rebase_delta_z = 0.0;
+    bool rebase_y = true;
+    bool auto_rebase_enabled = true;
+
+    [[nodiscard]] constexpr bool is_default() const noexcept {
+        return origin_x == 0.0 && origin_y == 0.0 && origin_z == 0.0 &&
+               sector_x == 0 && sector_y == 0 && sector_z == 0 &&
+               rebase_count == 0ULL &&
+               rebase_delta_x == 0.0 && rebase_delta_y == 0.0 && rebase_delta_z == 0.0;
+    }
+
+    [[nodiscard]] static constexpr SaveWorldOriginState from_origin_state(const WorldOriginState& s) noexcept {
+        SaveWorldOriginState out{};
+        out.origin_x = s.origin_world_m.x;
+        out.origin_y = s.origin_world_m.y;
+        out.origin_z = s.origin_world_m.z;
+        out.sector_x = s.sector_x;
+        out.sector_y = s.sector_y;
+        out.sector_z = s.sector_z;
+        out.sector_size_m = s.sector_size_m;
+        out.rebase_threshold_m = s.rebase_threshold_m;
+        out.rebase_count = s.rebase_count;
+        out.rebase_delta_x = s.rebase_delta_world_m.x;
+        out.rebase_delta_y = s.rebase_delta_world_m.y;
+        out.rebase_delta_z = s.rebase_delta_world_m.z;
+        out.rebase_y = s.rebase_y;
+        out.auto_rebase_enabled = s.auto_rebase_enabled;
+        return out;
+    }
+
+    [[nodiscard]] constexpr WorldOriginState to_origin_state() const noexcept {
+        WorldOriginState out{};
+        out.origin_world_m = WorldCoord3{origin_x, origin_y, origin_z};
+        out.sector_x = sector_x;
+        out.sector_y = sector_y;
+        out.sector_z = sector_z;
+        out.sector_size_m = sector_size_m;
+        out.rebase_threshold_m = rebase_threshold_m;
+        out.rebase_count = rebase_count;
+        out.rebase_delta_world_m = WorldCoord3{rebase_delta_x, rebase_delta_y, rebase_delta_z};
+        out.rebase_y = rebase_y;
+        out.auto_rebase_enabled = auto_rebase_enabled;
+        return out;
+    }
+
+    constexpr bool operator==(const SaveWorldOriginState&) const = default;
+};
+
 struct SaveWorldMeta {
     std::string scene_uri;
     uint32_t scene_schema_version = kCurrentSceneSchemaVersion;
@@ -1235,6 +1296,8 @@ struct SaveWorldMeta {
     uint64_t physics_rng_state = 0ULL;
     uint64_t ai_rng_state = 0ULL;
     uint64_t script_rng_state = 0ULL;
+    // P2 Rank 16 Large-World Coordinates floating-origin state (DET2 feature bit + JSON, 100% backward compatible).
+    std::optional<SaveWorldOriginState> world_origin;
 
     bool operator==(const SaveWorldMeta&) const = default;
 };
@@ -1319,6 +1382,7 @@ struct SaveCaptureContext {
     uint64_t physics_rng_state = 0ULL;
     uint64_t ai_rng_state = 0ULL;
     uint64_t script_rng_state = 0ULL;
+    std::optional<SaveWorldOriginState> world_origin;
     const std::vector<EntityId>* base_scene_entity_ids = nullptr;
     SaveCustomBag custom_bag{};
 };

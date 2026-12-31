@@ -662,7 +662,10 @@ Status TerrainRenderer::prepare_frame(
     const ecs::World& world,
     uint32_t frame_slot,
     Vec3 camera_pos,
-    const std::unordered_map<uint64_t, uint32_t>& asset_to_bindless_slot) {
+    const std::unordered_map<uint64_t, uint32_t>& asset_to_bindless_slot,
+    bool camera_relative,
+    WorldCoord3 cam_world_m,
+    WorldCoord3 world_origin_m) {
     if (!initialized_) return {};
     const uint32_t slot = frame_slot % kMaxFramesInFlight;
     ++frame_counter_;
@@ -695,7 +698,15 @@ Status TerrainRenderer::prepare_frame(
             entry.alive_this_frame = true;
             entry.visible = tc.visible;
             entry.cast_shadows = tc.cast_shadows;
-            entry.world_origin = Vec3(tf.position);
+            if (camera_relative) {
+                WorldCoord3 ent_w = local_to_world(Vec3(tf.position), world_origin_m);
+                if (const auto* wc = world.get<ecs::WorldCoordComponent>(e)) {
+                    ent_w = wc->position;
+                }
+                entry.world_origin = world_to_local(ent_w, cam_world_m);
+            } else {
+                entry.world_origin = Vec3(tf.position);
+            }
 
             if (!tc.visible) {
                 entry.slots[slot].index_count = 0u;

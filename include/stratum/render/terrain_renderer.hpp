@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/core/error.hpp"
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/entity.hpp"
 #include "stratum/ecs/world.hpp"
@@ -58,7 +59,10 @@ public:
         const ecs::World& world,
         uint32_t frame_slot,
         Vec3 camera_pos,
-        const std::unordered_map<uint64_t, uint32_t>& asset_to_bindless_slot);
+        const std::unordered_map<uint64_t, uint32_t>& asset_to_bindless_slot,
+        bool camera_relative = false,
+        WorldCoord3 cam_world_m = WorldCoord3::zero(),
+        WorldCoord3 world_origin_m = WorldCoord3::zero());
 
     // Records terrain depth draws into active Shadow or CSM dynamic rendering pass.
     void record_shadow_draws(VkCommandBuffer cmd,

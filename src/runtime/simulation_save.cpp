@@ -968,6 +968,9 @@ Result<scene::SaveGameData> SimulationSession::capture_save_data(
     ctx.physics_rng_state = physics_.rng_state();
     ctx.ai_rng_state = ai_ ? ai_->rng_state() : 0ULL;
     ctx.script_rng_state = scripts_ ? scripts_->rng_state() : 0ULL;
+    if (!world_origin_.is_default_origin()) {
+        ctx.world_origin = scene::SaveWorldOriginState::from_origin_state(world_origin_);
+    }
     if (streamer_ && streamer_->is_initialized()) {
         ctx.loaded_stream_cells = streamer_->loaded_cell_coords();
         if (!streamer_->sources().empty()) {
@@ -2146,6 +2149,7 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
         bool paused = false;
         uint64_t rng_seed = 0u;
         uint64_t prefab_spawn_seq = 0ULL;
+        WorldOriginState world_origin{};
         uint64_t physics_rng_seed = 0ULL;
         uint64_t physics_rng_state = 0ULL;
         uint64_t ai_rng_seed = 0ULL;
@@ -2317,6 +2321,7 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
     ckpt.paused = clock_.is_paused();
     ckpt.rng_seed = rng_seed_;
     ckpt.prefab_spawn_seq = prefab_spawn_seq_;
+    ckpt.world_origin = world_origin_;
     ckpt.physics_rng_seed = physics_.rng_seed();
     ckpt.physics_rng_state = physics_.rng_state();
     physics_.export_active_pairs(ckpt.physics_active_pairs);
@@ -3062,6 +3067,7 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
                     ? host_hooks->attach_partition(ckpt.streamer_manifest, ckpt.streamer_base_dir, ckpt.streamer_config)
                     : attach_world_partition(ckpt.streamer_manifest, ckpt.streamer_base_dir, ckpt.streamer_config);
                 if (ast && streamer_ && streamer_->is_initialized()) {
+                    streamer_->set_world_origin(ckpt.world_origin.origin_world_m);
                     const Vec3 src_pos = !ckpt.streamer_sources.empty()
                         ? ckpt.streamer_sources.front().position
                         : Vec3::zero();
@@ -3113,6 +3119,7 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
             recreated_base_entities.clear();
 
             if (streamer_mutated && streamer_ && streamer_->is_initialized()) {
+                streamer_->set_world_origin(ckpt.world_origin.origin_world_m);
                 const Vec3 src_pos = !ckpt.streamer_sources.empty()
                     ? ckpt.streamer_sources.front().position
                     : Vec3::zero();
@@ -3120,6 +3127,14 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
                 streamer_->set_sources(ckpt.streamer_sources);
                 streamer_->set_dynamic_volumes(ckpt.streamer_dynamic_volumes);
             }
+        }
+
+        world_origin_ = ckpt.world_origin;
+        if (streamer_ && streamer_->is_initialized()) {
+            streamer_->set_world_origin(world_origin_.origin_world_m);
+        }
+        if (navmesh_) {
+            navmesh_->set_query_origin_world(world_origin_.origin_world_m);
         }
 
         scene_doc_.settings.gravity = ckpt.scene_gravity;
@@ -3539,7 +3554,20 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
         physics_.sync_from_ecs(world_);
     }
 
-    // Phase 2: Commit pre-staged WorldStreamer cell states.
+    // Phase 2: Commit pre-staged WorldStreamer cell states (applying target world_origin first
+    // so restored cells spawn at the exact saved floating-origin local offset!).
+    if (save.meta.world_origin.has_value()) {
+        world_origin_ = save.meta.world_origin->to_origin_state();
+    } else {
+        world_origin_ = make_world_origin_state(world_origin_config_);
+    }
+    if (streamer_ && streamer_->is_initialized()) {
+        streamer_->set_world_origin(world_origin_.origin_world_m);
+    }
+    if (navmesh_) {
+        navmesh_->set_query_origin_world(world_origin_.origin_world_m);
+    }
+
     if (staged_cells.valid() && streamer_ && streamer_->is_initialized()) {
         streamer_mutated = true;
         if (auto sst = streamer_->commit_staged_cell_states(std::move(staged_cells)); !sst) {

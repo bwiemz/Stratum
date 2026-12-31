@@ -3,6 +3,7 @@
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/assets/mesh.hpp"
 #include "stratum/core/error.hpp"
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/ecs/world.hpp"
@@ -229,7 +230,24 @@ public:
     void set_active_obstacles(const detail::NavVector<NavObstacleVolume>& obstacles);
     [[nodiscard]] uint32_t rebuild_tiles_in_bounds(Vec3 min_b, Vec3 max_b);
 
-    // Spatial queries
+    // Spatial queries (automatically account for floating-origin query offset when rebased)
+    void set_build_origin_world(WorldCoord3 build_origin_world_m) noexcept {
+        build_origin_world_m_ = build_origin_world_m;
+    }
+    [[nodiscard]] WorldCoord3 build_origin_world() const noexcept { return build_origin_world_m_; }
+    void set_query_origin_world(WorldCoord3 query_origin_world_m) noexcept {
+        query_origin_world_m_ = query_origin_world_m;
+    }
+    [[nodiscard]] WorldCoord3 query_origin_world() const noexcept { return query_origin_world_m_; }
+    void set_query_origin_offset(Vec3 offset_nav_minus_local) noexcept {
+        query_origin_world_m_ = local_to_world(offset_nav_minus_local, build_origin_world_m_);
+    }
+    [[nodiscard]] Vec3 query_origin_offset() const noexcept {
+        return world_to_local(query_origin_world_m_, build_origin_world_m_);
+    }
+
+    [[nodiscard]] NavPolyPoint find_nearest_poly_navspace(Vec3 nav_pos,
+                                                          Vec3 half_extents = Vec3(4.0f, 4.0f, 4.0f)) const noexcept;
     [[nodiscard]] NavPolyPoint find_nearest_poly(Vec3 pos, Vec3 half_extents = Vec3(4.0f, 4.0f, 4.0f)) const noexcept;
     [[nodiscard]] bool sample_height(Vec3 pos, float& out_y, float max_vertical_dist = 4.0f) const noexcept;
     [[nodiscard]] bool is_point_walkable(Vec3 pos, float vertical_tolerance = 0.75f) const noexcept;
@@ -260,6 +278,8 @@ private:
     void rebind_off_mesh_links() noexcept;
 
     NavMeshConfig config_{};
+    WorldCoord3 build_origin_world_m_{0.0, 0.0, 0.0};
+    WorldCoord3 query_origin_world_m_{0.0, 0.0, 0.0};
     Vec3 world_min_{0.0f, 0.0f, 0.0f};
     Vec3 world_max_{0.0f, 0.0f, 0.0f};
     int32_t grid_w_ = 0;

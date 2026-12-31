@@ -260,7 +260,7 @@ Status decode_packet_header(std::span<const uint8_t> datagram, PacketHeader& out
         return std::unexpected(make_error(ErrorCode::NetworkError, "Unsupported protocol version"));
     }
     const uint8_t type_raw = read_u8(p + 5);
-    if (type_raw > static_cast<uint8_t>(PacketType::MatchToken)) {
+    if (type_raw > static_cast<uint8_t>(PacketType::SnapshotLwc)) {
         return std::unexpected(make_error(ErrorCode::NetworkError, "Invalid PacketType"));
     }
     const uint16_t payload_len = read_u16_le(p + 14);
@@ -461,6 +461,109 @@ Status read_entity_state(ByteReader& r, NetEntityState& out) noexcept {
     }
     out.position = Float3{dequantize_coord(qx), dequantize_coord(qy), dequantize_coord(qz)};
     out.rotation = unpack_quat_smallest3(rot_packed);
+    return {};
+}
+
+bool NetLwcEntityState::wire_equals(const NetLwcEntityState& other, double sector_size_m) const noexcept {
+    if (net_id != other.net_id || flags != other.flags) {
+        return false;
+    }
+    SectorQuantizedCoord qa{};
+    SectorQuantizedCoord qb{};
+    if (!encode_sector_quantized_coord(world_position, qa, sector_size_m) ||
+        !encode_sector_quantized_coord(other.world_position, qb, sector_size_m) ||
+        qa != qb) {
+        return false;
+    }
+    if (pack_quat_smallest3(rotation) != pack_quat_smallest3(other.rotation)) {
+        return false;
+    }
+    if (velocity.x != other.velocity.x ||
+        velocity.y != other.velocity.y ||
+        velocity.z != other.velocity.z) {
+        return false;
+    }
+    return true;
+}
+
+Status write_lwc_entity_state(SpanWriter& w, const NetLwcEntityState& s, double sector_size_m) noexcept {
+    if (!std::isfinite(s.velocity.x) || !std::isfinite(s.velocity.y) || !std::isfinite(s.velocity.z)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Non-finite velocity in NetLwcEntityState"));
+    }
+    if (!std::isfinite(s.rotation.x) || !std::isfinite(s.rotation.y) ||
+        !std::isfinite(s.rotation.z) || !std::isfinite(s.rotation.w)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Non-finite rotation in NetLwcEntityState"));
+    }
+    const float qlen_sq = s.rotation.x * s.rotation.x + s.rotation.y * s.rotation.y +
+                          s.rotation.z * s.rotation.z + s.rotation.w * s.rotation.w;
+    if (!std::isfinite(qlen_sq) || qlen_sq <= 1e-24f) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "Zero-norm rotation in NetLwcEntityState"));
+    }
+    SectorQuantizedCoord q{};
+    if (auto st = encode_sector_quantized_coord(s.world_position, q, sector_size_m); !st) {
+        return st;
+    }
+    if (!w.write_u32_le(s.net_id) ||
+        !w.write_i32_le(q.sector_x) ||
+        !w.write_i32_le(q.sector_y) ||
+        !w.write_i32_le(q.sector_z) ||
+        !w.write_u32_le(q.local_q_x) ||
+        !w.write_u32_le(q.local_q_y) ||
+        !w.write_u32_le(q.local_q_z) ||
+        !w.write_u64_le(pack_quat_smallest3(s.rotation)) ||
+        !w.write_f32_le(s.velocity.x) ||
+        !w.write_f32_le(s.velocity.y) ||
+        !w.write_f32_le(s.velocity.z) ||
+        !w.write_u16_le(s.flags)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Insufficient buffer space for NetLwcEntityState"));
+    }
+    return {};
+}
+
+Status read_lwc_entity_state(ByteReader& r, NetLwcEntityState& out, double sector_size_m) noexcept {
+    SectorQuantizedCoord q{};
+    uint64_t rot_packed = 0u;
+    if (!r.read_u32_le(out.net_id) ||
+        !r.read_i32_le(q.sector_x) ||
+        !r.read_i32_le(q.sector_y) ||
+        !r.read_i32_le(q.sector_z) ||
+        !r.read_u32_le(q.local_q_x) ||
+        !r.read_u32_le(q.local_q_y) ||
+        !r.read_u32_le(q.local_q_z) ||
+        !r.read_u64_le(rot_packed) ||
+        !r.read_f32_le(out.velocity.x) ||
+        !r.read_f32_le(out.velocity.y) ||
+        !r.read_f32_le(out.velocity.z) ||
+        !r.read_u16_le(out.flags)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Truncated NetLwcEntityState in packet"));
+    }
+    if (!std::isfinite(out.velocity.x) || !std::isfinite(out.velocity.y) || !std::isfinite(out.velocity.z)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Non-finite velocity in NetLwcEntityState"));
+    }
+    // Validate smallest-3 packed quaternion reserved top 2 bits and unit-sphere sum_sq bound!
+    if ((rot_packed >> 62u) != 0u) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Corrupt packed quaternion reserved bits in NetLwcEntityState"));
+    }
+    {
+        float sum_sq = 0.0f;
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            const uint64_t qval = (rot_packed >> (k * kSmallest3Bits)) & static_cast<uint64_t>(kSmallest3Mask);
+            const float norm = static_cast<float>(qval) / static_cast<float>(kSmallest3Mask);
+            const float comp = norm * (2.0f * kInvSqrt2) - kInvSqrt2;
+            sum_sq += comp * comp;
+        }
+        if (!std::isfinite(sum_sq) || sum_sq > 1.01f) {
+            return std::unexpected(make_error(ErrorCode::NetworkError, "Non-unit packed quaternion in NetLwcEntityState"));
+        }
+    }
+    if (auto st = decode_sector_quantized_coord(q, out.world_position, sector_size_m); !st) {
+        return st;
+    }
+    out.rotation = unpack_quat_smallest3(rot_packed);
+    if (!std::isfinite(out.rotation.x) || !std::isfinite(out.rotation.y) ||
+        !std::isfinite(out.rotation.z) || !std::isfinite(out.rotation.w)) {
+        return std::unexpected(make_error(ErrorCode::NetworkError, "Non-finite unpacked quaternion in NetLwcEntityState"));
+    }
     return {};
 }
 

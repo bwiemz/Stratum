@@ -56,6 +56,8 @@ public:
     void set_voice_looping(VoiceHandle handle, bool looping);
     void set_listener_pose(const AudioPose& pose, float gain);
     void set_master_volume(float volume);
+    // Atomically shifts the listener and all active 3D spatial voices on the mixer thread.
+    void rebase_origin(Vec3 local_shift);
 
     [[nodiscard]] bool is_voice_active(VoiceHandle handle) const noexcept;
     [[nodiscard]] bool is_stream_referenced(const StreamingAudioSource* stream) const noexcept;
@@ -79,7 +81,8 @@ private:
         SetSpatialBounds = 4,
         SetLooping = 5,
         SetListener = 6,
-        SetMasterVolume = 7
+        SetMasterVolume = 7,
+        RebaseOrigin = 8
     };
 
     struct Command {

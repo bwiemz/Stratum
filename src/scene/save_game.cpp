@@ -94,6 +94,11 @@ constexpr uint8_t kDet2EntBitAi      = 1u << 4;
 constexpr uint8_t kDet2EntBitAdvAnim = 1u << 5;
 constexpr uint8_t kDet2EntValidMask  = 0x3Fu;
 
+// DET2 top-level trailing extension feature flags (det2_ver >= 3)
+constexpr uint32_t kDet2FeatBitV2Sequence  = 1u << 0;
+constexpr uint32_t kDet2FeatBitWorldOrigin = 1u << 1;
+constexpr uint32_t kDet2FeatValidMask      = 0x03u;
+
 constexpr uint32_t kMaxSaveAdvAnimJoints = 256u;
 
 constexpr double kMinValidFixedDt = 1e-4;
@@ -408,12 +413,17 @@ struct ByteReader {
     return data.meta.active_sequence.has_value() && data.meta.active_sequence->has_v2_state();
 }
 
+[[nodiscard]] bool has_world_origin_extension(const SaveGameData& data) noexcept {
+    return data.meta.world_origin.has_value() && !data.meta.world_origin->is_default();
+}
+
 [[nodiscard]] bool has_determinism_extensions(const SaveGameData& data) noexcept {
     if (data.meta.prefab_spawn_seq != 0ULL ||
         data.meta.physics_rng_state != 0ULL ||
         data.meta.ai_rng_state != 0ULL ||
         data.meta.script_rng_state != 0ULL ||
         has_v2_sequence_extensions(data) ||
+        has_world_origin_extension(data) ||
         !data.physics_active_pairs.empty() ||
         !data.physics_joints.empty() ||
         data.particles.has_value() ||
@@ -1893,8 +1903,10 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
     // 7. Optional Rank 2 lossless determinism extensions (backward-compatible tagged trailing block)
     if (has_determinism_extensions(data)) {
         const bool emit_v2_seq = has_v2_sequence_extensions(data);
+        const bool emit_world_origin = has_world_origin_extension(data);
+        const uint32_t det2_ver = emit_world_origin ? 3u : (emit_v2_seq ? 2u : 1u);
         write_u32_le(out, kDeterminismExtSectionTag);
-        write_u32_le(out, emit_v2_seq ? 2u : 1u); // DET2 format version (1=legacy, 2=+Rank 12 v2 sequence state)
+        write_u32_le(out, det2_ver); // 1=legacy, 2=+Rank 12 v2 seq, 3=+feature-bitmask (+Rank 16 WorldOriginState)
         write_u64_le(out, data.meta.prefab_spawn_seq);
         write_u64_le(out, data.meta.physics_rng_state);
         write_u64_le(out, data.meta.ai_rng_state);
@@ -2253,7 +2265,13 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
             }
         }
 
-        // 7j. Rank 12 v2 cinematic sequence state (DET2 format version >= 2)
+        // 7j. Rank 12 v2 cinematic sequence state & Rank 16 LWC WorldOriginState
+        if (det2_ver >= 3u) {
+            uint32_t feat_bits = 0u;
+            if (emit_v2_seq) feat_bits |= kDet2FeatBitV2Sequence;
+            if (emit_world_origin) feat_bits |= kDet2FeatBitWorldOrigin;
+            write_u32_le(out, feat_bits);
+        }
         if (emit_v2_seq && data.meta.active_sequence) {
             const SaveSequenceState& sq = *data.meta.active_sequence;
             write_u32_le(out, sq.schema_version);
@@ -2307,6 +2325,23 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
                 write_f32_le(out, ab.morph_weight);
                 write_u8(out, ab.has_morph ? 1u : 0u);
             }
+        }
+        if (emit_world_origin && data.meta.world_origin) {
+            const SaveWorldOriginState& wo = *data.meta.world_origin;
+            write_f64_le(out, canonical_f64(wo.origin_x));
+            write_f64_le(out, canonical_f64(wo.origin_y));
+            write_f64_le(out, canonical_f64(wo.origin_z));
+            write_i64_le(out, wo.sector_x);
+            write_i64_le(out, wo.sector_y);
+            write_i64_le(out, wo.sector_z);
+            write_f64_le(out, canonical_f64(wo.sector_size_m));
+            write_f64_le(out, canonical_f64(wo.rebase_threshold_m));
+            write_u64_le(out, wo.rebase_count);
+            write_f64_le(out, canonical_f64(wo.rebase_delta_x));
+            write_f64_le(out, canonical_f64(wo.rebase_delta_y));
+            write_f64_le(out, canonical_f64(wo.rebase_delta_z));
+            write_u8(out, wo.rebase_y ? 1u : 0u);
+            write_u8(out, wo.auto_rebase_enabled ? 1u : 0u);
         }
     }
 
@@ -2872,7 +2907,7 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
         if (tag == kDeterminismExtSectionTag && !seen_det2) {
             seen_det2 = true;
             uint32_t det2_ver = 0u;
-            if (!r.read_u32_le(det2_ver) || (det2_ver != 1u && det2_ver != 2u) ||
+            if (!r.read_u32_le(det2_ver) || (det2_ver < 1u || det2_ver > 3u) ||
                 !r.read_u64_le(out.meta.prefab_spawn_seq) ||
                 !r.read_u64_le(out.meta.physics_rng_state) ||
                 !r.read_u64_le(out.meta.ai_rng_state) ||
@@ -3477,8 +3512,16 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
                 }
             }
 
-            // 7j. Rank 12 v2 cinematic sequence state (DET2 format version >= 2)
-            if (det2_ver >= 2u) {
+            // 7j. Rank 12 v2 cinematic sequence state & Rank 16 LWC WorldOriginState
+            uint32_t det2_feat_bits = 0u;
+            if (det2_ver == 2u) {
+                det2_feat_bits = kDet2FeatBitV2Sequence;
+            } else if (det2_ver >= 3u) {
+                if (!r.read_u32_le(det2_feat_bits) || (det2_feat_bits & ~kDet2FeatValidMask) != 0u) {
+                    return fail("Invalid or unsupported DET2 v3 feature bitmask");
+                }
+            }
+            if ((det2_feat_bits & kDet2FeatBitV2Sequence) != 0u) {
                 if (!out.meta.active_sequence.has_value()) {
                     return fail("DET2 v2 sequence extension present without active_sequence");
                 }
@@ -3553,6 +3596,26 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
                         return fail("Corrupt DET2 v2 sequence anim_blend entry");
                     }
                 }
+            }
+            if ((det2_feat_bits & kDet2FeatBitWorldOrigin) != 0u) {
+                SaveWorldOriginState wo{};
+                if (!r.read_f64_le(wo.origin_x) ||
+                    !r.read_f64_le(wo.origin_y) ||
+                    !r.read_f64_le(wo.origin_z) ||
+                    !r.read_i64_le(wo.sector_x) ||
+                    !r.read_i64_le(wo.sector_y) ||
+                    !r.read_i64_le(wo.sector_z) ||
+                    !r.read_f64_le(wo.sector_size_m) ||
+                    !r.read_f64_le(wo.rebase_threshold_m) ||
+                    !r.read_u64_le(wo.rebase_count) ||
+                    !r.read_f64_le(wo.rebase_delta_x) ||
+                    !r.read_f64_le(wo.rebase_delta_y) ||
+                    !r.read_f64_le(wo.rebase_delta_z) ||
+                    !r.read_bool(wo.rebase_y) ||
+                    !r.read_bool(wo.auto_rebase_enabled)) {
+                    return fail("Corrupt DET2 WorldOriginState block");
+                }
+                out.meta.world_origin = wo;
             }
             continue;
         }
@@ -5166,6 +5229,11 @@ Status validate_save_data(const SaveGameData& data) {
     if (!is_finite_f3(data.meta.streaming_source_pos)) {
         return fail("Invalid streaming_source_pos in save metadata");
     }
+    if (data.meta.world_origin) {
+        if (auto wst = validate_world_origin_state(data.meta.world_origin->to_origin_state()); !wst) {
+            return fail("Invalid world_origin in save metadata: " + wst.error().message);
+        }
+    }
     if (data.meta.loaded_stream_cells.size() > kMaxSaveStreamCells) {
         return fail("loaded_stream_cells exceeds maximum limit");
     }
@@ -6091,6 +6159,31 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
     if (data.meta.physics_rng_state != 0ULL) jmeta.set("physics_rng_state", u64_to_json(data.meta.physics_rng_state));
     if (data.meta.ai_rng_state != 0ULL) jmeta.set("ai_rng_state", u64_to_json(data.meta.ai_rng_state));
     if (data.meta.script_rng_state != 0ULL) jmeta.set("script_rng_state", u64_to_json(data.meta.script_rng_state));
+    if (has_world_origin_extension(data)) {
+        const SaveWorldOriginState& wo = *data.meta.world_origin;
+        JsonValue jwo = JsonValue::make_object();
+        JsonValue jorig = JsonValue::make_array();
+        jorig.push_back(canonical_f64(wo.origin_x));
+        jorig.push_back(canonical_f64(wo.origin_y));
+        jorig.push_back(canonical_f64(wo.origin_z));
+        jwo.set("origin_world_m", std::move(jorig));
+        JsonValue jsec = JsonValue::make_array();
+        jsec.push_back(i64_to_json(wo.sector_x));
+        jsec.push_back(i64_to_json(wo.sector_y));
+        jsec.push_back(i64_to_json(wo.sector_z));
+        jwo.set("sector", std::move(jsec));
+        jwo.set("sector_size_m", canonical_f64(wo.sector_size_m));
+        jwo.set("rebase_threshold_m", canonical_f64(wo.rebase_threshold_m));
+        jwo.set("rebase_count", u64_to_json(wo.rebase_count));
+        JsonValue jdelta = JsonValue::make_array();
+        jdelta.push_back(canonical_f64(wo.rebase_delta_x));
+        jdelta.push_back(canonical_f64(wo.rebase_delta_y));
+        jdelta.push_back(canonical_f64(wo.rebase_delta_z));
+        jwo.set("rebase_delta_world_m", std::move(jdelta));
+        jwo.set("rebase_y", wo.rebase_y);
+        jwo.set("auto_rebase_enabled", wo.auto_rebase_enabled);
+        jmeta.set("world_origin", std::move(jwo));
+    }
     root.set("meta", std::move(jmeta));
 
     // CustomBag
@@ -7098,6 +7191,33 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
     }
     if (const JsonValue* v = jmeta->find("script_rng_state")) {
         if (!json_to_u64(v, out.meta.script_rng_state)) return fail("Invalid script_rng_state in JSON save");
+    }
+    if (const JsonValue* jwo = jmeta->find("world_origin")) {
+        if (!jwo->is_object()) return fail("Invalid world_origin object in JSON save");
+        SaveWorldOriginState wo{};
+        const JsonValue* jorig = jwo->find("origin_world_m");
+        const JsonValue* jsec = jwo->find("sector");
+        const JsonValue* jdelta = jwo->find("rebase_delta_world_m");
+        if (!jorig || !jorig->is_array() || jorig->array_val.size() != 3u ||
+            !json_to_f64(&jorig->array_val[0], wo.origin_x) ||
+            !json_to_f64(&jorig->array_val[1], wo.origin_y) ||
+            !json_to_f64(&jorig->array_val[2], wo.origin_z) ||
+            !jsec || !jsec->is_array() || jsec->array_val.size() != 3u ||
+            !json_to_i64(&jsec->array_val[0], wo.sector_x) ||
+            !json_to_i64(&jsec->array_val[1], wo.sector_y) ||
+            !json_to_i64(&jsec->array_val[2], wo.sector_z) ||
+            !json_to_f64(jwo->find("sector_size_m"), wo.sector_size_m) ||
+            !json_to_f64(jwo->find("rebase_threshold_m"), wo.rebase_threshold_m) ||
+            !json_to_u64(jwo->find("rebase_count"), wo.rebase_count) ||
+            !jdelta || !jdelta->is_array() || jdelta->array_val.size() != 3u ||
+            !json_to_f64(&jdelta->array_val[0], wo.rebase_delta_x) ||
+            !json_to_f64(&jdelta->array_val[1], wo.rebase_delta_y) ||
+            !json_to_f64(&jdelta->array_val[2], wo.rebase_delta_z) ||
+            !json_to_bool(jwo->find("rebase_y"), wo.rebase_y) ||
+            !json_to_bool(jwo->find("auto_rebase_enabled"), wo.auto_rebase_enabled)) {
+            return fail("Invalid world_origin fields in JSON save");
+        }
+        out.meta.world_origin = wo;
     }
 
     // CustomBag
@@ -8242,6 +8362,7 @@ Result<SaveGameData> capture_save_state(const ecs::World& world,
     save.meta.physics_rng_state = ctx.physics_rng_state;
     save.meta.ai_rng_state = ctx.ai_rng_state;
     save.meta.script_rng_state = ctx.script_rng_state;
+    save.meta.world_origin = ctx.world_origin;
     save.custom_bag = ctx.custom_bag;
 
     std::unordered_set<EntityId> base_id_set;

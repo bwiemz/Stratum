@@ -188,6 +188,18 @@ inline Vec3 sample_uniform_sphere_dir(uint32_t& rng) noexcept {
 // RibbonTrail
 // ============================================================================
 
+void RibbonTrail::rebase_origin(Vec3 local_shift) noexcept {
+    if (!std::isfinite(local_shift.x) || !std::isfinite(local_shift.y) || !std::isfinite(local_shift.z)) {
+        return;
+    }
+    if (local_shift.x == 0.0f && local_shift.y == 0.0f && local_shift.z == 0.0f) {
+        return;
+    }
+    for (RibbonPoint& pt : points_) {
+        pt.position += local_shift;
+    }
+}
+
 void RibbonTrail::update_age_only(float dt) {
     if (!std::isfinite(dt) || dt <= 0.0f || points_.empty()) {
         return;
@@ -1316,6 +1328,46 @@ void ParticleSystemCpu::restore_snapshot(const ParticleSystemSnapshot& snap, con
         pre_sync_entity_bursts_.emplace_back(resolved, sb.burst);
     }
     pre_sync_name_bursts_ = snap.pre_sync_name_bursts;
+}
+
+void ParticleSystemCpu::rebase_origin(Vec3 local_shift) noexcept {
+    if (!std::isfinite(local_shift.x) || !std::isfinite(local_shift.y) || !std::isfinite(local_shift.z)) {
+        return;
+    }
+    if (local_shift.x == 0.0f && local_shift.y == 0.0f && local_shift.z == 0.0f) {
+        return;
+    }
+    for (EmitterRuntime& em : emitters_) {
+        em.world_pos += local_shift;
+        em.world_matrix.cols[3].x += local_shift.x;
+        em.world_matrix.cols[3].y += local_shift.y;
+        em.world_matrix.cols[3].z += local_shift.z;
+        if (em.desc.space == ParticleSpace::World) {
+            for (GpuParticle& p : em.particles) {
+                if (p.vel_lifetime.w > 0.0f && p.pos_age.w < p.vel_lifetime.w) {
+                    p.pos_age.x += local_shift.x;
+                    p.pos_age.y += local_shift.y;
+                    p.pos_age.z += local_shift.z;
+                }
+            }
+        }
+        for (PendingBurst& b : em.pending_bursts) {
+            if (b.has_override_pos) {
+                b.override_pos += local_shift;
+            }
+        }
+        em.ribbon.rebase_origin(local_shift);
+    }
+    for (auto& [_, b] : pre_sync_entity_bursts_) {
+        if (b.has_override_pos) {
+            b.override_pos += local_shift;
+        }
+    }
+    for (auto& [_, b] : pre_sync_name_bursts_) {
+        if (b.has_override_pos) {
+            b.override_pos += local_shift;
+        }
+    }
 }
 
 } // namespace stratum::particles

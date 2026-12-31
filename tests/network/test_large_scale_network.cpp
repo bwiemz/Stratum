@@ -184,11 +184,11 @@ STRATUM_TEST(r33_protocol_extensions_roundtrip_and_bounds) {
             STRATUM_EXPECT_FALSE(read_match_token_payload(trunc_br, bad_out).has_value());
         }
 
-        // Invalid PacketType > MatchToken rejected
+        // Invalid PacketType > SnapshotLwc rejected
         std::array<uint8_t, kPacketHeaderSize> bad_hdr{};
         write_u32_le(bad_hdr.data(), kPacketMagic);
         bad_hdr[4] = kProtocolVersion;
-        bad_hdr[5] = static_cast<uint8_t>(PacketType::MatchToken) + 1u;
+        bad_hdr[5] = static_cast<uint8_t>(PacketType::SnapshotLwc) + 1u;
         PacketHeader parsed{};
         STRATUM_EXPECT_FALSE(decode_packet_header(bad_hdr, parsed).has_value());
     }

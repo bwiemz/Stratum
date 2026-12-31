@@ -71,7 +71,7 @@ namespace {
     for (uint32_t i = 1u; i < samples; ++i) {
         const float t = static_cast<float>(i) / static_cast<float>(samples);
         const Vec3 p = a + (b - a) * t;
-        const NavPolyPoint pt = mesh.find_nearest_poly(Vec3(p.x, prev_y, p.z), probe_ext);
+        const NavPolyPoint pt = mesh.find_nearest_poly_navspace(Vec3(p.x, prev_y, p.z), probe_ext);
         if (!pt.valid) {
             return false;
         }
@@ -157,7 +157,7 @@ void run_funnel_segment(const NavMesh& mesh,
             if (touch_cnt > 0u && dsum_len > 1e-4f) {
                 const float inset = std::min(0.04f, mesh.config().cell_size * 0.08f);
                 const Vec3 shifted = pt + dir_sum * (inset / dsum_len);
-                const NavPolyPoint sp = mesh.find_nearest_poly(
+                const NavPolyPoint sp = mesh.find_nearest_poly_navspace(
                     shifted, Vec3(mesh.config().cell_size * 0.5f,
                                   std::max(mesh.config().max_climb_height * 2.0f, 1.0f),
                                   mesh.config().cell_size * 0.5f));
@@ -285,8 +285,9 @@ Result<NavPath> NavPathfinder::find_path(const NavMesh& mesh,
     }
 
     NavPath result{};
-    const NavPolyPoint start_pt = mesh.find_nearest_poly(start, filter.search_extents);
-    const NavPolyPoint goal_pt = mesh.find_nearest_poly(goal, filter.search_extents);
+    const Vec3 nav_off = mesh.query_origin_offset();
+    const NavPolyPoint start_pt = mesh.find_nearest_poly_navspace(start + nav_off, filter.search_extents);
+    const NavPolyPoint goal_pt = mesh.find_nearest_poly_navspace(goal + nav_off, filter.search_extents);
     if (!start_pt.valid || !goal_pt.valid) {
         return result; // Unreachable (complete = false, empty waypoints)
     }
@@ -302,12 +303,12 @@ Result<NavPath> NavPathfinder::find_path(const NavMesh& mesh,
         result.complete = true;
         result.corridor.push_back(start_pt.ref);
         NavWaypoint wp0{};
-        wp0.position = start_pt.point;
+        wp0.position = start_pt.point - nav_off;
         wp0.poly = start_pt.ref;
         result.waypoints.push_back(wp0);
         if (length_sq(goal_pt.point - start_pt.point) > 1e-6f) {
             NavWaypoint wp1{};
-            wp1.position = goal_pt.point;
+            wp1.position = goal_pt.point - nav_off;
             wp1.poly = goal_pt.ref;
             result.waypoints.push_back(wp1);
             result.total_length = length(goal_pt.point - start_pt.point);
@@ -536,6 +537,13 @@ Result<NavPath> NavPathfinder::find_path(const NavMesh& mesh,
 
             seg_start = steps[idx].link_end;
             seg_begin = idx;
+        }
+    }
+
+    // Convert nav-space waypoints back to caller's floating-origin local space
+    if (nav_off.x != 0.0f || nav_off.y != 0.0f || nav_off.z != 0.0f) {
+        for (NavWaypoint& wp : result.waypoints) {
+            wp.position -= nav_off;
         }
     }
 

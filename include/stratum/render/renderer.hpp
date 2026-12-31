@@ -3,6 +3,7 @@
 #include "stratum/assets/asset_registry.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/core/frame_debugger.hpp"
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/platform/window.hpp"
@@ -203,6 +204,9 @@ struct RendererConfig {
     bool enable_atmosphere = false;
     bool enable_volumetric_clouds = false;
     bool enable_pbr_maps = true;
+    // P2 Rank 16: Subtracts double-precision camera world translation BEFORE narrowing to float32
+    // so GPU vertices, shadows, terrain, and velocity retain sub-millimeter precision at +/-100 km.
+    bool enable_camera_relative_rendering = false;
     std::filesystem::path pipeline_cache_dir;
     bool enable_pipeline_cache = true;
     bool enable_async_pipeline_prewarm = true;
@@ -361,7 +365,19 @@ public:
     [[nodiscard]] Status readback_hdr_rgba32f(std::vector<float>& out_rgba32f,
                                               uint32_t& out_width,
                                               uint32_t& out_height);
+    [[nodiscard]] Status readback_velocity_rg32f(std::vector<float>& out_rg32f,
+                                                 uint32_t& out_width,
+                                                 uint32_t& out_height);
     [[nodiscard]] Status dump_ppm(const std::filesystem::path& out_path);
+
+    // P2 Rank 16 Floating-Origin Rebase Notification:
+    // Shifts cached previous-frame entity model matrices, previous camera position, and
+    // previous view-projection matrix by `local_shift` so TAA/Upscaler motion vectors exhibit
+    // ZERO velocity spike or ghosting on the rebase frame!
+    void notify_world_origin_rebased(Vec3 local_shift) noexcept;
+    void notify_world_origin_rebased(const WorldOriginRebaseEvent& ev) noexcept;
+    void set_world_origin(const WorldOriginState& origin) noexcept { world_origin_ = origin; }
+    [[nodiscard]] const WorldOriginState& world_origin() const noexcept { return world_origin_; }
 
     // Explicitly waits for the last submitted frame and populates GPU timings & draw counts.
     // Never called inside render_world() so timed loops stay 100% non-stalling.
@@ -1172,7 +1188,11 @@ private:
     uint64_t synced_tex_registry_id_ = 0u;
     uint64_t synced_tex_revision_ = 0u;
     Mat4 prev_view_proj_{Mat4::identity()};
+    Mat4 prev_proj_{Mat4::identity()};
     bool has_prev_frame_ = false;
+    bool prev_frame_was_camera_relative_ = false;
+    WorldOriginState world_origin_{};
+    WorldCoord3 prev_cam_world_{0.0, 0.0, 0.0};
 
     struct OverlayEntry {
         uint32_t handle = 0;
@@ -1208,6 +1228,7 @@ private:
     Float2 prev_jitter_px_{0.0f, 0.0f};
     Vec3 prev_cam_pos_{0.0f, 0.0f, 0.0f};
     Vec3 prev_cam_fwd_{0.0f, 0.0f, -1.0f};
+    Vec3 prev_cam_up_{0.0f, 1.0f, 0.0f};
     float prev_cam_fov_deg_ = 60.0f;
     bool upscale_reset_pending_ = true;
     rhi::GpuBuffer dummy_ddgi_ubo_buf_{};

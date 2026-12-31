@@ -8,9 +8,11 @@
 #include "stratum/audio/audio_system.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/core/job_system.hpp"
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/ecs/scheduler.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/nav/crowd.hpp"
+#include "stratum/nav/navmesh.hpp"
 #include "stratum/particles/particle_simulator.hpp"
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/cloth_sim.hpp"
@@ -186,6 +188,7 @@ public:
     using ParticleBurstObserver = std::function<void(ecs::Entity, uint32_t count, uint32_t substep_index)>;
     using StreamerCellObserver = std::function<void(const assets::AssetRegistry&)>;
     using BeforeFixedTickCallback = std::function<void(uint64_t tick, float fixed_dt)>;
+    using OriginRebaseObserver = std::function<void(const WorldOriginRebaseEvent&)>;
 
     SimulationSession() = default;
     ~SimulationSession();
@@ -205,6 +208,29 @@ public:
     void set_particle_burst_observer(ParticleBurstObserver observer) noexcept {
         particle_burst_observer_ = std::move(observer);
     }
+    void set_origin_rebase_observer(OriginRebaseObserver observer) noexcept {
+        origin_rebase_observer_ = std::move(observer);
+    }
+
+    // --- Large-World Coordinates & Atomic Floating-Origin Rebasing (P2 Rank 16) ---
+    [[nodiscard]] Status set_world_origin_config(const WorldOriginConfig& cfg);
+    [[nodiscard]] const WorldOriginConfig& world_origin_config() const noexcept { return world_origin_config_; }
+    [[nodiscard]] const WorldOriginState& world_origin() const noexcept { return world_origin_; }
+    [[nodiscard]] WorldCoord3 local_to_world_coord(Vec3 local_pos) const noexcept {
+        return local_to_world(local_pos, world_origin_);
+    }
+    [[nodiscard]] Vec3 world_to_local_coord(const WorldCoord3& world_pos) const noexcept {
+        return world_to_local(world_pos, world_origin_);
+    }
+    // Atomically shifts ECS root transforms, world matrices, PhysicsWorld bodies/joints/BVH,
+    // CharacterControllers, AudioSystem listener & 3D voices, ParticleSystem, WorldStreamer,
+    // NavMesh query offset, CrowdManager, and registered Renderer observer to `new_origin_world_m`.
+    [[nodiscard]] Result<WorldOriginRebaseEvent> rebase_world_origin(WorldCoord3 new_origin_world_m);
+    // Evaluates hysteresis against `world_origin_.rebase_threshold_m` for `focus_local` and
+    // atomically rebases to the sector-aligned origin when exceeded. Returns true iff rebased.
+    [[nodiscard]] Result<bool> maybe_rebase_world_origin(Vec3 focus_local,
+                                                         WorldOriginRebaseEvent* out_event = nullptr);
+    void reset_world_origin() noexcept;
 
     [[nodiscard]] Status init(const SimulationSessionConfig& config = {});
     void shutdown() noexcept;
@@ -453,6 +479,15 @@ public:
     [[nodiscard]] nav::CrowdManager* crowd_manager() noexcept { return crowd_; }
     [[nodiscard]] const nav::CrowdManager* crowd_manager() const noexcept { return crowd_; }
 
+    void set_navmesh(nav::NavMesh* navmesh) noexcept {
+        navmesh_ = navmesh;
+        if (navmesh_) {
+            navmesh_->set_query_origin_world(world_origin_.origin_world_m);
+        }
+    }
+    [[nodiscard]] nav::NavMesh* navmesh() noexcept { return navmesh_; }
+    [[nodiscard]] const nav::NavMesh* navmesh() const noexcept { return navmesh_; }
+
     [[nodiscard]] audio::AudioSystem* audio() noexcept { return audio_.get(); }
     [[nodiscard]] const audio::AudioSystem* audio() const noexcept { return audio_.get(); }
     [[nodiscard]] std::unique_ptr<audio::AudioSystem>& audio_storage() noexcept { return audio_; }
@@ -584,10 +619,15 @@ private:
     assets::ResidencyEvictCallback streamer_residency_evict_observer_;
     std::function<void(bool)> streamer_cell_loaded_observer_;
     BeforeFixedTickCallback before_fixed_tick_callback_;
+    OriginRebaseObserver origin_rebase_observer_;
+
+    WorldOriginConfig world_origin_config_{};
+    WorldOriginState world_origin_{};
 
     std::unique_ptr<animation::AnimationSystemCpu> anim_;
     std::unique_ptr<ai::AiSystem> ai_;
     nav::CrowdManager* crowd_ = nullptr;
+    nav::NavMesh* navmesh_ = nullptr;
     std::unique_ptr<audio::AudioSystem> audio_;
     std::unique_ptr<scripting::ScriptSystem> scripts_;
     std::unique_ptr<ui::UiContext> ui_;

@@ -22,6 +22,7 @@ public:
     RibbonTrail() = default;
 
     void clear() noexcept { points_.clear(); }
+    void rebase_origin(Vec3 local_shift) noexcept;
     void step(Vec3 world_pos, float dt, const RibbonTrailConfig& cfg);
     void update_age_only(float dt);
     void record_point(Vec3 world_pos, const RibbonTrailConfig& cfg);
@@ -139,6 +140,9 @@ public:
     ParticleSystemCpu& operator=(ParticleSystemCpu&&) noexcept = default;
 
     void clear() noexcept;
+
+    // Atomically shifts all world-space emitters, live particles, ribbon trails, and queued bursts.
+    void rebase_origin(Vec3 local_shift) noexcept;
 
     void set_rng_seed(uint64_t seed) noexcept { session_rng_seed_ = seed; }
     [[nodiscard]] uint64_t rng_seed() const noexcept { return session_rng_seed_; }

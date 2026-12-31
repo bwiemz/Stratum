@@ -402,6 +402,22 @@ void AudioMixer::set_master_volume(float volume) {
     (void)push_command(cmd);
 }
 
+void AudioMixer::rebase_origin(Vec3 local_shift) {
+    if (!initialized_) {
+        return;
+    }
+    if (!std::isfinite(local_shift.x) || !std::isfinite(local_shift.y) || !std::isfinite(local_shift.z)) {
+        return;
+    }
+    if (local_shift.x == 0.0f && local_shift.y == 0.0f && local_shift.z == 0.0f) {
+        return;
+    }
+    Command cmd{};
+    cmd.type = CommandType::RebaseOrigin;
+    cmd.vec_a = local_shift;
+    (void)push_command(cmd);
+}
+
 bool AudioMixer::is_voice_active(VoiceHandle handle) const noexcept {
     if (!initialized_ || handle == kInvalidVoice) {
         return false;
@@ -536,6 +552,15 @@ void AudioMixer::drain_commands() noexcept {
             }
             case CommandType::SetMasterVolume: {
                 master_volume_ = cmd.float_a;
+                break;
+            }
+            case CommandType::RebaseOrigin: {
+                listener_.position += cmd.vec_a;
+                for (MixerVoice& v : voices_) {
+                    if (v.active && v.spatial) {
+                        v.position += cmd.vec_a;
+                    }
+                }
                 break;
             }
         }

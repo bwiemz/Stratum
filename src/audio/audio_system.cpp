@@ -298,6 +298,22 @@ void AudioSystem::set_master_volume(float volume) {
     mixer_.set_master_volume(volume);
 }
 
+void AudioSystem::rebase_origin(Vec3 local_shift) {
+    if (!initialized_) {
+        return;
+    }
+    if (!std::isfinite(local_shift.x) || !std::isfinite(local_shift.y) || !std::isfinite(local_shift.z)) {
+        return;
+    }
+    if (local_shift.x == 0.0f && local_shift.y == 0.0f && local_shift.z == 0.0f) {
+        return;
+    }
+    for (auto& [_, prev_pos] : prev_entity_positions_) {
+        prev_pos += local_shift;
+    }
+    mixer_.rebase_origin(local_shift);
+}
+
 bool AudioSystem::is_voice_active(VoiceHandle handle) const noexcept {
     return mixer_.is_voice_active(handle);
 }

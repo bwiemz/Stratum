@@ -74,6 +74,7 @@ public:
     ~CrowdManager() = default;
 
     void clear() noexcept;
+    void rebase_origin(Vec3 local_shift) noexcept;
     void init(const NavMesh* navmesh, uint32_t max_agents = 128u);
     void set_navmesh(const NavMesh* navmesh) noexcept { navmesh_ = navmesh; }
     [[nodiscard]] const NavMesh* navmesh() const noexcept { return navmesh_; }

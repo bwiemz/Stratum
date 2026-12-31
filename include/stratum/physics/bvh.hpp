@@ -87,6 +87,9 @@ public:
 
     void clear() noexcept;
 
+    // Translates all active BVH node fat AABBs in-place without mutating tree topology.
+    void rebase_origin(Vec3 local_shift) noexcept;
+
     void query_aabb(const AABB& aabb, std::vector<uint32_t>& out_user_ids) const;
 
     template <typename Fn>

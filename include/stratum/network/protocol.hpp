@@ -1,6 +1,7 @@
 #pragma once
 
 #include "stratum/core/error.hpp"
+#include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/math.hpp"
 #include "stratum/core/memory.hpp"
 
@@ -69,7 +70,8 @@ enum class PacketType : uint8_t {
     HandoffCommit = 8,
     ClientRedirect = 9,
     Heartbeat = 10,
-    MatchToken = 11
+    MatchToken = 11,
+    SnapshotLwc = 12
 };
 
 struct PacketHeader {
@@ -218,6 +220,27 @@ struct NetEntityState {
 
 [[nodiscard]] Status write_entity_state(SpanWriter& w, const NetEntityState& s) noexcept;
 [[nodiscard]] Status read_entity_state(ByteReader& r, NetEntityState& out) noexcept;
+
+// Sector+local quantized Large-World Coordinate entity wire state (< 0.008 mm precision across +/-10,000 km).
+struct NetLwcEntityState {
+    static constexpr size_t kWireSize = 50u; // net_id(4) + sector(12) + local_q(12) + rot_s3(8) + vel(12) + flags(2)
+
+    uint32_t net_id = 0u;
+    WorldCoord3 world_position{0.0, 0.0, 0.0};
+    Quat rotation{Quat::identity()};
+    Float3 velocity{0.0f, 0.0f, 0.0f};
+    uint16_t flags = 0u;
+
+    [[nodiscard]] bool wire_equals(const NetLwcEntityState& other,
+                                   double sector_size_m = kDefaultSectorSizeMeters) const noexcept;
+};
+
+[[nodiscard]] Status write_lwc_entity_state(SpanWriter& w,
+                                            const NetLwcEntityState& s,
+                                            double sector_size_m = kDefaultSectorSizeMeters) noexcept;
+[[nodiscard]] Status read_lwc_entity_state(ByteReader& r,
+                                           NetLwcEntityState& out,
+                                           double sector_size_m = kDefaultSectorSizeMeters) noexcept;
 
 // --- Rank 33 Large-Scale Multiplayer Protocol Payloads ---
 
