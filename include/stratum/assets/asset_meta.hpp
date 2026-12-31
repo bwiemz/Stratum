@@ -57,6 +57,7 @@ enum class AssetType : uint8_t {
     Custom = 13,
     Shader = 14,
     WorldPartition = 15,
+    Vfx = 16,
 };
 
 enum class TextureCompression : uint8_t {

@@ -29,6 +29,7 @@
 #include "stratum/network/dedicated_server.hpp"
 #include "stratum/network/impairment.hpp"
 #include "stratum/network/scale_load_harness.hpp"
+#include "stratum/particles/vfx_graph.hpp"
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/joints.hpp"
 #include "stratum/platform/input.hpp"
@@ -1309,6 +1310,13 @@ int main(int argc, char** argv) {
     uint32_t particles_alive = 0u;
     uint64_t sub_emits = 0ULL;
     uint32_t ribbon_verts = 0u;
+    // P2 Rank 18 data-driven .stvfx multi-stage graph telemetry
+    uint32_t vfx_stages = 0u;
+    uint32_t vfx_curl_alive = 0u;
+    uint64_t vfx_collisions = 0ULL;
+    uint64_t vfx_sub_emits = 0ULL;
+    uint32_t vfx_ribbon_verts = 0u;
+    uint32_t vfx_mesh_alive = 0u;
     uint64_t prof_frames = 0ULL;
     size_t prof_cpu_zones = 0u;
     uint64_t prof_gpu_spans = 0ULL;
@@ -1570,6 +1578,7 @@ int main(int argc, char** argv) {
         ecs::Entity hinge_gate_ent = ecs::Entity::null();
         ecs::Entity ccd_orb_ent = ecs::Entity::null();
         ecs::Entity pickup_vfx_ent = ecs::Entity::null();
+        ecs::Entity citadel_vfx_ent = ecs::Entity::null();
         ecs::Entity victory_vfx_ent = ecs::Entity::null();
         ecs::Entity portal_pedestal_ent = ecs::Entity::null();
         ecs::Entity courtyard_barricade_ent = ecs::Entity::null();
@@ -2284,6 +2293,31 @@ int main(int argc, char** argv) {
             }
 
             if (current_level == 1u) {
+                // Rank 18: Attach live 5-stage .stvfx graph unconditionally (curl embers + collision sparks + ribbon + soft smoke + crystal shards)
+                citadel_vfx_ent = ecs::Entity::null();
+                {
+                    const std::filesystem::path vfx_path = resolve_game_file(
+                        {}, std::filesystem::path("vfx") / "citadel_arcane_vfx.stvfx", argv[0]);
+                    auto vfx_res = particles::load_stvfx_file(vfx_path);
+                    if (vfx_res.has_value()) {
+                        citadel_vfx_ent = r.world().create_entity();
+                        ecs::NameComponent vnc{};
+                        vnc.set_name("CitadelArcaneVfx");
+                        r.world().add_component(citadel_vfx_ent, vnc);
+                        ecs::TransformComponent vtf{};
+                        vtf.position = Float3{0.8f, 1.35f, 2.8f};
+                        vtf.dirty = true;
+                        r.world().add_component(citadel_vfx_ent, vtf);
+                        if (r.particles().attach_vfx_graph(citadel_vfx_ent, std::move(*vfx_res), vfx_path.string()).has_value()) {
+                            if (auto* g = r.particles().find_vfx_graph(citadel_vfx_ent)) {
+                                g->set_origin(Vec3(0.8f, 1.35f, 2.8f));
+                                vfx_stages = static_cast<uint32_t>(g->stages().size());
+                            }
+                        }
+                    }
+                }
+                ecs::propagate_transforms(r.world());
+
                 local_lights = 0u;
                 r.world().each<ecs::PointLightComponent>([&](ecs::Entity, const ecs::PointLightComponent&) { ++local_lights; });
                 r.world().each<ecs::SpotLightComponent>([&](ecs::Entity, const ecs::SpotLightComponent&) { ++local_lights; });
@@ -2775,6 +2809,19 @@ int main(int argc, char** argv) {
 
         hooks.on_fixed_update = [&](ActiveRuntime& r, float fixed_dt) {
             const uint64_t tick = r.clock().fixed_tick();
+
+            // Orbit Rank 18 .stvfx beacon entity deterministically for ribbon trail + curl/collision/mesh showcase
+            if (current_level == 1u && citadel_vfx_ent.is_valid() && r.world().is_alive(citadel_vfx_ent)) {
+                const float vt = static_cast<float>(tick) * fixed_dt;
+                if (auto* vtf = r.world().get<ecs::TransformComponent>(citadel_vfx_ent)) {
+                    vtf->position = Float3{
+                        0.8f * std::cos(vt * 2.2f),
+                        1.35f + 0.15f * std::sin(vt * 3.0f),
+                        2.8f + 0.8f * std::sin(vt * 2.2f)
+                    };
+                    vtf->dirty = true;
+                }
+            }
 
             // 0. Step Rank 33 Sharded DedicatedServer (--multiplayer-test) at 20 Hz
             if (opts.multiplayer_test && mp_server.is_running()) {
@@ -3401,6 +3448,19 @@ int main(int argc, char** argv) {
             particles_alive = std::max(particles_alive, pstats.particles_alive);
             sub_emits = std::max(sub_emits, pstats.sub_emits);
             ribbon_verts = std::max(ribbon_verts, pstats.ribbon_verts);
+            if (citadel_vfx_ent.is_valid()) {
+                if (const auto* g = r.particles().find_vfx_graph(citadel_vfx_ent)) {
+                    const auto vst = g->stats();
+                    vfx_stages = std::max(vfx_stages, vst.stage_count);
+                    vfx_collisions = std::max(vfx_collisions, vst.collision_events);
+                    vfx_sub_emits = std::max(vfx_sub_emits, vst.sub_emitter_events);
+                    vfx_ribbon_verts = std::max(vfx_ribbon_verts, vst.ribbon_verts);
+                    vfx_mesh_alive = std::max(vfx_mesh_alive, vst.mesh_alive);
+                    if (const auto* es = g->find_stage("curl_embers")) {
+                        vfx_curl_alive = std::max(vfx_curl_alive, es->alive_count);
+                    }
+                }
+            }
 
             if (enable_profiler && r.job_system() != nullptr) {
                 const auto h = r.job_system()->parallel_for(4u, 1u, [](uint32_t, uint32_t) {
@@ -3515,6 +3575,12 @@ int main(int argc, char** argv) {
             const uint64_t saved_full_hash = rt.compute_simulation_state_hash();
             const uint64_t saved_ai_hash = rt.ai() ? rt.ai()->compute_state_hash(&rt.world()) : 0ULL;
             const uint64_t saved_seq_hash = rt.sequence_player().compute_state_hash();
+            std::optional<particles::VfxGraphInstance::Snapshot> saved_vfx_snap;
+            if (citadel_vfx_ent.is_valid()) {
+                if (const auto* g = rt.particles().find_vfx_graph(citadel_vfx_ent)) {
+                    saved_vfx_snap = g->capture_snapshot();
+                }
+            }
             const physics::CharacterController::StateSnapshot saved_cc_snap = cc.capture_snapshot();
             const std::unordered_set<std::string> saved_collected_relics = collected_relic_names;
             const uint32_t saved_relics = relics_collected;
@@ -3676,7 +3742,15 @@ int main(int argc, char** argv) {
                     else if (nm == "HeroHair") hero_hair_ent = e;
                     else if (nm == "AetherSky") aether_sky_ent = e;
                     else if (nm == "SanctumPortalPedestal") portal_pedestal_ent = e;
+                    else if (nm == "CitadelArcaneVfx") citadel_vfx_ent = e;
                 });
+            }
+            if (saved_vfx_snap.has_value() && citadel_vfx_ent.is_valid()) {
+                if (rt.particles().attach_vfx_graph(citadel_vfx_ent, saved_vfx_snap->asset).has_value()) {
+                    if (auto* g = rt.particles().find_vfx_graph(citadel_vfx_ent)) {
+                        g->restore_snapshot(*saved_vfx_snap);
+                    }
+                }
             }
             sentinel_bindings.clear();
             rt.world().each<ecs::TransformComponent, ecs::NavAgentComponent>(
@@ -4302,6 +4376,19 @@ int main(int argc, char** argv) {
             particles_alive = std::max(particles_alive, pstats.particles_alive);
             sub_emits = std::max(sub_emits, pstats.sub_emits);
             ribbon_verts = std::max(ribbon_verts, pstats.ribbon_verts);
+            if (citadel_vfx_ent.is_valid()) {
+                if (const auto* g = rt.particles().find_vfx_graph(citadel_vfx_ent)) {
+                    const auto vst = g->stats();
+                    vfx_stages = std::max(vfx_stages, vst.stage_count);
+                    vfx_collisions = std::max(vfx_collisions, vst.collision_events);
+                    vfx_sub_emits = std::max(vfx_sub_emits, vst.sub_emitter_events);
+                    vfx_ribbon_verts = std::max(vfx_ribbon_verts, vst.ribbon_verts);
+                    vfx_mesh_alive = std::max(vfx_mesh_alive, vst.mesh_alive);
+                    if (const auto* es = g->find_stage("curl_embers")) {
+                        vfx_curl_alive = std::max(vfx_curl_alive, es->alive_count);
+                    }
+                }
+            }
 
 #if !defined(STRATUM_NO_VULKAN)
             if (rt.renderer().is_initialized()) {
@@ -4570,6 +4657,17 @@ int main(int argc, char** argv) {
     checks.push_back(CompletionCheck{
         "particles_alive", true, particles_alive > 0u,
         "particles_alive=" + std::to_string(particles_alive) + " (expected > 0)"
+    });
+    checks.push_back(CompletionCheck{
+        "vfx_graph_stvfx", true,
+        vfx_stages == 5u && vfx_curl_alive > 0u && vfx_collisions > 0u &&
+            vfx_sub_emits > 0u && vfx_ribbon_verts >= 4u && vfx_mesh_alive > 0u,
+        "vfx_stages=" + std::to_string(vfx_stages) +
+        ", vfx_curl=" + std::to_string(vfx_curl_alive) +
+        ", vfx_col=" + std::to_string(vfx_collisions) +
+        ", vfx_sub=" + std::to_string(vfx_sub_emits) +
+        ", vfx_rib=" + std::to_string(vfx_ribbon_verts) +
+        ", vfx_mesh=" + std::to_string(vfx_mesh_alive)
     });
     checks.push_back(CompletionCheck{
         "motion_matching", true, mm_searches > 0u && mm_cuts > 0u && inertial_cuts > 0u,
@@ -4861,6 +4959,7 @@ int main(int argc, char** argv) {
         "mw_ticks=%u | mw_ledge=%u | mw_melee=%u | mw_shrine=%u | mw_hand_ik=%u | mw_paired_err=%.3fmm | "
         "nav_polys=%u | nav_detour=%s | destr_frac=%u | destr_collapse=%u | destr_debris=%u | destr_nav_breach=%s | destr_bends=%u | destr_ripples=%u | "
         "crowd_agents=%u | crowd_min_clear=%.3f | particles_alive=%u | sub_emits=%llu | ribbon_verts=%u | "
+        "vfx_stages=%u | vfx_curl=%u | vfx_col=%llu | vfx_sub=%llu | vfx_rib=%u | vfx_mesh=%u | "
         "prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | terrain_chunks=%u | terrain_height=%.2f | "
         "foliage_layers=%u | foliage_instances=%u | stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | "
         "res_assets=%u | res_cpu=%.2fMiB | res_ev=%llu | res_rel=%llu | "
@@ -4929,6 +5028,12 @@ int main(int argc, char** argv) {
         particles_alive,
         static_cast<unsigned long long>(sub_emits),
         ribbon_verts,
+        vfx_stages,
+        vfx_curl_alive,
+        static_cast<unsigned long long>(vfx_collisions),
+        static_cast<unsigned long long>(vfx_sub_emits),
+        vfx_ribbon_verts,
+        vfx_mesh_alive,
         static_cast<unsigned long long>(prof_frames),
         prof_cpu_zones,
         static_cast<unsigned long long>(prof_gpu_spans),
@@ -5147,6 +5252,12 @@ int main(int argc, char** argv) {
         metrics.set("ai_agents", static_cast<uint64_t>(ai_agents));
         metrics.set("nav_polys", nav_polys);
         metrics.set("particles_alive", particles_alive);
+        metrics.set("vfx_stages", vfx_stages);
+        metrics.set("vfx_curl_alive", vfx_curl_alive);
+        metrics.set("vfx_collisions", vfx_collisions);
+        metrics.set("vfx_sub_emits", vfx_sub_emits);
+        metrics.set("vfx_ribbon_verts", vfx_ribbon_verts);
+        metrics.set("vfx_mesh_alive", vfx_mesh_alive);
         metrics.set("plugins_loaded", static_cast<uint64_t>(plugins_loaded));
         metrics.set("plugin_ticks", plugin_ticks);
         metrics.set("save_ok", save_ok);

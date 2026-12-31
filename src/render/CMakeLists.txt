@@ -227,6 +227,8 @@ if(NOT STRATUM_NO_VULKAN)
             "${CMAKE_SOURCE_DIR}/shaders/particles.comp"
             "${CMAKE_SOURCE_DIR}/shaders/particle_billboard.vert"
             "${CMAKE_SOURCE_DIR}/shaders/particle_billboard.frag"
+            "${CMAKE_SOURCE_DIR}/shaders/particle_mesh.vert"
+            "${CMAKE_SOURCE_DIR}/shaders/particle_mesh.frag"
             "${_part_bb_fallback_frag}"
             "${CMAKE_SOURCE_DIR}/shaders/terrain.vert"
             "${CMAKE_SOURCE_DIR}/shaders/terrain.frag"

@@ -731,7 +731,7 @@ STRATUM_TEST(perf_budget_live_aether_citadel_and_solaris_vanguard_and_mcp_profil
 
         // Tool count remains stable (30 built-in tools; profiler.capture extended in-place)
         const auto defs = sess.tool_definitions();
-        STRATUM_EXPECT_EQ(defs.size(), 32u);
+        STRATUM_EXPECT_EQ(defs.size(), 34u);
 
         scene::JsonValue args = scene::JsonValue::make_object();
         args.set("frames", 4u);

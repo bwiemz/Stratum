@@ -1686,6 +1686,11 @@ void register_builtins_into(TypeRegistry& reg) {
             .tooltip = "Sprite texture asset URI",
             .asset_filter = ".png;.tga;.ppm"
         });
+        b.property("vfx_uri", &ParticleEmitterComponent::vfx_uri, PropertyType::AssetUri, PropertyAttr{
+            .display_name = "VFX Graph URI", .category = "Rendering",
+            .tooltip = "Data-driven .stvfx multi-stage VFX graph asset URI",
+            .asset_filter = ".stvfx"
+        });
         b.property("looping", &ParticleEmitterComponent::looping, PropertyAttr{
             .display_name = "Looping", .category = "Emission",
             .tooltip = "Continuously emit particles"

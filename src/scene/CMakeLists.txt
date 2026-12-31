@@ -50,4 +50,5 @@ target_compile_features(stratum_scene_cli PUBLIC cxx_std_23)
 target_link_libraries(stratum_scene_cli
     PUBLIC
         stratum_scene
+        stratum_particles_core
 )

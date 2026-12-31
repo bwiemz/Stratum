@@ -515,4 +515,20 @@ if(NOT STRATUM_NO_VULKAN)
     )
 
     add_test(NAME test_destruction_env_gpu COMMAND test_destruction_env_gpu)
+
+    add_executable(test_vfx_authoring_gpu
+        test_vfx_authoring_gpu.cpp
+    )
+
+    target_compile_features(test_vfx_authoring_gpu PRIVATE cxx_std_23)
+
+    target_link_libraries(test_vfx_authoring_gpu
+        PRIVATE
+            stratum_particles_core
+            stratum_render
+            stratum_runtime
+            stratum_editor
+    )
+
+    add_test(NAME test_vfx_authoring_gpu COMMAND test_vfx_authoring_gpu)
 endif()

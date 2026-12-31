@@ -83,6 +83,8 @@ struct EditorConfig {
     bool open_curve_editor = false;
     std::filesystem::path open_sequence_path;
     float initial_timeline_time_sec = -1.0f;
+    bool open_vfx_inspector = false;
+    std::filesystem::path open_vfx_path;
     std::vector<std::filesystem::path> plugin_paths;
 };
 
@@ -328,6 +330,25 @@ public:
 
     void set_memory_visualizer_visible(bool visible) noexcept;
     [[nodiscard]] bool is_memory_visualizer_visible() const noexcept { return memory_visualizer_visible_; }
+
+    // Rank 18 Advanced VFX Authoring Inspector Drawer (.stvfx live overrides, burst preview & hot-reload)
+    void set_vfx_inspector_visible(bool visible) noexcept { vfx_inspector_visible_ = visible; }
+    [[nodiscard]] bool is_vfx_inspector_visible() const noexcept { return vfx_inspector_visible_; }
+    [[nodiscard]] Status load_vfx_asset_for_inspector(const std::filesystem::path& path,
+                                                       std::string* out_error = nullptr);
+    [[nodiscard]] Status hot_reload_vfx_inspector(std::string* out_error = nullptr);
+    bool trigger_vfx_preview_burst(std::string_view stage_name, uint32_t count = 16u);
+    [[nodiscard]] Status set_vfx_stage_override(std::string_view stage_name,
+                                                float spawn_rate_scale,
+                                                float curl_strength,
+                                                float soft_fade_dist,
+                                                bool sub_emitters_enabled);
+    [[nodiscard]] UiRect vfx_inspector_rect() const noexcept;
+    [[nodiscard]] UiRect vfx_toolbar_button_rect() const noexcept { return tb_vfx_rect_; }
+    [[nodiscard]] std::string vfx_inspector_last_error() const { return vfx_last_error_; }
+    [[nodiscard]] uint32_t vfx_inspector_selected_stage() const noexcept { return vfx_selected_stage_; }
+    void set_vfx_inspector_selected_stage(uint32_t idx) noexcept { vfx_selected_stage_ = idx; }
+    [[nodiscard]] const std::filesystem::path& vfx_inspector_path() const noexcept { return vfx_path_; }
     void set_memory_diff_mode(bool enabled) noexcept { memory_diff_mode_ = enabled; }
     [[nodiscard]] bool is_memory_diff_mode() const noexcept { return memory_diff_mode_; }
     void refresh_memory_snapshot();
@@ -635,6 +656,7 @@ private:
     void build_profiler_overlay_ui();
     void build_frame_debugger_ui();
     void build_memory_visualizer_ui();
+    void build_vfx_inspector_ui();
     void build_debug_toolbar_ui();
     void build_upscaling_panel_ui();
     void build_scheduler_dag_ui();
@@ -789,6 +811,7 @@ private:
     bool timeline_editor_visible_ = false;
     bool timeline_loaded_ = false;
     bool timeline_preview_playing_ = false;
+    UiRect tb_vfx_rect_{};
     scene::SequenceDocument timeline_sequence_{};
     std::filesystem::path timeline_path_;
     float timeline_scrub_time_sec_ = 0.0f;
@@ -823,6 +846,14 @@ private:
     const nav::NavMesh* debug_navmesh_ = nullptr;
     DebugDrawBatch debug_draw_batch_{};
     std::vector<std::string> watched_entity_names_;
+
+    // Rank 18 VFX Authoring Inspector Drawer state
+    bool vfx_inspector_visible_ = false;
+    std::filesystem::path vfx_path_;
+    ecs::Entity vfx_preview_entity_ = ecs::Entity::null();
+    uint32_t vfx_selected_stage_ = 0u;
+    std::string vfx_last_error_;
+    bool vfx_status_ok_ = true;
 
     bool initialized_ = false;
 };

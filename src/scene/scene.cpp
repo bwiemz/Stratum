@@ -1618,6 +1618,10 @@ private:
                 auto v = parse_string();
                 if (!v) return std::unexpected(v.error());
                 pe.texture_uri = std::move(*v);
+            } else if (key == "vfx_uri") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                pe.vfx_uri = std::move(*v);
             } else if (key == "looping") {
                 auto v = parse_bool();
                 if (!v) return std::unexpected(v.error());
@@ -3101,6 +3105,9 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
         if (!pe.texture_uri.empty()) {
             out << ", texture_uri: " << escape_st_string(pe.texture_uri);
         }
+        if (!pe.vfx_uri.empty()) {
+            out << ", vfx_uri: " << escape_st_string(pe.vfx_uri);
+        }
         if (!pe.looping) out << ", looping: false";
         if (!pe.enabled) out << ", enabled: false";
         if (!pe.use_gpu_compute) out << ", use_gpu_compute: false";
@@ -3794,6 +3801,7 @@ JsonValue entity_to_json(const SceneEntity& e) {
         pej.set("ribbon_color_end", f4_to_json(pe.ribbon_color_end));
 
         if (!pe.texture_uri.empty()) pej.set("texture_uri", pe.texture_uri);
+        if (!pe.vfx_uri.empty()) pej.set("vfx_uri", pe.vfx_uri);
         pej.set("looping", pe.looping);
         pej.set("enabled", pe.enabled);
         pej.set("use_gpu_compute", pe.use_gpu_compute);
@@ -4679,6 +4687,7 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
         if (const auto* v = pej->find("ribbon_color_start"); v) { auto r = json_to_f4(v, "particle_emitter.ribbon_color_start"); if (!r) return std::unexpected(r.error()); pe.ribbon_color_start = *r; }
         if (const auto* v = pej->find("ribbon_color_end"); v) { auto r = json_to_f4(v, "particle_emitter.ribbon_color_end"); if (!r) return std::unexpected(r.error()); pe.ribbon_color_end = *r; }
         if (const auto* v = pej->find("texture_uri"); v && v->is_string()) pe.texture_uri = v->string_val;
+        if (const auto* v = pej->find("vfx_uri"); v && v->is_string()) pe.vfx_uri = v->string_val;
         if (const auto* v = pej->find("looping"); v && v->is_bool()) pe.looping = v->bool_val;
         if (const auto* v = pej->find("enabled"); v && v->is_bool()) pe.enabled = v->bool_val;
         if (const auto* v = pej->find("use_gpu_compute"); v && v->is_bool()) pe.use_gpu_compute = v->bool_val;
@@ -5862,6 +5871,24 @@ Status validate_scene(const SceneDocument& doc) {
                                     std::isfinite(pe.ribbon_width_start) && pe.ribbon_width_start >= 0.0f &&
                                     std::isfinite(pe.ribbon_width_end) && pe.ribbon_width_end >= 0.0f &&
                                     is_finite_f4(pe.ribbon_color_start) && is_finite_f4(pe.ribbon_color_end));
+            if (!pe.vfx_uri.empty()) {
+                for (unsigned char ch : pe.vfx_uri) {
+                    if (ch < 0x20u || ch == 0x7Fu) {
+                        return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                          "Invalid control character in particle_emitter.vfx_uri on entity: " + e.name));
+                    }
+                }
+                if (pe.vfx_uri.starts_with("asset://")) {
+                    const std::string_view uuid_part = std::string_view(pe.vfx_uri).substr(8u);
+                    if (!assets::AssetUuid::parse(uuid_part).has_value()) {
+                        return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                          "Invalid asset:// UUID in particle_emitter.vfx_uri on entity: " + e.name));
+                    }
+                } else if (pe.vfx_uri == "file://") {
+                    return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                      "Empty file:// URI in particle_emitter.vfx_uri on entity: " + e.name));
+                }
+            }
             if (pe.max_particles == 0u || pe.max_particles > 16384u ||
                 !std::isfinite(pe.spawn_rate) || pe.spawn_rate < 0.0f ||
                 !std::isfinite(pe.burst_interval) || pe.burst_interval < 0.0f ||
@@ -6168,6 +6195,7 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
         }
         if (e.particle_emitter) {
             add_dep(e.particle_emitter->texture_uri);
+            add_dep(e.particle_emitter->vfx_uri);
         }
         if (e.terrain) {
             add_dep(e.terrain->heightmap_uri);
@@ -6201,6 +6229,7 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
                  ov.field_path == "skeleton.anim_graph" ||
                  ov.field_path == "ai_agent.behavior_tree" ||
                  ov.field_path == "particle_emitter.texture_uri" ||
+                 ov.field_path == "particle_emitter.vfx_uri" ||
                  ov.field_path == "terrain.heightmap_uri" ||
                  ov.field_path == "terrain.heightmap" ||
                  ov.field_path == "foliage.foliage_uri" ||
@@ -6213,6 +6242,7 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
                 if (const auto* u = ov.value.find("anim_graph"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("behavior_tree"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("texture_uri"); u && u->is_string()) add_dep(u->string_val);
+                if (const auto* u = ov.value.find("vfx_uri"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("heightmap_uri"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("foliage_uri"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("albedo_tex"); u && u->is_string()) add_dep(u->string_val);
@@ -6488,6 +6518,7 @@ void ecs_ai_to_scene(const ecs::AiAgentComponent& c, SceneAiAgent& a) noexcept {
     c.ribbon_max_points = s.ribbon_max_points;
     c.ribbon_lifetime = s.ribbon_lifetime;
     c.texture_uri = s.texture_uri;
+    c.vfx_uri = s.vfx_uri;
     c.looping = s.looping;
     c.enabled = s.enabled;
     c.use_gpu_compute = s.use_gpu_compute;
@@ -6522,6 +6553,7 @@ void ecs_pe_to_scene(const ecs::ParticleEmitterComponent& c, SceneParticleEmitte
     s.ribbon_max_points = c.ribbon_max_points;
     s.ribbon_lifetime = c.ribbon_lifetime;
     s.texture_uri = c.texture_uri;
+    s.vfx_uri = c.vfx_uri;
     s.looping = c.looping;
     s.enabled = c.enabled;
     s.use_gpu_compute = c.use_gpu_compute;

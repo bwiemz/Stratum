@@ -1,4 +1,5 @@
 #include "stratum/mcp/authoring_api.hpp"
+#include "stratum/particles/vfx_graph.hpp"
 #include "stratum/core/crash_reporter.hpp"
 
 #include "stratum/assets/asset_cooker.hpp"
@@ -903,6 +904,7 @@ Status parse_particle_emitter_patch(scene::SceneParticleEmitter& pe, const JsonV
     if (const auto* v = j.find("ribbon_color_start")) { if (!try_get_float4(v, pe.ribbon_color_start)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.ribbon_color_start")); }
     if (const auto* v = j.find("ribbon_color_end")) { if (!try_get_float4(v, pe.ribbon_color_end)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.ribbon_color_end")); }
     if (const auto* v = j.find("texture_uri")) { if (!try_get_str(v, pe.texture_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.texture_uri")); }
+    if (const auto* v = j.find("vfx_uri")) { if (!try_get_str(v, pe.vfx_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.vfx_uri")); }
     if (const auto* v = j.find("looping")) { if (!try_get_bool(v, pe.looping)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.looping")); }
     if (const auto* v = j.find("enabled")) { if (!try_get_bool(v, pe.enabled)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.enabled")); }
     if (const auto* v = j.find("use_gpu_compute")) { if (!try_get_bool(v, pe.use_gpu_compute)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid particle_emitter.use_gpu_compute")); }
@@ -3516,6 +3518,25 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     }
     {
         JsonValue p = JsonValue::make_object();
+        p.set("path", make_schema_prop("string", "Optional .stvfx JSON asset file path"));
+        p.set("source", make_schema_prop("string", "Optional inline .stvfx JSON source text"));
+        p.set("simulate_ticks", make_schema_prop("integer", "Optional deterministic simulation ticks to step (0..10000; default 0)"));
+        p.set("dt", make_schema_prop("number", "Optional fixed timestep in seconds (default 0.0166667)"));
+        p.set("ground_y", make_schema_prop("number", "Optional ground plane collision Y override"));
+        p.set("include_asset", make_schema_prop("boolean", "Include full parsed .stvfx JSON object (default true)"));
+        defs.push_back({"vfx.inspect", "Inspect, strictly validate (cycles/caps/overflows), and optionally simulate a .stvfx multi-stage VFX graph", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("path", make_schema_prop("string", "Target .stvfx asset path to load, edit, and optionally save atomically"));
+        p.set("source", make_schema_prop("string", "Optional inline .stvfx JSON source text"));
+        p.set("create_if_missing", make_schema_prop("boolean", "Create a new default .stvfx v1 asset if path does not exist (default false)"));
+        p.set("save", make_schema_prop("boolean", "Atomically write validated edits to path via save_stvfx_atomic (default true when path is set)"));
+        p.set("ops", make_schema_prop("array", "Atomic edit operations (set_meta, upsert_stage, remove_stage, set_stage_field, add_burst, clear_bursts, replace_asset)"));
+        defs.push_back({"vfx.edit", "Atomically edit a .stvfx VFX graph with strict schema/cap/cycle validation and atomic disk persistence", make_tool_schema(std::move(p), {"ops"})});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
         p.set("component", make_schema_prop("string", "Optional exact component name or short_name filter"));
         p.set("category", make_schema_prop("string", "Optional component category filter (e.g. Core, Rendering, Physics, Lighting, Plugin)"));
         p.set("plugin_only", make_schema_prop("boolean", "Return only dynamically registered plugin components (default false)"));
@@ -3541,7 +3562,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 32> kTools = {
+    static constexpr std::array<std::string_view, 34> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "asset.export_gltf", "asset.reimport_diff", "asset.query",
         "runtime.play", "runtime.step", "runtime.inspect",
@@ -3551,6 +3572,7 @@ bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
         "blueprint.inspect", "blueprint.edit", "blueprint.compile",
         "material.inspect", "material.debug",
         "sequence.inspect", "sequence.edit",
+        "vfx.inspect", "vfx.edit",
         "schema.components", "diagnostic.snapshot"
     };
     return std::find(kTools.begin(), kTools.end(), tool_name) != kTools.end();
@@ -3620,6 +3642,8 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "material.debug") return tool_material_debug(a);
     if (tool_name == "sequence.inspect") return tool_sequence_inspect(a);
     if (tool_name == "sequence.edit") return tool_sequence_edit(a);
+    if (tool_name == "vfx.inspect") return tool_vfx_inspect(a);
+    if (tool_name == "vfx.edit") return tool_vfx_edit(a);
     if (tool_name == "schema.components") return tool_schema_components(a);
     if (tool_name == "diagnostic.snapshot") return tool_diagnostic_snapshot(a);
 
@@ -5249,6 +5273,8 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
             pej.set("sub_emitter_count", pec->sub_emitter_count);
             pej.set("ribbon_enabled", pec->ribbon_enabled);
             pej.set("ribbon_max_points", pec->ribbon_max_points);
+            if (!pec->texture_uri.empty()) pej.set("texture_uri", pec->texture_uri);
+            if (!pec->vfx_uri.empty()) pej.set("vfx_uri", pec->vfx_uri);
             ej.set("particle_emitter", std::move(pej));
         }
         if (const auto* tc = w.get<ecs::TerrainComponent>(e)) {
@@ -10083,6 +10109,357 @@ Result<JsonValue> AuthoringSession::tool_editor_recover(const JsonValue& args) {
     out.set("can_redo", undo_stack_.can_redo());
     out.set("undo_label", undo_stack_.undo_label());
     out.set("redo_label", undo_stack_.redo_label());
+    return out;
+}
+
+// ============================================================================
+// Tool 33 & 34: vfx.inspect & vfx.edit (Rank 18 P2)
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_vfx_inspect(const JsonValue& args) {
+    std::string path_str;
+    std::string inline_src;
+    uint32_t sim_ticks = 0u;
+    float dt_sec = 1.0f / 60.0f;
+    bool has_ground_y = false;
+    float ground_y = 0.0f;
+    bool include_asset = true;
+
+    if (const auto* v = args.find("path")) {
+        if (!try_get_str(v, path_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "vfx.inspect 'path' must be a string"));
+        }
+    }
+    if (const auto* v = args.find("source")) {
+        if (!try_get_str(v, inline_src)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "vfx.inspect 'source' must be a string"));
+        }
+    }
+    if (const auto* v = args.find("simulate_ticks")) {
+        if (!try_get_u32(v, sim_ticks) || sim_ticks > particles::kMaxVfxSimTicksPerCall) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "vfx.inspect 'simulate_ticks' must be in [0, 10000]"));
+        }
+    }
+    if (const auto* v = args.find("dt")) {
+        if (!try_get_f32(v, dt_sec) || dt_sec <= 0.0f || dt_sec > 1.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "vfx.inspect 'dt' must be in (0, 1]"));
+        }
+    }
+    if (const auto* v = args.find("ground_y")) {
+        if (!try_get_f32(v, ground_y) || std::abs(ground_y) > 1.0e5f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "vfx.inspect 'ground_y' out of range"));
+        }
+        has_ground_y = true;
+    }
+    if (const auto* v = args.find("include_asset")) {
+        if (!try_get_bool(v, include_asset)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "vfx.inspect 'include_asset' must be boolean"));
+        }
+    }
+
+    Result<particles::VfxAsset> loaded = std::unexpected(make_error(
+        ErrorCode::InvalidArgument, "vfx.inspect requires 'path' or 'source'"));
+    if (!inline_src.empty()) {
+        loaded = particles::parse_stvfx_json(inline_src);
+    } else if (!path_str.empty()) {
+        const std::filesystem::path raw(path_str);
+        const std::filesystem::path full = (raw.is_absolute() || project_dir_.empty())
+            ? raw : (project_dir_ / raw);
+        loaded = particles::load_stvfx_file(full);
+    }
+    if (!loaded) {
+        return std::unexpected(loaded.error());
+    }
+
+    particles::VfxAsset asset = std::move(*loaded);
+    if (has_ground_y) {
+        for (auto& s : asset.stages) {
+            if (s.collision.collide_ground_plane) {
+                s.collision.ground_plane_y = ground_y;
+            }
+        }
+    }
+
+    const std::vector<std::string> deps = particles::collect_vfx_asset_dependencies(asset);
+    particles::VfxGraphInstance graph;
+    if (auto st = graph.init(asset); !st) {
+        return std::unexpected(st.error());
+    }
+    graph.set_origin(Vec3(0.0f, 1.5f, 0.0f));
+    for (uint32_t t = 0u; t < sim_ticks; ++t) {
+        graph.step(dt_sec);
+    }
+    const auto st = graph.stats();
+    const uint64_t hash = graph.compute_state_hash();
+    graph.clear();
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("name", asset.name);
+    out.set("schema_version", asset.schema_version);
+    out.set("stage_count", st.stage_count);
+    out.set("simulated_ticks", sim_ticks);
+    out.set("total_alive", st.total_alive);
+    out.set("billboard_alive", st.billboard_alive);
+    out.set("mesh_alive", st.mesh_alive);
+    out.set("active_ribbons", st.active_ribbons);
+    out.set("ribbon_verts", st.ribbon_verts);
+    out.set("total_spawned", st.total_spawned);
+    out.set("collision_events", st.collision_events);
+    out.set("sub_emitter_events", st.sub_emitter_events);
+    out.set("state_hash", std::format("0x{:016x}", hash));
+    JsonValue dep_arr = JsonValue::make_array();
+    for (const std::string& d : deps) dep_arr.array_val.push_back(JsonValue(d));
+    out.set("dependencies", std::move(dep_arr));
+    JsonValue stages_arr = JsonValue::make_array();
+    for (const auto& s : asset.stages) {
+        JsonValue sj = JsonValue::make_object();
+        sj.set("name", s.name);
+        sj.set("render_mode", std::string(particles::vfx_render_mode_to_string(s.render_mode)));
+        sj.set("shape", std::string(particles::vfx_shape_to_string(s.shape)));
+        sj.set("max_particles", s.max_particles);
+        sj.set("spawn_rate", static_cast<double>(s.spawn_rate));
+        sj.set("curl_strength", static_cast<double>(s.force_field.curl_strength));
+        sj.set("soft_fade_dist", static_cast<double>(s.soft_fade_dist));
+        sj.set("collision_enabled", s.collision.enabled);
+        stages_arr.array_val.push_back(std::move(sj));
+    }
+    out.set("stages", std::move(stages_arr));
+    if (include_asset) {
+        auto parsed_doc = scene::parse_json(particles::serialize_stvfx_json(asset, false));
+        if (parsed_doc) {
+            out.set("asset", std::move(*parsed_doc));
+        }
+    }
+    return out;
+}
+
+Result<JsonValue> AuthoringSession::tool_vfx_edit(const JsonValue& args) {
+    const JsonValue* ops = args.find("ops");
+    if (!ops || !ops->is_array() || ops->array_val.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "vfx.edit requires non-empty 'ops' array"));
+    }
+
+    std::string path_str;
+    std::string inline_src;
+    bool create_if_missing = false;
+    bool has_save = false;
+    bool save_disk = true;
+
+    if (const auto* v = args.find("path")) {
+        if (!try_get_str(v, path_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "vfx.edit 'path' must be a string"));
+        }
+    }
+    if (const auto* v = args.find("source")) {
+        if (!try_get_str(v, inline_src)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "vfx.edit 'source' must be a string"));
+        }
+    }
+    if (const auto* v = args.find("create_if_missing")) {
+        if (!try_get_bool(v, create_if_missing)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "vfx.edit 'create_if_missing' must be boolean"));
+        }
+    }
+    if (const auto* v = args.find("save")) {
+        if (!try_get_bool(v, save_disk)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "vfx.edit 'save' must be boolean"));
+        }
+        has_save = true;
+    }
+
+    std::filesystem::path resolved_path;
+    if (!path_str.empty()) {
+        const std::filesystem::path raw(path_str);
+        resolved_path = (raw.is_absolute() || project_dir_.empty())
+            ? raw : (project_dir_ / raw);
+    }
+
+    particles::VfxAsset working{};
+    if (!inline_src.empty()) {
+        auto parsed = particles::parse_stvfx_json(inline_src);
+        if (!parsed) return std::unexpected(parsed.error());
+        working = std::move(*parsed);
+    } else if (!resolved_path.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(resolved_path, ec) && !ec) {
+            auto parsed = particles::load_stvfx_file(resolved_path);
+            if (!parsed) return std::unexpected(parsed.error());
+            working = std::move(*parsed);
+        } else if (create_if_missing) {
+            particles::VfxEmitterStage def_stage{};
+            def_stage.name = "main";
+            working.stages.push_back(std::move(def_stage));
+        } else {
+            return std::unexpected(make_error(
+                ErrorCode::NotFound, "vfx.edit target file does not exist: " + resolved_path.string()));
+        }
+    } else {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "vfx.edit requires 'path' or 'source'"));
+    }
+
+    auto find_stage = [&](std::string_view name) -> particles::VfxEmitterStage* {
+        for (auto& s : working.stages) {
+            if (s.name == name) return &s;
+        }
+        return nullptr;
+    };
+
+    for (const JsonValue& op : ops->array_val) {
+        if (!op.is_object()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "vfx.edit op must be an object"));
+        }
+        std::string kind;
+        if (!try_get_str(op.find("op"), kind)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "vfx.edit op missing string 'op'"));
+        }
+        if (kind == "set_meta") {
+            if (const auto* v = op.find("name")) { if (!try_get_str(v, working.name)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid set_meta.name")); }
+            if (const auto* v = op.find("seed")) { if (!try_get_u32(v, working.seed)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid set_meta.seed")); }
+            if (const auto* v = op.find("looping")) { if (!try_get_bool(v, working.looping)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid set_meta.looping")); }
+            if (const auto* v = op.find("max_total_particles")) { if (!try_get_u32(v, working.max_total_particles)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid set_meta.max_total_particles")); }
+            if (const auto* v = op.find("max_sub_emitter_depth")) { if (!try_get_u32(v, working.max_sub_emitter_depth)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid set_meta.max_sub_emitter_depth")); }
+        } else if (kind == "upsert_stage") {
+            const JsonValue* sj = op.find("stage");
+            if (!sj || !sj->is_object()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "upsert_stage requires object 'stage'"));
+            }
+            // Validate stage schema/ranges/types by splicing it into a copy of `working`
+            // so cross-stage `sub_emitters` targeting other stages in `working` succeed,
+            // while still rejecting unknown/duplicate keys, overflows, and cycles atomically!
+            auto base_json = scene::parse_json(particles::serialize_stvfx_json(working, false));
+            if (!base_json) {
+                return std::unexpected(make_error(ErrorCode::Internal, "Failed serializing working .stvfx state"));
+            }
+            auto* stages_arr = base_json->find("stages");
+            if (!stages_arr || !stages_arr->is_array()) {
+                return std::unexpected(make_error(ErrorCode::Internal, "Working .stvfx missing stages array"));
+            }
+            const auto* name_v = sj->find("name");
+            std::string target_name;
+            if (!try_get_str(name_v, target_name) || target_name.empty()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "upsert_stage requires non-empty string 'stage.name'"));
+            }
+            bool replaced = false;
+            for (JsonValue& elem : stages_arr->array_val) {
+                if (const auto* en = elem.find("name"); en && en->is_string() && en->string_val == target_name) {
+                    elem = *sj;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                stages_arr->array_val.push_back(*sj);
+            }
+            auto parsed = particles::parse_stvfx_json(scene::dump_json(*base_json, 0));
+            if (!parsed) {
+                return std::unexpected(parsed.error());
+            }
+            working = std::move(*parsed);
+        } else if (kind == "remove_stage") {
+            std::string sname;
+            if (!try_get_str(op.find("name"), sname)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "remove_stage requires string 'name'"));
+            }
+            auto it = std::remove_if(working.stages.begin(), working.stages.end(),
+                                     [&](const auto& s) { return s.name == sname; });
+            if (it == working.stages.end()) {
+                return std::unexpected(make_error(ErrorCode::NotFound, "remove_stage unknown stage: " + sname));
+            }
+            working.stages.erase(it, working.stages.end());
+        } else if (kind == "set_stage_field") {
+            std::string sname, field;
+            if (!try_get_str(op.find("stage"), sname) || !try_get_str(op.find("field"), field)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "set_stage_field requires 'stage' and 'field'"));
+            }
+            auto* s = find_stage(sname);
+            if (!s) return std::unexpected(make_error(ErrorCode::NotFound, "Unknown stage: " + sname));
+            const JsonValue* val = op.find("value");
+            if (!val) return std::unexpected(make_error(ErrorCode::InvalidArgument, "set_stage_field missing 'value'"));
+            if (field == "enabled") { if (!try_get_bool(val, s->enabled)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid bool")); }
+            else if (field == "spawn_rate") { if (!try_get_f32(val, s->spawn_rate)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "max_particles") { if (!try_get_u32(val, s->max_particles)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid u32")); }
+            else if (field == "soft_fade_dist") { if (!try_get_f32(val, s->soft_fade_dist)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "curl_strength") { if (!try_get_f32(val, s->force_field.curl_strength)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "curl_frequency") { if (!try_get_f32(val, s->force_field.curl_frequency)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "curl_speed") { if (!try_get_f32(val, s->force_field.curl_speed)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "gravity_scale") { if (!try_get_f32(val, s->force_field.gravity_scale)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "drag") { if (!try_get_f32(val, s->force_field.drag)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "vortex_strength") { if (!try_get_f32(val, s->force_field.vortex_strength)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "attractor_strength") { if (!try_get_f32(val, s->force_field.attractor_strength)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "collision_enabled") { if (!try_get_bool(val, s->collision.enabled)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid bool")); }
+            else if (field == "ground_plane_y") { if (!try_get_f32(val, s->collision.ground_plane_y)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "bounce_restitution") { if (!try_get_f32(val, s->collision.bounce_restitution)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "friction") { if (!try_get_f32(val, s->collision.friction)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "kill_on_collision") { if (!try_get_bool(val, s->collision.kill_on_collision)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid bool")); }
+            else if (field == "uv_scroll_speed") { if (!try_get_f32(val, s->ribbon.uv_scroll_speed)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float")); }
+            else if (field == "texture_uri") { if (!try_get_str(val, s->texture_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid string")); }
+            else if (field == "mesh_uri") { if (!try_get_str(val, s->mesh.mesh_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid string")); }
+            else if (field == "wind") {
+                Float3 w{};
+                if (!try_get_float3(val, w)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid float3"));
+                s->force_field.wind = w;
+            } else {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown set_stage_field field: " + field));
+            }
+        } else if (kind == "add_burst") {
+            std::string sname;
+            float t = 0.0f;
+            uint32_t cnt = 0u;
+            if (!try_get_str(op.find("stage"), sname) ||
+                !try_get_f32(op.find("time_sec"), t) ||
+                !try_get_u32(op.find("count"), cnt)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "add_burst requires 'stage', 'time_sec', 'count'"));
+            }
+            auto* s = find_stage(sname);
+            if (!s) return std::unexpected(make_error(ErrorCode::NotFound, "Unknown stage: " + sname));
+            s->bursts.push_back(particles::VfxBurstEvent{t, cnt});
+        } else if (kind == "clear_bursts") {
+            std::string sname;
+            if (!try_get_str(op.find("stage"), sname)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "clear_bursts requires 'stage'"));
+            }
+            auto* s = find_stage(sname);
+            if (!s) return std::unexpected(make_error(ErrorCode::NotFound, "Unknown stage: " + sname));
+            s->bursts.clear();
+        } else if (kind == "replace_asset") {
+            std::string src_txt;
+            if (const auto* av = op.find("asset"); av && av->is_object()) {
+                src_txt = scene::dump_json(*av, 0);
+            } else if (!try_get_str(op.find("source"), src_txt)) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument, "replace_asset requires 'asset' object or 'source' string"));
+            }
+            auto parsed = particles::parse_stvfx_json(src_txt);
+            if (!parsed) return std::unexpected(parsed.error());
+            working = std::move(*parsed);
+        } else {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown vfx.edit op '" + kind + "'"));
+        }
+    }
+
+    // Strict full validation (cycles, dangling targets, caps, ranges) BEFORE touching disk!
+    if (auto st = particles::validate_vfx_asset(working); !st) {
+        return std::unexpected(st.error());
+    }
+
+    const bool do_save = !resolved_path.empty() && (has_save ? save_disk : true);
+    if (do_save) {
+        if (auto st = particles::save_stvfx_atomic(resolved_path, working); !st) {
+            return std::unexpected(st.error());
+        }
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("saved", do_save);
+    out.set("name", working.name);
+    out.set("stage_count", static_cast<uint64_t>(working.stages.size()));
+    if (!resolved_path.empty()) out.set("path", resolved_path.string());
+    if (auto parsed_doc = scene::parse_json(particles::serialize_stvfx_json(working, false))) {
+        out.set("asset", std::move(*parsed_doc));
+    }
     return out;
 }
 

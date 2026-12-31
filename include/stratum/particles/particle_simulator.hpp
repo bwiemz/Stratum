@@ -6,10 +6,17 @@
 #include "stratum/particles/particle_types.hpp"
 
 #include <cstdint>
+#include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 
 namespace stratum::particles {
+
+struct VfxAsset;
+struct VfxCollisionQuery;
+struct VfxMeshParticleInstance;
+class VfxGraphInstance;
 
 struct RibbonPoint {
     Vec3 position{0.0f, 0.0f, 0.0f};
@@ -119,10 +126,19 @@ struct ParticleSystemSnapshot {
         uint64_t pid_lo = 0u;
         PendingBurst burst{};
     };
+    struct SavedVfxGraph {
+        ecs::Entity entity = ecs::Entity::null();
+        uint64_t pid_hi = 0u;
+        uint64_t pid_lo = 0u;
+        std::string entity_name;
+        std::string source_uri;
+        std::shared_ptr<void> graph_snapshot; // opaque VfxGraphInstance::Snapshot
+    };
 
     ParticleVec<SavedEmitter> emitters;
     ParticleVec<SavedEntityBurst> pre_sync_entity_bursts;
     ParticleVec<std::pair<std::string, PendingBurst>> pre_sync_name_bursts;
+    std::vector<SavedVfxGraph> vfx_graphs;
     uint64_t session_rng_seed = 0ULL;
 };
 
@@ -131,13 +147,13 @@ struct ParticleSystemSnapshot {
 // math to shaders/particles.comp.
 class ParticleSystemCpu {
 public:
-    ParticleSystemCpu() = default;
-    ~ParticleSystemCpu() { clear(); }
+    ParticleSystemCpu();
+    ~ParticleSystemCpu();
 
     ParticleSystemCpu(const ParticleSystemCpu&) = delete;
     ParticleSystemCpu& operator=(const ParticleSystemCpu&) = delete;
-    ParticleSystemCpu(ParticleSystemCpu&&) noexcept = default;
-    ParticleSystemCpu& operator=(ParticleSystemCpu&&) noexcept = default;
+    ParticleSystemCpu(ParticleSystemCpu&&) noexcept;
+    ParticleSystemCpu& operator=(ParticleSystemCpu&&) noexcept;
 
     void clear() noexcept;
 
@@ -154,8 +170,40 @@ public:
     // Synchronizes emitter runtimes with ECS ParticleEmitterComponent + TransformComponent.
     void sync_from_ecs(const ecs::World& world);
 
-    // Advances all active emitters & ribbons by `dt` seconds deterministically.
-    void step(const ecs::World& world, float dt, Vec3 world_gravity = Vec3(0.0f, -9.81f, 0.0f));
+    // Advances all active emitters, ribbons, and attached .stvfx graphs by `dt` seconds deterministically.
+    void step(const ecs::World& world,
+              float dt,
+              Vec3 world_gravity = Vec3(0.0f, -9.81f, 0.0f),
+              const VfxCollisionQuery* collision_query = nullptr);
+
+    // Rank 18 data-driven .stvfx multi-stage graph attachment & hot-reload API.
+    struct VfxGraphBinding {
+        ecs::Entity entity = ecs::Entity::null();
+        uint64_t pid_hi = 0ULL;
+        uint64_t pid_lo = 0ULL;
+        std::string entity_name;
+        std::string source_uri;
+        std::unique_ptr<VfxGraphInstance> graph;
+        VfxGraphBinding();
+        ~VfxGraphBinding();
+        VfxGraphBinding(VfxGraphBinding&&) noexcept;
+        VfxGraphBinding& operator=(VfxGraphBinding&&) noexcept;
+    };
+    [[nodiscard]] Status attach_vfx_graph(ecs::Entity entity, VfxAsset asset, std::string source_uri = {});
+    bool detach_vfx_graph(ecs::Entity entity) noexcept;
+    [[nodiscard]] Status reload_vfx_graph_from_json(ecs::Entity entity,
+                                                    std::string_view json_text,
+                                                    std::string* out_error = nullptr);
+    [[nodiscard]] Status reload_vfx_graph_from_file(ecs::Entity entity,
+                                                    const std::filesystem::path& path,
+                                                    std::string* out_error = nullptr);
+    [[nodiscard]] VfxGraphInstance* find_vfx_graph(ecs::Entity entity) noexcept;
+    [[nodiscard]] const VfxGraphInstance* find_vfx_graph(ecs::Entity entity) const noexcept;
+    [[nodiscard]] const std::vector<VfxGraphBinding>& vfx_graphs() const noexcept { return vfx_graphs_; }
+    void build_vfx_render_data(Vec3 camera_pos,
+                               ParticleRenderData& out_particles,
+                               ParticleVec<VfxMeshParticleInstance>& out_meshes,
+                               bool clear_outputs = false) const;
 
     // Queues a deterministic immediate burst on a specific emitter entity.
     bool trigger_burst(ecs::Entity entity,
@@ -215,6 +263,7 @@ private:
     ParticleVec<EmitterRuntime> emitters_;
     ParticleVec<std::pair<ecs::Entity, PendingBurst>> pre_sync_entity_bursts_;
     ParticleVec<std::pair<std::string, PendingBurst>> pre_sync_name_bursts_;
+    std::vector<VfxGraphBinding> vfx_graphs_;
     uint64_t session_rng_seed_ = 0ULL;
 };
 

@@ -1086,6 +1086,7 @@ void merge_particle_emitter_3way(const SceneParticleEmitter& b,
     merge_field_3way(b.ribbon_color_start, l.ribbon_color_start, r.ribbon_color_start, out.ribbon_color_start, entity_name, "particle_emitter.ribbon_color_start", fmt_f4, conflicts);
     merge_field_3way(b.ribbon_color_end, l.ribbon_color_end, r.ribbon_color_end, out.ribbon_color_end, entity_name, "particle_emitter.ribbon_color_end", fmt_f4, conflicts);
     merge_field_3way(b.texture_uri, l.texture_uri, r.texture_uri, out.texture_uri, entity_name, "particle_emitter.texture_uri", fmt_str, conflicts);
+    merge_field_3way(b.vfx_uri, l.vfx_uri, r.vfx_uri, out.vfx_uri, entity_name, "particle_emitter.vfx_uri", fmt_str, conflicts);
     merge_field_3way(b.looping, l.looping, r.looping, out.looping, entity_name, "particle_emitter.looping", fmt_bool, conflicts);
     merge_field_3way(b.enabled, l.enabled, r.enabled, out.enabled, entity_name, "particle_emitter.enabled", fmt_bool, conflicts);
     merge_field_3way(b.use_gpu_compute, l.use_gpu_compute, r.use_gpu_compute, out.use_gpu_compute, entity_name, "particle_emitter.use_gpu_compute", fmt_bool, conflicts);

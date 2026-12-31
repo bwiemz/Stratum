@@ -104,7 +104,7 @@ bool looks_like_external_asset_uri(std::string_view sv) noexcept {
     const std::string ext = to_lower_ascii(sv.substr(dot));
     return infer_asset_type_from_path(fs::path("x" + ext)) != AssetType::Unknown ||
            ext == ".stclip" || ext == ".stworld" || ext == ".stpartition" ||
-           ext == ".stfoliage" || ext == ".stheight" || ext == ".stpcg" ||
+           ext == ".stfoliage" || ext == ".stheight" || ext == ".stpcg" || ext == ".stvfx" ||
            global_custom_asset_importers().has_importer(ext);
 }
 
@@ -130,6 +130,8 @@ bool is_asset_uri_field(std::string_view field_path) noexcept {
         field_path == "ai_agent.behavior_tree" ||
         field_path == "particle_emitter.texture_uri" ||
         field_path == "particle_emitter.texture" ||
+        field_path == "particle_emitter.vfx_uri" ||
+        field_path == "particle_emitter.vfx" ||
         field_path == "terrain.heightmap_uri" ||
         field_path == "terrain.heightmap" ||
         field_path == "foliage.foliage_uri" ||
@@ -759,7 +761,7 @@ void parse_dsl_override_block(std::string_view src, size_t& pos, std::vector<Ass
                 subk == "albedo_tex" || subk == "normal_tex" || subk == "orm_tex" ||
                 subk == "emissive_tex" || subk == "virtual_tex" ||
                 subk == "anim_graph" || subk == "behavior_tree" ||
-                subk == "texture_uri" || subk == "material_graph" ||
+                subk == "texture_uri" || subk == "vfx_uri" || subk == "material_graph" ||
                 (subk == "uri" && (field_name == "skeleton" || field_name == "audio" || field_name == "script"))) {
                 push_edge_if_external(out, "override." + full, sublit);
             }
@@ -885,6 +887,10 @@ void scan_stscene_or_prefab_dsl(std::string_view src, std::vector<AssetDependenc
                         field_label = (sc == "particle_emitter")
                             ? "particle_emitter.texture_uri"
                             : (sc.empty() ? std::string(ident) : (std::string(sc) + "." + std::string(ident)));
+                    } else if (ident == "vfx_uri" || ident == "vfx") {
+                        field_label = (sc == "particle_emitter")
+                            ? "particle_emitter.vfx_uri"
+                            : (sc.empty() ? std::string(ident) : (std::string(sc) + "." + std::string(ident)));
                     } else if (ident == "uri") {
                         if (sc == "skeleton" || sc == "audio" || sc == "script") {
                             field_label = std::string(sc) + ".uri";
@@ -953,6 +959,7 @@ void scan_stscene_or_prefab_json(const SpanJson& node,
             else if (k == "heightmap_uri" || k == "heightmap") label = "terrain.heightmap_uri";
             else if (k == "foliage_uri") label = "foliage.foliage_uri";
             else if (k == "texture_uri" || k == "texture") label = parent_key.empty() ? k : (parent_key + "." + k);
+            else if (k == "vfx_uri" || k == "vfx") label = parent_key.empty() ? k : (parent_key + "." + k);
             else if (k == "uri") label = parent_key.empty() ? "uri" : (parent_key + ".uri");
 
             if (!label.empty()) {
@@ -1744,6 +1751,29 @@ Result<std::vector<AssetDependencyEdge>> extract_asset_file_references(
                 "Failed parsing world partition '" + file_path.string() + "': " + j.error().message));
         }
         scan_world_partition_json(*j, edges);
+    } else if (type == AssetType::Vfx || ext == ".stvfx") {
+        StrictJsonParser parser(content, true);
+        auto j = parser.parse();
+        if (!j) {
+            return std::unexpected(make_error(
+                ErrorCode::ParseError,
+                "Failed parsing .stvfx graph '" + file_path.string() + "': " + j.error().message));
+        }
+        if (const SpanJson* stages = j->find("stages"); stages && stages->kind == SpanJson::Kind::Array) {
+            for (size_t si = 0u; si < stages->aval.size(); ++si) {
+                const SpanJson& st = stages->aval[si];
+                if (st.kind != SpanJson::Kind::Object) continue;
+                const std::string pfx = std::format("stages[{}]", si);
+                if (const SpanJson* tex = st.find("texture_uri")) {
+                    push_json_edge_if_external(edges, pfx + ".texture_uri", *tex);
+                }
+                if (const SpanJson* mesh = st.find("mesh"); mesh && mesh->kind == SpanJson::Kind::Object) {
+                    if (const SpanJson* muri = mesh->find("mesh_uri")) {
+                        push_json_edge_if_external(edges, pfx + ".mesh.mesh_uri", *muri);
+                    }
+                }
+            }
+        }
     }
 
     return edges;
@@ -1928,7 +1958,7 @@ Result<AssetDependencyGraph> AssetDependencyGraph::build(const DependencyGraphBu
             const AssetType inferred = infer_asset_type_from_path(abs_p);
             const bool recognized = (inferred != AssetType::Unknown) ||
                                     ext == ".stclip" || ext == ".stworld" || ext == ".stpartition" ||
-                                    ext == ".stfoliage" || ext == ".stheight" || ext == ".stpcg" ||
+                                    ext == ".stfoliage" || ext == ".stheight" || ext == ".stpcg" || ext == ".stvfx" ||
                                     global_custom_asset_importers().has_importer(ext);
             if (!recognized) {
                 continue;

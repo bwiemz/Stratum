@@ -201,6 +201,7 @@ struct ParticleEmitterDesc {
     SubEmitterConfig sub_emitter{};
     RibbonTrailConfig ribbon{};
     uint64_t texture_asset_id = 0u;
+    std::string vfx_uri;
     bool looping = true;
     bool enabled = true;
     bool use_gpu_compute = true;
@@ -304,6 +305,7 @@ struct ParticleEmitterDesc {
         d.ribbon.soft_fade_dist = d.soft_fade_dist;
 
         d.texture_asset_id = c.texture_asset_id;
+        d.vfx_uri = c.vfx_uri;
         d.looping = c.looping;
         d.enabled = c.enabled;
         d.use_gpu_compute = c.use_gpu_compute;

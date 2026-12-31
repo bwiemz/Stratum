@@ -254,6 +254,7 @@ struct SceneParticleEmitter {
     Float4 ribbon_color_end{0.95f, 0.32f, 0.05f, 0.0f};
 
     std::string texture_uri;
+    std::string vfx_uri;
     bool looping = true;
     bool enabled = true;
     bool use_gpu_compute = true;

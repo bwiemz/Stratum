@@ -9686,7 +9686,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         bool pool_resized = false;
         if (auto pst = particle_renderer_.prepare_frame(
                 world, slot, p_steps, p_dt, p_grav, gpu_cam_pos,
-                config_.enable_particles, ext_cpu, asset_to_bindless_slot_, pool_resized); !pst) {
+                config_.enable_particles, ext_cpu, asset_to_bindless_slot_, pool_resized,
+                camera_relative_active, cam_world, world_origin_.origin_world_m); !pst) {
             return std::unexpected(pst.error());
         }
         if (pool_resized) {

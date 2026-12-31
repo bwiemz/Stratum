@@ -7,6 +7,7 @@
 #include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
 #include "stratum/mcp/authoring_api.hpp"
+#include "stratum/particles/vfx_graph.hpp"
 #include "stratum/platform/stats.hpp"
 #include "stratum/rhi/shader_cache.hpp"
 #include "stratum/scene/prefab.hpp"
@@ -369,6 +370,12 @@ Status EditorApp::init(const EditorConfig& config) {
         if (config_.initial_timeline_time_sec >= 0.0f) {
             (void)scrub_sequence_time(config_.initial_timeline_time_sec);
         }
+    }
+    if (!config_.open_vfx_path.empty()) {
+        vfx_inspector_visible_ = true;
+        (void)load_vfx_asset_for_inspector(config_.open_vfx_path);
+    } else if (config_.open_vfx_inspector) {
+        vfx_inspector_visible_ = true;
     }
     return {};
 }
@@ -2697,34 +2704,49 @@ void EditorApp::build_toolbar_ui() {
         (void)save_scene();
     }
     x += 54.0f;
-    if (ui_.button("tb_prof", "Prof", x, 4.0f, 42.0f, 24.0f, profiler_overlay_visible_)) {
+    const bool compact_tb = (w < 1060.0f);
+    const float tb_gap = compact_tb ? 2.0f : 4.0f;
+    const float w_prof = compact_tb ? 26.0f : 42.0f;
+    const float w_fdbg = compact_tb ? 24.0f : 74.0f;
+    const float w_mem  = compact_tb ? 26.0f : 58.0f;
+    const float w_mat  = compact_tb ? 24.0f : 36.0f;
+    const float w_anim = compact_tb ? 24.0f : 42.0f;
+    const float w_time = compact_tb ? 24.0f : 42.0f;
+    const float w_bp   = compact_tb ? 24.0f : 28.0f;
+    const float w_vfx  = compact_tb ? 30.0f : 34.0f;
+    if (ui_.button("tb_prof", compact_tb ? "Prf" : "Prof", x, 4.0f, w_prof, 24.0f, profiler_overlay_visible_)) {
         set_profiler_overlay_visible(!profiler_overlay_visible_);
     }
-    x += 46.0f;
-    if (ui_.button("tb_fdbg", "FrameDbg", x, 4.0f, 74.0f, 24.0f, frame_debugger_visible_)) {
+    x += w_prof + tb_gap;
+    if (ui_.button("tb_fdbg", compact_tb ? "FD" : "FrameDbg", x, 4.0f, w_fdbg, 24.0f, frame_debugger_visible_)) {
         set_frame_debugger_visible(!frame_debugger_visible_);
     }
-    x += 78.0f;
-    if (ui_.button("tb_mem", "Memory", x, 4.0f, 58.0f, 24.0f, memory_visualizer_visible_)) {
+    x += w_fdbg + tb_gap;
+    if (ui_.button("tb_mem", compact_tb ? "Mm" : "Memory", x, 4.0f, w_mem, 24.0f, memory_visualizer_visible_)) {
         set_memory_visualizer_visible(!memory_visualizer_visible_);
     }
-    x += 62.0f;
-    if (ui_.button("tb_mat", "Mat", x, 4.0f, 36.0f, 24.0f, material_editor_visible_)) {
+    x += w_mem + tb_gap;
+    if (ui_.button("tb_mat", compact_tb ? "Mt" : "Mat", x, 4.0f, w_mat, 24.0f, material_editor_visible_)) {
         set_material_editor_visible(!material_editor_visible_);
     }
-    x += 40.0f;
-    if (ui_.button("tb_anim", "Anim", x, 4.0f, 42.0f, 24.0f, anim_graph_editor_visible_)) {
+    x += w_mat + tb_gap;
+    if (ui_.button("tb_anim", compact_tb ? "An" : "Anim", x, 4.0f, w_anim, 24.0f, anim_graph_editor_visible_)) {
         set_anim_graph_editor_visible(!anim_graph_editor_visible_);
     }
-    x += 46.0f;
-    if (ui_.button("tb_timeline", "Time", x, 4.0f, 42.0f, 24.0f, timeline_editor_visible_)) {
+    x += w_anim + tb_gap;
+    if (ui_.button("tb_timeline", compact_tb ? "Tm" : "Time", x, 4.0f, w_time, 24.0f, timeline_editor_visible_)) {
         set_timeline_editor_visible(!timeline_editor_visible_);
     }
-    x += 46.0f;
-    if (ui_.button("tb_blueprint", "BP", x, 4.0f, 28.0f, 24.0f, blueprint_editor_visible_)) {
+    x += w_time + tb_gap;
+    if (ui_.button("tb_blueprint", "BP", x, 4.0f, w_bp, 24.0f, blueprint_editor_visible_)) {
         set_blueprint_editor_visible(!blueprint_editor_visible_);
     }
-    x += 32.0f;
+    x += w_bp + tb_gap;
+    tb_vfx_rect_ = UiRect{x, 4.0f, w_vfx, 24.0f};
+    if (ui_.button("tb_vfx", "VFX", x, 4.0f, w_vfx, 24.0f, vfx_inspector_visible_)) {
+        vfx_inspector_visible_ = !vfx_inspector_visible_;
+    }
+    x += w_vfx + tb_gap;
 
     const bool debug_active = debug_toolbar_visible_ ||
                               debug_view_mode_ != DebugViewMode::Lit ||
@@ -5315,6 +5337,7 @@ void EditorApp::build_ui() {
     build_profiler_overlay_ui();
     build_frame_debugger_ui();
     build_memory_visualizer_ui();
+    build_vfx_inspector_ui();
     build_reimport_diff_ui();
     build_conflict_banner_ui();
     build_recovery_banner_ui();
@@ -9632,6 +9655,232 @@ std::vector<EditorApp::EntityWatchSnapshot> EditorApp::sample_entity_watch() con
     }
 
     return out;
+}
+
+void EditorApp::build_vfx_inspector_ui() {
+    if (!vfx_inspector_visible_) {
+        return;
+    }
+    const UiRect r = vfx_inspector_rect();
+    ui_.begin_panel("VFX Inspector", r.x, r.y, r.w, r.h);
+
+    float y = r.y + 28.0f;
+    const float pad = 8.0f;
+    const float inner_w = std::max(120.0f, r.w - pad * 2.0f);
+    const float bx_right = r.x + r.w - pad;
+
+    if (ui_.button("vfx_close", "X", bx_right - 22.0f, r.y + 4.0f, 22.0f, 18.0f, false)) {
+        vfx_inspector_visible_ = false;
+        return;
+    }
+
+    auto& psys = runtime_.particles();
+    particles::VfxGraphInstance* active_graph = nullptr;
+    if (vfx_preview_entity_.is_valid()) {
+        active_graph = psys.find_vfx_graph(vfx_preview_entity_);
+    }
+    if (!active_graph && !psys.vfx_graphs().empty()) {
+        active_graph = psys.vfx_graphs().front().graph.get();
+        vfx_preview_entity_ = psys.vfx_graphs().front().entity;
+    }
+
+    if (!active_graph || !active_graph->is_initialized()) {
+        ui_.add_text(r.x + pad, y, "No active .stvfx graph", pack_rgba(200, 210, 225, 255), 1.0f);
+        y += 20.0f;
+        if (!vfx_last_error_.empty()) {
+            ui_.add_text(r.x + pad, y, vfx_last_error_.substr(0u, 46u), pack_rgba(255, 110, 100, 255), 1.0f);
+        }
+        return;
+    }
+
+    const particles::VfxGraphStats st = active_graph->stats();
+    const uint32_t max_chars = static_cast<uint32_t>(std::max(12.0f, inner_w / 7.5f));
+    auto clip = [max_chars](const std::string& s) -> std::string {
+        return (s.size() > max_chars && max_chars > 2u) ? (s.substr(0u, max_chars - 2u) + "..") : s;
+    };
+
+    ui_.add_text(r.x + pad, y,
+                 clip(std::format("{}  gen={}  alive={}", active_graph->asset().name, st.reload_generation, st.total_alive)),
+                 pack_rgba(140, 220, 255, 255), 1.0f);
+    y += 16.0f;
+    ui_.add_text(r.x + pad, y,
+                 clip(std::format("col={} sub={} rib={} mesh={}",
+                                  st.collision_events, st.sub_emitter_events, st.ribbon_verts, st.mesh_alive)),
+                 pack_rgba(190, 205, 220, 255), 1.0f);
+    y += 18.0f;
+
+    // Hot-reload status banner (safe fallback keeps last-valid running graph alive)
+    if (!vfx_last_error_.empty()) {
+        ui_.add_rect_filled(r.x + pad, y, inner_w, 18.0f, pack_rgba(95, 28, 28, 235));
+        ui_.add_text(r.x + pad + 4.0f, y + 3.0f,
+                     clip("ReloadErr: " + vfx_last_error_), pack_rgba(255, 185, 180, 255), 1.0f);
+        y += 22.0f;
+    }
+
+    // Action row: Reload + Burst
+    const float half_btn = std::min(88.0f, (inner_w - 6.0f) * 0.5f);
+    if (ui_.button("vfx_reload", "Reload", r.x + pad, y, half_btn, 22.0f, false)) {
+        (void)hot_reload_vfx_inspector();
+    }
+    const auto& stages = active_graph->stages();
+    if (vfx_selected_stage_ >= stages.size()) {
+        vfx_selected_stage_ = 0u;
+    }
+    const std::string sel_name = stages.empty() ? std::string{} : stages[vfx_selected_stage_].stage.name;
+    if (ui_.button("vfx_burst", "Burst 24", r.x + pad + half_btn + 6.0f, y, half_btn, 22.0f, false) && !sel_name.empty()) {
+        (void)trigger_vfx_preview_burst(sel_name, 24u);
+    }
+    y += 28.0f;
+
+    // Stage selector list (strictly clamped to drawer bounds)
+    const float bottom_limit = r.y + r.h - 10.0f;
+    const float list_bottom = std::min(y + 104.0f, bottom_limit - 108.0f);
+    for (size_t i = 0u; i < stages.size() && (y + 20.0f) <= list_bottom; ++i) {
+        const auto& sr = stages[i];
+        const bool selected = (static_cast<uint32_t>(i) == vfx_selected_stage_);
+        const std::string label = clip(std::format("{} [{}] {}/{}",
+                                                   sr.stage.name,
+                                                   particles::vfx_render_mode_to_string(sr.stage.render_mode).substr(0, 4),
+                                                   sr.alive_count, sr.stage.max_particles));
+        const std::string id = std::format("vfx_st_{}", i);
+        if (ui_.button(id, label, r.x + pad, y, inner_w, 19.0f, selected)) {
+            vfx_selected_stage_ = static_cast<uint32_t>(i);
+        }
+        y += 21.0f;
+    }
+
+    // Selected stage live overrides (spawn rate scale, curl strength, soft fade dist, sub-emitters)
+    if (!stages.empty() && (y + 20.0f) < bottom_limit) {
+        const auto& sr = stages[vfx_selected_stage_];
+        const float cur_rate_scale = sr.live_override.spawn_rate_scale.value_or(1.0f);
+        const float cur_curl = sr.live_override.curl_strength.value_or(sr.stage.force_field.curl_strength);
+        const float cur_soft = sr.live_override.soft_fade_dist.value_or(sr.stage.soft_fade_dist);
+        const bool cur_sub = sr.live_override.sub_emitters_enabled.value_or(true);
+
+        y += 4.0f;
+        auto ov_row = [&](const char* id_pfx, const std::string& label, float& val, float step, float lo, float hi) -> bool {
+            if (y + 20.0f > bottom_limit) return false;
+            ui_.add_text(r.x + pad, y + 3.0f, label, pack_rgba(215, 225, 240, 255), 1.0f);
+            const float btn_w = 24.0f;
+            bool changed = false;
+            if (ui_.button(std::string(id_pfx) + "_m", "-", bx_right - btn_w * 2.0f - 4.0f, y, btn_w, 18.0f, false)) {
+                val = std::clamp(val - step, lo, hi);
+                changed = true;
+            }
+            if (ui_.button(std::string(id_pfx) + "_p", "+", bx_right - btn_w, y, btn_w, 18.0f, false)) {
+                val = std::clamp(val + step, lo, hi);
+                changed = true;
+            }
+            y += 22.0f;
+            return changed;
+        };
+
+        float next_rate = cur_rate_scale;
+        float next_curl = cur_curl;
+        float next_soft = cur_soft;
+        bool next_sub = cur_sub;
+        bool any_changed = false;
+        any_changed |= ov_row("vfx_rate", std::format("Rate x{:.2f}", cur_rate_scale), next_rate, 0.25f, 0.0f, 8.0f);
+        any_changed |= ov_row("vfx_curl", std::format("Curl {:.2f}", cur_curl), next_curl, 0.5f, 0.0f, 25.0f);
+        any_changed |= ov_row("vfx_soft", std::format("Soft {:.2f}", cur_soft), next_soft, 0.15f, 0.0f, 10.0f);
+        if (y + 20.0f <= bottom_limit) {
+            if (ui_.button("vfx_sub", cur_sub ? "SubEmit: ON" : "SubEmit: OFF", r.x + pad, y, std::min(126.0f, inner_w), 19.0f, cur_sub)) {
+                next_sub = !cur_sub;
+                any_changed = true;
+            }
+        }
+        if (any_changed) {
+            (void)set_vfx_stage_override(sr.stage.name, next_rate, next_curl, next_soft, next_sub);
+        }
+    }
+}
+
+UiRect EditorApp::vfx_inspector_rect() const noexcept {
+    const UiRect vp = viewport_rect();
+    const float w = std::clamp(vp.w * 0.44f, 220.0f, 340.0f);
+    const float h = std::clamp(vp.h - 20.0f, 180.0f, 320.0f);
+    const float x = vp.x + std::max(6.0f, vp.w - w - 8.0f);
+    const float y = vp.y + 8.0f;
+    return UiRect{x, y, std::min(w, std::max(120.0f, vp.w - 12.0f)), std::min(h, std::max(120.0f, vp.h - 12.0f))};
+}
+
+Status EditorApp::load_vfx_asset_for_inspector(const std::filesystem::path& path, std::string* out_error) {
+    auto parsed = particles::load_stvfx_file(path);
+    if (!parsed) {
+        vfx_last_error_ = parsed.error().message;
+        vfx_status_ok_ = false;
+        if (out_error) *out_error = vfx_last_error_;
+        return std::unexpected(parsed.error());
+    }
+    auto& world = runtime_.world();
+    if (!vfx_preview_entity_.is_valid() || !world.is_alive(vfx_preview_entity_)) {
+        vfx_preview_entity_ = world.create_entity();
+        ecs::NameComponent nc{};
+        nc.set_name("__VfxInspectorPreview");
+        world.add_component(vfx_preview_entity_, nc);
+        ecs::TransformComponent tf{};
+        tf.position = Float3{0.0f, 1.0f, 0.0f};
+        world.add_component(vfx_preview_entity_, tf);
+    }
+    if (auto st = runtime_.particles().attach_vfx_graph(vfx_preview_entity_, std::move(*parsed), path.string()); !st) {
+        vfx_last_error_ = st.error().message;
+        vfx_status_ok_ = false;
+        if (out_error) *out_error = vfx_last_error_;
+        return st;
+    }
+    vfx_path_ = path;
+    vfx_selected_stage_ = 0u;
+    vfx_last_error_.clear();
+    vfx_status_ok_ = true;
+    status_message_ = "Loaded VFX: " + path.filename().string();
+    return {};
+}
+
+Status EditorApp::hot_reload_vfx_inspector(std::string* out_error) {
+    if (vfx_path_.empty()) {
+        const Status st = std::unexpected(make_error(ErrorCode::InvalidArgument, "No .stvfx file path bound to VFX Inspector"));
+        vfx_last_error_ = st.error().message;
+        vfx_status_ok_ = false;
+        if (out_error) *out_error = vfx_last_error_;
+        return st;
+    }
+    std::string err;
+    auto st = runtime_.particles().reload_vfx_graph_from_file(vfx_preview_entity_, vfx_path_, &err);
+    if (!st) {
+        vfx_last_error_ = err.empty() ? st.error().message : err;
+        vfx_status_ok_ = false;
+        if (out_error) *out_error = vfx_last_error_;
+        status_message_ = "VFX reload failed (kept last valid)";
+        return st;
+    }
+    vfx_last_error_.clear();
+    vfx_status_ok_ = true;
+    status_message_ = "Reloaded VFX: " + vfx_path_.filename().string();
+    return {};
+}
+
+bool EditorApp::trigger_vfx_preview_burst(std::string_view stage_name, uint32_t count) {
+    if (auto* g = runtime_.particles().find_vfx_graph(vfx_preview_entity_)) {
+        return g->trigger_burst(stage_name, count);
+    }
+    return false;
+}
+
+Status EditorApp::set_vfx_stage_override(std::string_view stage_name,
+                                         float spawn_rate_scale,
+                                         float curl_strength,
+                                         float soft_fade_dist,
+                                         bool sub_emitters_enabled) {
+    auto* g = runtime_.particles().find_vfx_graph(vfx_preview_entity_);
+    if (!g) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "No active VFX graph in inspector"));
+    }
+    particles::VfxStageOverride ov{};
+    ov.spawn_rate_scale = spawn_rate_scale;
+    ov.curl_strength = curl_strength;
+    ov.soft_fade_dist = soft_fade_dist;
+    ov.sub_emitters_enabled = sub_emitters_enabled;
+    return g->set_stage_override(stage_name, ov);
 }
 
 void EditorApp::build_debug_toolbar_ui() {

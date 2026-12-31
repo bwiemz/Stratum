@@ -213,7 +213,10 @@ void rebase_entity_uris(SceneEntity& e,
     if (e.skeleton) rebase_uri_if_file(e.skeleton->uri, src_base_dir, dst_file_dir);
     if (e.audio) rebase_uri_if_file(e.audio->uri, src_base_dir, dst_file_dir);
     if (e.script) rebase_uri_if_file(e.script->uri, src_base_dir, dst_file_dir);
-    if (e.particle_emitter) rebase_uri_if_file(e.particle_emitter->texture_uri, src_base_dir, dst_file_dir);
+    if (e.particle_emitter) {
+        rebase_uri_if_file(e.particle_emitter->texture_uri, src_base_dir, dst_file_dir);
+        rebase_uri_if_file(e.particle_emitter->vfx_uri, src_base_dir, dst_file_dir);
+    }
     if (e.terrain) {
         rebase_uri_if_file(e.terrain->heightmap_uri, src_base_dir, dst_file_dir);
         for (std::string& u : e.terrain->layer_albedo_uri) {

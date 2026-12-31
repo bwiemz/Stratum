@@ -300,6 +300,12 @@ Status verify_entity_external_deps(const SceneEntity& se,
         }
     }
 
+    if (se.particle_emitter && !se.particle_emitter->vfx_uri.empty()) {
+        if (auto st = verify_readable_file(se.particle_emitter->vfx_uri, base_dir, "vfx_graph", db); !st) {
+            return st;
+        }
+    }
+
     return {};
 }
 
@@ -1382,6 +1388,7 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         pe.ribbon_color_start = sp.ribbon_color_start;
         pe.ribbon_color_end = sp.ribbon_color_end;
         pe.texture_uri = sp.texture_uri;
+        pe.vfx_uri = sp.vfx_uri;
         pe.texture_asset_id = resolved.particle_tex_id;
         pe.looping = sp.looping;
         pe.enabled = sp.enabled;

@@ -26,6 +26,7 @@
 #include "stratum/network/impairment.hpp"
 #include "stratum/network/matchmaking.hpp"
 #include "stratum/network/replication.hpp"
+#include "stratum/particles/vfx_graph.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/platform/platform_caps.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
@@ -98,6 +99,9 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  pcg-generate [options]                 Deterministic multi-biome PCG terrain, erosion, splines, settlements & scatter\n"
         "      [--spec <file.stpcg>] [--preset <4x4km|demo>] [--seed <u64>] [--size-m <float>]\n"
         "      [--resolution <N>] [--cells <N>] [--out <dir>] [--bake-cells] [--json]\n"
+        "  vfx-inspect --asset <file.stvfx> [options]\n"
+        "                                         Validate, simulate & hot-reload check a .stvfx VFX graph\n"
+        "      [--simulate-ticks N] [--dt <sec>] [--ground-y <y>] [--hot-reload-check] [--json]\n"
         "  build|package <scene.stscene> [--out <dir>] [--compress none|bc1|bc3|bc5]\n"
         "                        [--incremental|--clean] [--check-deps] [--strict]\n"
         "                        [--deploy] [--target auto|linux|windows|macos|all] [--json]\n"
@@ -7061,6 +7065,199 @@ int cmd_recover(int argc, char** argv) {
     return rc;
 }
 
+int cmd_vfx_inspect(int argc, char** argv) {
+    using stratum::scene::JsonValue;
+    bool json_mode = false;
+    bool hot_reload_check = false;
+    std::string asset_path_str;
+    uint32_t sim_ticks = 0u;
+    double dt_sec = 1.0 / 60.0;
+    bool has_ground_y = false;
+    double ground_y = 0.0;
+
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--json") {
+            json_mode = true;
+        }
+    }
+    if (json_mode) {
+        stratum::core::set_log_stderr_only(true);
+    }
+
+    auto fail_vfx = [&](std::string_view code, std::string_view message) -> int {
+        if (json_mode) {
+            JsonValue err = JsonValue::make_object();
+            err.set("ok", false);
+            err.set("command", "vfx-inspect");
+            err.set("asset", asset_path_str);
+            err.set("error_code", std::string(code));
+            err.set("error", std::string(message));
+            std::puts(stratum::scene::dump_json(err, 2).c_str());
+            std::fflush(stdout);
+        } else {
+            std::fprintf(stderr, "vfx-inspect error (%.*s): %.*s\n",
+                         static_cast<int>(code.size()), code.data(),
+                         static_cast<int>(message.size()), message.data());
+        }
+        return 1;
+    };
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        if (a == "--json") {
+            continue;
+        } else if (a == "--hot-reload-check") {
+            hot_reload_check = true;
+        } else if (a == "--asset" && i + 1 < argc) {
+            asset_path_str = argv[++i];
+        } else if (a == "--simulate-ticks" && i + 1 < argc) {
+            const std::string_view tv = argv[++i];
+            uint32_t n = 0u;
+            const auto [p, ec] = std::from_chars(tv.data(), tv.data() + tv.size(), n);
+            if (ec != std::errc{} || p != tv.data() + tv.size() || n > stratum::particles::kMaxVfxSimTicksPerCall) {
+                return fail_vfx("invalid_argument", "Invalid --simulate-ticks (expected 0..10000)");
+            }
+            sim_ticks = n;
+        } else if (a == "--dt" && i + 1 < argc) {
+            const std::string_view dv = argv[++i];
+            double v = 0.0;
+            const auto [p, ec] = stratum::core::from_chars_fp(dv.data(), dv.data() + dv.size(), v);
+            if (ec != std::errc{} || p != dv.data() + dv.size() || !std::isfinite(v) || v <= 0.0 || v > 1.0) {
+                return fail_vfx("invalid_argument", "Invalid --dt (expected finite in (0, 1])");
+            }
+            dt_sec = v;
+        } else if (a == "--ground-y" && i + 1 < argc) {
+            const std::string_view gv = argv[++i];
+            double v = 0.0;
+            const auto [p, ec] = stratum::core::from_chars_fp(gv.data(), gv.data() + gv.size(), v);
+            if (ec != std::errc{} || p != gv.data() + gv.size() || !std::isfinite(v) || std::abs(v) > 1.0e5) {
+                return fail_vfx("invalid_argument", "Invalid --ground-y (expected finite in [-1e5, 1e5])");
+            }
+            has_ground_y = true;
+            ground_y = v;
+        } else if (a == "--help" || a == "-h") {
+            std::fprintf(stdout,
+                "Usage: %s vfx-inspect --asset <file.stvfx> [--simulate-ticks N] [--dt <sec>] [--ground-y <y>] [--hot-reload-check] [--json]\n",
+                argc > 0 ? "stratum" : "stratum");
+            return 0;
+        } else {
+            return fail_vfx("invalid_argument", "Unknown vfx-inspect option: " + std::string(a));
+        }
+    }
+
+    if (asset_path_str.empty()) {
+        return fail_vfx("invalid_argument", "Missing required --asset <file.stvfx>");
+    }
+
+    const std::filesystem::path asset_path(asset_path_str);
+    auto loaded = stratum::particles::load_stvfx_file(asset_path);
+    if (!loaded) {
+        return fail_vfx(stratum::to_string(loaded.error().code), loaded.error().message);
+    }
+
+    stratum::particles::VfxAsset asset = std::move(*loaded);
+    if (has_ground_y) {
+        for (auto& st : asset.stages) {
+            if (st.collision.collide_ground_plane) {
+                st.collision.ground_plane_y = static_cast<float>(ground_y);
+            }
+        }
+    }
+
+    const std::vector<std::string> deps = stratum::particles::collect_vfx_asset_dependencies(asset);
+    const std::string canonical_json = stratum::particles::serialize_stvfx_json(asset, false);
+    stratum::particles::VfxGraphInstance graph;
+    if (auto st = graph.init(asset); !st) {
+        return fail_vfx(stratum::to_string(st.error().code), st.error().message);
+    }
+    graph.set_origin(stratum::Vec3(0.0f, 1.5f, 0.0f));
+    for (uint32_t t = 0u; t < sim_ticks; ++t) {
+        graph.step(static_cast<float>(dt_sec));
+    }
+
+    bool reload_valid_ok = true;
+    bool reload_fallback_ok = true;
+    std::string reload_fallback_err;
+    if (hot_reload_check) {
+        const uint64_t hash_before = graph.compute_state_hash();
+        std::string err;
+        reload_valid_ok = graph.reload_from_json(canonical_json, &err).has_value();
+        const std::string corrupt = R"({"schema_version":1,"name":"bad","unknown_key":1,"stages":[]})";
+        const auto bad_res = graph.reload_from_json(corrupt, &reload_fallback_err);
+        reload_fallback_ok = (!bad_res.has_value() && graph.compute_state_hash() == hash_before);
+        if (!reload_valid_ok || !reload_fallback_ok) {
+            return fail_vfx("hot_reload_failed", "Hot-reload or fallback invariant failed");
+        }
+    }
+
+    const auto st = graph.stats();
+    const uint64_t state_hash = graph.compute_state_hash();
+    graph.clear();
+    const size_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+
+    if (json_mode) {
+        JsonValue out = JsonValue::make_object();
+        out.set("ok", true);
+        out.set("command", "vfx-inspect");
+        out.set("asset", asset_path_str);
+        out.set("name", asset.name);
+        out.set("schema_version", asset.schema_version);
+        out.set("seed", asset.seed);
+        out.set("looping", asset.looping);
+        out.set("max_total_particles", asset.max_total_particles);
+        out.set("max_sub_emitter_depth", asset.max_sub_emitter_depth);
+        out.set("stage_count", st.stage_count);
+        out.set("simulated_ticks", sim_ticks);
+        out.set("dt", dt_sec);
+        out.set("total_alive", st.total_alive);
+        out.set("billboard_alive", st.billboard_alive);
+        out.set("mesh_alive", st.mesh_alive);
+        out.set("active_ribbons", st.active_ribbons);
+        out.set("ribbon_verts", st.ribbon_verts);
+        out.set("total_spawned", st.total_spawned);
+        out.set("collision_events", st.collision_events);
+        out.set("sub_emitter_events", st.sub_emitter_events);
+        out.set("state_hash", std::format("0x{:016x}", state_hash));
+        out.set("hot_reload_checked", hot_reload_check);
+        if (hot_reload_check) {
+            out.set("hot_reload_valid_ok", reload_valid_ok);
+            out.set("hot_reload_fallback_ok", reload_fallback_ok);
+            out.set("hot_reload_fallback_error", reload_fallback_err);
+        }
+        JsonValue dep_arr = JsonValue::make_array();
+        for (const std::string& d : deps) dep_arr.array_val.push_back(JsonValue(d));
+        out.set("dependencies", std::move(dep_arr));
+        JsonValue stages_arr = JsonValue::make_array();
+        for (const auto& s : asset.stages) {
+            JsonValue sj = JsonValue::make_object();
+            sj.set("name", s.name);
+            sj.set("render_mode", std::string(stratum::particles::vfx_render_mode_to_string(s.render_mode)));
+            sj.set("shape", std::string(stratum::particles::vfx_shape_to_string(s.shape)));
+            sj.set("max_particles", s.max_particles);
+            sj.set("spawn_rate", static_cast<double>(s.spawn_rate));
+            sj.set("curl_strength", static_cast<double>(s.force_field.curl_strength));
+            sj.set("soft_fade_dist", static_cast<double>(s.soft_fade_dist));
+            sj.set("collision_enabled", s.collision.enabled);
+            sj.set("sub_emitter_count", static_cast<uint64_t>(s.sub_emitters.size()));
+            stages_arr.array_val.push_back(std::move(sj));
+        }
+        out.set("stages", std::move(stages_arr));
+        out.set("live_bytes", static_cast<uint64_t>(live_bytes));
+        std::puts(stratum::scene::dump_json(out, 2).c_str());
+        std::fflush(stdout);
+    } else {
+        std::fprintf(stdout,
+            "vfx-inspect: %s (v%u, stages=%u, ticks=%u, alive=%u, col=%llu, sub=%llu, rib_verts=%u, mesh=%u, hash=0x%016llx)\n",
+            asset.name.c_str(), asset.schema_version, st.stage_count, sim_ticks,
+            st.total_alive,
+            static_cast<unsigned long long>(st.collision_events),
+            static_cast<unsigned long long>(st.sub_emitter_events),
+            st.ribbon_verts, st.mesh_alive,
+            static_cast<unsigned long long>(state_hash));
+    }
+    return 0;
+}
+
 int cmd_pcg_generate(int argc, char** argv) {
     bool json_out = false;
     for (int i = 2; i < argc; ++i) {
@@ -8456,6 +8653,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "pcg-generate") {
         return cmd_pcg_generate(sub_argc, sub_argv);
+    }
+
+    if (cmd == "vfx-inspect") {
+        return cmd_vfx_inspect(sub_argc, sub_argv);
     }
 
     if (!global_plugins.empty()) {

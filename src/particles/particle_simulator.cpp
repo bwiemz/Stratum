@@ -1,4 +1,5 @@
 #include "stratum/particles/particle_simulator.hpp"
+#include "stratum/particles/vfx_graph.hpp"
 
 #include "stratum/core/hash.hpp"
 #include "stratum/core/profiler.hpp"
@@ -320,6 +321,20 @@ void RibbonTrail::build_mesh(Vec3 camera_pos,
 // ParticleSystemCpu
 // ============================================================================
 
+ParticleSystemCpu::VfxGraphBinding::VfxGraphBinding() = default;
+ParticleSystemCpu::VfxGraphBinding::~VfxGraphBinding() = default;
+ParticleSystemCpu::VfxGraphBinding::VfxGraphBinding(VfxGraphBinding&&) noexcept = default;
+ParticleSystemCpu::VfxGraphBinding& ParticleSystemCpu::VfxGraphBinding::operator=(VfxGraphBinding&&) noexcept = default;
+
+ParticleSystemCpu::ParticleSystemCpu() = default;
+
+ParticleSystemCpu::~ParticleSystemCpu() {
+    clear();
+}
+
+ParticleSystemCpu::ParticleSystemCpu(ParticleSystemCpu&&) noexcept = default;
+ParticleSystemCpu& ParticleSystemCpu::operator=(ParticleSystemCpu&&) noexcept = default;
+
 void ParticleSystemCpu::clear() noexcept {
     for (EmitterRuntime& em : emitters_) {
         em.particles.clear();
@@ -329,6 +344,7 @@ void ParticleSystemCpu::clear() noexcept {
     emitters_.clear();
     pre_sync_entity_bursts_.clear();
     pre_sync_name_bursts_.clear();
+    vfx_graphs_.clear();
 }
 
 Vec3 ParticleSystemCpu::sanitize_gravity(Vec3 world_gravity) noexcept {
@@ -924,7 +940,10 @@ void ParticleSystemCpu::step_emitter(
     em.alive_count = alive;
 }
 
-void ParticleSystemCpu::step(const ecs::World& world, float dt, Vec3 world_gravity) {
+void ParticleSystemCpu::step(const ecs::World& world,
+                             float dt,
+                             Vec3 world_gravity,
+                             const VfxCollisionQuery* collision_query) {
     STRATUM_PROFILE_CAT("ParticleSystemCpu::step", "particles");
     sync_from_ecs(world);
     if (!std::isfinite(dt) || dt <= 0.0f) {
@@ -964,6 +983,125 @@ void ParticleSystemCpu::step(const ecs::World& world, float dt, Vec3 world_gravi
                 target.alive_count = alive;
                 break;
             }
+        }
+    }
+
+    // Advance attached multi-stage .stvfx graphs in canonical order
+    if (!vfx_graphs_.empty()) {
+        for (size_t i = vfx_graphs_.size(); i > 0u; --i) {
+            VfxGraphBinding& b = vfx_graphs_[i - 1u];
+            if (!b.graph || (b.entity.is_valid() && !world.is_alive(b.entity))) {
+                vfx_graphs_.erase(vfx_graphs_.begin() + static_cast<std::ptrdiff_t>(i - 1u));
+            } else if (b.entity.is_valid()) {
+                if (const auto* pid = world.get<ecs::PersistentIdComponent>(b.entity); pid && pid->is_valid()) {
+                    b.pid_hi = pid->hi;
+                    b.pid_lo = pid->lo;
+                }
+                if (const auto* nc = world.get<ecs::NameComponent>(b.entity); nc && !nc->view().empty()) {
+                    b.entity_name = std::string(nc->view());
+                }
+                if (b.pid_hi == 0ULL && b.pid_lo == 0ULL && !b.entity_name.empty()) {
+                    derive_dynamic_persistent_id(b.entity_name, b.pid_hi, b.pid_lo);
+                }
+            }
+        }
+        std::sort(vfx_graphs_.begin(), vfx_graphs_.end(),
+                  [](const VfxGraphBinding& a, const VfxGraphBinding& b) {
+                      if (a.pid_hi != b.pid_hi) return a.pid_hi < b.pid_hi;
+                      if (a.pid_lo != b.pid_lo) return a.pid_lo < b.pid_lo;
+                      if (a.entity_name != b.entity_name) return a.entity_name < b.entity_name;
+                      return a.entity.packed() < b.entity.packed();
+                  });
+        for (VfxGraphBinding& b : vfx_graphs_) {
+            if (b.entity.is_valid() && world.is_alive(b.entity)) {
+                if (const auto* tf = world.get<ecs::TransformComponent>(b.entity)) {
+                    Mat4 wm{Mat4::identity()};
+                    Vec3 wp = Vec3::zero();
+                    Quat wr = Quat::identity();
+                    extract_world_transform(world, b.entity, *tf, wm, wp, wr);
+                    b.graph->set_origin(wp, wr);
+                }
+            }
+            b.graph->step(dt, safe_gravity, collision_query);
+        }
+    }
+}
+
+Status ParticleSystemCpu::attach_vfx_graph(ecs::Entity entity, VfxAsset asset, std::string source_uri) {
+    auto inst = std::make_unique<VfxGraphInstance>();
+    if (auto st = inst->init(std::move(asset)); !st) {
+        return st;
+    }
+    for (VfxGraphBinding& b : vfx_graphs_) {
+        if (b.entity == entity) {
+            b.source_uri = std::move(source_uri);
+            b.graph = std::move(inst);
+            return {};
+        }
+    }
+    VfxGraphBinding binding{};
+    binding.entity = entity;
+    binding.source_uri = std::move(source_uri);
+    binding.graph = std::move(inst);
+    vfx_graphs_.push_back(std::move(binding));
+    return {};
+}
+
+bool ParticleSystemCpu::detach_vfx_graph(ecs::Entity entity) noexcept {
+    for (size_t i = 0u; i < vfx_graphs_.size(); ++i) {
+        if (vfx_graphs_[i].entity == entity) {
+            vfx_graphs_.erase(vfx_graphs_.begin() + static_cast<std::ptrdiff_t>(i));
+            return true;
+        }
+    }
+    return false;
+}
+
+Status ParticleSystemCpu::reload_vfx_graph_from_json(ecs::Entity entity,
+                                                     std::string_view json_text,
+                                                     std::string* out_error) {
+    VfxGraphInstance* g = find_vfx_graph(entity);
+    if (!g) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "No .stvfx graph attached to entity"));
+    }
+    return g->reload_from_json(json_text, out_error);
+}
+
+Status ParticleSystemCpu::reload_vfx_graph_from_file(ecs::Entity entity,
+                                                     const std::filesystem::path& path,
+                                                     std::string* out_error) {
+    VfxGraphInstance* g = find_vfx_graph(entity);
+    if (!g) {
+        return std::unexpected(make_error(ErrorCode::NotFound, "No .stvfx graph attached to entity"));
+    }
+    return g->reload_from_file(path, out_error);
+}
+
+VfxGraphInstance* ParticleSystemCpu::find_vfx_graph(ecs::Entity entity) noexcept {
+    for (VfxGraphBinding& b : vfx_graphs_) {
+        if (b.entity == entity) return b.graph.get();
+    }
+    return nullptr;
+}
+
+const VfxGraphInstance* ParticleSystemCpu::find_vfx_graph(ecs::Entity entity) const noexcept {
+    for (const VfxGraphBinding& b : vfx_graphs_) {
+        if (b.entity == entity) return b.graph.get();
+    }
+    return nullptr;
+}
+
+void ParticleSystemCpu::build_vfx_render_data(Vec3 camera_pos,
+                                              ParticleRenderData& out_particles,
+                                              ParticleVec<VfxMeshParticleInstance>& out_meshes,
+                                              bool clear_outputs) const {
+    if (clear_outputs) {
+        out_particles.clear();
+        out_meshes.clear();
+    }
+    for (const VfxGraphBinding& b : vfx_graphs_) {
+        if (b.graph) {
+            b.graph->build_render_data(camera_pos, out_particles, out_meshes, false);
         }
     }
 }
@@ -1189,6 +1327,14 @@ uint64_t ParticleSystemCpu::compute_state_hash(const ecs::World* world) const no
             mix_str(nm);
             mix_burst(pb);
         }
+        if (!vfx_graphs_.empty()) {
+            fnv_mix_u32(h, static_cast<uint32_t>(vfx_graphs_.size()));
+            for (const VfxGraphBinding& b : vfx_graphs_) {
+                if (b.graph) {
+                    fnv_mix_u64(h, b.graph->compute_state_hash());
+                }
+            }
+        }
     } catch (...) {
     }
     return h;
@@ -1236,6 +1382,27 @@ ParticleSystemSnapshot ParticleSystemCpu::capture_snapshot(const ecs::World& wor
         snap.pre_sync_entity_bursts.push_back(std::move(sb));
     }
     snap.pre_sync_name_bursts = pre_sync_name_bursts_;
+    snap.vfx_graphs.reserve(vfx_graphs_.size());
+    for (const VfxGraphBinding& b : vfx_graphs_) {
+        if (!b.graph) continue;
+        ParticleSystemSnapshot::SavedVfxGraph sg{};
+        sg.entity = b.entity;
+        sg.pid_hi = b.pid_hi;
+        sg.pid_lo = b.pid_lo;
+        sg.entity_name = b.entity_name;
+        sg.source_uri = b.source_uri;
+        if (b.entity.is_valid() && world.is_alive(b.entity)) {
+            if (const auto* pid = world.get<ecs::PersistentIdComponent>(b.entity); pid && pid->is_valid()) {
+                sg.pid_hi = pid->hi;
+                sg.pid_lo = pid->lo;
+            }
+            if (const auto* nc = world.get<ecs::NameComponent>(b.entity); nc && !nc->view().empty()) {
+                sg.entity_name = std::string(nc->view());
+            }
+        }
+        sg.graph_snapshot = std::make_shared<VfxGraphInstance::Snapshot>(b.graph->capture_snapshot());
+        snap.vfx_graphs.push_back(std::move(sg));
+    }
     snap.session_rng_seed = session_rng_seed_;
     return snap;
 }
@@ -1328,6 +1495,19 @@ void ParticleSystemCpu::restore_snapshot(const ParticleSystemSnapshot& snap, con
         pre_sync_entity_bursts_.emplace_back(resolved, sb.burst);
     }
     pre_sync_name_bursts_ = snap.pre_sync_name_bursts;
+    vfx_graphs_.reserve(snap.vfx_graphs.size());
+    for (const auto& sg : snap.vfx_graphs) {
+        if (!sg.graph_snapshot) continue;
+        VfxGraphBinding b{};
+        b.entity = resolve_entity(sg.entity, sg.pid_hi, sg.pid_lo, sg.entity_name);
+        b.pid_hi = sg.pid_hi;
+        b.pid_lo = sg.pid_lo;
+        b.entity_name = sg.entity_name;
+        b.source_uri = sg.source_uri;
+        b.graph = std::make_unique<VfxGraphInstance>();
+        b.graph->restore_snapshot(*std::static_pointer_cast<const VfxGraphInstance::Snapshot>(sg.graph_snapshot));
+        vfx_graphs_.push_back(std::move(b));
+    }
 }
 
 void ParticleSystemCpu::rebase_origin(Vec3 local_shift) noexcept {
@@ -1366,6 +1546,11 @@ void ParticleSystemCpu::rebase_origin(Vec3 local_shift) noexcept {
     for (auto& [_, b] : pre_sync_name_bursts_) {
         if (b.has_override_pos) {
             b.override_pos += local_shift;
+        }
+    }
+    for (VfxGraphBinding& b : vfx_graphs_) {
+        if (b.graph) {
+            b.graph->rebase_origin(local_shift);
         }
     }
 }

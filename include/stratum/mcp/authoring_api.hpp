@@ -494,6 +494,8 @@ private:
     [[nodiscard]] Result<scene::JsonValue> tool_material_debug(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_sequence_inspect(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_sequence_edit(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_vfx_inspect(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_vfx_edit(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_schema_components(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_diagnostic_snapshot(const scene::JsonValue& args);
 

@@ -22,6 +22,7 @@
 #include "stratum/scene/scene_builder.hpp"
 #include "stratum/scene/scene_revision.hpp"
 #include "stratum/scene/sequence.hpp"
+#include "stratum/particles/vfx_graph.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1124,6 +1125,7 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
     std::unordered_map<std::string, PackedAssetInfo> packed_scripts;
     std::unordered_map<std::string, PackedAssetInfo> packed_terrain;
     std::unordered_map<std::string, PackedAssetInfo> packed_materials;
+    std::unordered_map<std::string, PackedAssetInfo> packed_vfx;
     std::unordered_map<std::string, PackedAssetInfo> packed_anim_graphs;
     std::unordered_map<std::string, PackedAssetInfo> packed_behavior_trees;
     std::unordered_map<std::string, PackedAssetInfo> packed_sequences;
@@ -1628,6 +1630,63 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         return {};
     };
 
+    auto pack_vfx_uri = [&](std::string& vfx_uri,
+                            const std::filesystem::path& cur_base_dir,
+                            bool strip_assets_prefix) -> Status {
+        if (vfx_uri.empty() || vfx_uri.starts_with("proc://")) return {};
+        auto src_res = resolve_scene_dep_path(vfx_uri, cur_base_dir, &db);
+        if (!src_res) {
+            return std::unexpected(src_res.error());
+        }
+        const std::string canon = canonical_dep_key(*src_res);
+        auto it = packed_vfx.find(canon);
+        if (it == packed_vfx.end()) {
+            auto asset_res = particles::load_stvfx_file(*src_res);
+            if (!asset_res) {
+                return std::unexpected(asset_res.error());
+            }
+            particles::VfxAsset packed_asset = std::move(*asset_res);
+            const std::filesystem::path vfx_dir = src_res->parent_path();
+            for (particles::VfxEmitterStage& st : packed_asset.stages) {
+                if (!st.texture_uri.empty() && !st.texture_uri.starts_with("proc://") && !st.texture_uri.starts_with("tex://")) {
+                    if (auto ts = pack_texture_slot(st.texture_uri, true, vfx_dir, true); !ts) {
+                        return ts;
+                    }
+                }
+                if (!st.mesh.mesh_uri.empty() && !st.mesh.mesh_uri.starts_with("proc://")) {
+                    if (auto ms = pack_mesh_uri(st.mesh.mesh_uri, vfx_dir, true); !ms) {
+                        return ms;
+                    }
+                }
+            }
+            const assets::AssetRecord* db_rec = db.find_by_path(*src_res);
+            const uint64_t vfx_id = fnv1a_64("vfx:" + canon);
+            const std::string safe_stem = sanitize_filename(src_res->stem().string());
+            const std::string filename = std::format("{}_{:016x}.stvfx", safe_stem, vfx_id);
+            const std::string rel_path = "assets/" + filename;
+            const std::filesystem::path packed_path = assets_dir / filename;
+            if (auto sv = particles::save_stvfx_atomic(packed_path, packed_asset); !sv) {
+                return sv;
+            }
+            std::error_code sz_ec;
+            const uint64_t bytes = std::filesystem::file_size(packed_path, sz_ec);
+            PackedAssetInfo info{};
+            info.id = vfx_id;
+            info.uuid = db_rec ? db_rec->uuid.to_string() : std::string{};
+            info.type = "vfx";
+            info.source_uri = vfx_uri;
+            info.packed_rel_path = rel_path;
+            info.content_hash = db_rec ? db_rec->meta.content_hash : 0ULL;
+            info.format = "stvfx";
+            info.dependencies = collect_dep_uuids(db_rec);
+            info.byte_size = sz_ec ? 0ULL : bytes;
+            it = packed_vfx.emplace(canon, info).first;
+            packed_list.push_back(std::move(info));
+        }
+        vfx_uri = format_packed_uri(it->second.packed_rel_path, strip_assets_prefix);
+        return {};
+    };
+
     auto pack_entity_assets = [&](scene::SceneEntity& e,
                                   const std::filesystem::path& cur_base_dir,
                                   bool strip_assets_prefix) -> Status {
@@ -1657,6 +1716,9 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         }
         if (e.ai_agent && !e.ai_agent->behavior_tree_uri.empty()) {
             if (auto st = pack_copied_dep(e.ai_agent->behavior_tree_uri, "behavior_tree", packed_behavior_trees, cur_base_dir, strip_assets_prefix); !st) return st;
+        }
+        if (e.particle_emitter && !e.particle_emitter->vfx_uri.empty()) {
+            if (auto st = pack_vfx_uri(e.particle_emitter->vfx_uri, cur_base_dir, strip_assets_prefix); !st) return st;
         }
         if (e.terrain) {
             if (!e.terrain->heightmap_uri.empty()) {
@@ -1716,6 +1778,9 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
             if (ov.field_path == "ai_agent.behavior_tree") {
                 return pack_copied_dep(ov.value.string_val, "behavior_tree", packed_behavior_trees, cur_base_dir, strip_assets_prefix);
             }
+            if (ov.field_path == "particle_emitter.vfx_uri" || ov.field_path == "particle_emitter.vfx") {
+                return pack_vfx_uri(ov.value.string_val, cur_base_dir, strip_assets_prefix);
+            }
             if (ov.field_path == "terrain.heightmap_uri" || ov.field_path == "terrain.heightmap" ||
                 ov.field_path == "foliage.foliage_uri" || ov.field_path == "foliage.uri") {
                 return pack_copied_dep(ov.value.string_val, "terrain", packed_terrain, cur_base_dir, strip_assets_prefix);
@@ -1759,6 +1824,10 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
             } else if (ov.field_path == "ai_agent") {
                 if (auto* bt = ov.value.find("behavior_tree"); bt && bt->is_string() && !bt->string_val.empty()) {
                     if (auto st = pack_copied_dep(bt->string_val, "behavior_tree", packed_behavior_trees, cur_base_dir, strip_assets_prefix); !st) return st;
+                }
+            } else if (ov.field_path == "particle_emitter") {
+                if (auto* vu = ov.value.find("vfx_uri"); vu && vu->is_string() && !vu->string_val.empty()) {
+                    if (auto st = pack_vfx_uri(vu->string_val, cur_base_dir, strip_assets_prefix); !st) return st;
                 }
             }
         }

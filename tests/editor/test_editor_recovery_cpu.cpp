@@ -1202,9 +1202,9 @@ STRATUM_TEST(recovery_journal_mcp_tools_and_negative_cli_json) {
             scene_path, base_doc, scene::SceneWriteCondition::must_be_absent(), &rev0).has_value());
         const std::string orig_disk = read_all_bytes(scene_path);
 
-        // Verify built-in MCP tool count == 32 & both tools registered
+        // Verify built-in MCP tool count == 34 & both tools registered
         const auto defs = mcp::AuthoringSession::tool_definitions();
-        STRATUM_EXPECT_EQ(defs.size(), 32u);
+        STRATUM_EXPECT_EQ(defs.size(), 34u);
         STRATUM_EXPECT_TRUE(mcp::AuthoringSession::is_known_tool("editor.journal_status"));
         STRATUM_EXPECT_TRUE(mcp::AuthoringSession::is_known_tool("editor.recover"));
 

@@ -1107,7 +1107,7 @@ STRATUM_TEST(dual_game_relocated_cooked_bundles_aether_and_solaris) {
 
     // ---- MCP project.package enrichment & tool count invariant (30 built-in tools) ----
     {
-        STRATUM_EXPECT_EQ(stratum::mcp::AuthoringSession::tool_definitions().size(), 32u);
+        STRATUM_EXPECT_EQ(stratum::mcp::AuthoringSession::tool_definitions().size(), 34u);
 
         const fs::path mcp_proj = tmp.path / "mcp_proj";
         write_bytes(mcp_proj / "assets" / "used.ppm", make_ppm_8x8(180u, 90u, 45u));

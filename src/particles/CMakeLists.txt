@@ -1,5 +1,6 @@
 add_library(stratum_particles_core STATIC
     particle_simulator.cpp
+    vfx_graph.cpp
 )
 
 add_library(Stratum::stratum_particles_core ALIAS stratum_particles_core)

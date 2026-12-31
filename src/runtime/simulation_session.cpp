@@ -7,6 +7,7 @@
 #include "stratum/core/os.hpp"
 #include "stratum/core/profiler.hpp"
 #include "stratum/ecs/components.hpp"
+#include "stratum/particles/vfx_physics.hpp"
 #include "stratum/physics/cloth_sim.hpp"
 #include "stratum/physics/hair_sim.hpp"
 #include "stratum/scene/prefab.hpp"
@@ -1840,7 +1841,11 @@ Status SimulationSession::rebuild_scheduler() {
             .main_thread_only(false)
             .execute([this](ecs::SystemContext& ctx) {
                 if (config_.enable_particles) {
-                    particles_.step(world_, ctx.dt, Vec3(scene_doc_.settings.gravity));
+                    particles::VfxPhysicsWorldQueryState qstate{};
+                    qstate.world = &physics_;
+                    const particles::VfxCollisionQuery phys_q =
+                        particles::make_physics_vfx_collision_query(qstate);
+                    particles_.step(world_, ctx.dt, Vec3(scene_doc_.settings.gravity), &phys_q);
                 }
             }).build()); !st) return st;
 

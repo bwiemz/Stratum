@@ -1,4 +1,5 @@
 #include "stratum/assets/asset_database.hpp"
+#include "stratum/assets/dependency_graph.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/assets/gltf_scene.hpp"
 
@@ -117,7 +118,7 @@ std::vector<std::string> extract_stscene_deps_builtin(const std::filesystem::pat
     const std::string& src = *text_res;
     static constexpr std::string_view kKeys[] = {
         "mesh", "albedo_tex", "normal_tex", "orm_tex", "emissive_tex", "uri", "prefab", "base",
-        "material_graph", "anim_graph", "behavior_tree", "texture", "texture_uri",
+        "material_graph", "anim_graph", "behavior_tree", "texture", "texture_uri", "vfx_uri",
         "clip", "clip_uri", "intro_sequence", "intro_sequence_uri"
     };
 
@@ -431,6 +432,17 @@ Status AssetDatabase::scan(const std::filesystem::path& project_root,
             }
         } else if (ext == ".stseq") {
             discovered_deps = extract_stscene_deps_builtin(abs_p);
+        } else if (ext == ".stvfx") {
+            if (auto eres = extract_asset_file_references(abs_p, AssetType::Vfx)) {
+                for (const AssetDependencyEdge& edge : *eres) {
+                    if (!edge.raw_uri.empty()) {
+                        discovered_deps.push_back(edge.raw_uri);
+                    }
+                }
+                std::sort(discovered_deps.begin(), discovered_deps.end());
+                discovered_deps.erase(std::unique(discovered_deps.begin(), discovered_deps.end()),
+                                      discovered_deps.end());
+            }
         }
 
         AssetMeta meta{};

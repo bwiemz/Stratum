@@ -6,6 +6,7 @@
 #include "stratum/ecs/world.hpp"
 #include "stratum/particles/particle_simulator.hpp"
 #include "stratum/particles/particle_types.hpp"
+#include "stratum/particles/vfx_graph.hpp"
 #include "stratum/rhi/vk_abi.hpp"
 #include "stratum/rhi/vk_device.hpp"
 
@@ -22,6 +23,8 @@ struct ParticleGpuStats {
     uint64_t gpu_sub_emits_total = 0u;
     uint32_t active_emitters = 0u;
     uint32_t ribbon_verts = 0u;
+    uint32_t vfx_mesh_particles = 0u;
+    uint32_t vfx_billboards_uploaded = 0u;
 };
 
 struct ParticleRendererInit {
@@ -70,7 +73,10 @@ public:
         bool particles_enabled,
         const particles::ParticleSystemCpu* external_cpu_particles,
         const std::unordered_map<uint64_t, uint32_t>& asset_to_bindless_slot,
-        bool& out_pool_resized);
+        bool& out_pool_resized,
+        bool camera_relative = false,
+        WorldCoord3 cam_world_m = WorldCoord3{0.0, 0.0, 0.0},
+        WorldCoord3 world_origin_m = WorldCoord3{0.0, 0.0, 0.0});
 
     // Records GPU compute simulation dispatches (shaders/particles.comp) into `cmd`.
     void record_compute(VkCommandBuffer cmd, uint32_t frame_slot);
@@ -154,12 +160,16 @@ private:
         rhi::GpuBuffer cpu_upload_buf{};
         uint32_t cpu_upload_cap = 0u;
 
+        rhi::GpuBuffer mesh_inst_buf{};
+        uint32_t mesh_inst_cap = 0u;
+
         rhi::GpuBuffer stats_readback_buf{};
         bool stats_submitted = false;
         bool gpu_stats_copied = false;
 
         VkDescriptorSet sim_set = VK_NULL_HANDLE;
         VkDescriptorSet draw_set = VK_NULL_HANDLE;
+        VkDescriptorSet mesh_set = VK_NULL_HANDLE;
 
         std::vector<particles::GpuEmitterSimParams> cpu_sim_params;
         std::vector<ComputeDispatchItem> dispatches;
@@ -175,6 +185,8 @@ private:
         uint32_t active_emitters_this_frame = 0u;
         uint32_t cpu_uploaded_alive = 0u;
         uint64_t cpu_uploaded_sub_emits = 0u;
+        uint32_t mesh_inst_count = 0u;
+        uint32_t vfx_billboard_count = 0u;
         bool has_any_draws = false;
     };
 
@@ -183,7 +195,8 @@ private:
                                               uint32_t req_params,
                                               uint32_t req_ribbon_verts,
                                               uint32_t req_ribbon_indices,
-                                              uint32_t req_cpu_upload_particles = 0u);
+                                              uint32_t req_cpu_upload_particles = 0u,
+                                              uint32_t req_mesh_instances = 0u);
     void write_descriptors(uint32_t slot);
 
     rhi::VkContext* ctx_ = nullptr;
@@ -197,11 +210,18 @@ private:
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout sim_set_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout draw_set_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout mesh_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout sim_pipe_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout draw_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout mesh_pipe_layout_ = VK_NULL_HANDLE;
     VkPipeline sim_pipeline_ = VK_NULL_HANDLE;
     VkPipeline additive_pipeline_ = VK_NULL_HANDLE;
     VkPipeline alpha_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline mesh_pipeline_ = VK_NULL_HANDLE;
+
+    rhi::GpuBuffer shard_vtx_buf_{};
+    rhi::GpuBuffer shard_idx_buf_{};
+    uint32_t shard_index_count_ = 0u;
 
     rhi::GpuBuffer particle_pool_buf_{};
     uint32_t particle_pool_capacity_ = 0u;
@@ -223,6 +243,8 @@ private:
     particles::ParticleVec<uint32_t> add_rib_indices_;
     particles::ParticleVec<particles::RibbonVertex> alpha_rib_verts_;
     particles::ParticleVec<uint32_t> alpha_rib_indices_;
+    particles::ParticleVec<particles::VfxMeshParticleInstance> vfx_mesh_staging_;
+    particles::ParticleVec<particles::GpuParticle> vfx_bb_staging_;
 
     ParticleGpuStats gpu_stats_{};
     bool initialized_ = false;

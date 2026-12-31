@@ -114,7 +114,7 @@ uint64_t compute_asset_cook_key(const AssetDatabase& db,
     if (rec.type == AssetType::Mesh || rec.type == AssetType::Skeleton ||
         rec.type == AssetType::Prefab || rec.type == AssetType::Material ||
         rec.type == AssetType::AnimGraph || rec.type == AssetType::BehaviorTree ||
-        rec.type == AssetType::Sequence) {
+        rec.type == AssetType::Sequence || rec.type == AssetType::Vfx) {
         std::vector<AssetUuid> deps = db.dependencies_of(rec.uuid, true);
         std::sort(deps.begin(), deps.end());
         for (const AssetUuid& dep_id : deps) {

@@ -86,7 +86,9 @@ void main() {
     if (in_is_ribbon > 0.5) {
         float edge = 1.0 - abs(in_uv.y * 2.0 - 1.0);
         float mask = smoothstep(0.0, 0.45, edge);
-        float core = (pc.blend_mode == 0u) ? (1.0 + 1.15 * smoothstep(0.35, 1.0, edge)) : 1.0;
+        float scroll_u = fract(in_uv.x);
+        float pulse = 0.72 + 0.28 * sin(scroll_u * 6.28318530718 * 3.0);
+        float core = (pc.blend_mode == 0u) ? ((1.0 + 1.15 * smoothstep(0.35, 1.0, edge)) * pulse) : pulse;
         rgb *= core;
         alpha *= mask * soft_fade;
     } else if (pc.tex_slot == 0u) {

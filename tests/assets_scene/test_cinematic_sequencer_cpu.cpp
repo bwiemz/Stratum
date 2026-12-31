@@ -706,7 +706,7 @@ STRATUM_TEST(rank12_timeline_ui_helpers_undo_merge_and_mcp_tools) {
         scfg.headless = true;
         STRATUM_EXPECT_TRUE(sess.init(scfg).has_value());
 
-        STRATUM_EXPECT_EQ(mcp::AuthoringSession::tool_definitions().size(), 32u);
+        STRATUM_EXPECT_EQ(mcp::AuthoringSession::tool_definitions().size(), 34u);
 
         scene::JsonValue ins_args = scene::JsonValue::make_object();
         ins_args.set("path", seq_path.string());

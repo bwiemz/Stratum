@@ -85,6 +85,9 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/sequences"
         "$<TARGET_FILE_DIR:aether_citadel>/sequences"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/vfx"
+        "$<TARGET_FILE_DIR:aether_citadel>/vfx"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/quests"
         "$<TARGET_FILE_DIR:aether_citadel>/quests"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory

@@ -89,8 +89,13 @@ void rebase_entity_uris(SceneEntity& e,
     if (e.ai_agent && !e.ai_agent->behavior_tree_uri.empty()) {
         e.ai_agent->behavior_tree_uri = rebase_relative_uri(e.ai_agent->behavior_tree_uri, from_dir, to_dir);
     }
-    if (e.particle_emitter && !e.particle_emitter->texture_uri.empty()) {
-        e.particle_emitter->texture_uri = rebase_relative_uri(e.particle_emitter->texture_uri, from_dir, to_dir);
+    if (e.particle_emitter) {
+        if (!e.particle_emitter->texture_uri.empty()) {
+            e.particle_emitter->texture_uri = rebase_relative_uri(e.particle_emitter->texture_uri, from_dir, to_dir);
+        }
+        if (!e.particle_emitter->vfx_uri.empty()) {
+            e.particle_emitter->vfx_uri = rebase_relative_uri(e.particle_emitter->vfx_uri, from_dir, to_dir);
+        }
     }
     if (e.terrain) {
         if (!e.terrain->heightmap_uri.empty()) {
@@ -822,6 +827,7 @@ std::vector<std::string> extract_prefab_dependencies(const PrefabDocument& doc) 
              ov.field_path == "skeleton.anim_graph" ||
              ov.field_path == "ai_agent.behavior_tree" ||
              ov.field_path == "particle_emitter.texture_uri" ||
+             ov.field_path == "particle_emitter.vfx_uri" ||
              ov.field_path == "terrain.heightmap_uri" ||
              ov.field_path == "terrain.heightmap" ||
              ov.field_path == "foliage.foliage_uri" ||
@@ -834,6 +840,7 @@ std::vector<std::string> extract_prefab_dependencies(const PrefabDocument& doc) 
             if (const auto* u = ov.value.find("anim_graph"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("behavior_tree"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("texture_uri"); u && u->is_string()) add_dep(u->string_val);
+            if (const auto* u = ov.value.find("vfx_uri"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("heightmap_uri"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("foliage_uri"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("albedo_tex"); u && u->is_string()) add_dep(u->string_val);
@@ -893,6 +900,10 @@ Status apply_prefab_override(SceneEntity& entity,
         }
         if (fp == "particle_emitter") {
             entity.particle_emitter.reset();
+            return {};
+        }
+        if (fp == "particle_emitter.vfx_uri" || fp == "particle_emitter.vfx") {
+            if (entity.particle_emitter) entity.particle_emitter->vfx_uri.clear();
             return {};
         }
         if (fp == "audio") {
@@ -1511,6 +1522,7 @@ Status apply_prefab_override(SceneEntity& entity,
         if (sub == "ribbon_width_start") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->ribbon_width_start = *r; return {}; }
         if (sub == "ribbon_width_end") { auto r = json_val_to_f1(ov.value, fp); if (!r) return std::unexpected(r.error()); entity.particle_emitter->ribbon_width_end = *r; return {}; }
         if (sub == "texture_uri" && ov.value.is_string()) { entity.particle_emitter->texture_uri = maybe_rebase(ov.value.string_val); return {}; }
+        if ((sub == "vfx_uri" || sub == "vfx") && ov.value.is_string()) { entity.particle_emitter->vfx_uri = maybe_rebase(ov.value.string_val); return {}; }
         if (sub == "looping" && ov.value.is_bool()) { entity.particle_emitter->looping = ov.value.bool_val; return {}; }
         if (sub == "enabled" && ov.value.is_bool()) { entity.particle_emitter->enabled = ov.value.bool_val; return {}; }
         if (sub == "use_gpu_compute" && ov.value.is_bool()) { entity.particle_emitter->use_gpu_compute = ov.value.bool_val; return {}; }
