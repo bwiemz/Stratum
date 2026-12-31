@@ -27,6 +27,7 @@
 #include "stratum/scene/scene_migration.hpp"
 #include "stratum/scene/scene_transaction.hpp"
 #include "stratum/terrain/foliage.hpp"
+#include "stratum/world/collab_world.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3623,12 +3624,63 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("include_report", make_schema_prop("boolean", "Embed parsed snapshot JSON object in tool response (default false)"));
         defs.push_back({"diagnostic.snapshot", "Capture an atomic non-fatal .stcrash.json diagnostic snapshot with stack frames, crash breadcrumbs, MemoryTracker per-tag stats, process RSS, profiler summary, and recent logs", make_tool_schema(std::move(p))});
     }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("world_dir", make_schema_prop("string", "Collaborative world directory (defaults to session project_dir)"));
+        p.set("scope", make_schema_prop("string", "Lease scope: cell_layer | entity"));
+        p.set("cell_id", make_schema_prop("string", "Target partition cell identifier (e.g. cell_0_0)"));
+        p.set("layer_name", make_schema_prop("string", "Layer name (required for cell_layer; optional layer scope for entity)"));
+        p.set("entity_name", make_schema_prop("string", "Target entity name (required for entity scope)"));
+        p.set("author_id", make_schema_prop("string", "Author identifier acquiring the lease"));
+        p.set("session_id", make_schema_prop("string", "Optional session identifier for re-entrant renewal"));
+        p.set("ttl_ms", make_schema_prop("integer", "Lease TTL in milliseconds [100, 86400000] (default 300000)"));
+        p.set("hold_kernel_lock", make_schema_prop("boolean", "Hold OS kernel flock/LockFileEx handle in-process (default true)"));
+        defs.push_back({"world.lease_acquire", "Acquire a fine-grained kernel-backed CellLayer or Entity collaborative authoring lease without whole-world lock contention", make_tool_schema(std::move(p), {"scope", "cell_id", "author_id"})});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("world_dir", make_schema_prop("string", "Collaborative world directory (defaults to session project_dir)"));
+        p.set("lease_id", make_schema_prop("string", "Lease ID to release"));
+        p.set("author_id", make_schema_prop("string", "Author ID owning the lease"));
+        p.set("cell_id", make_schema_prop("string", "Optional cell_id hint"));
+        defs.push_back({"world.lease_release", "Release a fine-grained collaborative world authoring lease owned by author_id", make_tool_schema(std::move(p), {"lease_id", "author_id"})});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("world_dir", make_schema_prop("string", "Collaborative world directory (defaults to session project_dir)"));
+        p.set("cell_id", make_schema_prop("string", "Optional cell_id filter"));
+        p.set("layer_name", make_schema_prop("string", "Optional layer_name filter"));
+        p.set("author_id", make_schema_prop("string", "Optional author_id filter"));
+        p.set("active_only", make_schema_prop("boolean", "List only active leases (default true)"));
+        p.set("include_layers", make_schema_prop("boolean", "Include discovered collaborative cell layers summary (default true)"));
+        defs.push_back({"world.lease_status", "Inspect active fine-grained collaborative leases and partitioned cell layer state", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("world_dir", make_schema_prop("string", "Collaborative world directory (defaults to session project_dir)"));
+        p.set("cell_id", make_schema_prop("string", "Target partition cell identifier (e.g. cell_0_0)"));
+        p.set("layer_name", make_schema_prop("string", "Target override layer name (e.g. architecture, lighting, gameplay_encounters, vfx_dressing)"));
+        p.set("author_id", make_schema_prop("string", "Author identifier committing the layer"));
+        p.set("session_id", make_schema_prop("string", "Optional session identifier"));
+        p.set("lease_id", make_schema_prop("string", "Optional active lease_id covering this cell/layer or entity"));
+        p.set("layer_priority", make_schema_prop("integer", "Optional explicit deterministic layer priority [-1000000, 1000000]"));
+        p.set("active", make_schema_prop("boolean", "Whether layer is active during cell composition (default true)"));
+        p.set("override_settings", make_schema_prop("boolean", "Apply layer scene.settings during cell composition (default false)"));
+        p.set("scene_path", make_schema_prop("string", "Optional path to .stscene file supplying layer contents"));
+        p.set("scene_dsl", make_schema_prop("string", "Optional inline .stscene DSL text supplying layer contents"));
+        p.set("scene", make_schema_prop("object", "Optional JSON SceneDocument object supplying layer contents"));
+        p.set("removed_entities", make_schema_prop("array", "Optional array of entity names to remove from lower layers"));
+        p.set("base_revision", make_schema_prop("string", "Expected disk layer revision ('sha256:<64-hex>') or '<absent>' for MustBeAbsent"));
+        p.set("policy", make_schema_prop("string", "Conflict policy: fail | merge | force (default fail)"));
+        p.set("resolutions", make_schema_prop("array", "Optional array of explicit conflict resolutions {entity_name, field_path, choice, manual_value}"));
+        defs.push_back({"world.layer_commit", "Atomically commit a partitioned .stlayer cell override with lease verification, 3-way merge, per-entity/per-field provenance, and conflict resolution", make_tool_schema(std::move(p), {"cell_id", "layer_name", "author_id"})});
+    }
 
     return defs;
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 39> kTools = {
+    static constexpr std::array<std::string_view, 43> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "asset.export_gltf", "asset.reimport_diff", "asset.query",
         "runtime.play", "runtime.step", "runtime.inspect",
@@ -3641,7 +3693,8 @@ bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
         "vfx.inspect", "vfx.edit",
         "debug.trace_entity", "debug.timeline_query", "debug.state_diff",
         "debug.why_failed", "debug.repro_bundle",
-        "schema.components", "diagnostic.snapshot"
+        "schema.components", "diagnostic.snapshot",
+        "world.lease_acquire", "world.lease_release", "world.lease_status", "world.layer_commit"
     };
     return std::find(kTools.begin(), kTools.end(), tool_name) != kTools.end();
 }
@@ -3719,6 +3772,10 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "debug.repro_bundle") return tool_debug_repro_bundle(a);
     if (tool_name == "schema.components") return tool_schema_components(a);
     if (tool_name == "diagnostic.snapshot") return tool_diagnostic_snapshot(a);
+    if (tool_name == "world.lease_acquire") return tool_world_lease_acquire(a);
+    if (tool_name == "world.lease_release") return tool_world_lease_release(a);
+    if (tool_name == "world.lease_status") return tool_world_lease_status(a);
+    if (tool_name == "world.layer_commit") return tool_world_layer_commit(a);
 
     if (plugin_manager_ && plugin_manager_->has_mcp_tool(tool_name)) {
         return plugin_manager_->call_mcp_tool(tool_name, a);
@@ -11128,6 +11185,531 @@ Result<JsonValue> AuthoringSession::tool_debug_repro_bundle(const JsonValue& arg
         files_arr.push_back(rf);
     }
     out.set("relative_files", std::move(files_arr));
+    return out;
+}
+
+// ============================================================================
+// Tools 40-43: Collaborative World Authoring (Rank 20 P2)
+//   world.lease_acquire | world.lease_release | world.lease_status | world.layer_commit
+// ============================================================================
+
+namespace {
+
+bool has_unsafe_path_traversal_or_ctrl(std::string_view p) noexcept {
+    if (p.empty()) return true;
+    for (char ch : p) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c < 0x20u || c == 0x7Fu) return true;
+    }
+    // Reject UNC network paths (\\server\share or //server/share)
+    if (p.size() >= 2u && ((p[0] == '\\' && p[1] == '\\') || (p[0] == '/' && p[1] == '/'))) {
+        return true;
+    }
+    // Reject Windows drive-relative paths (e.g. C:rel) and NTFS Alternate Data Streams (any ':' outside C:/ or C:\)
+    for (size_t i = 0u; i < p.size(); ++i) {
+        if (p[i] == ':') {
+            const bool valid_drive_abs = (i == 1u) &&
+                                         std::isalpha(static_cast<unsigned char>(p[0])) &&
+                                         (p.size() >= 3u) &&
+                                         (p[2] == '/' || p[2] == '\\');
+            if (!valid_drive_abs) return true;
+        }
+    }
+    // Split on BOTH '/' and '\\' so backslash traversal (e.g. ..\escape) is rejected on Linux & Windows alike
+    size_t start = 0u;
+    while (start <= p.size()) {
+        size_t end = start;
+        while (end < p.size() && p[end] != '/' && p[end] != '\\') {
+            ++end;
+        }
+        const std::string_view seg = p.substr(start, end - start);
+        if (seg == "..") return true;
+        if (end >= p.size()) break;
+        start = end + 1u;
+    }
+    return false;
+}
+
+std::filesystem::path strip_trailing_seps_mcp(const std::filesystem::path& p) {
+    std::string s = p.string();
+    const size_t min_len = p.root_path().string().size();
+    while (s.size() > min_len && s.size() > 1u && (s.back() == '/' || s.back() == '\\')) {
+        s.pop_back();
+    }
+    return std::filesystem::path(s);
+}
+
+bool path_has_symlink_component(const std::filesystem::path& base,
+                                const std::filesystem::path& target) noexcept {
+    std::error_code ec;
+    const std::filesystem::path clean_target = strip_trailing_seps_mcp(target);
+    const auto tst = std::filesystem::symlink_status(clean_target, ec);
+    if (!ec && std::filesystem::is_symlink(tst)) {
+        return true;
+    }
+    if (!base.empty() && !target.is_absolute()) {
+        std::filesystem::path cur = strip_trailing_seps_mcp(base);
+        for (const auto& part : clean_target) {
+            if (part.empty() || part == ".") continue;
+            cur /= part;
+            const auto st = std::filesystem::symlink_status(cur, ec);
+            if (!ec && std::filesystem::is_symlink(st)) {
+                return true;
+            }
+        }
+    } else if (!base.empty() && target.is_absolute()) {
+        // If an absolute path targets inside base, walk each component below base as well
+        const std::filesystem::path nb = strip_trailing_seps_mcp(base).lexically_normal();
+        const std::filesystem::path nt = clean_target.lexically_normal();
+        auto it_b = nb.begin();
+        auto it_t = nt.begin();
+        while (it_b != nb.end() && it_t != nt.end() && *it_b == *it_t) {
+            ++it_b;
+            ++it_t;
+        }
+        if (it_b == nb.end()) {
+            std::filesystem::path cur = nb;
+            for (; it_t != nt.end(); ++it_t) {
+                cur /= *it_t;
+                const auto st = std::filesystem::symlink_status(cur, ec);
+                if (!ec && std::filesystem::is_symlink(st)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+Result<std::filesystem::path> resolve_collab_world_dir_arg(const JsonValue& args,
+                                                           const std::filesystem::path& project_dir,
+                                                           std::string_view tool_name) {
+    if (const auto* v = args.find("world_dir")) {
+        std::string wdir;
+        if (!try_get_str(v, wdir) || has_unsafe_path_traversal_or_ctrl(wdir)) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                std::string(tool_name) + " 'world_dir' must be a safe non-empty path without traversal, UNC/ADS, or control characters"));
+        }
+        const std::filesystem::path raw(wdir);
+        const std::filesystem::path resolved = (raw.is_absolute() || project_dir.empty()) ? raw : (project_dir / raw);
+        if ((!raw.is_absolute() && !project_dir.empty() && path_has_symlink_component(project_dir, raw)) ||
+            path_has_symlink_component({}, resolved)) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                std::string(tool_name) + " refuses symlinked 'world_dir'"));
+        }
+        return resolved;
+    }
+    if (!project_dir.empty()) {
+        return project_dir;
+    }
+    return std::unexpected(make_error(
+        ErrorCode::InvalidArgument,
+        std::string(tool_name) + " requires 'world_dir' when session project_dir is unset"));
+}
+
+} // namespace
+
+Result<JsonValue> AuthoringSession::tool_world_lease_acquire(const JsonValue& args) {
+    auto world_dir_res = resolve_collab_world_dir_arg(args, project_dir_, "world.lease_acquire");
+    if (!world_dir_res) return std::unexpected(world_dir_res.error());
+
+    std::string scope_str;
+    std::string cell_id;
+    std::string author_id;
+    if (!try_get_str(args.find("scope"), scope_str) || scope_str.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "world.lease_acquire requires string 'scope' ('cell_layer' or 'entity')"));
+    }
+    world::LeaseScope scope = world::LeaseScope::CellLayer;
+    if (!world::parse_lease_scope(scope_str, scope)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "world.lease_acquire invalid 'scope': '" + scope_str + "'"));
+    }
+    if (!try_get_str(args.find("cell_id"), cell_id) || !world::is_valid_collab_segment(cell_id)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "world.lease_acquire requires valid safe-segment 'cell_id'"));
+    }
+    if (!try_get_str(args.find("author_id"), author_id) || !world::is_valid_collab_segment(author_id)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "world.lease_acquire requires valid safe-segment 'author_id'"));
+    }
+
+    world::AcquireLeaseRequest req{};
+    req.scope = scope;
+    req.cell_id = std::move(cell_id);
+    req.author_id = std::move(author_id);
+
+    if (const auto* v = args.find("layer_name")) {
+        if (!try_get_str(v, req.layer_name)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "world.lease_acquire 'layer_name' must be string"));
+        }
+        if (!req.layer_name.empty() && !world::is_valid_collab_segment(req.layer_name)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "world.lease_acquire invalid safe-segment 'layer_name'"));
+        }
+    }
+    if (const auto* v = args.find("entity_name")) {
+        if (!try_get_str(v, req.entity_name)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "world.lease_acquire 'entity_name' must be string"));
+        }
+        if (!req.entity_name.empty() && !world::is_valid_collab_segment(req.entity_name)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "world.lease_acquire invalid safe-segment 'entity_name'"));
+        }
+    }
+    if (const auto* v = args.find("session_id")) {
+        if (!try_get_str(v, req.session_id)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "world.lease_acquire 'session_id' must be string"));
+        }
+        if (!req.session_id.empty() && !world::is_valid_collab_segment(req.session_id)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "world.lease_acquire invalid safe-segment 'session_id'"));
+        }
+    }
+    if (const auto* v = args.find("ttl_ms")) {
+        uint64_t ttl = 0ULL;
+        if (!try_get_u64(v, ttl) || ttl < world::kMinLeaseTtlMs || ttl > world::kMaxLeaseTtlMs) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                "world.lease_acquire 'ttl_ms' must be an integer in [100, 86400000]"));
+        }
+        req.ttl_ms = ttl;
+    }
+    if (const auto* v = args.find("hold_kernel_lock")) {
+        if (!try_get_bool(v, req.hold_kernel_lock)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "world.lease_acquire 'hold_kernel_lock' must be boolean"));
+        }
+    }
+
+    world::LeaseConflictInfo conflict{};
+    auto res = world::acquire_lease(*world_dir_res, req, &conflict);
+    if (!res) {
+        if (res.error().code == ErrorCode::Conflict) {
+            return std::unexpected(make_error(
+                ErrorCode::Conflict,
+                std::format("Lease conflict: holder='{}' lease_id='{}' expires_epoch_ms={} ({})",
+                            conflict.holder_author_id, conflict.lease_id,
+                            conflict.expires_epoch_ms, conflict.reason)));
+        }
+        return std::unexpected(res.error());
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("acquired", true);
+    out.set("lease", world::collab_lease_to_json(*res));
+    return out;
+}
+
+Result<JsonValue> AuthoringSession::tool_world_lease_release(const JsonValue& args) {
+    auto world_dir_res = resolve_collab_world_dir_arg(args, project_dir_, "world.lease_release");
+    if (!world_dir_res) return std::unexpected(world_dir_res.error());
+
+    world::ReleaseLeaseRequest req{};
+    if (!try_get_str(args.find("lease_id"), req.lease_id) || !world::is_valid_collab_segment(req.lease_id)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "world.lease_release requires valid safe-segment 'lease_id'"));
+    }
+    if (!try_get_str(args.find("author_id"), req.author_id) || !world::is_valid_collab_segment(req.author_id)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "world.lease_release requires valid safe-segment 'author_id'"));
+    }
+    if (const auto* v = args.find("cell_id")) {
+        if (!try_get_str(v, req.cell_id) ||
+            (!req.cell_id.empty() && !world::is_valid_collab_segment(req.cell_id))) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "world.lease_release 'cell_id' must be a valid safe segment"));
+        }
+    }
+
+    if (auto st = world::release_lease(*world_dir_res, req); !st) {
+        return std::unexpected(st.error());
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("released", true);
+    out.set("lease_id", req.lease_id);
+    out.set("author_id", req.author_id);
+    return out;
+}
+
+Result<JsonValue> AuthoringSession::tool_world_lease_status(const JsonValue& args) {
+    auto world_dir_res = resolve_collab_world_dir_arg(args, project_dir_, "world.lease_status");
+    if (!world_dir_res) return std::unexpected(world_dir_res.error());
+
+    world::ListLeasesFilter flt{};
+    flt.active_only = true;
+    bool include_layers = true;
+
+    if (const auto* v = args.find("cell_id")) {
+        if (!try_get_str(v, flt.cell_id) ||
+            (!flt.cell_id.empty() && !world::is_valid_collab_segment(flt.cell_id))) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "world.lease_status 'cell_id' must be a valid safe segment"));
+        }
+    }
+    if (const auto* v = args.find("layer_name")) {
+        if (!try_get_str(v, flt.layer_name) ||
+            (!flt.layer_name.empty() && !world::is_valid_collab_segment(flt.layer_name))) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "world.lease_status 'layer_name' must be a valid safe segment"));
+        }
+    }
+    if (const auto* v = args.find("author_id")) {
+        if (!try_get_str(v, flt.author_id) ||
+            (!flt.author_id.empty() && !world::is_valid_collab_segment(flt.author_id))) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "world.lease_status 'author_id' must be a valid safe segment"));
+        }
+    }
+    if (const auto* v = args.find("active_only")) {
+        if (!try_get_bool(v, flt.active_only)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "world.lease_status 'active_only' must be boolean"));
+        }
+    }
+    if (const auto* v = args.find("include_layers")) {
+        if (!try_get_bool(v, include_layers)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "world.lease_status 'include_layers' must be boolean"));
+        }
+    }
+
+    auto leases_res = world::list_leases(*world_dir_res, flt);
+    if (!leases_res) return std::unexpected(leases_res.error());
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    uint32_t active_count = 0u;
+    JsonValue leases_arr = JsonValue::make_array();
+    for (const world::CollabLease& l : *leases_res) {
+        if (l.is_active) ++active_count;
+        leases_arr.push_back(world::collab_lease_to_json(l));
+    }
+    out.set("lease_count", static_cast<uint64_t>(leases_res->size()));
+    out.set("active_lease_count", static_cast<uint64_t>(active_count));
+    out.set("leases", std::move(leases_arr));
+
+    if (include_layers) {
+        auto info_res = world::inspect_collab_world(*world_dir_res);
+        if (!info_res) return std::unexpected(info_res.error());
+        JsonValue layers_arr = JsonValue::make_array();
+        for (const world::CollabLayerSummary& s : info_res->layers) {
+            if (!flt.cell_id.empty() && s.cell_id != flt.cell_id) continue;
+            if (!flt.layer_name.empty() && s.layer_name != flt.layer_name) continue;
+            JsonValue lj = JsonValue::make_object();
+            lj.set("cell_id", s.cell_id);
+            lj.set("layer_name", s.layer_name);
+            lj.set("layer_path", s.layer_path);
+            lj.set("layer_priority", static_cast<int64_t>(s.layer_priority));
+            lj.set("active", s.active);
+            lj.set("revision", s.revision);
+            lj.set("author_id", s.author_id);
+            lj.set("updated_epoch_ms", std::to_string(s.updated_epoch_ms));
+            lj.set("entity_count", static_cast<uint64_t>(s.entity_count));
+            layers_arr.push_back(std::move(lj));
+        }
+        out.set("layer_count", static_cast<uint64_t>(layers_arr.array_val.size()));
+        out.set("layers", std::move(layers_arr));
+    }
+    return out;
+}
+
+Result<JsonValue> AuthoringSession::tool_world_layer_commit(const JsonValue& args) {
+    auto world_dir_res = resolve_collab_world_dir_arg(args, project_dir_, "world.layer_commit");
+    if (!world_dir_res) return std::unexpected(world_dir_res.error());
+
+    world::CommitLayerRequest req{};
+    if (!try_get_str(args.find("cell_id"), req.cell_id) || !world::is_valid_collab_segment(req.cell_id)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "world.layer_commit requires valid safe-segment 'cell_id'"));
+    }
+    if (!try_get_str(args.find("layer_name"), req.layer_name) || !world::is_valid_collab_segment(req.layer_name)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "world.layer_commit requires valid safe-segment 'layer_name'"));
+    }
+    if (!try_get_str(args.find("author_id"), req.author_id) || !world::is_valid_collab_segment(req.author_id)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "world.layer_commit requires valid safe-segment 'author_id'"));
+    }
+    if (const auto* v = args.find("session_id")) {
+        if (!try_get_str(v, req.session_id) ||
+            (!req.session_id.empty() && !world::is_valid_collab_segment(req.session_id))) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "world.layer_commit invalid 'session_id'"));
+        }
+    }
+    if (const auto* v = args.find("lease_id")) {
+        if (!try_get_str(v, req.lease_id) ||
+            (!req.lease_id.empty() && !world::is_valid_collab_segment(req.lease_id))) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "world.layer_commit invalid 'lease_id'"));
+        }
+    }
+    if (const auto* v = args.find("layer_priority")) {
+        int32_t prio = 0;
+        if (!try_get_i32(v, prio) || prio < world::kMinLayerPriority || prio > world::kMaxLayerPriority) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                "world.layer_commit 'layer_priority' must be integer in [-1000000, 1000000]"));
+        }
+        req.layer_priority = prio;
+        req.has_explicit_priority = true;
+    }
+    if (const auto* v = args.find("active")) {
+        if (!try_get_bool(v, req.active)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "world.layer_commit 'active' must be boolean"));
+        }
+    }
+    if (const auto* v = args.find("override_settings")) {
+        if (!try_get_bool(v, req.override_settings)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "world.layer_commit 'override_settings' must be boolean"));
+        }
+    }
+    if (const auto* v = args.find("policy")) {
+        std::string pstr;
+        if (!try_get_str(v, pstr) || !world::parse_collab_commit_policy(pstr, req.policy)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "world.layer_commit 'policy' must be 'fail', 'merge', or 'force'"));
+        }
+    }
+    if (const auto* v = args.find("base_revision")) {
+        std::string rev;
+        if (!try_get_str(v, rev)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "world.layer_commit 'base_revision' must be string"));
+        }
+        if (rev.empty() || rev == "<absent>") {
+            req.condition = scene::SceneWriteCondition::must_be_absent();
+        } else {
+            req.condition = scene::SceneWriteCondition::expected(rev);
+        }
+    } else if (req.policy == world::CollabCommitPolicy::ForceReplace) {
+        req.condition = scene::SceneWriteCondition::force_replace();
+    } else {
+        req.condition = scene::SceneWriteCondition::must_be_absent();
+    }
+
+    const bool has_scene_path = args.find("scene_path") != nullptr;
+    const bool has_scene_dsl = args.find("scene_dsl") != nullptr;
+    const bool has_scene_obj = args.find("scene") != nullptr;
+    const int src_count = (has_scene_path ? 1 : 0) + (has_scene_dsl ? 1 : 0) + (has_scene_obj ? 1 : 0);
+    if (src_count > 1) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "world.layer_commit accepts at most one of 'scene_path', 'scene_dsl', or 'scene'"));
+    }
+    if (has_scene_path) {
+        std::string sp;
+        if (!try_get_str(args.find("scene_path"), sp) || has_unsafe_path_traversal_or_ctrl(sp)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "world.layer_commit 'scene_path' must be a safe non-empty path"));
+        }
+        const std::filesystem::path raw(sp);
+        const std::filesystem::path full = raw.is_absolute() ? raw : (*world_dir_res / raw);
+        if (path_has_symlink_component(*world_dir_res, raw) ||
+            path_has_symlink_component(*world_dir_res, full)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError,
+                                              "world.layer_commit refuses symlinked 'scene_path'"));
+        }
+        auto loaded = scene::load_stscene(full);
+        if (!loaded) return std::unexpected(loaded.error());
+        req.scene = std::move(*loaded);
+    } else if (has_scene_dsl) {
+        std::string dsl;
+        if (!try_get_str(args.find("scene_dsl"), dsl)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "world.layer_commit 'scene_dsl' must be string"));
+        }
+        auto parsed = scene::parse_stscene(dsl);
+        if (!parsed) return std::unexpected(parsed.error());
+        req.scene = std::move(*parsed);
+    } else if (has_scene_obj) {
+        const JsonValue* sj = args.find("scene");
+        if (!sj || !sj->is_object()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "world.layer_commit 'scene' must be object"));
+        }
+        auto parsed = scene::scene_from_json(*sj);
+        if (!parsed) return std::unexpected(parsed.error());
+        req.scene = std::move(*parsed);
+    }
+
+    if (const auto* rem = args.find("removed_entities")) {
+        if (!rem->is_array()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "world.layer_commit 'removed_entities' must be array of strings"));
+        }
+        for (const JsonValue& elem : rem->array_val) {
+            if (!elem.is_string() || elem.string_val.empty()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "world.layer_commit 'removed_entities' entries must be non-empty strings"));
+            }
+            req.removed_entities.push_back(elem.string_val);
+        }
+    }
+
+    if (const auto* res_arr = args.find("resolutions")) {
+        if (!res_arr->is_array()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "world.layer_commit 'resolutions' must be array"));
+        }
+        for (const JsonValue& rj : res_arr->array_val) {
+            if (!rj.is_object()) {
+                return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                                  "world.layer_commit resolution entry must be object"));
+            }
+            world::CollabConflictResolution cr{};
+            std::string choice_str;
+            if (!try_get_str(rj.find("entity_name"), cr.entity_name) || cr.entity_name.empty() ||
+                !try_get_str(rj.find("field_path"), cr.field_path) || cr.field_path.empty() ||
+                !try_get_str(rj.find("choice"), choice_str) ||
+                !world::parse_conflict_resolution_choice(choice_str, cr.choice)) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidArgument,
+                    "world.layer_commit resolution requires 'entity_name', 'field_path', and valid 'choice'"));
+            }
+            if (const auto* mv = rj.find("manual_value")) {
+                cr.manual_value = *mv;
+            }
+            req.resolutions.push_back(std::move(cr));
+        }
+    }
+
+    world::CommitConflictInfo conflict{};
+    auto cres = world::commit_layer(*world_dir_res, req, &conflict);
+    if (!cres) {
+        if (cres.error().code == ErrorCode::Conflict) {
+            std::string detail = cres.error().message;
+            if (conflict.is_lease_conflict && conflict.lease_conflict) {
+                detail += std::format(" [holder={} lease_id={} expires_epoch_ms={}]",
+                                      conflict.lease_conflict->holder_author_id,
+                                      conflict.lease_conflict->lease_id,
+                                      conflict.lease_conflict->expires_epoch_ms);
+            } else if (conflict.is_merge_conflict && !conflict.field_conflicts.empty()) {
+                const auto& fc = conflict.field_conflicts.front();
+                detail += std::format(" [first_conflict={}.{} local({}):{} remote({}):{}]",
+                                      fc.entity_name, fc.field_path,
+                                      fc.local_author, fc.local_value,
+                                      fc.remote_author, fc.remote_value);
+            }
+            return std::unexpected(make_error(ErrorCode::Conflict, detail));
+        }
+        return std::unexpected(cres.error());
+    }
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("committed", true);
+    out.set("cell_id", cres->layer.cell_id);
+    out.set("layer_name", cres->layer.layer_name);
+    out.set("layer_priority", static_cast<int64_t>(cres->layer.layer_priority));
+    out.set("layer_path", cres->layer_rel_path);
+    out.set("author_id", cres->layer.author_id);
+    out.set("revision", cres->layer.revision);
+    out.set("previous_revision", cres->previous_revision);
+    out.set("updated_epoch_ms", std::to_string(cres->layer.updated_epoch_ms));
+    out.set("merged", cres->merged);
+    out.set("resolved_conflicts", static_cast<uint64_t>(cres->resolved_conflict_count));
+    out.set("entity_count", static_cast<uint64_t>(cres->layer.scene.entities.size()));
+    out.set("provenance_count", static_cast<uint64_t>(cres->layer.provenance.size()));
     return out;
 }
 

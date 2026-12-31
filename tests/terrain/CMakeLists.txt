@@ -70,3 +70,28 @@ target_compile_definitions(test_destruction_env_cpu
 )
 
 add_test(NAME test_destruction_env_cpu COMMAND test_destruction_env_cpu)
+
+add_executable(test_collab_world_cpu
+    test_collab_world_cpu.cpp
+)
+
+target_compile_features(test_collab_world_cpu PRIVATE cxx_std_23)
+
+target_link_libraries(test_collab_world_cpu
+    PRIVATE
+        stratum_world
+        stratum_runtime_cpu
+        stratum_mcp_core
+        stratum_assets
+)
+
+target_compile_definitions(test_collab_world_cpu
+    PRIVATE
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_CLI_PATH="$<TARGET_FILE:stratum_cli>"
+)
+
+add_dependencies(test_collab_world_cpu stratum_cli)
+
+add_test(NAME test_collab_world_cpu COMMAND test_collab_world_cpu)

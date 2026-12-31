@@ -53,6 +53,7 @@
 #include "stratum/test/image_regression.hpp"
 #include "stratum/test/soak_harness.hpp"
 #include "stratum/test/visual_regression.hpp"
+#include "stratum/world/collab_world.hpp"
 #include "stratum/world/pcg_environment.hpp"
 
 #include <algorithm>
@@ -100,6 +101,12 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  pcg-generate [options]                 Deterministic multi-biome PCG terrain, erosion, splines, settlements & scatter\n"
         "      [--spec <file.stpcg>] [--preset <4x4km|demo>] [--seed <u64>] [--size-m <float>]\n"
         "      [--resolution <N>] [--cells <N>] [--out <dir>] [--bake-cells] [--json]\n"
+        "  collab --world <dir> --op <op> [options]\n"
+        "                                         Cell/layer collaborative world authoring, kernel leases & 3-way layer merges\n"
+        "      --op <init|acquire-lease|renew-lease|release-lease|list-leases|commit-layer|compose-cell|merge-check>\n"
+        "      [--author <id>] [--session <id>] [--cell <id>] [--layer <name>] [--entity <name>]\n"
+        "      [--priority <i32>] [--ttl-ms <u64>] [--lease-id <id>] [--scene-file <path>]\n"
+        "      [--base-scene-file <path>] [--base-revision <rev>] [--policy <fail|merge|force>] [--out <path>] [--json]\n"
         "  vfx-inspect --asset <file.stvfx> [options]\n"
         "                                         Validate, simulate & hot-reload check a .stvfx VFX graph\n"
         "      [--simulate-ticks N] [--dt <sec>] [--ground-y <y>] [--hot-reload-check] [--json]\n"
@@ -7871,6 +7878,491 @@ int cmd_pcg_generate(int argc, char** argv) {
     return 0;
 }
 
+int cmd_collab(int argc, char** argv) {
+    bool json_out = false;
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--json") {
+            json_out = true;
+        }
+    }
+    if (json_out) {
+        stratum::set_log_stderr_only(true);
+    }
+
+    auto emit_json = [](const stratum::scene::JsonValue& obj) {
+        const std::string txt = stratum::scene::dump_json(obj, 2);
+        std::fwrite(txt.data(), 1, txt.size(), stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+    };
+
+    auto fail_cmd = [&](std::string_view code,
+                        std::string_view msg,
+                        const stratum::scene::JsonValue* extra = nullptr) -> int {
+        if (json_out) {
+            stratum::scene::JsonValue err = stratum::scene::JsonValue::make_object();
+            err.set("ok", false);
+            err.set("command", "collab");
+            err.set("error_code", std::string(code));
+            err.set("error", std::string(msg));
+            if (extra && extra->is_object()) {
+                for (const auto& [k, v] : extra->object_val) {
+                    err.set(k, v);
+                }
+            }
+            err.set("live_bytes", stratum::MemoryTracker::total_live_bytes());
+            emit_json(err);
+        } else {
+            std::fprintf(stderr, "collab error (%.*s): %.*s\n",
+                         static_cast<int>(code.size()), code.data(),
+                         static_cast<int>(msg.size()), msg.data());
+        }
+        return 1;
+    };
+
+    std::filesystem::path world_dir;
+    std::string op;
+    std::string author_id;
+    std::string session_id;
+    std::string cell_id;
+    std::string layer_name;
+    std::string entity_name;
+    std::string lease_id;
+    std::string base_revision;
+    std::string policy_str = "fail";
+    std::filesystem::path scene_file;
+    std::filesystem::path base_scene_file;
+    std::filesystem::path out_path;
+    std::optional<int32_t> priority_opt;
+    uint64_t ttl_ms = stratum::world::kDefaultLeaseTtlMs;
+    bool active_only = false;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view a(argv[i]);
+        if (a == "-h" || a == "--help") {
+            std::fprintf(stdout,
+                "Usage: %s collab --world <dir> --op <op> [options]\n"
+                "  --world <dir>            Collaborative world directory\n"
+                "  --op <op>                init | acquire-lease | renew-lease | release-lease |\n"
+                "                           list-leases | commit-layer | compose-cell | merge-check\n"
+                "  --author <id>            Author identifier\n"
+                "  --session <id>           Optional session identifier\n"
+                "  --cell <cell_id>         Partition cell identifier (e.g. cell_0_0)\n"
+                "  --layer <layer_name>     Layer name (e.g. architecture, lighting, gameplay_encounters, vfx_dressing)\n"
+                "  --entity <entity_name>   Entity name (switches lease scope to entity)\n"
+                "  --priority <i32>         Explicit deterministic layer priority [-1000000, 1000000]\n"
+                "  --ttl-ms <u64>           Lease TTL in ms [100, 86400000]\n"
+                "  --lease-id <id>          Lease identifier for renew/release/commit\n"
+                "  --scene-file <path>      Scene (.stscene) file for commit-layer or merge-check\n"
+                "  --base-scene-file <path> Optional explicit base .stscene for 3-way merge\n"
+                "  --base-revision <rev>    Expected revision ('sha256:<64-hex>' or '<absent>')\n"
+                "  --policy <p>             fail | merge | force (default: fail)\n"
+                "  --active-only            Filter list-leases to active leases only\n"
+                "  --out <path>             Output .stscene path for compose-cell\n"
+                "  --json                   Emit pure structured JSON to stdout\n",
+                argv[0]);
+            return 0;
+        }
+        if (a == "--json") continue;
+        if (a == "--active-only") { active_only = true; continue; }
+
+        auto need_val = [&]() -> std::optional<std::string_view> {
+            if (i + 1 >= argc) return std::nullopt;
+            ++i;
+            return std::string_view(argv[i]);
+        };
+
+        if (a == "--world") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --world");
+            world_dir = std::filesystem::path(*v);
+        } else if (a == "--op") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --op");
+            op = std::string(*v);
+        } else if (a == "--author") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --author");
+            author_id = std::string(*v);
+        } else if (a == "--session") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --session");
+            session_id = std::string(*v);
+        } else if (a == "--cell") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --cell");
+            cell_id = std::string(*v);
+        } else if (a == "--layer") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --layer");
+            layer_name = std::string(*v);
+        } else if (a == "--entity") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --entity");
+            entity_name = std::string(*v);
+        } else if (a == "--lease-id") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --lease-id");
+            lease_id = std::string(*v);
+        } else if (a == "--scene-file") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --scene-file");
+            scene_file = std::filesystem::path(*v);
+        } else if (a == "--base-scene-file") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --base-scene-file");
+            base_scene_file = std::filesystem::path(*v);
+        } else if (a == "--base-revision") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --base-revision");
+            base_revision = std::string(*v);
+        } else if (a == "--policy") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --policy");
+            policy_str = std::string(*v);
+        } else if (a == "--out") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --out");
+            out_path = std::filesystem::path(*v);
+        } else if (a == "--ttl-ms") {
+            auto v = need_val();
+            if (!v || v->empty() || (*v)[0] == '-') {
+                return fail_cmd("invalid_argument", "Invalid --ttl-ms value");
+            }
+            uint64_t parsed = 0ULL;
+            const auto r = std::from_chars(v->data(), v->data() + v->size(), parsed, 10);
+            if (r.ec != std::errc{} || r.ptr != v->data() + v->size() ||
+                parsed < stratum::world::kMinLeaseTtlMs || parsed > stratum::world::kMaxLeaseTtlMs) {
+                return fail_cmd("invalid_argument", "Invalid --ttl-ms (must be in [100, 86400000])");
+            }
+            ttl_ms = parsed;
+        } else if (a == "--priority") {
+            auto v = need_val();
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --priority");
+            int32_t parsed = 0;
+            const auto r = std::from_chars(v->data(), v->data() + v->size(), parsed, 10);
+            if (r.ec != std::errc{} || r.ptr != v->data() + v->size() ||
+                parsed < stratum::world::kMinLayerPriority || parsed > stratum::world::kMaxLayerPriority) {
+                return fail_cmd("invalid_argument", "Invalid --priority (must be in [-1000000, 1000000])");
+            }
+            priority_opt = parsed;
+        } else {
+            return fail_cmd("invalid_argument", "Unknown collab option: " + std::string(a));
+        }
+    }
+
+    if (world_dir.empty()) {
+        return fail_cmd("invalid_argument", "collab requires --world <dir>");
+    }
+    if (op.empty()) {
+        return fail_cmd("invalid_argument", "collab requires --op <op>");
+    }
+
+    stratum::scene::JsonValue result_json = stratum::scene::JsonValue::make_object();
+    stratum::scene::JsonValue extra_err = stratum::scene::JsonValue::make_object();
+    std::string human_msg;
+    std::string err_code;
+    std::string err_msg;
+    int rc = 0;
+
+    {
+        if (op == "init") {
+            auto res = stratum::world::init_collab_world(world_dir);
+            if (!res) {
+                err_code = "error";
+                err_msg = res.error().message;
+                rc = 1;
+            } else {
+                result_json.set("ok", true);
+                result_json.set("command", "collab");
+                result_json.set("op", "init");
+                result_json.set("world_name", res->world_name);
+                result_json.set("cell_count", static_cast<uint64_t>(res->cell_ids.size()));
+                result_json.set("layer_count", static_cast<uint64_t>(res->layers.size()));
+                stratum::scene::JsonValue cells_arr = stratum::scene::JsonValue::make_array();
+                for (const std::string& cid : res->cell_ids) cells_arr.push_back(cid);
+                result_json.set("cells", std::move(cells_arr));
+                human_msg = std::format("Initialized collaborative world '{}' ({} cells, {} layers)",
+                                        res->world_name, res->cell_ids.size(), res->layers.size());
+            }
+        } else if (op == "acquire-lease") {
+            stratum::world::AcquireLeaseRequest req{};
+            req.scope = entity_name.empty() ? stratum::world::LeaseScope::CellLayer
+                                            : stratum::world::LeaseScope::Entity;
+            req.cell_id = cell_id;
+            req.layer_name = layer_name;
+            req.entity_name = entity_name;
+            req.author_id = author_id;
+            req.session_id = session_id;
+            req.ttl_ms = ttl_ms;
+            req.hold_kernel_lock = false;
+
+            stratum::world::LeaseConflictInfo cf{};
+            auto res = stratum::world::acquire_lease(world_dir, req, &cf);
+            if (!res) {
+                err_code = (res.error().code == stratum::ErrorCode::Conflict) ? "conflict" : "validation_error";
+                err_msg = res.error().message;
+                if (res.error().code == stratum::ErrorCode::Conflict) {
+                    extra_err.set("conflict", stratum::world::lease_conflict_to_json(cf));
+                }
+                rc = 1;
+            } else {
+                result_json.set("ok", true);
+                result_json.set("command", "collab");
+                result_json.set("op", "acquire-lease");
+                result_json.set("lease", stratum::world::collab_lease_to_json(*res));
+                human_msg = std::format("Acquired lease '{}' on {} ({}) for author '{}'",
+                                        res->lease_id, res->cell_id,
+                                        stratum::world::lease_scope_to_string(res->scope),
+                                        res->author_id);
+            }
+        } else if (op == "renew-lease") {
+            stratum::world::RenewLeaseRequest req{};
+            req.lease_id = lease_id;
+            req.author_id = author_id;
+            req.cell_id = cell_id;
+            req.ttl_ms = ttl_ms;
+            auto res = stratum::world::renew_lease(world_dir, req);
+            if (!res) {
+                err_code = (res.error().code == stratum::ErrorCode::Conflict) ? "conflict" : "error";
+                err_msg = res.error().message;
+                rc = 1;
+            } else {
+                result_json.set("ok", true);
+                result_json.set("command", "collab");
+                result_json.set("op", "renew-lease");
+                result_json.set("lease", stratum::world::collab_lease_to_json(*res));
+                human_msg = std::format("Renewed lease '{}' until {}", res->lease_id, res->expires_epoch_ms);
+            }
+        } else if (op == "release-lease") {
+            stratum::world::ReleaseLeaseRequest req{};
+            req.lease_id = lease_id;
+            req.author_id = author_id;
+            req.cell_id = cell_id;
+            auto st = stratum::world::release_lease(world_dir, req);
+            if (!st) {
+                err_code = (st.error().code == stratum::ErrorCode::Conflict) ? "conflict" : "error";
+                err_msg = st.error().message;
+                rc = 1;
+            } else {
+                result_json.set("ok", true);
+                result_json.set("command", "collab");
+                result_json.set("op", "release-lease");
+                result_json.set("released", true);
+                result_json.set("lease_id", lease_id);
+                human_msg = std::format("Released lease '{}'", lease_id);
+            }
+        } else if (op == "list-leases") {
+            stratum::world::ListLeasesFilter flt{};
+            flt.cell_id = cell_id;
+            flt.layer_name = layer_name;
+            flt.author_id = author_id;
+            flt.active_only = active_only;
+            auto res = stratum::world::list_leases(world_dir, flt);
+            if (!res) {
+                err_code = "error";
+                err_msg = res.error().message;
+                rc = 1;
+            } else {
+                result_json.set("ok", true);
+                result_json.set("command", "collab");
+                result_json.set("op", "list-leases");
+                stratum::scene::JsonValue arr = stratum::scene::JsonValue::make_array();
+                uint32_t active_n = 0u;
+                for (const auto& l : *res) {
+                    if (l.is_active) ++active_n;
+                    arr.push_back(stratum::world::collab_lease_to_json(l));
+                }
+                result_json.set("lease_count", static_cast<uint64_t>(res->size()));
+                result_json.set("active_lease_count", static_cast<uint64_t>(active_n));
+                result_json.set("leases", std::move(arr));
+                human_msg = std::format("Listed {} lease(s) ({} active)", res->size(), active_n);
+            }
+        } else if (op == "commit-layer" || op == "merge-check") {
+            stratum::world::CollabCommitPolicy policy = stratum::world::CollabCommitPolicy::FailOnConflict;
+            if (!stratum::world::parse_collab_commit_policy(policy_str, policy)) {
+                err_code = "invalid_argument";
+                err_msg = "Invalid --policy '" + policy_str + "' (expected fail|merge|force)";
+                rc = 1;
+            } else if (scene_file.empty()) {
+                err_code = "invalid_argument";
+                err_msg = op + " requires --scene-file <path>";
+                rc = 1;
+            } else {
+                auto loaded_scene = stratum::scene::load_stscene(scene_file);
+                if (!loaded_scene) {
+                    err_code = "parse_error";
+                    err_msg = loaded_scene.error().message;
+                    rc = 1;
+                } else {
+                    stratum::world::CommitLayerRequest req{};
+                    req.cell_id = cell_id;
+                    req.layer_name = layer_name;
+                    req.author_id = author_id;
+                    req.session_id = session_id;
+                    req.lease_id = lease_id;
+                    req.policy = policy;
+                    req.scene = std::move(*loaded_scene);
+                    if (priority_opt) {
+                        req.layer_priority = *priority_opt;
+                        req.has_explicit_priority = true;
+                    }
+                    if (!base_scene_file.empty()) {
+                        auto base_loaded = stratum::scene::load_stscene(base_scene_file);
+                        if (!base_loaded) {
+                            err_code = "parse_error";
+                            err_msg = base_loaded.error().message;
+                            rc = 1;
+                        } else {
+                            req.base_scene = std::move(*base_loaded);
+                        }
+                    }
+                    if (rc == 0) {
+                        if (base_revision.empty() || base_revision == "<absent>") {
+                            req.condition = (policy == stratum::world::CollabCommitPolicy::ForceReplace)
+                                ? stratum::scene::SceneWriteCondition::force_replace()
+                                : stratum::scene::SceneWriteCondition::must_be_absent();
+                        } else {
+                            req.condition = stratum::scene::SceneWriteCondition::expected(base_revision);
+                        }
+
+                        if (op == "commit-layer") {
+                            stratum::world::CommitConflictInfo cf{};
+                            auto cres = stratum::world::commit_layer(world_dir, req, &cf);
+                            if (!cres) {
+                                err_code = (cres.error().code == stratum::ErrorCode::Conflict) ? "conflict" : "error";
+                                err_msg = cres.error().message;
+                                if (cf.is_lease_conflict && cf.lease_conflict) {
+                                    extra_err.set("lease_conflict",
+                                                  stratum::world::lease_conflict_to_json(*cf.lease_conflict));
+                                }
+                                if (cf.is_revision_conflict) {
+                                    extra_err.set("expected_revision", cf.revision_conflict.expected_revision);
+                                    extra_err.set("actual_revision", cf.revision_conflict.actual_revision);
+                                }
+                                if (cf.is_merge_conflict) {
+                                    stratum::scene::JsonValue carr = stratum::scene::JsonValue::make_array();
+                                    for (const auto& fc : cf.field_conflicts) {
+                                        carr.push_back(stratum::world::collab_field_conflict_to_json(fc));
+                                    }
+                                    extra_err.set("conflicts", std::move(carr));
+                                }
+                                rc = 1;
+                            } else {
+                                result_json.set("ok", true);
+                                result_json.set("command", "collab");
+                                result_json.set("op", "commit-layer");
+                                result_json.set("cell_id", cres->layer.cell_id);
+                                result_json.set("layer_name", cres->layer.layer_name);
+                                result_json.set("layer_path", cres->layer_rel_path);
+                                result_json.set("revision", cres->layer.revision);
+                                result_json.set("previous_revision", cres->previous_revision);
+                                result_json.set("merged", cres->merged);
+                                result_json.set("entity_count", static_cast<uint64_t>(cres->layer.scene.entities.size()));
+                                human_msg = std::format("Committed '{}/{}' rev={} merged={} entities={}",
+                                                        cres->layer.cell_id, cres->layer.layer_name,
+                                                        cres->layer.revision, cres->merged ? "true" : "false",
+                                                        cres->layer.scene.entities.size());
+                            }
+                        } else {
+                            auto mres = stratum::world::check_layer_merge(world_dir, req);
+                            if (!mres) {
+                                err_code = (mres.error().code == stratum::ErrorCode::Conflict) ? "conflict" : "error";
+                                err_msg = mres.error().message;
+                                rc = 1;
+                            } else if (!mres->clean) {
+                                err_code = "conflict";
+                                err_msg = std::format("Merge check found {} conflict(s)", mres->conflicts.size());
+                                stratum::scene::JsonValue carr = stratum::scene::JsonValue::make_array();
+                                for (const auto& fc : mres->conflicts) {
+                                    carr.push_back(stratum::world::collab_field_conflict_to_json(fc));
+                                }
+                                extra_err.set("conflicts", std::move(carr));
+                                extra_err.set("remote_revision", mres->remote_revision);
+                                rc = 1;
+                            } else {
+                                result_json.set("ok", true);
+                                result_json.set("command", "collab");
+                                result_json.set("op", "merge-check");
+                                result_json.set("clean", true);
+                                result_json.set("remote_exists", mres->remote_exists);
+                                result_json.set("remote_revision", mres->remote_revision);
+                                result_json.set("conflict_count", static_cast<uint64_t>(0u));
+                                result_json.set("merged_entity_count",
+                                                static_cast<uint64_t>(mres->merged_scene.entities.size()));
+                                human_msg = std::format("Merge check clean ({} entities, 0 conflicts)",
+                                                        mres->merged_scene.entities.size());
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (op == "compose-cell") {
+            auto comp = stratum::world::compose_cell_scene(world_dir, cell_id);
+            if (!comp) {
+                err_code = "error";
+                err_msg = comp.error().message;
+                rc = 1;
+            } else {
+                if (!out_path.empty()) {
+                    if (auto sst = stratum::scene::save_stscene(out_path, comp->scene); !sst) {
+                        err_code = "io_error";
+                        err_msg = sst.error().message;
+                        rc = 1;
+                    }
+                }
+                if (rc == 0) {
+                    result_json.set("ok", true);
+                    result_json.set("command", "collab");
+                    result_json.set("op", "compose-cell");
+                    result_json.set("cell_id", comp->cell_id);
+                    result_json.set("composed_revision", comp->composed_revision);
+                    result_json.set("entity_count", static_cast<uint64_t>(comp->scene.entities.size()));
+                    stratum::scene::JsonValue larr = stratum::scene::JsonValue::make_array();
+                    for (const std::string& ln : comp->applied_layers) larr.push_back(ln);
+                    result_json.set("applied_layers", std::move(larr));
+                    stratum::scene::JsonValue parr = stratum::scene::JsonValue::make_array();
+                    std::vector<std::string> pkeys;
+                    pkeys.reserve(comp->entity_provenance.size());
+                    for (const auto& [k, _] : comp->entity_provenance) pkeys.push_back(k);
+                    std::sort(pkeys.begin(), pkeys.end());
+                    for (const std::string& k : pkeys) {
+                        parr.push_back(stratum::world::entity_provenance_to_json(comp->entity_provenance.at(k)));
+                    }
+                    result_json.set("provenance", std::move(parr));
+                    if (!out_path.empty()) {
+                        result_json.set("out_path", out_path.string());
+                    }
+                    human_msg = std::format("Composed cell '{}' ({} layers, {} entities, rev={})",
+                                            comp->cell_id, comp->applied_layers.size(),
+                                            comp->scene.entities.size(), comp->composed_revision);
+                }
+            }
+        } else {
+            err_code = "invalid_argument";
+            err_msg = "Unknown collab --op '" + op + "'";
+            rc = 1;
+        }
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+    if (rc != 0) {
+        return fail_cmd(err_code.empty() ? "error" : err_code, err_msg, &extra_err);
+    }
+    if (live_bytes != 0ULL) {
+        return fail_cmd("memory_leak",
+                        std::format("Memory leak detected after collab: {} bytes live", live_bytes));
+    }
+
+    if (json_out) {
+        result_json.set("live_bytes", live_bytes);
+        emit_json(result_json);
+    } else {
+        std::printf("%s live_bytes=%llu\n", human_msg.c_str(), static_cast<unsigned long long>(live_bytes));
+    }
+    return 0;
+}
+
 void print_validate_lwc_usage(FILE* stream, std::string_view argv0) {
     std::fprintf(stream,
         "Usage: %.*s validate-lwc [options]\n"
@@ -8953,6 +9445,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "pcg-generate") {
         return cmd_pcg_generate(sub_argc, sub_argv);
+    }
+
+    if (cmd == "collab") {
+        return cmd_collab(sub_argc, sub_argv);
     }
 
     if (cmd == "vfx-inspect") {

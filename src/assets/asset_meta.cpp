@@ -478,6 +478,7 @@ std::string_view asset_type_to_string(AssetType type) noexcept {
         case AssetType::Shader:    return "shader";
         case AssetType::WorldPartition: return "world_partition";
         case AssetType::Vfx:            return "vfx";
+        case AssetType::WorldLayer:     return "world_layer";
         case AssetType::Unknown:
         default:                  return "unknown";
     }
@@ -501,6 +502,7 @@ AssetType parse_asset_type(std::string_view text) noexcept {
     if (lower == "shader")     return AssetType::Shader;
     if (lower == "world_partition" || lower == "world" || lower == "partition") return AssetType::WorldPartition;
     if (lower == "vfx" || lower == "particle_vfx") return AssetType::Vfx;
+    if (lower == "world_layer" || lower == "layer" || lower == "collab_layer") return AssetType::WorldLayer;
     return AssetType::Unknown;
 }
 
@@ -519,6 +521,7 @@ AssetType infer_asset_type_from_path(const std::filesystem::path& path) noexcept
     if (ext == ".stseq") return AssetType::Sequence;
     if (ext == ".glsl" || ext == ".vert" || ext == ".frag" || ext == ".comp" || ext == ".spv") return AssetType::Shader;
     if (ext == ".stworld" || ext == ".stpartition") return AssetType::WorldPartition;
+    if (ext == ".stlayer") return AssetType::WorldLayer;
     if (ext == ".stvfx") return AssetType::Vfx;
     if (ext == ".bin") return AssetType::Buffer;
     return AssetType::Unknown;

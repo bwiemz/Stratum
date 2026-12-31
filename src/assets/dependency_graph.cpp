@@ -103,7 +103,7 @@ bool looks_like_external_asset_uri(std::string_view sv) noexcept {
     }
     const std::string ext = to_lower_ascii(sv.substr(dot));
     return infer_asset_type_from_path(fs::path("x" + ext)) != AssetType::Unknown ||
-           ext == ".stclip" || ext == ".stworld" || ext == ".stpartition" ||
+           ext == ".stclip" || ext == ".stworld" || ext == ".stpartition" || ext == ".stlayer" ||
            ext == ".stfoliage" || ext == ".stheight" || ext == ".stpcg" || ext == ".stvfx" ||
            global_custom_asset_importers().has_importer(ext);
 }
@@ -1279,6 +1279,30 @@ void scan_world_partition_json(const SpanJson& root, std::vector<AssetDependency
             }
         }
     }
+    if (const SpanJson* collab = root.find("collab"); collab && collab->kind == SpanJson::Kind::Object) {
+        if (const SpanJson* clayers = collab->find("layers"); clayers && clayers->kind == SpanJson::Kind::Array) {
+            for (const SpanJson& l : clayers->aval) {
+                if (l.kind == SpanJson::Kind::String) {
+                    push_json_edge_if_external(out, "world_partition.collab.layer", l);
+                } else if (l.kind == SpanJson::Kind::Object) {
+                    if (const SpanJson* lp = l.find("layer_path")) {
+                        push_json_edge_if_external(out, "world_partition.collab.layer_path", *lp);
+                    }
+                }
+            }
+        }
+    }
+    if (const SpanJson* layers = root.find("layers"); layers && layers->kind == SpanJson::Kind::Array) {
+        for (const SpanJson& l : layers->aval) {
+            if (l.kind == SpanJson::Kind::String) {
+                push_json_edge_if_external(out, "world_partition.layer", l);
+            } else if (l.kind == SpanJson::Kind::Object) {
+                if (const SpanJson* lp = l.find("layer_path")) {
+                    push_json_edge_if_external(out, "world_partition.layer.layer_path", *lp);
+                }
+            }
+        }
+    }
 }
 
 void scan_gltf_references(std::string_view raw_bytes,
@@ -1751,6 +1775,22 @@ Result<std::vector<AssetDependencyEdge>> extract_asset_file_references(
                 "Failed parsing world partition '" + file_path.string() + "': " + j.error().message));
         }
         scan_world_partition_json(*j, edges);
+    } else if (type == AssetType::WorldLayer || ext == ".stlayer") {
+        StrictJsonParser parser(content, true);
+        auto j = parser.parse();
+        if (!j || j->kind != SpanJson::Kind::Object) {
+            return std::unexpected(make_error(
+                ErrorCode::ParseError,
+                "Failed parsing .stlayer '" + file_path.string() + "': " +
+                    (j ? std::string("root must be object") : j.error().message)));
+        }
+        if (const SpanJson* bcp = j->find("base_cell_path")) {
+            // Track base cell dependency without rewriting its world-root-relative path
+            push_json_edge_if_external(edges, "world_layer.base_cell_path", *bcp, false);
+        }
+        if (const SpanJson* sj = j->find("scene"); sj && sj->kind == SpanJson::Kind::Object) {
+            scan_stscene_or_prefab_json(*sj, {}, edges);
+        }
     } else if (type == AssetType::Vfx || ext == ".stvfx") {
         StrictJsonParser parser(content, true);
         auto j = parser.parse();
@@ -1957,7 +1997,7 @@ Result<AssetDependencyGraph> AssetDependencyGraph::build(const DependencyGraphBu
 
             const AssetType inferred = infer_asset_type_from_path(abs_p);
             const bool recognized = (inferred != AssetType::Unknown) ||
-                                    ext == ".stclip" || ext == ".stworld" || ext == ".stpartition" ||
+                                    ext == ".stclip" || ext == ".stworld" || ext == ".stpartition" || ext == ".stlayer" ||
                                     ext == ".stfoliage" || ext == ".stheight" || ext == ".stpcg" || ext == ".stvfx" ||
                                     global_custom_asset_importers().has_importer(ext);
             if (!recognized) {

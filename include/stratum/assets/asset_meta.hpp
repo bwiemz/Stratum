@@ -58,6 +58,7 @@ enum class AssetType : uint8_t {
     Shader = 14,
     WorldPartition = 15,
     Vfx = 16,
+    WorldLayer = 17,
 };
 
 enum class TextureCompression : uint8_t {

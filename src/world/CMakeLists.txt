@@ -1,6 +1,7 @@
 add_library(stratum_world STATIC
     pcg_environment.cpp
     destruction.cpp
+    collab_world.cpp
 )
 
 add_library(Stratum::stratum_world ALIAS stratum_world)

@@ -443,6 +443,17 @@ Status AssetDatabase::scan(const std::filesystem::path& project_root,
                 discovered_deps.erase(std::unique(discovered_deps.begin(), discovered_deps.end()),
                                       discovered_deps.end());
             }
+        } else if (ext == ".stlayer") {
+            if (auto eres = extract_asset_file_references(abs_p, AssetType::WorldLayer)) {
+                for (const AssetDependencyEdge& edge : *eres) {
+                    if (!edge.raw_uri.empty()) {
+                        discovered_deps.push_back(edge.raw_uri);
+                    }
+                }
+                std::sort(discovered_deps.begin(), discovered_deps.end());
+                discovered_deps.erase(std::unique(discovered_deps.begin(), discovered_deps.end()),
+                                      discovered_deps.end());
+            }
         }
 
         AssetMeta meta{};
@@ -500,7 +511,8 @@ Status AssetDatabase::scan(const std::filesystem::path& project_root,
             }
             meta.settings_hash = meta.compute_settings_hash();
             const bool suppress_auto_meta =
-                (inferred == AssetType::WorldPartition || inferred == AssetType::Shader);
+                (inferred == AssetType::WorldPartition || inferred == AssetType::WorldLayer ||
+                 inferred == AssetType::Shader);
             meta_dirty = create_missing_meta && !suppress_auto_meta;
         } else {
             if (meta.asset_type == AssetType::Unknown ||
@@ -572,7 +584,8 @@ Status AssetDatabase::scan(const std::filesystem::path& project_root,
                 rec.meta.dependencies = std::move(norm_deps);
                 std::error_code m_ec;
                 const bool suppress_auto_meta =
-                    (rec.type == AssetType::WorldPartition || rec.type == AssetType::Shader) &&
+                    (rec.type == AssetType::WorldPartition || rec.type == AssetType::WorldLayer ||
+                     rec.type == AssetType::Shader) &&
                     !std::filesystem::exists(rec.meta_path, m_ec);
                 if (!suppress_auto_meta) {
                     if (auto st = save_asset_meta(rec.meta_path, rec.meta); !st) {

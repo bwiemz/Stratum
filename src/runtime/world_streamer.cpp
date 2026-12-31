@@ -10,6 +10,7 @@
 #include "stratum/scene/prefab.hpp"
 #include "stratum/scene/scene_transaction.hpp"
 #include "stratum/terrain/foliage.hpp"
+#include "stratum/world/collab_world.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -310,15 +311,27 @@ Result<WorldStreamer::AsyncCellPayload> WorldStreamer::load_cell_payload_from_di
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
     }
 
-    auto doc_res = scene::load_stscene(abs_scene_path);
-    if (!doc_res) {
-        return std::unexpected(doc_res.error());
+    scene::SceneDocument working{};
+    const std::filesystem::path candidate_world_dir = cell_base_dir.parent_path();
+    const std::string candidate_cell_id = abs_scene_path.stem().string();
+    if (!candidate_world_dir.empty() &&
+        world::cell_has_collab_layers(candidate_world_dir, candidate_cell_id)) {
+        auto comp_res = world::compose_cell_scene(candidate_world_dir, candidate_cell_id);
+        if (!comp_res) {
+            return std::unexpected(comp_res.error());
+        }
+        working = std::move(comp_res->scene);
+    } else {
+        auto doc_res = scene::load_stscene(abs_scene_path);
+        if (!doc_res) {
+            return std::unexpected(doc_res.error());
+        }
+        working = std::move(*doc_res);
     }
     if (is_cancelled()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Cancelled"));
     }
 
-    scene::SceneDocument working = std::move(*doc_res);
     if (auto mst = scene::migrate_scene_document(working); !mst) {
         return std::unexpected(mst.error());
     }

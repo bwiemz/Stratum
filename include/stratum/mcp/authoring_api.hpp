@@ -503,6 +503,10 @@ private:
     [[nodiscard]] Result<scene::JsonValue> tool_debug_repro_bundle(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_schema_components(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_diagnostic_snapshot(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_world_lease_acquire(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_world_lease_release(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_world_lease_status(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_world_layer_commit(const scene::JsonValue& args);
 
     bool initialized_ = false;
     bool auto_save_ = false;

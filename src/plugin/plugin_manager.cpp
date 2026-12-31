@@ -40,18 +40,18 @@ constexpr size_t kPathBufCapBytes = 4096u;
 constexpr size_t kGlslBufCapBytes = 16384u;
 
 [[nodiscard]] bool is_reserved_builtin_cli_command(std::string_view name) noexcept {
-    static constexpr std::array<std::string_view, 23> kReservedCli = {
+    static constexpr std::array<std::string_view, 24> kReservedCli = {
         "run", "editor", "bench", "mcp", "tool", "plugin",
         "init", "inspect", "add", "set", "remove", "validate",
         "build", "cook", "assets", "import", "partition",
-        "recover", "debug-trace",
+        "recover", "debug-trace", "collab",
         "help", "-h", "--help", "--plugin"
     };
     return std::find(kReservedCli.begin(), kReservedCli.end(), name) != kReservedCli.end();
 }
 
 [[nodiscard]] bool is_reserved_builtin_mcp_tool(std::string_view name) noexcept {
-    static constexpr std::array<std::string_view, 27> kReservedMcp = {
+    static constexpr std::array<std::string_view, 31> kReservedMcp = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "runtime.play", "runtime.step", "runtime.inspect",
         "runtime.assert", "render.capture", "physics.debug", "profiler.capture",
@@ -60,6 +60,7 @@ constexpr size_t kGlslBufCapBytes = 16384u;
         "vfx.inspect", "vfx.edit",
         "debug.trace_entity", "debug.timeline_query", "debug.state_diff",
         "debug.why_failed", "debug.repro_bundle",
+        "world.lease_acquire", "world.lease_release", "world.lease_status", "world.layer_commit",
         "schema.components"
     };
     return std::find(kReservedMcp.begin(), kReservedMcp.end(), name) != kReservedMcp.end();

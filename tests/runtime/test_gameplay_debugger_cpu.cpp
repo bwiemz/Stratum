@@ -734,9 +734,9 @@ STRATUM_TEST(gameplay_debugger_mcp_five_tools_positive_and_negative) {
     NvmeScratchDir work("mcp");
     const scene::SceneDocument doc = make_debug_arena_scene();
 
-    // Verify 39 built-in tools & all 5 `debug.*` tools registered
+    // Verify 43 built-in tools & all 5 `debug.*` tools registered
     const auto defs = mcp::AuthoringSession::tool_definitions();
-    STRATUM_EXPECT_EQ(defs.size(), 39u);
+    STRATUM_EXPECT_EQ(defs.size(), 43u);
     for (const char* tname : {
              "debug.trace_entity",
              "debug.timeline_query",
