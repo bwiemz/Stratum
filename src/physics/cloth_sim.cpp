@@ -5,7 +5,6 @@
 #include <bit>
 #include <cmath>
 #include <limits>
-#include <numbers>
 #include <unordered_map>
 
 namespace stratum::physics {
@@ -56,8 +55,6 @@ inline Vec3 safe_normalize_v3(Vec3 v, Vec3 fallback) noexcept {
 }
 
 inline float wrap_angle_pi(float a) noexcept {
-    constexpr float kPi = std::numbers::pi_v<float>;
-    constexpr float kTwoPi = 2.0f * kPi;
     while (a > kPi) a -= kTwoPi;
     while (a < -kPi) a += kTwoPi;
     return a;

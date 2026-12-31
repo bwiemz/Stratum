@@ -276,11 +276,23 @@ Status UdpTransport::bind(const NetAddress& addr) {
                            reinterpret_cast<const char*>(&sock_buf_bytes), static_cast<int>(sizeof(sock_buf_bytes)));
     }
 #else
+#if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
     NativeSocket sock = ::socket(domain, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP);
+#else
+    // macOS and iOS cannot set these flags when the socket is created.
+    NativeSocket sock = ::socket(domain, SOCK_DGRAM, IPPROTO_UDP);
+#endif
     if (sock == kInvalidNativeSocket) {
         return std::unexpected(make_error(ErrorCode::NetworkError,
                                           "socket() failed: " + last_socket_error_string()));
     }
+#if !defined(SOCK_NONBLOCK) || !defined(SOCK_CLOEXEC)
+    if (::fcntl(sock, F_SETFL, O_NONBLOCK) != 0 || ::fcntl(sock, F_SETFD, FD_CLOEXEC) != 0) {
+        const std::string err = last_socket_error_string();
+        ::close(sock);
+        return std::unexpected(make_error(ErrorCode::NetworkError, "fcntl() failed: " + err));
+    }
+#endif
     if (domain == AF_INET6) {
         const int v6only = 1;
         (void)::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));

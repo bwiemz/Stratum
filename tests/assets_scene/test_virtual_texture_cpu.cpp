@@ -331,8 +331,8 @@ STRATUM_TEST(vt_feedback_pack_unpack_and_prioritizer) {
 int main() {
     const int rc = stratum::test::run_all_tests();
     if (stratum::core::MemoryTracker::total_live_bytes() != 0u) {
-        std::fprintf(stderr, "MemoryTracker leak detected: %zu live bytes\n",
-                     stratum::core::MemoryTracker::total_live_bytes());
+        std::fprintf(stderr, "MemoryTracker leak detected: %llu live bytes\n",
+                     static_cast<unsigned long long>(stratum::core::MemoryTracker::total_live_bytes()));
         return 1;
     }
     return rc;
