@@ -243,6 +243,24 @@ public:
     }
     void set_navmesh(nav::NavMesh* navmesh) noexcept { sim_.set_navmesh(navmesh); }
     [[nodiscard]] nav::NavMesh* navmesh() noexcept { return sim_.navmesh(); }
+    void set_nav_obstacle_manager(nav::NavObstacleManager* mgr) noexcept { sim_.set_nav_obstacle_manager(mgr); }
+    [[nodiscard]] nav::NavObstacleManager* nav_obstacle_manager() noexcept { return sim_.nav_obstacle_manager(); }
+    [[nodiscard]] world::DestructionSystem& destruction() noexcept { return sim_.destruction(); }
+    [[nodiscard]] const world::DestructionSystem& destruction() const noexcept { return sim_.destruction(); }
+    [[nodiscard]] world::EnvironmentInteractionSystem& environment_interaction() noexcept {
+        return sim_.environment_interaction();
+    }
+    [[nodiscard]] const world::EnvironmentInteractionSystem& environment_interaction() const noexcept {
+        return sim_.environment_interaction();
+    }
+    [[nodiscard]] Result<world::DestructionImpactResult> apply_destruction_impact(
+        ecs::Entity entity,
+        Vec3 hit_world_pos,
+        float radius_m,
+        float damage,
+        float blast_impulse) {
+        return sim_.apply_destruction_impact(entity, hit_world_pos, radius_m, damage, blast_impulse);
+    }
 
     void set_rng_seed(uint64_t seed) noexcept { sim_.set_rng_seed(seed); }
     [[nodiscard]] uint64_t rng_seed() const noexcept { return sim_.rng_seed(); }
@@ -695,6 +713,24 @@ public:
     }
     void set_navmesh(nav::NavMesh* navmesh) noexcept { sim_.set_navmesh(navmesh); }
     [[nodiscard]] nav::NavMesh* navmesh() noexcept { return sim_.navmesh(); }
+    void set_nav_obstacle_manager(nav::NavObstacleManager* mgr) noexcept { sim_.set_nav_obstacle_manager(mgr); }
+    [[nodiscard]] nav::NavObstacleManager* nav_obstacle_manager() noexcept { return sim_.nav_obstacle_manager(); }
+    [[nodiscard]] world::DestructionSystem& destruction() noexcept { return sim_.destruction(); }
+    [[nodiscard]] const world::DestructionSystem& destruction() const noexcept { return sim_.destruction(); }
+    [[nodiscard]] world::EnvironmentInteractionSystem& environment_interaction() noexcept {
+        return sim_.environment_interaction();
+    }
+    [[nodiscard]] const world::EnvironmentInteractionSystem& environment_interaction() const noexcept {
+        return sim_.environment_interaction();
+    }
+    [[nodiscard]] Result<world::DestructionImpactResult> apply_destruction_impact(
+        ecs::Entity entity,
+        Vec3 hit_world_pos,
+        float radius_m,
+        float damage,
+        float blast_impulse) {
+        return sim_.apply_destruction_impact(entity, hit_world_pos, radius_m, damage, blast_impulse);
+    }
 
     // Rank 19 Save-Game Serialization (.stsave / .stsave.json) with Rank 3 Transactional Restoration.
     void set_rng_seed(uint64_t seed) noexcept { sim_.set_rng_seed(seed); }

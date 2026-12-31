@@ -50,3 +50,23 @@ target_compile_definitions(test_pcg_environment_cpu
 add_dependencies(test_pcg_environment_cpu stratum_cli)
 
 add_test(NAME test_pcg_environment_cpu COMMAND test_pcg_environment_cpu)
+
+add_executable(test_destruction_env_cpu
+    test_destruction_env_cpu.cpp
+)
+
+target_compile_features(test_destruction_env_cpu PRIVATE cxx_std_23)
+
+target_link_libraries(test_destruction_env_cpu
+    PRIVATE
+        stratum_world
+        stratum_runtime_cpu
+)
+
+target_compile_definitions(test_destruction_env_cpu
+    PRIVATE
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+)
+
+add_test(NAME test_destruction_env_cpu COMMAND test_destruction_env_cpu)

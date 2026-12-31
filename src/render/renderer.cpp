@@ -7662,6 +7662,103 @@ void Renderer::reset_foliage() noexcept {
     }
 }
 
+void Renderer::set_foliage_bend_stamps(std::span<const terrain::FoliageBendInteract> stamps) {
+    if (foliage_renderer_.is_initialized()) {
+        foliage_renderer_.set_bend_stamps(stamps);
+    }
+}
+
+Status Renderer::update_dynamic_mesh_vertices(uint64_t mesh_asset_id,
+                                              const assets::MeshData& mesh) {
+    if (!initialized_ || alt_backend_) {
+        return {};
+    }
+    auto it = asset_to_gpu_mesh_.find(mesh_asset_id);
+    if (it == asset_to_gpu_mesh_.end()) {
+        return {};
+    }
+    if (it->second >= cpu_mesh_descs_.size() || it->second >= cpu_mesh_vertex_counts_.size()) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "update_dynamic_mesh_vertices: mesh descriptor index out of bounds"));
+    }
+    const GpuMeshDesc& md = cpu_mesh_descs_[it->second];
+    const size_t expected_count = static_cast<size_t>(cpu_mesh_vertex_counts_[it->second]);
+    const size_t count = mesh.vertices.size();
+    if (md.vertex_offset < 0 || count == 0u || count != expected_count) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "update_dynamic_mesh_vertices: vertex count mismatch with allocated mesh slice"));
+    }
+    const size_t start_v = static_cast<size_t>(md.vertex_offset);
+    if (start_v + count > cpu_vertices_.size() || start_v + count > uploaded_vertices_) {
+        return std::unexpected(make_error(
+            ErrorCode::ValidationError,
+            "update_dynamic_mesh_vertices: vertex slice exceeds uploaded mesh pool"));
+    }
+    if (!vertex_buf_.is_valid()) {
+        return std::unexpected(make_error(
+            ErrorCode::VulkanError,
+            "update_dynamic_mesh_vertices: GPU vertex buffer is not initialized"));
+    }
+
+    const VkDeviceSize v_bytes = static_cast<VkDeviceSize>(count) * sizeof(assets::PackedVertex);
+    const VkDeviceSize v_dst_off = static_cast<VkDeviceSize>(start_v) * sizeof(assets::PackedVertex);
+
+    auto staging_res = ctx_.create_buffer(
+        v_bytes,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (!staging_res) {
+        return std::unexpected(staging_res.error());
+    }
+    rhi::GpuBuffer staging = *staging_res;
+    if (staging.alloc.mapped == nullptr) {
+        ctx_.destroy_buffer(staging);
+        return std::unexpected(make_error(
+            ErrorCode::VulkanError,
+            "update_dynamic_mesh_vertices: staging buffer is not host-mapped"));
+    }
+    std::memcpy(staging.alloc.mapped, mesh.vertices.data(), static_cast<size_t>(v_bytes));
+
+    ctx_.vk().device_wait_idle(ctx_.device());
+    Status st = ctx_.immediate_submit([&](VkCommandBuffer cmd) {
+        VkBufferCopy cpy{0u, v_dst_off, v_bytes};
+        ctx_.vk().cmd_copy_buffer(cmd, staging.buffer, vertex_buf_.buffer, 1u, &cpy);
+
+        VkBufferMemoryBarrier2 bar{};
+        bar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+        bar.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        bar.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                           VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        bar.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                            VK_ACCESS_2_SHADER_READ_BIT;
+        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.buffer = vertex_buf_.buffer;
+        bar.offset = v_dst_off;
+        bar.size = v_bytes;
+
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.bufferMemoryBarrierCount = 1u;
+        dep.pBufferMemoryBarriers = &bar;
+        ctx_.vk().cmd_pipeline_barrier2(cmd, &dep);
+    });
+    ctx_.destroy_buffer(staging);
+    if (!st) {
+        return st;
+    }
+
+    std::memcpy(cpu_vertices_.data() + start_v,
+                mesh.vertices.data(),
+                count * sizeof(assets::PackedVertex));
+    return {};
+}
+
 void Renderer::update_internal_resolution() noexcept {
     if (config_.enable_upscaling && uses_nextgen_pbr()) {
         const UpscalerResolution res =

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -239,5 +240,32 @@ template <typename FoliageComp>
 [[nodiscard]] inline std::shared_ptr<FoliageData> foliage_data_from_component(const FoliageComp& comp) noexcept {
     return std::static_pointer_cast<FoliageData>(comp.foliage_data);
 }
+
+// --- P2 Rank 17 Interactive Foliage Bending / Trampling Field ---
+inline constexpr uint32_t kMaxFoliageBendStamps = 256u;
+
+struct FoliageBendInteract {
+    Float3 pos{0.0f, 0.0f, 0.0f};
+    Float3 dir{0.0f, 0.0f, 0.0f}; // Preferred XZ bend push direction (zero => radial outward from pos)
+    float radius = 1.5f;
+    float strength = 0.75f;       // Normalized bend intensity in [0..2], smoothly decays toward 0
+    float decay_rate = 2.2f;      // Spring-back exponential decay rate (1/sec)
+    float age_sec = 0.0f;
+    uint32_t stamp_id = 0u;
+
+    constexpr bool operator==(const FoliageBendInteract&) const = default;
+};
+
+// Evaluates deterministic world-space horizontal bend vector (x, -droop_y, z) at `world_pos`
+// across all active foliage bend stamps. Shared 1:1 between pure-CPU simulation queries and FoliageRenderer.
+[[nodiscard]] Vec3 evaluate_foliage_bend_vector(
+    Vec3 world_pos,
+    std::span<const FoliageBendInteract> stamps) noexcept;
+
+// Applies deterministic interactive bend tilt + subtle trampling compression to `inst` in place
+// (keeping root position strictly pinned). Returns true if any non-zero bend was applied.
+[[nodiscard]] bool apply_foliage_bend_to_instance(
+    FoliageInstance& inst,
+    std::span<const FoliageBendInteract> stamps) noexcept;
 
 } // namespace stratum::terrain

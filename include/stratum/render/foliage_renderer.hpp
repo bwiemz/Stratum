@@ -57,6 +57,13 @@ public:
     void shutdown() noexcept;
     void reset_foliage() noexcept;
 
+    // P2 Rank 17: Interactive foliage bending / trampling stamps pushed from EnvironmentInteractionSystem.
+    void set_bend_stamps(std::span<const terrain::FoliageBendInteract> stamps);
+    void clear_bend_stamps() noexcept { bend_stamps_.clear(); }
+    [[nodiscard]] uint32_t active_bend_stamp_count() const noexcept {
+        return static_cast<uint32_t>(bend_stamps_.size());
+    }
+
     [[nodiscard]] Status prepare_frame(
         const ecs::World& world,
         uint32_t frame_slot,
@@ -179,6 +186,7 @@ private:
     std::array<SlotBuffers, kMaxFramesInFlight> slots_{};
     terrain::detail::TerrainVector<GpuFoliageInstance> cpu_instances_;
     terrain::detail::TerrainVector<GpuFoliageLayer> cpu_layers_;
+    terrain::detail::TerrainVector<terrain::FoliageBendInteract> bend_stamps_;
     uint64_t cpu_version_hash_ = 0u;
     float prev_shader_time_sec_ = 0.0f;
     bool has_prev_time_ = false;

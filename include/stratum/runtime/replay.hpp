@@ -40,6 +40,10 @@ class UiContext;
 namespace stratum::plugin {
 class PluginManager;
 }
+namespace stratum::world {
+class DestructionSystem;
+class EnvironmentInteractionSystem;
+}
 
 namespace stratum::runtime {
 
@@ -149,6 +153,8 @@ struct SimulationStateHashContext {
     const std::unordered_map<std::string, float>* controller_vy = nullptr;
     std::optional<uint64_t> prefab_spawn_seq;
     const WorldOriginState* world_origin = nullptr;
+    const world::DestructionSystem* destruction = nullptr;
+    const world::EnvironmentInteractionSystem* env_interaction = nullptr;
 
     // Optional animation state hash provider (accepts AnimationSystem in full runtime builds
     // or AnimGraphInstance / AnimationStateMachine in CPU-only builds without pulling

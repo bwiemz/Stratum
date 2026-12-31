@@ -403,8 +403,11 @@ public:
         return terrain_renderer_.gpu_stats();
     }
 
-    // Rank 23 Foliage GPU hooks
+    // Rank 23 Foliage GPU hooks & P2 Rank 17 Interactive Foliage Bending / Dynamic Water Surface update
     void reset_foliage() noexcept;
+    void set_foliage_bend_stamps(std::span<const terrain::FoliageBendInteract> stamps);
+    [[nodiscard]] Status update_dynamic_mesh_vertices(uint64_t mesh_asset_id,
+                                                      const assets::MeshData& mesh);
     [[nodiscard]] const FoliageGpuStats& foliage_gpu_stats() const noexcept {
         return foliage_renderer_.gpu_stats();
     }

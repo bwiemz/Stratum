@@ -1,5 +1,6 @@
 add_library(stratum_world STATIC
     pcg_environment.cpp
+    destruction.cpp
 )
 
 add_library(Stratum::stratum_world ALIAS stratum_world)
@@ -16,5 +17,8 @@ target_link_libraries(stratum_world
         stratum_scene
         stratum_terrain_core
         stratum_assets
+        stratum_physics
+        stratum_nav
+        stratum_network
         stratum_core
 )

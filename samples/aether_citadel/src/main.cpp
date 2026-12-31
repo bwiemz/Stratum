@@ -42,7 +42,9 @@
 #include "stratum/scene/json.hpp"
 #include "stratum/scene/save_game.hpp"
 #include "stratum/scripting/script_system.hpp"
+#include "stratum/terrain/foliage.hpp"
 #include "stratum/ui/ui_context.hpp"
+#include "stratum/world/destruction.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1095,6 +1097,28 @@ public:
 
     void set_rng_seed(uint64_t seed) noexcept { sim_.set_rng_seed(seed); }
     void set_crowd_manager(nav::CrowdManager* c) noexcept { sim_.set_crowd_manager(c); }
+    void set_navmesh(nav::NavMesh* nm) noexcept { sim_.set_navmesh(nm); }
+    void set_nav_obstacle_manager(nav::NavObstacleManager* mgr) noexcept {
+        sim_.set_nav_obstacle_manager(mgr);
+    }
+    [[nodiscard]] world::DestructionSystem& destruction() noexcept { return sim_.destruction(); }
+    [[nodiscard]] const world::DestructionSystem& destruction() const noexcept {
+        return sim_.destruction();
+    }
+    [[nodiscard]] world::EnvironmentInteractionSystem& environment_interaction() noexcept {
+        return sim_.environment_interaction();
+    }
+    [[nodiscard]] const world::EnvironmentInteractionSystem& environment_interaction() const noexcept {
+        return sim_.environment_interaction();
+    }
+    [[nodiscard]] Result<world::DestructionImpactResult> apply_destruction_impact(
+        ecs::Entity entity,
+        const Vec3& hit_world_pos,
+        float radius_m,
+        float damage,
+        float blast_impulse) {
+        return sim_.apply_destruction_impact(entity, hit_world_pos, radius_m, damage, blast_impulse);
+    }
     void set_replay_recorder(runtime::ReplayRecorder* rec) noexcept { sim_.set_replay_recorder(rec); }
     [[nodiscard]] runtime::ReplayRecorder* replay_recorder() noexcept { return sim_.replay_recorder(); }
     void set_replay_player(runtime::ReplayPlayer* pl) noexcept { sim_.set_replay_player(pl); }
@@ -1271,6 +1295,15 @@ int main(int argc, char** argv) {
     float mw_paired_err_mm = 99.0f;
     uint32_t nav_polys = 0u;
     bool nav_detour = false;
+    // P2 Rank 17 Destruction & Environmental Interaction telemetry
+    uint32_t destr_chunks_fractured = 0u;
+    uint32_t destr_chunks_collapsed = 0u;
+    uint32_t destr_debris_spawned = 0u;
+    bool destr_nav_breached = false;
+    uint32_t destr_foliage_bends = 0u;
+    uint32_t destr_ripples_emitted = 0u;
+    float destr_max_bend = 0.0f;
+    float destr_max_ripple_mm = 0.0f;
     uint32_t crowd_agents = 0u;
     float crowd_min_clear = 99.0f;
     uint32_t particles_alive = 0u;
@@ -1539,6 +1572,13 @@ int main(int argc, char** argv) {
         ecs::Entity pickup_vfx_ent = ecs::Entity::null();
         ecs::Entity victory_vfx_ent = ecs::Entity::null();
         ecs::Entity portal_pedestal_ent = ecs::Entity::null();
+        ecs::Entity courtyard_barricade_ent = ecs::Entity::null();
+        ecs::Entity courtyard_water_ent = ecs::Entity::null();
+        uint64_t courtyard_water_mesh_id = 0ULL;
+        const Float3 courtyard_water_center{-2.4f, 0.04f, -0.35f};
+        const Float2 courtyard_water_half_extents{1.9f, 1.1f};
+        float nav_straight_len = 0.0f;
+        bool barricade_breached = false;
         ecs::Entity hero_cape_ent = ecs::Entity::null();
         ecs::Entity hero_hair_ent = ecs::Entity::null();
         ecs::Entity aether_sky_ent = ecs::Entity::null();
@@ -1770,6 +1810,8 @@ int main(int argc, char** argv) {
 
         auto rebuild_nav_and_crowd = [&](ActiveRuntime& r) {
             r.set_crowd_manager(nullptr);
+            r.set_navmesh(nullptr);
+            r.set_nav_obstacle_manager(nullptr);
             crowd.clear();
             nav_obstacles.clear();
             navmesh.clear();
@@ -1794,6 +1836,9 @@ int main(int argc, char** argv) {
                 if (auto p0 = nav::NavPathfinder::find_path(navmesh, probe_a, probe_b); p0 && p0->complete) {
                     straight_len = p0->total_length;
                 }
+                if (current_level == 1u) {
+                    nav_straight_len = straight_len;
+                }
 
                 nav::OffMeshLink shortcut{};
                 shortcut.start = Vec3(-5.0f, 0.0f, -5.0f);
@@ -1811,6 +1856,8 @@ int main(int argc, char** argv) {
                     }
                 }
 
+                r.set_navmesh(&navmesh);
+                r.set_nav_obstacle_manager(&nav_obstacles);
                 crowd.init(&navmesh, 32u);
                 r.set_crowd_manager(&crowd);
                 r.world().each<ecs::TransformComponent, ecs::NavAgentComponent>(
@@ -1848,6 +1895,9 @@ int main(int argc, char** argv) {
             pickup_vfx_ent = ecs::Entity::null();
             victory_vfx_ent = ecs::Entity::null();
             portal_pedestal_ent = ecs::Entity::null();
+            courtyard_barricade_ent = ecs::Entity::null();
+            courtyard_water_ent = ecs::Entity::null();
+            courtyard_water_mesh_id = 0ULL;
             hero_cape_ent = ecs::Entity::null();
             hero_hair_ent = ecs::Entity::null();
             aether_sky_ent = ecs::Entity::null();
@@ -1922,6 +1972,9 @@ int main(int argc, char** argv) {
             }
             if (auto it = r.entity_map().entities.find("SanctumPortalPedestal"); it != r.entity_map().entities.end()) {
                 portal_pedestal_ent = it->second;
+            }
+            if (auto it = r.entity_map().entities.find("CourtyardBarricade"); it != r.entity_map().entities.end()) {
+                courtyard_barricade_ent = it->second;
             }
 
             // Full P3 Scene Enrichment (--p3-all): Ranks 26-32 live together in Courtyard & Sanctum!
@@ -2523,6 +2576,145 @@ int main(int argc, char** argv) {
 
             rebuild_nav_and_crowd(r);
 
+            // P2 Rank 17: Register live Destructible CourtyardBarricade + Interactive Foliage Patch + Water Basin on Level 1
+            if (current_level == 1u) {
+                r.destruction().clear();
+                r.environment_interaction().clear();
+                r.destruction().set_max_active_debris(48u);
+                r.destruction().set_debris_lifetime(10.0f);
+                r.environment_interaction().set_water_surface_y(courtyard_water_center.y);
+
+                if (courtyard_barricade_ent.is_valid() && r.world().is_alive(courtyard_barricade_ent)) {
+                    if (auto pat = world::generate_voronoi_fracture_pattern(
+                            Float3{0.6f, 0.75f, 1.5f}, 12u, 0xAE74E217ULL, true); pat.has_value()) {
+                        world::DestructibleDesc ddesc{};
+                        ddesc.max_health = 100.0f;
+                        ddesc.fracture_threshold = 30.0f;
+                        ddesc.blast_impulse_scale = 1.0f;
+                        ddesc.total_mass = 90.0f;
+                        ddesc.breach_fraction = 0.25f;
+                        ddesc.material_tag = 0u;
+                        ddesc.net_id = 7001u;
+                        if (auto cid = r.assets().load_mesh("proc://cube"); cid.has_value()) {
+                            ddesc.debris_mesh_asset_id = *cid;
+                        }
+                        ddesc.debris_color = Float4{0.86f, 0.42f, 0.14f, 1.0f};
+                        ddesc.debris_metallic = 0.45f;
+                        ddesc.debris_roughness = 0.38f;
+                        ddesc.pattern = std::move(*pat);
+                        (void)r.destruction().register_destructible(courtyard_barricade_ent, ddesc, r.world());
+                    }
+                }
+
+                // Courtyard interactive foliage tufts along the hero walkway & barricade perimeter.
+                // Append into the existing Level 1 grass layer when present so foliage_layers stays 3.
+                {
+                    ecs::FoliageComponent* existing_fc = nullptr;
+                    std::shared_ptr<terrain::FoliageData> existing_fd;
+                    r.world().each<ecs::FoliageComponent>(
+                        [&](ecs::Entity, ecs::FoliageComponent& fc) {
+                            if (!existing_fc && fc.foliage_data) {
+                                auto fd = std::static_pointer_cast<terrain::FoliageData>(fc.foliage_data);
+                                if (fd && !fd->layers().empty()) {
+                                    existing_fc = &fc;
+                                    existing_fd = std::move(fd);
+                                }
+                            }
+                        });
+                    if (existing_fc && existing_fd) {
+                        auto cloned = existing_fd->clone();
+                        auto& layer = cloned->layers()[0];
+                        for (uint32_t gi = 0u; gi < 24u; ++gi) {
+                            terrain::FoliageInstance inst{};
+                            const float gx = -5.2f + static_cast<float>(gi % 12u) * 0.90f;
+                            const float gz = (gi < 12u) ? 0.95f : 3.35f;
+                            inst.position = Float3{gx, 0.0f, gz};
+                            inst.rotation = Quat::from_axis_angle(Vec3::unit_y(), static_cast<float>(gi) * 0.73f);
+                            inst.scale = 0.95f + 0.08f * static_cast<float>(gi % 4u);
+                            inst.wind_phase = static_cast<float>(gi) * 0.45f;
+                            inst.color_rgba8 = 0xFFFFFFFFu;
+                            inst.layer_index = 0u;
+                            inst.instance_uid = cloned->next_uid();
+                            layer.instances.push_back(inst);
+                        }
+                        cloned->bump_revision();
+                        existing_fc->foliage_data = std::move(cloned);
+                    } else if (auto grass_id = r.assets().load_mesh("proc://grass_tuft"); grass_id.has_value()) {
+                        auto fdata = std::make_shared<terrain::FoliageData>();
+                        terrain::FoliageLayerDesc ldesc{};
+                        ldesc.name = "CourtyardInteractiveGrass";
+                        ldesc.mesh_uri = "proc://grass_tuft";
+                        ldesc.mesh_asset_id = *grass_id;
+                        ldesc.albedo = Float4{0.24f, 0.62f, 0.20f, 1.0f};
+                        ldesc.roughness = 0.74f;
+                        ldesc.wind_strength = 0.22f;
+                        ldesc.wind_frequency = 1.8f;
+                        ldesc.cull_distance_m = 65.0f;
+                        ldesc.cast_shadows = true;
+                        ldesc.double_sided = true;
+                        auto& layer = fdata->add_layer(std::move(ldesc));
+                        for (uint32_t gi = 0u; gi < 24u; ++gi) {
+                            terrain::FoliageInstance inst{};
+                            const float gx = -5.2f + static_cast<float>(gi % 12u) * 0.90f;
+                            const float gz = (gi < 12u) ? 0.95f : 3.35f;
+                            inst.position = Float3{gx, 0.0f, gz};
+                            inst.rotation = Quat::from_axis_angle(Vec3::unit_y(), static_cast<float>(gi) * 0.73f);
+                            inst.scale = 0.95f + 0.08f * static_cast<float>(gi % 4u);
+                            inst.wind_phase = static_cast<float>(gi) * 0.45f;
+                            inst.color_rgba8 = 0xFFFFFFFFu;
+                            inst.layer_index = 0u;
+                            inst.instance_uid = fdata->next_uid();
+                            layer.instances.push_back(inst);
+                        }
+                        fdata->bump_revision();
+
+                        const ecs::Entity fe = r.world().create_entity();
+                        ecs::NameComponent fnc{};
+                        fnc.set_name("CourtyardInteractiveFoliage");
+                        r.world().add_component(fe, fnc);
+                        r.world().add_component(fe, ecs::PersistentIdComponent{0xAE74E2170001ULL, 0xF011A6E1ULL});
+                        r.world().add_component(fe, ecs::TransformComponent{.position = Float3{0.0f, 0.0f, 0.0f}, .dirty = true});
+                        ecs::FoliageComponent fcomp{};
+                        fcomp.visible = true;
+                        fcomp.cast_shadows = true;
+                        fcomp.global_wind_strength = 1.0f;
+                        fcomp.global_cull_scale = 1.0f;
+                        fcomp.foliage_data = std::move(fdata);
+                        r.world().add_component(fe, std::move(fcomp));
+                    }
+                }
+
+                // Courtyard reflecting water basin mesh updated dynamically from SurfaceRipples
+                if (auto wmesh = r.environment_interaction().build_water_ripple_mesh(
+                        courtyard_water_center, courtyard_water_half_extents, 12u, 8u); wmesh.has_value()) {
+                    courtyard_water_mesh_id = r.assets().register_mesh("proc://aether_courtyard_water", *wmesh);
+                    courtyard_water_ent = r.world().create_entity();
+                    ecs::NameComponent wnc{};
+                    wnc.set_name("CourtyardWaterBasin");
+                    r.world().add_component(courtyard_water_ent, wnc);
+                    r.world().add_component(courtyard_water_ent, ecs::PersistentIdComponent{0xAE74E2170002ULL, 0xBA51A7E2ULL});
+                    r.world().add_component(courtyard_water_ent, ecs::TransformComponent{
+                        .position = courtyard_water_center, .dirty = true
+                    });
+                    r.world().add_component(courtyard_water_ent, ecs::MeshRendererComponent{
+                        .mesh_asset_id = courtyard_water_mesh_id,
+                        .bounds_min = wmesh->aabb_min,
+                        .bounds_max = wmesh->aabb_max,
+                        .visible = true,
+                        .cast_shadows = false
+                    });
+                    r.world().add_component(courtyard_water_ent, ecs::MaterialComponent{
+                        .base_color = Float4{0.10f, 0.44f, 0.66f, 0.78f},
+                        .metallic = 0.08f,
+                        .roughness = 0.08f,
+                        .clearcoat = 0.95f,
+                        .clearcoat_roughness = 0.05f,
+                        .alpha_mode = static_cast<uint8_t>(ecs::AlphaMode::Blend)
+                    });
+                }
+                ecs::propagate_transforms(r.world());
+            }
+
             // Attach Rank 18 World Partitioning on Level 1
             if (current_level == 1u) {
                 const std::filesystem::path part_path = resolve_game_file(
@@ -3025,6 +3217,79 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+
+            // 7. P2 Rank 17: Live Destruction, Structural Collapse, Dynamic NavMesh Breach, Foliage Bending & Water Ripples!
+            if (current_level == 1u) {
+                if (desired_speed > 0.05f) {
+                    const Float3 hero_dir{move_vel.x, 0.0f, move_vel.z};
+                    if (auto bid = r.environment_interaction().stamp_foliage_bend(
+                            Float3{last_pos.x, 0.0f, 0.95f}, hero_dir, 2.1f, 1.05f, 2.4f); bid.has_value() && *bid != 0u) {
+                        ++destr_foliage_bends;
+                    }
+                    const Vec3 sample_b = r.environment_interaction().sample_foliage_bend(Vec3(last_pos.x, 0.0f, 0.95f));
+                    destr_max_bend = std::max(destr_max_bend, std::sqrt(sample_b.x * sample_b.x + sample_b.z * sample_b.z));
+                }
+                if (tick > 0ULL && (tick % 12ULL) == 0ULL) {
+                    const float rx = courtyard_water_center.x + 0.35f * std::sin(static_cast<float>(tick) * 0.15f);
+                    if (auto rid = r.environment_interaction().emit_surface_ripple(
+                            Float3{rx, courtyard_water_center.y, courtyard_water_center.z},
+                            4.5f, 2.8f, 0.85f, 0.065f, 0.85f); rid.has_value() && *rid != 0u) {
+                        ++destr_ripples_emitted;
+                    }
+                }
+                if (!r.environment_interaction().surface_ripples().empty()) {
+                    const float h0 = std::abs(r.environment_interaction().sample_ripple_height(
+                        Float2{courtyard_water_center.x + 0.25f, courtyard_water_center.z}));
+                    const float h1 = std::abs(r.environment_interaction().sample_ripple_height(
+                        Float2{courtyard_water_center.x - 0.30f, courtyard_water_center.z + 0.20f}));
+                    destr_max_ripple_mm = std::max(destr_max_ripple_mm, std::max(h0, h1) * 1000.0f);
+                }
+
+                // Breach CourtyardBarricade on tick 44 via focused base strikes -> direct base fracture + BFS upper collapse + pooled debris + NavMesh breach!
+                if (!barricade_breached && tick == 44ULL &&
+                    courtyard_barricade_ent.is_valid() && r.world().is_alive(courtyard_barricade_ent) &&
+                    r.destruction().is_registered(courtyard_barricade_ent)) {
+                    barricade_breached = true;
+                    // Strike only the grounded foundation base so unsupported upper chunks collapse via BFS!
+                    const Vec3 base_hits[2] = {
+                        Vec3(0.0f, 0.05f, -2.35f),
+                        Vec3(0.0f, 0.05f, -0.85f)
+                    };
+                    bool breached_now = false;
+                    for (const Vec3& hp : base_hits) {
+                        if (auto ires = r.apply_destruction_impact(
+                                courtyard_barricade_ent, hp, 0.72f, 120.0f, 18.0f); ires.has_value()) {
+                            destr_chunks_fractured += ires->chunks_fractured_direct;
+                            destr_chunks_collapsed += ires->chunks_collapsed_unsupported;
+                            destr_debris_spawned += ires->debris_spawned;
+                            breached_now = breached_now || ires->navmesh_breached_now;
+                        }
+                    }
+                    if (breached_now) {
+                        const Vec3 probe_a(-2.8f, 0.0f, -1.6f);
+                        const Vec3 probe_b(2.8f, 0.0f, -1.6f);
+                        if (auto p_post = nav::NavPathfinder::find_path(navmesh, probe_a, probe_b);
+                            p_post && p_post->complete) {
+                            destr_nav_breached = (nav_straight_len > 1.0f &&
+                                                  p_post->total_length <= nav_straight_len + 0.35f);
+                        }
+                        if (pickup_vfx_ent.is_valid() && r.world().is_alive(pickup_vfx_ent)) {
+                            r.trigger_particle_burst(pickup_vfx_ent, 32u);
+                        }
+                        if (r.audio() && r.audio()->is_initialized() && horn_clip_id != 0u) {
+                            const auto vh = r.audio()->play_clip(
+                                horn_clip_id, 0.75f, 0.90f, false, true,
+                                Vec3(0.0f, 0.75f, -1.6f), Vec3::zero(), 1.0f, 35.0f);
+                            if (vh != audio::kInvalidVoice) ++audio_voices;
+                        }
+                    }
+                    // Emit a basin ripple from the barricade shockwave
+                    if (auto rid = r.environment_interaction().emit_surface_ripple(
+                            courtyard_water_center, 5.2f, 3.1f, 0.90f, 0.09f, 0.80f); rid.has_value() && *rid != 0u) {
+                        ++destr_ripples_emitted;
+                    }
+                }
+            }
         };
 
         std::function<bool()> pending_level2_transition;
@@ -3114,6 +3379,18 @@ int main(int argc, char** argv) {
         };
 
         hooks.on_variable_update = [&](ActiveRuntime& r, float, float) {
+            if (current_level == 1u && courtyard_water_mesh_id != 0ULL &&
+                !r.environment_interaction().surface_ripples().empty()) {
+                if (auto wmesh = r.environment_interaction().build_water_ripple_mesh(
+                        courtyard_water_center, courtyard_water_half_extents, 12u, 8u); wmesh.has_value()) {
+                    (void)r.assets().register_mesh("proc://aether_courtyard_water", *wmesh);
+#if !defined(STRATUM_NO_VULKAN)
+                    if (r.renderer().is_initialized()) {
+                        (void)r.renderer().update_dynamic_mesh_vertices(courtyard_water_mesh_id, *wmesh);
+                    }
+#endif
+                }
+            }
 #if !defined(STRATUM_NO_VULKAN)
             if (r.renderer().is_initialized()) {
                 custom_mats = std::max(custom_mats, r.renderer().custom_material_count());
@@ -3246,6 +3523,7 @@ int main(int argc, char** argv) {
             const float saved_hero_energy = hero_energy;
             const bool saved_ccd_hit = ccd_hit;
             const bool saved_ccd_orb_fired = ccd_orb_fired;
+            const bool saved_barricade_breached = barricade_breached;
             const bool saved_portal_triggered = portal_triggered;
             const bool saved_victory = victory;
             const float saved_plat_phase = platform_phase_sec;
@@ -3382,6 +3660,7 @@ int main(int argc, char** argv) {
             hero_energy = saved_hero_energy;
             ccd_hit = saved_ccd_hit;
             ccd_orb_fired = saved_ccd_orb_fired;
+            barricade_breached = saved_barricade_breached;
             portal_triggered = saved_portal_triggered;
             victory = saved_victory;
             platform_phase_sec = saved_plat_phase;
@@ -3675,6 +3954,8 @@ int main(int argc, char** argv) {
 
             rt.detach_world_partition();
             rt.set_crowd_manager(nullptr);
+            rt.set_navmesh(nullptr);
+            rt.set_nav_obstacle_manager(nullptr);
             crowd.clear();
             nav_obstacles.clear();
             navmesh.clear();
@@ -3758,10 +4039,13 @@ int main(int argc, char** argv) {
                     game_score = 0;
                     portal_triggered = false;
                     ccd_orb_fired = false;
+                    barricade_breached = false;
                     save_verified_done = false;
                     pause_verified_done = false;
                     rt.detach_world_partition();
                     rt.set_crowd_manager(nullptr);
+                    rt.set_navmesh(nullptr);
+                    rt.set_nav_obstacle_manager(nullptr);
                     crowd.clear();
                     nav_obstacles.clear();
                     navmesh.clear();
@@ -4155,6 +4439,8 @@ int main(int argc, char** argv) {
                 std::max(pm.rss_bytes, pm.peak_rss_bytes)) / (1024.0 * 1024.0);
         }
         rt.set_crowd_manager(nullptr);
+        rt.set_navmesh(nullptr);
+        rt.set_nav_obstacle_manager(nullptr);
         crowd.clear();
         nav_obstacles.clear();
         navmesh.clear();
@@ -4265,6 +4551,21 @@ int main(int argc, char** argv) {
     checks.push_back(CompletionCheck{
         "nav_polys", true, nav_polys > 0u,
         "nav_polys=" + std::to_string(nav_polys) + " (expected > 0)"
+    });
+    checks.push_back(CompletionCheck{
+        "destruction_env", true,
+        destr_chunks_fractured > 0u && destr_chunks_collapsed > 0u &&
+        destr_debris_spawned > 0u && destr_nav_breached &&
+        destr_foliage_bends > 0u && destr_ripples_emitted > 0u &&
+        destr_max_bend > 0.05f && destr_max_ripple_mm > 0.5f,
+        "fractured=" + std::to_string(destr_chunks_fractured) +
+        ", collapsed=" + std::to_string(destr_chunks_collapsed) +
+        ", debris=" + std::to_string(destr_debris_spawned) +
+        ", nav_breached=" + (destr_nav_breached ? "true" : "false") +
+        ", foliage_bends=" + std::to_string(destr_foliage_bends) +
+        ", ripples=" + std::to_string(destr_ripples_emitted) +
+        ", max_bend=" + std::to_string(destr_max_bend) +
+        ", max_ripple_mm=" + std::to_string(destr_max_ripple_mm)
     });
     checks.push_back(CompletionCheck{
         "particles_alive", true, particles_alive > 0u,
@@ -4558,7 +4859,7 @@ int main(int argc, char** argv) {
         "foot_ik_ticks=%u | foot_pelvis_drop=%.3f | aim_yaw=%.1fdeg | hand_ik_ticks=%u | "
         "retarget_ticks=%u | retarget_bones=%u | crig_ticks=%u | crig_spring_steps=%llu | "
         "mw_ticks=%u | mw_ledge=%u | mw_melee=%u | mw_shrine=%u | mw_hand_ik=%u | mw_paired_err=%.3fmm | "
-        "nav_polys=%u | nav_detour=%s | "
+        "nav_polys=%u | nav_detour=%s | destr_frac=%u | destr_collapse=%u | destr_debris=%u | destr_nav_breach=%s | destr_bends=%u | destr_ripples=%u | "
         "crowd_agents=%u | crowd_min_clear=%.3f | particles_alive=%u | sub_emits=%llu | ribbon_verts=%u | "
         "prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | terrain_chunks=%u | terrain_height=%.2f | "
         "foliage_layers=%u | foliage_instances=%u | stream_loaded=%u | stream_hlod=%u | stream_migrations=%llu | "
@@ -4617,6 +4918,12 @@ int main(int argc, char** argv) {
         mw_paired_err_mm,
         nav_polys,
         nav_detour ? "true" : "false",
+        destr_chunks_fractured,
+        destr_chunks_collapsed,
+        destr_debris_spawned,
+        destr_nav_breached ? "true" : "false",
+        destr_foliage_bends,
+        destr_ripples_emitted,
         crowd_agents,
         crowd_min_clear,
         particles_alive,
@@ -4895,6 +5202,14 @@ int main(int argc, char** argv) {
         metrics.set("mw_hand_ik_syncs", mw_hand_ik_syncs);
         metrics.set("mw_paired_ok", mw_paired_ok);
         metrics.set("mw_paired_err_mm", static_cast<double>(mw_paired_err_mm < 90.0f ? mw_paired_err_mm : 0.0f));
+        metrics.set("destr_chunks_fractured", destr_chunks_fractured);
+        metrics.set("destr_chunks_collapsed", destr_chunks_collapsed);
+        metrics.set("destr_debris_spawned", destr_debris_spawned);
+        metrics.set("destr_nav_breached", destr_nav_breached);
+        metrics.set("destr_foliage_bends", destr_foliage_bends);
+        metrics.set("destr_ripples_emitted", destr_ripples_emitted);
+        metrics.set("destr_max_bend", static_cast<double>(destr_max_bend));
+        metrics.set("destr_max_ripple_mm", static_cast<double>(destr_max_ripple_mm));
         root.set("metrics", std::move(metrics));
 
         scene::JsonValue checks_arr = scene::JsonValue::make_array();

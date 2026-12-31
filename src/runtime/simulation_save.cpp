@@ -1543,6 +1543,77 @@ Result<scene::SaveGameData> SimulationSession::capture_save_data(
                 });
             }
         }
+
+        // 9. P2 Rank 17 Destruction & Environmental Interaction deterministic snapshots
+        if (!destruction_.empty() || !env_interaction_.empty()) {
+            const world::DestructionSystemSnapshot dsnap = destruction_.capture_snapshot(world_);
+            const world::EnvironmentInteractionSnapshot esnap = env_interaction_.capture_snapshot();
+            scene::SaveDestructionEnvState sde{};
+            sde.max_active_debris = dsnap.max_active_debris;
+            sde.debris_lifetime_sec = dsnap.debris_lifetime_sec;
+            sde.next_event_id = dsnap.next_event_id;
+            sde.next_debris_id = dsnap.next_debris_id;
+            sde.destructibles.reserve(dsnap.destructibles.size());
+            for (const auto& d : dsnap.destructibles) {
+                scene::SaveDestructibleState sd{};
+                sd.source_entity_id = d.source_entity_id;
+                sd.anchor_pos = d.anchor_pos;
+                sd.anchor_rot = d.anchor_rot;
+                sd.health = d.health;
+                sd.max_health = d.max_health;
+                sd.fracture_threshold = d.fracture_threshold;
+                sd.blast_impulse_scale = d.blast_impulse_scale;
+                sd.total_mass = d.total_mass;
+                sd.breach_fraction = d.breach_fraction;
+                sd.material_tag = d.material_tag;
+                sd.net_id = d.net_id;
+                sd.debris_mesh_asset_id = d.debris_mesh_asset_id;
+                sd.debris_color = d.debris_color;
+                sd.debris_metallic = d.debris_metallic;
+                sd.debris_roughness = d.debris_roughness;
+                sd.debris_collision_layer = d.debris_collision_layer;
+                sd.debris_collision_mask = d.debris_collision_mask;
+                sd.nav_obstacle_handle = d.nav_obstacle_handle;
+                sd.nav_bounds_min = d.nav_bounds_min;
+                sd.nav_bounds_max = d.nav_bounds_max;
+                sd.nav_breached = d.nav_breached;
+                sd.intact_mesh_hidden = d.intact_mesh_hidden;
+                sd.pattern_half_extents = d.pattern_half_extents;
+                sd.pattern_seed = d.pattern_seed;
+                sd.pattern_anchor_bottom = d.pattern_anchor_bottom;
+                sd.chunk_count = d.chunk_count;
+                sd.chunk_health = d.chunk_health;
+                sd.chunk_broken = d.chunk_broken;
+                sd.intact_chunk_entity_ids = d.intact_chunk_entity_ids;
+                sde.destructibles.push_back(std::move(sd));
+            }
+            sde.debris_pool.reserve(dsnap.debris_pool.size());
+            for (const auto& dp : dsnap.debris_pool) {
+                sde.debris_pool.push_back(scene::SaveDebrisPieceState{
+                    dp.debris_id, dp.debris_entity_id, dp.source_entity_id,
+                    dp.chunk_index, dp.age_sec, dp.lifetime_sec, dp.half_extents, dp.material_tag
+                });
+            }
+            sde.max_foliage_bends = esnap.max_foliage_bends;
+            sde.max_surface_ripples = esnap.max_surface_ripples;
+            sde.next_bend_id = esnap.next_bend_id;
+            sde.next_ripple_id = esnap.next_ripple_id;
+            sde.water_surface_y = esnap.water_surface_y;
+            sde.foliage_bends.reserve(esnap.foliage_bends.size());
+            for (const auto& fb : esnap.foliage_bends) {
+                sde.foliage_bends.push_back(scene::SaveFoliageBendState{
+                    fb.pos, fb.dir, fb.radius, fb.strength, fb.decay_rate, fb.age_sec, fb.stamp_id
+                });
+            }
+            sde.surface_ripples.reserve(esnap.surface_ripples.size());
+            for (const auto& sr : esnap.surface_ripples) {
+                sde.surface_ripples.push_back(scene::SaveSurfaceRippleState{
+                    sr.origin, sr.radius, sr.max_radius, sr.speed,
+                    sr.wavelength, sr.amplitude, sr.decay, sr.age_sec, sr.ripple_id
+                });
+            }
+            io_save.destruction_env = std::move(sde);
+        }
         return {};
     };
 
@@ -2161,6 +2232,8 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
         std::unordered_map<std::string, physics::CharacterController::StateSnapshot> cc_snapshots;
         std::unordered_map<std::string, float> controller_vy;
         std::optional<nav::CrowdManager::SystemSnapshot> crowd_snap;
+        world::DestructionSystemSnapshot destruction_snap{};
+        world::EnvironmentInteractionSnapshot env_interaction_snap{};
         std::vector<ai::PerceptionSystem::PendingSoundSnapshot> ai_pending_sounds;
         std::vector<scripting::ScriptSystem::PendingCustomEventSnapshot> script_pending_events;
         std::vector<plugin::PluginStateBlob> plugin_states;
@@ -2333,6 +2406,8 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
     if (crowd_ != nullptr) {
         ckpt.crowd_snap = crowd_->capture_snapshot(&world_);
     }
+    ckpt.destruction_snap = destruction_.capture_snapshot(world_);
+    ckpt.env_interaction_snap = env_interaction_.capture_snapshot();
     if (ai_ != nullptr) {
         ckpt.ai_rng_seed = ai_->rng_seed();
         ckpt.ai_rng_state = ai_->rng_state();
@@ -3408,6 +3483,8 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
         if (crowd_ != nullptr && ckpt.crowd_snap.has_value()) {
             crowd_->restore_snapshot(*ckpt.crowd_snap, &world_);
         }
+        (void)destruction_.restore_snapshot(ckpt.destruction_snap, world_, physics_, navmesh_, nav_obstacles_);
+        (void)env_interaction_.restore_snapshot(ckpt.env_interaction_snap);
         (void)plugin_manager().restore_plugin_states(ckpt.plugin_states);
         if (streamer_ && streamer_->is_initialized()) {
             streamer_->prune_dead_entities();
@@ -3626,6 +3703,89 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
             rollback_to_checkpoint();
             return std::unexpected(pst.error());
         }
+    }
+
+    // Phase 5c: Restore Rank 17 Destruction & Environmental Interaction BEFORE Atomic Commit so
+    // any invalid destruction/env snapshot triggers a full transactional rollback!
+    if (save.destruction_env.has_value()) {
+        const scene::SaveDestructionEnvState& sde = *save.destruction_env;
+        world::EnvironmentInteractionSnapshot esnap{};
+        esnap.max_foliage_bends = sde.max_foliage_bends;
+        esnap.max_surface_ripples = sde.max_surface_ripples;
+        esnap.next_bend_id = sde.next_bend_id;
+        esnap.next_ripple_id = sde.next_ripple_id;
+        esnap.water_surface_y = sde.water_surface_y;
+        esnap.foliage_bends.reserve(sde.foliage_bends.size());
+        for (const auto& sfb : sde.foliage_bends) {
+            esnap.foliage_bends.push_back(world::FoliageBendInteract{
+                sfb.pos, sfb.dir, sfb.radius, sfb.strength, sfb.decay_rate, sfb.age_sec, sfb.stamp_id
+            });
+        }
+        esnap.surface_ripples.reserve(sde.surface_ripples.size());
+        for (const auto& ssr : sde.surface_ripples) {
+            esnap.surface_ripples.push_back(world::SurfaceRipple{
+                ssr.origin, ssr.radius, ssr.max_radius, ssr.speed,
+                ssr.wavelength, ssr.amplitude, ssr.decay, ssr.age_sec, ssr.ripple_id
+            });
+        }
+        if (auto est = env_interaction_.restore_snapshot(esnap); !est) {
+            rollback_to_checkpoint();
+            return std::unexpected(est.error());
+        }
+
+        world::DestructionSystemSnapshot dsnap{};
+        dsnap.max_active_debris = sde.max_active_debris;
+        dsnap.debris_lifetime_sec = sde.debris_lifetime_sec;
+        dsnap.next_event_id = sde.next_event_id;
+        dsnap.next_debris_id = sde.next_debris_id;
+        dsnap.destructibles.reserve(sde.destructibles.size());
+        for (const auto& sd : sde.destructibles) {
+            world::DestructionSystemSnapshot::DestructibleEntry de{};
+            de.source_entity_id = sd.source_entity_id;
+            de.anchor_pos = sd.anchor_pos;
+            de.anchor_rot = sd.anchor_rot;
+            de.health = sd.health;
+            de.max_health = sd.max_health;
+            de.fracture_threshold = sd.fracture_threshold;
+            de.blast_impulse_scale = sd.blast_impulse_scale;
+            de.total_mass = sd.total_mass;
+            de.breach_fraction = sd.breach_fraction;
+            de.material_tag = sd.material_tag;
+            de.net_id = sd.net_id;
+            de.debris_mesh_asset_id = sd.debris_mesh_asset_id;
+            de.debris_color = sd.debris_color;
+            de.debris_metallic = sd.debris_metallic;
+            de.debris_roughness = sd.debris_roughness;
+            de.debris_collision_layer = sd.debris_collision_layer;
+            de.debris_collision_mask = sd.debris_collision_mask;
+            de.nav_obstacle_handle = sd.nav_obstacle_handle;
+            de.nav_bounds_min = sd.nav_bounds_min;
+            de.nav_bounds_max = sd.nav_bounds_max;
+            de.nav_breached = sd.nav_breached;
+            de.intact_mesh_hidden = sd.intact_mesh_hidden;
+            de.pattern_half_extents = sd.pattern_half_extents;
+            de.pattern_seed = sd.pattern_seed;
+            de.pattern_anchor_bottom = sd.pattern_anchor_bottom;
+            de.chunk_count = sd.chunk_count;
+            de.chunk_health = sd.chunk_health;
+            de.chunk_broken = sd.chunk_broken;
+            de.intact_chunk_entity_ids = sd.intact_chunk_entity_ids;
+            dsnap.destructibles.push_back(std::move(de));
+        }
+        dsnap.debris_pool.reserve(sde.debris_pool.size());
+        for (const auto& sdp : sde.debris_pool) {
+            dsnap.debris_pool.push_back(world::DestructionSystemSnapshot::DebrisEntry{
+                sdp.debris_id, sdp.debris_entity_id, sdp.source_entity_id,
+                sdp.chunk_index, sdp.age_sec, sdp.lifetime_sec, sdp.half_extents, sdp.material_tag
+            });
+        }
+        if (auto dst = destruction_.restore_snapshot(dsnap, world_, physics_, navmesh_, nav_obstacles_); !dst) {
+            rollback_to_checkpoint();
+            return std::unexpected(dst.error());
+        }
+    } else {
+        destruction_.clear();
+        env_interaction_.clear();
     }
 
     // =========================================================================

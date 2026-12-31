@@ -1138,4 +1138,114 @@ void merge_foliage_deltas(FoliageBrushDelta& base, const FoliageBrushDelta& next
     }
 }
 
+Vec3 evaluate_foliage_bend_vector(Vec3 world_pos,
+                                  std::span<const FoliageBendInteract> stamps) noexcept {
+    if (!is_finite_vec3(world_pos) || stamps.empty()) {
+        return Vec3::zero();
+    }
+    float accum_x = 0.0f;
+    float accum_z = 0.0f;
+    for (const FoliageBendInteract& st : stamps) {
+        if (!std::isfinite(st.pos.x) || !std::isfinite(st.pos.y) || !std::isfinite(st.pos.z) ||
+            !std::isfinite(st.radius) || st.radius <= 1e-4f ||
+            !std::isfinite(st.strength) || st.strength <= 1e-5f) {
+            continue;
+        }
+        const float dx = world_pos.x - st.pos.x;
+        const float dy = world_pos.y - st.pos.y;
+        const float dz = world_pos.z - st.pos.z;
+        const float r = st.radius;
+        if (std::abs(dy) > std::max(r * 1.5f, 2.5f)) {
+            continue;
+        }
+        const float dist_xz_sq = dx * dx + dz * dz;
+        const float r_sq = r * r;
+        if (dist_xz_sq >= r_sq) {
+            continue;
+        }
+        const float dist_xz = std::sqrt(dist_xz_sq);
+        const float t = 1.0f - (dist_xz / r);
+        const float falloff = t * t * std::clamp(st.strength, 0.0f, 2.0f);
+
+        float rad_x = 0.0f;
+        float rad_z = 0.0f;
+        if (dist_xz > 1e-4f) {
+            const float inv_d = 1.0f / dist_xz;
+            rad_x = dx * inv_d;
+            rad_z = dz * inv_d;
+        }
+
+        float dir_x = 0.0f;
+        float dir_z = 0.0f;
+        bool has_dir = false;
+        if (std::isfinite(st.dir.x) && std::isfinite(st.dir.z)) {
+            const float dlen_sq = st.dir.x * st.dir.x + st.dir.z * st.dir.z;
+            if (dlen_sq > 1e-6f) {
+                const float inv_dl = 1.0f / std::sqrt(dlen_sq);
+                dir_x = st.dir.x * inv_dl;
+                dir_z = st.dir.z * inv_dl;
+                has_dir = true;
+            }
+        }
+
+        float push_x = rad_x;
+        float push_z = rad_z;
+        if (has_dir) {
+            if (dist_xz > 1e-4f) {
+                push_x = rad_x * 0.45f + dir_x * 0.55f;
+                push_z = rad_z * 0.45f + dir_z * 0.55f;
+            } else {
+                push_x = dir_x;
+                push_z = dir_z;
+            }
+        } else if (dist_xz <= 1e-4f) {
+            push_x = 1.0f;
+            push_z = 0.0f;
+        }
+
+        const float plen_sq = push_x * push_x + push_z * push_z;
+        if (plen_sq > 1e-6f) {
+            const float inv_pl = 1.0f / std::sqrt(plen_sq);
+            accum_x += push_x * inv_pl * falloff;
+            accum_z += push_z * inv_pl * falloff;
+        }
+    }
+
+    const float mag_sq = accum_x * accum_x + accum_z * accum_z;
+    if (!std::isfinite(mag_sq) || mag_sq <= 1e-8f) {
+        return Vec3::zero();
+    }
+    const float mag = std::sqrt(mag_sq);
+    constexpr float kMaxBendMag = 1.35f;
+    if (mag > kMaxBendMag) {
+        const float s = kMaxBendMag / mag;
+        accum_x *= s;
+        accum_z *= s;
+    }
+    const float clamped_mag = std::min(mag, kMaxBendMag);
+    const float droop_y = -0.35f * clamped_mag * clamped_mag;
+    return Vec3(accum_x, droop_y, accum_z);
+}
+
+bool apply_foliage_bend_to_instance(FoliageInstance& inst,
+                                    std::span<const FoliageBendInteract> stamps) noexcept {
+    if (stamps.empty()) {
+        return false;
+    }
+    const Vec3 bend = evaluate_foliage_bend_vector(Vec3(inst.position), stamps);
+    const float horiz_sq = bend.x * bend.x + bend.z * bend.z;
+    if (horiz_sq <= 1e-8f) {
+        return false;
+    }
+    const float horiz_mag = std::sqrt(horiz_sq);
+    const float inv_h = 1.0f / horiz_mag;
+    const Vec3 push_dir(bend.x * inv_h, 0.0f, bend.z * inv_h);
+    // Tilt axis = cross(Up, push_dir) rotates +Y smoothly toward push_dir around pinned root
+    const Vec3 axis(push_dir.z, 0.0f, -push_dir.x);
+    const float tilt_angle = std::clamp(horiz_mag * 0.92f, 0.0f, 1.28f); // up to ~73 degrees
+    const Quat bend_rot = Quat::from_axis_angle(axis, tilt_angle);
+    inst.rotation = normalize(bend_rot * inst.rotation);
+    return true;
+}
+
 } // namespace stratum::terrain

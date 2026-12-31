@@ -110,7 +110,6 @@ set(_stratum_subdirs
     src/terrain
     src/rhi
     src/scene
-    src/world
     src/particles
     src/render
     src/physics
@@ -121,6 +120,7 @@ set(_stratum_subdirs
     src/audio
     src/scripting
     src/network
+    src/world
     src/ui
     src/runtime
     src/editor
@@ -221,9 +221,9 @@ if(STRATUM_NO_VULKAN)
             stratum_plugin
             stratum_ai
             stratum_animation_core
+            stratum_world
             stratum_nav
             stratum_particles_core
-            stratum_world
             stratum_scene
             stratum_physics
             stratum_terrain_core

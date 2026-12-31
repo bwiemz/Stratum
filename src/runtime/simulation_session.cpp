@@ -893,6 +893,8 @@ void SimulationSession::reset_simulation_for_play() noexcept {
         particles_.clear();
         particles_.sync_from_ecs(world_);
     }
+    destruction_.clear(&world_, &physics_);
+    env_interaction_.clear();
     if (ai_) {
         ai_->perception().clear_pending_sounds();
     }
@@ -956,12 +958,16 @@ void SimulationSession::unload_active_scene() noexcept {
     propagate_rng_seed_to_subsystems();
     clock_.reset_accumulator();
     input_buffer_.clear();
+    destruction_.clear(&world_, &physics_);
+    env_interaction_.clear();
     reset_world_origin();
     has_scene_ = false;
 }
 
 void SimulationSession::shutdown() noexcept {
     detach_world_partition();
+    destruction_.clear(&world_, &physics_);
+    env_interaction_.clear();
 
     if (ui_) {
         ui_->shutdown();
@@ -1267,8 +1273,22 @@ SimulationStateHashContext SimulationSession::simulation_state_hash_context() co
     ctx.controller_vy = controller_vy_.empty() ? nullptr : &controller_vy_;
     ctx.prefab_spawn_seq = prefab_spawn_seq_;
     ctx.world_origin = world_origin_.is_default_origin() ? nullptr : &world_origin_;
+    ctx.destruction = destruction_.empty() ? nullptr : &destruction_;
+    ctx.env_interaction = env_interaction_.empty() ? nullptr : &env_interaction_;
     ctx.set_anim(anim_.get());
     return ctx;
+}
+
+Result<world::DestructionImpactResult> SimulationSession::apply_destruction_impact(
+    ecs::Entity entity,
+    Vec3 hit_world_pos,
+    float radius_m,
+    float damage,
+    float blast_impulse) {
+    return destruction_.apply_impact_damage(
+        entity, hit_world_pos, radius_m, damage, blast_impulse,
+        world_, physics_, &assets_, navmesh_, nav_obstacles_,
+        &env_interaction_, clock_.fixed_tick());
 }
 
 uint64_t SimulationSession::compute_simulation_state_hash() const noexcept {
@@ -1853,7 +1873,26 @@ Status SimulationSession::rebuild_scheduler() {
                 }
             }).build()); !st) return st;
 
-    // AudioUpdate reads TransformComponent -> scheduler automatically serializes AFTER CrowdUpdate!
+    // P2 Rank 17: Deterministic fixed-step destruction debris lifetime & environmental interaction
+    // spring-back/ripples. Scheduled strictly between CrowdUpdate and AudioUpdate so it never
+    // serializes custom host/plugin parallel waves scheduled `.after("AudioUpdate")` that read TransformComponent.
+    if (auto st = reg(ecs::SystemBuilder("DestructionEnvUpdate", ecs::SystemPhase::FixedPostPhysics)
+            .writes<ecs::TransformComponent, ecs::RigidBodyDescComponent>()
+            .write_resource("PhysicsWorld")
+            .write_resource("DestructionSystem")
+            .after("CrowdUpdate")
+            .before("AudioUpdate")
+            .main_thread_only(true)
+            .execute([this](ecs::SystemContext& ctx) {
+                if (!destruction_.empty()) {
+                    destruction_.step(ctx.dt, world_, physics_, &env_interaction_, ctx.tick);
+                }
+                if (!env_interaction_.empty()) {
+                    env_interaction_.step(ctx.dt);
+                }
+            }).build()); !st) return st;
+
+    // AudioUpdate reads TransformComponent -> scheduler automatically serializes AFTER DestructionEnvUpdate!
     if (auto st = reg(ecs::SystemBuilder("AudioUpdate", ecs::SystemPhase::FixedPostPhysics)
             .reads<ecs::TransformComponent, ecs::NameComponent>()
             .writes<ecs::AudioSourceComponent>()
@@ -3433,6 +3472,10 @@ Result<WorldOriginRebaseEvent> SimulationSession::rebase_world_origin(WorldCoord
     if (crowd_) {
         crowd_->rebase_origin(ev.local_shift);
     }
+
+    // 7b. Shift Rank 17 DestructionSystem anchors/bounds/events & EnvironmentInteractionSystem bends/ripples.
+    destruction_.rebase_origin(ev.local_shift);
+    env_interaction_.rebase_origin(ev.local_shift);
 
     // 8. Commit canonical WorldOriginState.
     const SectorCoord3 new_sector = world_to_sector(new_origin_world_m, world_origin_.sector_size_m);

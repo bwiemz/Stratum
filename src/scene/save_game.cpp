@@ -95,9 +95,10 @@ constexpr uint8_t kDet2EntBitAdvAnim = 1u << 5;
 constexpr uint8_t kDet2EntValidMask  = 0x3Fu;
 
 // DET2 top-level trailing extension feature flags (det2_ver >= 3)
-constexpr uint32_t kDet2FeatBitV2Sequence  = 1u << 0;
-constexpr uint32_t kDet2FeatBitWorldOrigin = 1u << 1;
-constexpr uint32_t kDet2FeatValidMask      = 0x03u;
+constexpr uint32_t kDet2FeatBitV2Sequence     = 1u << 0;
+constexpr uint32_t kDet2FeatBitWorldOrigin    = 1u << 1;
+constexpr uint32_t kDet2FeatBitDestructionEnv = 1u << 2;
+constexpr uint32_t kDet2FeatValidMask         = 0x07u;
 
 constexpr uint32_t kMaxSaveAdvAnimJoints = 256u;
 
@@ -417,6 +418,10 @@ struct ByteReader {
     return data.meta.world_origin.has_value() && !data.meta.world_origin->is_default();
 }
 
+[[nodiscard]] bool has_destruction_env_extension(const SaveGameData& data) noexcept {
+    return data.destruction_env.has_value() && !data.destruction_env->is_empty();
+}
+
 [[nodiscard]] bool has_determinism_extensions(const SaveGameData& data) noexcept {
     if (data.meta.prefab_spawn_seq != 0ULL ||
         data.meta.physics_rng_state != 0ULL ||
@@ -424,6 +429,7 @@ struct ByteReader {
         data.meta.script_rng_state != 0ULL ||
         has_v2_sequence_extensions(data) ||
         has_world_origin_extension(data) ||
+        has_destruction_env_extension(data) ||
         !data.physics_active_pairs.empty() ||
         !data.physics_joints.empty() ||
         data.particles.has_value() ||
@@ -1533,6 +1539,48 @@ void canonicalize_save_copy(SaveGameData& data) {
               [](const SavePluginState& a, const SavePluginState& b) noexcept {
                   return a.plugin_name < b.plugin_name;
               });
+    if (data.destruction_env.has_value()) {
+        auto& de = *data.destruction_env;
+        de.debris_lifetime_sec = canonical_f32(de.debris_lifetime_sec);
+        de.water_surface_y = canonical_f32(de.water_surface_y);
+        std::sort(de.destructibles.begin(), de.destructibles.end(),
+                  [](const SaveDestructibleState& a, const SaveDestructibleState& b) noexcept {
+                      if (a.source_entity_id.hi != b.source_entity_id.hi) {
+                          return a.source_entity_id.hi < b.source_entity_id.hi;
+                      }
+                      return a.source_entity_id.lo < b.source_entity_id.lo;
+                  });
+        for (auto& d : de.destructibles) {
+            d.health = canonical_f32(d.health);
+            d.max_health = canonical_f32(d.max_health);
+            d.fracture_threshold = canonical_f32(d.fracture_threshold);
+            d.blast_impulse_scale = canonical_f32(d.blast_impulse_scale);
+            d.total_mass = canonical_f32(d.total_mass);
+            d.breach_fraction = canonical_f32(d.breach_fraction);
+            d.debris_metallic = canonical_f32(d.debris_metallic);
+            d.debris_roughness = canonical_f32(d.debris_roughness);
+            for (float& ch : d.chunk_health) ch = canonical_f32(ch);
+        }
+        for (auto& dp : de.debris_pool) {
+            dp.age_sec = canonical_f32(dp.age_sec);
+            dp.lifetime_sec = canonical_f32(dp.lifetime_sec);
+        }
+        for (auto& fb : de.foliage_bends) {
+            fb.radius = canonical_f32(fb.radius);
+            fb.strength = canonical_f32(fb.strength);
+            fb.decay_rate = canonical_f32(fb.decay_rate);
+            fb.age_sec = canonical_f32(fb.age_sec);
+        }
+        for (auto& sr : de.surface_ripples) {
+            sr.radius = canonical_f32(sr.radius);
+            sr.max_radius = canonical_f32(sr.max_radius);
+            sr.speed = canonical_f32(sr.speed);
+            sr.wavelength = canonical_f32(sr.wavelength);
+            sr.amplitude = canonical_f32(sr.amplitude);
+            sr.decay = canonical_f32(sr.decay);
+            sr.age_sec = canonical_f32(sr.age_sec);
+        }
+    }
 }
 
 Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
@@ -1904,9 +1952,12 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
     if (has_determinism_extensions(data)) {
         const bool emit_v2_seq = has_v2_sequence_extensions(data);
         const bool emit_world_origin = has_world_origin_extension(data);
-        const uint32_t det2_ver = emit_world_origin ? 3u : (emit_v2_seq ? 2u : 1u);
+        const bool emit_destruction_env = has_destruction_env_extension(data);
+        const uint32_t det2_ver = (emit_world_origin || emit_destruction_env)
+            ? 3u
+            : (emit_v2_seq ? 2u : 1u);
         write_u32_le(out, kDeterminismExtSectionTag);
-        write_u32_le(out, det2_ver); // 1=legacy, 2=+Rank 12 v2 seq, 3=+feature-bitmask (+Rank 16 WorldOriginState)
+        write_u32_le(out, det2_ver); // 1=legacy, 2=+Rank 12 v2 seq, 3=+feature-bitmask (+Rank 16 WorldOrigin +Rank 17 DestructionEnv)
         write_u64_le(out, data.meta.prefab_spawn_seq);
         write_u64_le(out, data.meta.physics_rng_state);
         write_u64_le(out, data.meta.ai_rng_state);
@@ -2265,11 +2316,12 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
             }
         }
 
-        // 7j. Rank 12 v2 cinematic sequence state & Rank 16 LWC WorldOriginState
+        // 7j. Rank 12 v2 cinematic sequence state, Rank 16 LWC WorldOriginState, & Rank 17 DestructionEnv
         if (det2_ver >= 3u) {
             uint32_t feat_bits = 0u;
             if (emit_v2_seq) feat_bits |= kDet2FeatBitV2Sequence;
             if (emit_world_origin) feat_bits |= kDet2FeatBitWorldOrigin;
+            if (emit_destruction_env) feat_bits |= kDet2FeatBitDestructionEnv;
             write_u32_le(out, feat_bits);
         }
         if (emit_v2_seq && data.meta.active_sequence) {
@@ -2342,6 +2394,95 @@ Status encode_payload(const SaveGameData& input, SceneVector<uint8_t>& out) {
             write_f64_le(out, canonical_f64(wo.rebase_delta_z));
             write_u8(out, wo.rebase_y ? 1u : 0u);
             write_u8(out, wo.auto_rebase_enabled ? 1u : 0u);
+        }
+        if (emit_destruction_env && data.destruction_env) {
+            const SaveDestructionEnvState& de = *data.destruction_env;
+            write_u32_le(out, de.max_active_debris);
+            write_f32_le(out, de.debris_lifetime_sec);
+            write_u64_le(out, de.next_event_id);
+            write_u64_le(out, de.next_debris_id);
+
+            write_u32_le(out, static_cast<uint32_t>(de.destructibles.size()));
+            for (const auto& d : de.destructibles) {
+                write_entity_id_le(out, d.source_entity_id);
+                write_f3_le(out, d.anchor_pos);
+                write_quat_le(out, d.anchor_rot);
+                write_f32_le(out, d.health);
+                write_f32_le(out, d.max_health);
+                write_f32_le(out, d.fracture_threshold);
+                write_f32_le(out, d.blast_impulse_scale);
+                write_f32_le(out, d.total_mass);
+                write_f32_le(out, d.breach_fraction);
+                write_u32_le(out, d.material_tag);
+                write_u32_le(out, d.net_id);
+                write_u64_le(out, d.debris_mesh_asset_id);
+                write_f4_le(out, d.debris_color);
+                write_f32_le(out, d.debris_metallic);
+                write_f32_le(out, d.debris_roughness);
+                write_u32_le(out, d.debris_collision_layer);
+                write_u32_le(out, d.debris_collision_mask);
+                write_u32_le(out, d.nav_obstacle_handle);
+                write_f3_le(out, d.nav_bounds_min);
+                write_f3_le(out, d.nav_bounds_max);
+                write_u8(out, d.nav_breached ? 1u : 0u);
+                write_u8(out, d.intact_mesh_hidden ? 1u : 0u);
+                write_f3_le(out, d.pattern_half_extents);
+                write_u64_le(out, d.pattern_seed);
+                write_u8(out, d.pattern_anchor_bottom ? 1u : 0u);
+                write_u32_le(out, d.chunk_count);
+                for (float ch : d.chunk_health) {
+                    write_f32_le(out, ch);
+                }
+                for (uint8_t br : d.chunk_broken) {
+                    write_u8(out, br ? 1u : 0u);
+                }
+                write_u32_le(out, static_cast<uint32_t>(d.intact_chunk_entity_ids.size()));
+                for (const EntityId& pid : d.intact_chunk_entity_ids) {
+                    write_entity_id_le(out, pid);
+                }
+            }
+
+            write_u32_le(out, static_cast<uint32_t>(de.debris_pool.size()));
+            for (const auto& dp : de.debris_pool) {
+                write_u64_le(out, dp.debris_id);
+                write_entity_id_le(out, dp.debris_entity_id);
+                write_entity_id_le(out, dp.source_entity_id);
+                write_u32_le(out, dp.chunk_index);
+                write_f32_le(out, dp.age_sec);
+                write_f32_le(out, dp.lifetime_sec);
+                write_f3_le(out, dp.half_extents);
+                write_u32_le(out, dp.material_tag);
+            }
+
+            write_u32_le(out, de.max_foliage_bends);
+            write_u32_le(out, de.max_surface_ripples);
+            write_u32_le(out, de.next_bend_id);
+            write_u32_le(out, de.next_ripple_id);
+            write_f32_le(out, de.water_surface_y);
+
+            write_u32_le(out, static_cast<uint32_t>(de.foliage_bends.size()));
+            for (const auto& fb : de.foliage_bends) {
+                write_f3_le(out, fb.pos);
+                write_f3_le(out, fb.dir);
+                write_f32_le(out, fb.radius);
+                write_f32_le(out, fb.strength);
+                write_f32_le(out, fb.decay_rate);
+                write_f32_le(out, fb.age_sec);
+                write_u32_le(out, fb.stamp_id);
+            }
+
+            write_u32_le(out, static_cast<uint32_t>(de.surface_ripples.size()));
+            for (const auto& sr : de.surface_ripples) {
+                write_f3_le(out, sr.origin);
+                write_f32_le(out, sr.radius);
+                write_f32_le(out, sr.max_radius);
+                write_f32_le(out, sr.speed);
+                write_f32_le(out, sr.wavelength);
+                write_f32_le(out, sr.amplitude);
+                write_f32_le(out, sr.decay);
+                write_f32_le(out, sr.age_sec);
+                write_u32_le(out, sr.ripple_id);
+            }
         }
     }
 
@@ -3616,6 +3757,146 @@ Status decode_payload(std::span<const uint8_t> payload, SaveGameData& out) {
                     return fail("Corrupt DET2 WorldOriginState block");
                 }
                 out.meta.world_origin = wo;
+            }
+            if ((det2_feat_bits & kDet2FeatBitDestructionEnv) != 0u) {
+                SaveDestructionEnvState de{};
+                uint32_t d_cnt = 0u;
+                if (!r.read_u32_le(de.max_active_debris) ||
+                    de.max_active_debris == 0u || de.max_active_debris > kMaxSaveDebris ||
+                    !r.read_f32_le(de.debris_lifetime_sec) ||
+                    !r.read_u64_le(de.next_event_id) ||
+                    !r.read_u64_le(de.next_debris_id) ||
+                    !r.read_u32_le(d_cnt) || d_cnt > kMaxSaveDestructibles ||
+                    !r.has_at_least(d_cnt, 160u)) {
+                    return fail("Corrupt DET2 DestructionEnv header");
+                }
+                de.destructibles.resize(d_cnt);
+                for (uint32_t i = 0u; i < d_cnt; ++i) {
+                    auto& d = de.destructibles[i];
+                    if (!r.read_entity_id_le(d.source_entity_id) ||
+                        !r.read_f3_le(d.anchor_pos) ||
+                        !r.read_quat_le(d.anchor_rot) ||
+                        !r.read_f32_le(d.health) ||
+                        !r.read_f32_le(d.max_health) ||
+                        !r.read_f32_le(d.fracture_threshold) ||
+                        !r.read_f32_le(d.blast_impulse_scale) ||
+                        !r.read_f32_le(d.total_mass) ||
+                        !r.read_f32_le(d.breach_fraction) ||
+                        !r.read_u32_le(d.material_tag) ||
+                        !r.read_u32_le(d.net_id) ||
+                        !r.read_u64_le(d.debris_mesh_asset_id) ||
+                        !r.read_f4_le(d.debris_color) ||
+                        !r.read_f32_le(d.debris_metallic) ||
+                        !r.read_f32_le(d.debris_roughness) ||
+                        !r.read_u32_le(d.debris_collision_layer) ||
+                        !r.read_u32_le(d.debris_collision_mask) ||
+                        !r.read_u32_le(d.nav_obstacle_handle) ||
+                        !r.read_f3_le(d.nav_bounds_min) ||
+                        !r.read_f3_le(d.nav_bounds_max) ||
+                        !r.read_bool(d.nav_breached) ||
+                        !r.read_bool(d.intact_mesh_hidden) ||
+                        !r.read_f3_le(d.pattern_half_extents) ||
+                        !r.read_u64_le(d.pattern_seed) ||
+                        !r.read_bool(d.pattern_anchor_bottom) ||
+                        !r.read_u32_le(d.chunk_count) ||
+                        d.chunk_count < 2u || d.chunk_count > kMaxSaveFractureChunks ||
+                        !r.has_at_least(d.chunk_count, 5u)) {
+                        return fail("Corrupt DET2 destructible entry");
+                    }
+                    d.chunk_health.resize(d.chunk_count);
+                    for (uint32_t ci = 0u; ci < d.chunk_count; ++ci) {
+                        if (!r.read_f32_le(d.chunk_health[ci])) {
+                            return fail("Corrupt DET2 destructible chunk_health");
+                        }
+                    }
+                    d.chunk_broken.resize(d.chunk_count);
+                    for (uint32_t ci = 0u; ci < d.chunk_count; ++ci) {
+                        uint8_t br = 0u;
+                        if (!r.read_u8(br) || br > 1u) {
+                            return fail("Corrupt DET2 destructible chunk_broken");
+                        }
+                        d.chunk_broken[ci] = br;
+                    }
+                    uint32_t proxy_cnt = 0u;
+                    if (!r.read_u32_le(proxy_cnt) || proxy_cnt > kMaxSaveFractureChunks ||
+                        !r.has_at_least(proxy_cnt, 16u)) {
+                        return fail("Corrupt DET2 intact_chunk_entity_ids count");
+                    }
+                    d.intact_chunk_entity_ids.resize(proxy_cnt);
+                    for (uint32_t pi = 0u; pi < proxy_cnt; ++pi) {
+                        if (!r.read_entity_id_le(d.intact_chunk_entity_ids[pi])) {
+                            return fail("Corrupt DET2 intact_chunk_entity_id");
+                        }
+                    }
+                }
+
+                uint32_t dp_cnt = 0u;
+                if (!r.read_u32_le(dp_cnt) || dp_cnt > de.max_active_debris ||
+                    !r.has_at_least(dp_cnt, 68u)) {
+                    return fail("Corrupt DET2 debris_pool count");
+                }
+                de.debris_pool.resize(dp_cnt);
+                for (uint32_t i = 0u; i < dp_cnt; ++i) {
+                    auto& dp = de.debris_pool[i];
+                    if (!r.read_u64_le(dp.debris_id) ||
+                        !r.read_entity_id_le(dp.debris_entity_id) ||
+                        !r.read_entity_id_le(dp.source_entity_id) ||
+                        !r.read_u32_le(dp.chunk_index) ||
+                        !r.read_f32_le(dp.age_sec) ||
+                        !r.read_f32_le(dp.lifetime_sec) ||
+                        !r.read_f3_le(dp.half_extents) ||
+                        !r.read_u32_le(dp.material_tag)) {
+                        return fail("Corrupt DET2 debris_pool entry");
+                    }
+                }
+
+                uint32_t fb_cnt = 0u;
+                if (!r.read_u32_le(de.max_foliage_bends) ||
+                    de.max_foliage_bends == 0u || de.max_foliage_bends > kMaxSaveFoliageBends ||
+                    !r.read_u32_le(de.max_surface_ripples) ||
+                    de.max_surface_ripples == 0u || de.max_surface_ripples > kMaxSaveSurfaceRipples ||
+                    !r.read_u32_le(de.next_bend_id) ||
+                    !r.read_u32_le(de.next_ripple_id) ||
+                    !r.read_f32_le(de.water_surface_y) ||
+                    !r.read_u32_le(fb_cnt) || fb_cnt > de.max_foliage_bends ||
+                    !r.has_at_least(fb_cnt, 44u)) {
+                    return fail("Corrupt DET2 environment interaction header");
+                }
+                de.foliage_bends.resize(fb_cnt);
+                for (uint32_t i = 0u; i < fb_cnt; ++i) {
+                    auto& fb = de.foliage_bends[i];
+                    if (!r.read_f3_le(fb.pos) ||
+                        !r.read_f3_le(fb.dir) ||
+                        !r.read_f32_le(fb.radius) ||
+                        !r.read_f32_le(fb.strength) ||
+                        !r.read_f32_le(fb.decay_rate) ||
+                        !r.read_f32_le(fb.age_sec) ||
+                        !r.read_u32_le(fb.stamp_id)) {
+                        return fail("Corrupt DET2 foliage_bend entry");
+                    }
+                }
+
+                uint32_t sr_cnt = 0u;
+                if (!r.read_u32_le(sr_cnt) || sr_cnt > de.max_surface_ripples ||
+                    !r.has_at_least(sr_cnt, 44u)) {
+                    return fail("Corrupt DET2 surface_ripples count");
+                }
+                de.surface_ripples.resize(sr_cnt);
+                for (uint32_t i = 0u; i < sr_cnt; ++i) {
+                    auto& sr = de.surface_ripples[i];
+                    if (!r.read_f3_le(sr.origin) ||
+                        !r.read_f32_le(sr.radius) ||
+                        !r.read_f32_le(sr.max_radius) ||
+                        !r.read_f32_le(sr.speed) ||
+                        !r.read_f32_le(sr.wavelength) ||
+                        !r.read_f32_le(sr.amplitude) ||
+                        !r.read_f32_le(sr.decay) ||
+                        !r.read_f32_le(sr.age_sec) ||
+                        !r.read_u32_le(sr.ripple_id)) {
+                        return fail("Corrupt DET2 surface_ripple entry");
+                    }
+                }
+                out.destruction_env = std::move(de);
             }
             continue;
         }
@@ -5880,6 +6161,81 @@ Status validate_save_data(const SaveGameData& data) {
         }
     }
 
+    if (data.destruction_env.has_value()) {
+        const SaveDestructionEnvState& de = *data.destruction_env;
+        if (de.max_active_debris == 0u || de.max_active_debris > kMaxSaveDebris ||
+            !is_finite_f(de.debris_lifetime_sec) || de.debris_lifetime_sec <= 0.0f ||
+            de.destructibles.size() > kMaxSaveDestructibles ||
+            de.debris_pool.size() > de.max_active_debris ||
+            de.max_foliage_bends == 0u || de.max_foliage_bends > kMaxSaveFoliageBends ||
+            de.max_surface_ripples == 0u || de.max_surface_ripples > kMaxSaveSurfaceRipples ||
+            de.foliage_bends.size() > de.max_foliage_bends ||
+            de.surface_ripples.size() > de.max_surface_ripples ||
+            !is_finite_f(de.water_surface_y)) {
+            return fail("Invalid destruction_env header in save data");
+        }
+        for (const auto& d : de.destructibles) {
+            if (!is_finite_f3(d.anchor_pos) || !is_valid_quat(d.anchor_rot) ||
+                !is_finite_f(d.health) || d.health < 0.0f ||
+                !is_finite_f(d.max_health) || d.max_health <= 0.0f ||
+                !is_finite_f(d.fracture_threshold) || d.fracture_threshold <= 0.0f ||
+                !is_finite_f(d.blast_impulse_scale) || d.blast_impulse_scale < 0.0f ||
+                !is_finite_f(d.total_mass) || d.total_mass <= 0.0f ||
+                !is_finite_f(d.breach_fraction) || d.breach_fraction < 0.0f || d.breach_fraction > 1.0f ||
+                !is_finite_f4(d.debris_color) ||
+                !is_finite_f(d.debris_metallic) || !is_finite_f(d.debris_roughness) ||
+                !is_finite_f3(d.nav_bounds_min) || !is_finite_f3(d.nav_bounds_max) ||
+                !is_finite_f3(d.pattern_half_extents) ||
+                d.pattern_half_extents.x <= 0.01f || d.pattern_half_extents.y <= 0.01f || d.pattern_half_extents.z <= 0.01f ||
+                d.pattern_half_extents.x > 1000.0f || d.pattern_half_extents.y > 1000.0f || d.pattern_half_extents.z > 1000.0f ||
+                d.chunk_count < 2u || d.chunk_count > kMaxSaveFractureChunks ||
+                d.chunk_health.size() != d.chunk_count ||
+                d.chunk_broken.size() != d.chunk_count ||
+                d.intact_chunk_entity_ids.size() > kMaxSaveFractureChunks) {
+                return fail("Invalid destructible entry in save data");
+            }
+            for (float ch : d.chunk_health) {
+                if (!is_finite_f(ch) || ch < 0.0f) {
+                    return fail("Invalid destructible chunk_health in save data");
+                }
+            }
+            for (uint8_t br : d.chunk_broken) {
+                if (br > 1u) {
+                    return fail("Invalid destructible chunk_broken flag in save data");
+                }
+            }
+        }
+        for (const auto& dp : de.debris_pool) {
+            if (!is_finite_f(dp.age_sec) || dp.age_sec < 0.0f ||
+                !is_finite_f(dp.lifetime_sec) || dp.lifetime_sec <= 0.0f ||
+                !is_finite_f3(dp.half_extents) ||
+                dp.half_extents.x <= 0.0f || dp.half_extents.y <= 0.0f || dp.half_extents.z <= 0.0f) {
+                return fail("Invalid debris_pool entry in save data");
+            }
+        }
+        for (const auto& fb : de.foliage_bends) {
+            if (!is_finite_f3(fb.pos) || !is_finite_f3(fb.dir) ||
+                !is_finite_f(fb.radius) || fb.radius <= 0.0f ||
+                !is_finite_f(fb.strength) || fb.strength < 0.0f ||
+                !is_finite_f(fb.decay_rate) || fb.decay_rate < 0.0f ||
+                !is_finite_f(fb.age_sec) || fb.age_sec < 0.0f) {
+                return fail("Invalid foliage_bend entry in save data");
+            }
+        }
+        for (const auto& sr : de.surface_ripples) {
+            if (!is_finite_f3(sr.origin) ||
+                !is_finite_f(sr.radius) || sr.radius < 0.0f ||
+                !is_finite_f(sr.max_radius) || sr.max_radius <= 0.0f ||
+                !is_finite_f(sr.speed) || sr.speed <= 0.0f ||
+                !is_finite_f(sr.wavelength) || sr.wavelength < 0.02f ||
+                !is_finite_f(sr.amplitude) || sr.amplitude < 0.0f ||
+                !is_finite_f(sr.decay) || sr.decay < 0.0f ||
+                !is_finite_f(sr.age_sec) || sr.age_sec < 0.0f) {
+                return fail("Invalid surface_ripple entry in save data");
+            }
+        }
+    }
+
     return {};
 }
 
@@ -6947,6 +7303,110 @@ Result<std::string> serialize_save_json(const SaveGameData& input,
             jpl.push_back(std::move(o));
         }
         root.set("plugin_states", std::move(jpl));
+    }
+    if (has_destruction_env_extension(data)) {
+        const SaveDestructionEnvState& de = *data.destruction_env;
+        JsonValue jde = JsonValue::make_object();
+        jde.set("max_active_debris", static_cast<uint64_t>(de.max_active_debris));
+        jde.set("debris_lifetime_sec", static_cast<double>(canonical_f32(de.debris_lifetime_sec)));
+        jde.set("next_event_id", u64_to_json(de.next_event_id));
+        jde.set("next_debris_id", u64_to_json(de.next_debris_id));
+
+        JsonValue jds = JsonValue::make_array();
+        for (const auto& d : de.destructibles) {
+            JsonValue o = JsonValue::make_object();
+            o.set("source_entity_id", d.source_entity_id.is_valid() ? d.source_entity_id.to_string() : std::string{});
+            o.set("anchor_pos", f3_to_json(d.anchor_pos));
+            o.set("anchor_rot", quat_to_json(d.anchor_rot));
+            o.set("health", static_cast<double>(canonical_f32(d.health)));
+            o.set("max_health", static_cast<double>(canonical_f32(d.max_health)));
+            o.set("fracture_threshold", static_cast<double>(canonical_f32(d.fracture_threshold)));
+            o.set("blast_impulse_scale", static_cast<double>(canonical_f32(d.blast_impulse_scale)));
+            o.set("total_mass", static_cast<double>(canonical_f32(d.total_mass)));
+            o.set("breach_fraction", static_cast<double>(canonical_f32(d.breach_fraction)));
+            o.set("material_tag", static_cast<uint64_t>(d.material_tag));
+            o.set("net_id", static_cast<uint64_t>(d.net_id));
+            o.set("debris_mesh_asset_id", u64_to_json(d.debris_mesh_asset_id));
+            o.set("debris_color", f4_to_json(d.debris_color));
+            o.set("debris_metallic", static_cast<double>(canonical_f32(d.debris_metallic)));
+            o.set("debris_roughness", static_cast<double>(canonical_f32(d.debris_roughness)));
+            o.set("debris_collision_layer", static_cast<uint64_t>(d.debris_collision_layer));
+            o.set("debris_collision_mask", static_cast<uint64_t>(d.debris_collision_mask));
+            o.set("nav_obstacle_handle", static_cast<uint64_t>(d.nav_obstacle_handle));
+            o.set("nav_bounds_min", f3_to_json(d.nav_bounds_min));
+            o.set("nav_bounds_max", f3_to_json(d.nav_bounds_max));
+            o.set("nav_breached", d.nav_breached);
+            o.set("intact_mesh_hidden", d.intact_mesh_hidden);
+            o.set("pattern_half_extents", f3_to_json(d.pattern_half_extents));
+            o.set("pattern_seed", u64_to_json(d.pattern_seed));
+            o.set("pattern_anchor_bottom", d.pattern_anchor_bottom);
+            o.set("chunk_count", static_cast<uint64_t>(d.chunk_count));
+            JsonValue jch = JsonValue::make_array();
+            for (float ch : d.chunk_health) jch.push_back(static_cast<double>(canonical_f32(ch)));
+            o.set("chunk_health", std::move(jch));
+            JsonValue jbr = JsonValue::make_array();
+            for (uint8_t br : d.chunk_broken) jbr.push_back(static_cast<uint64_t>(br ? 1u : 0u));
+            o.set("chunk_broken", std::move(jbr));
+            JsonValue jpx = JsonValue::make_array();
+            for (const EntityId& pid : d.intact_chunk_entity_ids) {
+                jpx.push_back(pid.is_valid() ? pid.to_string() : std::string{});
+            }
+            o.set("intact_chunk_entity_ids", std::move(jpx));
+            jds.push_back(std::move(o));
+        }
+        jde.set("destructibles", std::move(jds));
+
+        JsonValue jdp = JsonValue::make_array();
+        for (const auto& dp : de.debris_pool) {
+            JsonValue o = JsonValue::make_object();
+            o.set("debris_id", u64_to_json(dp.debris_id));
+            o.set("debris_entity_id", dp.debris_entity_id.is_valid() ? dp.debris_entity_id.to_string() : std::string{});
+            o.set("source_entity_id", dp.source_entity_id.is_valid() ? dp.source_entity_id.to_string() : std::string{});
+            o.set("chunk_index", static_cast<uint64_t>(dp.chunk_index));
+            o.set("age_sec", static_cast<double>(canonical_f32(dp.age_sec)));
+            o.set("lifetime_sec", static_cast<double>(canonical_f32(dp.lifetime_sec)));
+            o.set("half_extents", f3_to_json(dp.half_extents));
+            o.set("material_tag", static_cast<uint64_t>(dp.material_tag));
+            jdp.push_back(std::move(o));
+        }
+        jde.set("debris_pool", std::move(jdp));
+
+        jde.set("max_foliage_bends", static_cast<uint64_t>(de.max_foliage_bends));
+        jde.set("max_surface_ripples", static_cast<uint64_t>(de.max_surface_ripples));
+        jde.set("next_bend_id", static_cast<uint64_t>(de.next_bend_id));
+        jde.set("next_ripple_id", static_cast<uint64_t>(de.next_ripple_id));
+        jde.set("water_surface_y", static_cast<double>(canonical_f32(de.water_surface_y)));
+
+        JsonValue jfb = JsonValue::make_array();
+        for (const auto& fb : de.foliage_bends) {
+            JsonValue o = JsonValue::make_object();
+            o.set("pos", f3_to_json(fb.pos));
+            o.set("dir", f3_to_json(fb.dir));
+            o.set("radius", static_cast<double>(canonical_f32(fb.radius)));
+            o.set("strength", static_cast<double>(canonical_f32(fb.strength)));
+            o.set("decay_rate", static_cast<double>(canonical_f32(fb.decay_rate)));
+            o.set("age_sec", static_cast<double>(canonical_f32(fb.age_sec)));
+            o.set("stamp_id", static_cast<uint64_t>(fb.stamp_id));
+            jfb.push_back(std::move(o));
+        }
+        jde.set("foliage_bends", std::move(jfb));
+
+        JsonValue jsr = JsonValue::make_array();
+        for (const auto& sr : de.surface_ripples) {
+            JsonValue o = JsonValue::make_object();
+            o.set("origin", f3_to_json(sr.origin));
+            o.set("radius", static_cast<double>(canonical_f32(sr.radius)));
+            o.set("max_radius", static_cast<double>(canonical_f32(sr.max_radius)));
+            o.set("speed", static_cast<double>(canonical_f32(sr.speed)));
+            o.set("wavelength", static_cast<double>(canonical_f32(sr.wavelength)));
+            o.set("amplitude", static_cast<double>(canonical_f32(sr.amplitude)));
+            o.set("decay", static_cast<double>(canonical_f32(sr.decay)));
+            o.set("age_sec", static_cast<double>(canonical_f32(sr.age_sec)));
+            o.set("ripple_id", static_cast<uint64_t>(sr.ripple_id));
+            jsr.push_back(std::move(o));
+        }
+        jde.set("surface_ripples", std::move(jsr));
+        root.set("destruction_env", std::move(jde));
     }
 
     if (out_final_header) {
@@ -8296,6 +8756,150 @@ Result<SaveGameData> deserialize_save_json(std::string_view json_text,
                 return fail("Invalid JSON plugin_state");
             }
         }
+    }
+    if (const JsonValue* jde = root.find("destruction_env")) {
+        if (!jde->is_object()) return fail("Invalid JSON destruction_env");
+        SaveDestructionEnvState de{};
+        if (!json_to_u32(jde->find("max_active_debris"), de.max_active_debris) ||
+            !json_to_f32(jde->find("debris_lifetime_sec"), de.debris_lifetime_sec) ||
+            !json_to_u64(jde->find("next_event_id"), de.next_event_id) ||
+            !json_to_u64(jde->find("next_debris_id"), de.next_debris_id) ||
+            !json_to_u32(jde->find("max_foliage_bends"), de.max_foliage_bends) ||
+            !json_to_u32(jde->find("max_surface_ripples"), de.max_surface_ripples) ||
+            !json_to_u32(jde->find("next_bend_id"), de.next_bend_id) ||
+            !json_to_u32(jde->find("next_ripple_id"), de.next_ripple_id) ||
+            !json_to_f32(jde->find("water_surface_y"), de.water_surface_y)) {
+            return fail("Invalid JSON destruction_env header");
+        }
+        if (const JsonValue* jds = jde->find("destructibles")) {
+            if (!jds->is_array() || jds->array_val.size() > kMaxSaveDestructibles) {
+                return fail("Invalid JSON destructibles");
+            }
+            de.destructibles.resize(jds->array_val.size());
+            for (size_t i = 0u; i < jds->array_val.size(); ++i) {
+                const JsonValue& o = jds->array_val[i];
+                auto& d = de.destructibles[i];
+                const JsonValue* jch = o.find("chunk_health");
+                const JsonValue* jbr = o.find("chunk_broken");
+                const JsonValue* jpx = o.find("intact_chunk_entity_ids");
+                if (!o.is_object() ||
+                    !json_to_entity_id(o.find("source_entity_id"), d.source_entity_id, true) ||
+                    !json_to_f3(o.find("anchor_pos"), d.anchor_pos) ||
+                    !json_to_quat(o.find("anchor_rot"), d.anchor_rot) ||
+                    !json_to_f32(o.find("health"), d.health) ||
+                    !json_to_f32(o.find("max_health"), d.max_health) ||
+                    !json_to_f32(o.find("fracture_threshold"), d.fracture_threshold) ||
+                    !json_to_f32(o.find("blast_impulse_scale"), d.blast_impulse_scale) ||
+                    !json_to_f32(o.find("total_mass"), d.total_mass) ||
+                    !json_to_f32(o.find("breach_fraction"), d.breach_fraction) ||
+                    !json_to_u32(o.find("material_tag"), d.material_tag) ||
+                    !json_to_u32(o.find("net_id"), d.net_id) ||
+                    !json_to_u64(o.find("debris_mesh_asset_id"), d.debris_mesh_asset_id) ||
+                    !json_to_f4(o.find("debris_color"), d.debris_color) ||
+                    !json_to_f32(o.find("debris_metallic"), d.debris_metallic) ||
+                    !json_to_f32(o.find("debris_roughness"), d.debris_roughness) ||
+                    !json_to_u32(o.find("debris_collision_layer"), d.debris_collision_layer) ||
+                    !json_to_u32(o.find("debris_collision_mask"), d.debris_collision_mask) ||
+                    !json_to_u32(o.find("nav_obstacle_handle"), d.nav_obstacle_handle) ||
+                    !json_to_f3(o.find("nav_bounds_min"), d.nav_bounds_min) ||
+                    !json_to_f3(o.find("nav_bounds_max"), d.nav_bounds_max) ||
+                    !json_to_bool(o.find("nav_breached"), d.nav_breached) ||
+                    !json_to_bool(o.find("intact_mesh_hidden"), d.intact_mesh_hidden) ||
+                    !json_to_f3(o.find("pattern_half_extents"), d.pattern_half_extents) ||
+                    !json_to_u64(o.find("pattern_seed"), d.pattern_seed) ||
+                    !json_to_bool(o.find("pattern_anchor_bottom"), d.pattern_anchor_bottom) ||
+                    !json_to_u32(o.find("chunk_count"), d.chunk_count) ||
+                    !jch || !jch->is_array() || jch->array_val.size() != d.chunk_count ||
+                    !jbr || !jbr->is_array() || jbr->array_val.size() != d.chunk_count) {
+                    return fail("Invalid JSON destructible entry");
+                }
+                d.chunk_health.resize(d.chunk_count);
+                d.chunk_broken.resize(d.chunk_count);
+                for (uint32_t ci = 0u; ci < d.chunk_count; ++ci) {
+                    uint32_t bv = 0u;
+                    if (!json_to_f32(&jch->array_val[ci], d.chunk_health[ci]) ||
+                        !json_to_u32(&jbr->array_val[ci], bv) || bv > 1u) {
+                        return fail("Invalid JSON destructible chunk arrays");
+                    }
+                    d.chunk_broken[ci] = static_cast<uint8_t>(bv);
+                }
+                if (jpx && jpx->is_array()) {
+                    if (jpx->array_val.size() > kMaxSaveFractureChunks) {
+                        return fail("Invalid JSON intact_chunk_entity_ids");
+                    }
+                    d.intact_chunk_entity_ids.resize(jpx->array_val.size());
+                    for (size_t pi = 0u; pi < jpx->array_val.size(); ++pi) {
+                        if (!json_to_entity_id(&jpx->array_val[pi], d.intact_chunk_entity_ids[pi], true)) {
+                            return fail("Invalid JSON intact_chunk_entity_id");
+                        }
+                    }
+                }
+            }
+        }
+        if (const JsonValue* jdp = jde->find("debris_pool")) {
+            if (!jdp->is_array() || jdp->array_val.size() > kMaxSaveDebris) {
+                return fail("Invalid JSON debris_pool");
+            }
+            de.debris_pool.resize(jdp->array_val.size());
+            for (size_t i = 0u; i < jdp->array_val.size(); ++i) {
+                const JsonValue& o = jdp->array_val[i];
+                auto& dp = de.debris_pool[i];
+                if (!o.is_object() ||
+                    !json_to_u64(o.find("debris_id"), dp.debris_id) ||
+                    !json_to_entity_id(o.find("debris_entity_id"), dp.debris_entity_id, true) ||
+                    !json_to_entity_id(o.find("source_entity_id"), dp.source_entity_id, true) ||
+                    !json_to_u32(o.find("chunk_index"), dp.chunk_index) ||
+                    !json_to_f32(o.find("age_sec"), dp.age_sec) ||
+                    !json_to_f32(o.find("lifetime_sec"), dp.lifetime_sec) ||
+                    !json_to_f3(o.find("half_extents"), dp.half_extents) ||
+                    !json_to_u32(o.find("material_tag"), dp.material_tag)) {
+                    return fail("Invalid JSON debris_pool entry");
+                }
+            }
+        }
+        if (const JsonValue* jfb = jde->find("foliage_bends")) {
+            if (!jfb->is_array() || jfb->array_val.size() > kMaxSaveFoliageBends) {
+                return fail("Invalid JSON foliage_bends");
+            }
+            de.foliage_bends.resize(jfb->array_val.size());
+            for (size_t i = 0u; i < jfb->array_val.size(); ++i) {
+                const JsonValue& o = jfb->array_val[i];
+                auto& fb = de.foliage_bends[i];
+                if (!o.is_object() ||
+                    !json_to_f3(o.find("pos"), fb.pos) ||
+                    !json_to_f3(o.find("dir"), fb.dir) ||
+                    !json_to_f32(o.find("radius"), fb.radius) ||
+                    !json_to_f32(o.find("strength"), fb.strength) ||
+                    !json_to_f32(o.find("decay_rate"), fb.decay_rate) ||
+                    !json_to_f32(o.find("age_sec"), fb.age_sec) ||
+                    !json_to_u32(o.find("stamp_id"), fb.stamp_id)) {
+                    return fail("Invalid JSON foliage_bend entry");
+                }
+            }
+        }
+        if (const JsonValue* jsr = jde->find("surface_ripples")) {
+            if (!jsr->is_array() || jsr->array_val.size() > kMaxSaveSurfaceRipples) {
+                return fail("Invalid JSON surface_ripples");
+            }
+            de.surface_ripples.resize(jsr->array_val.size());
+            for (size_t i = 0u; i < jsr->array_val.size(); ++i) {
+                const JsonValue& o = jsr->array_val[i];
+                auto& sr = de.surface_ripples[i];
+                if (!o.is_object() ||
+                    !json_to_f3(o.find("origin"), sr.origin) ||
+                    !json_to_f32(o.find("radius"), sr.radius) ||
+                    !json_to_f32(o.find("max_radius"), sr.max_radius) ||
+                    !json_to_f32(o.find("speed"), sr.speed) ||
+                    !json_to_f32(o.find("wavelength"), sr.wavelength) ||
+                    !json_to_f32(o.find("amplitude"), sr.amplitude) ||
+                    !json_to_f32(o.find("decay"), sr.decay) ||
+                    !json_to_f32(o.find("age_sec"), sr.age_sec) ||
+                    !json_to_u32(o.find("ripple_id"), sr.ripple_id)) {
+                    return fail("Invalid JSON surface_ripple entry");
+                }
+            }
+        }
+        out.destruction_env = std::move(de);
     }
 
     if (auto vst = validate_save_data(out); !vst) {

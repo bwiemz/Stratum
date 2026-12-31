@@ -12,6 +12,7 @@
 #include "stratum/ecs/scheduler.hpp"
 #include "stratum/ecs/world.hpp"
 #include "stratum/nav/crowd.hpp"
+#include "stratum/nav/nav_obstacle.hpp"
 #include "stratum/nav/navmesh.hpp"
 #include "stratum/particles/particle_simulator.hpp"
 #include "stratum/physics/character_controller.hpp"
@@ -31,6 +32,7 @@
 #include "stratum/scene/world_partition.hpp"
 #include "stratum/scripting/script_system.hpp"
 #include "stratum/ui/ui_context.hpp"
+#include "stratum/world/destruction.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -466,6 +468,26 @@ public:
     [[nodiscard]] particles::ParticleSystemCpu& particles() noexcept { return particles_; }
     [[nodiscard]] const particles::ParticleSystemCpu& particles() const noexcept { return particles_; }
 
+    // P2 Rank 17: Destruction & Environmental Interaction systems
+    [[nodiscard]] world::DestructionSystem& destruction() noexcept { return destruction_; }
+    [[nodiscard]] const world::DestructionSystem& destruction() const noexcept { return destruction_; }
+    [[nodiscard]] world::EnvironmentInteractionSystem& environment_interaction() noexcept {
+        return env_interaction_;
+    }
+    [[nodiscard]] const world::EnvironmentInteractionSystem& environment_interaction() const noexcept {
+        return env_interaction_;
+    }
+    void set_nav_obstacle_manager(nav::NavObstacleManager* mgr) noexcept { nav_obstacles_ = mgr; }
+    [[nodiscard]] nav::NavObstacleManager* nav_obstacle_manager() noexcept { return nav_obstacles_; }
+    [[nodiscard]] const nav::NavObstacleManager* nav_obstacle_manager() const noexcept { return nav_obstacles_; }
+
+    [[nodiscard]] Result<world::DestructionImpactResult> apply_destruction_impact(
+        ecs::Entity entity,
+        Vec3 hit_world_pos,
+        float radius_m,
+        float damage,
+        float blast_impulse);
+
     [[nodiscard]] animation::AnimationSystemCpu* animation() noexcept { return anim_.get(); }
     [[nodiscard]] const animation::AnimationSystemCpu* animation() const noexcept { return anim_.get(); }
     [[nodiscard]] animation::AnimationSystemCpu* ensure_animation_system();
@@ -611,6 +633,8 @@ private:
     ecs::World world_{};
     physics::PhysicsWorld physics_{};
     particles::ParticleSystemCpu particles_{};
+    world::DestructionSystem destruction_{};
+    world::EnvironmentInteractionSystem env_interaction_{};
 
     AnimationFactory anim_factory_;
     PhysicsEventObserver physics_event_observer_;
@@ -628,6 +652,7 @@ private:
     std::unique_ptr<ai::AiSystem> ai_;
     nav::CrowdManager* crowd_ = nullptr;
     nav::NavMesh* navmesh_ = nullptr;
+    nav::NavObstacleManager* nav_obstacles_ = nullptr;
     std::unique_ptr<audio::AudioSystem> audio_;
     std::unique_ptr<scripting::ScriptSystem> scripts_;
     std::unique_ptr<ui::UiContext> ui_;

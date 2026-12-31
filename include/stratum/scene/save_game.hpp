@@ -64,6 +64,11 @@ inline constexpr uint32_t kMaxSaveSequenceAnimBlends = 1024u;
 inline constexpr uint32_t kMaxSaveClothVerts = 65536u;
 inline constexpr uint32_t kMaxSaveClothConstraints = 262144u;
 inline constexpr uint32_t kMaxSaveHairPoints = 65536u;
+inline constexpr uint32_t kMaxSaveDestructibles = 4096u;
+inline constexpr uint32_t kMaxSaveFractureChunks = 256u;
+inline constexpr uint32_t kMaxSaveDebris = 4096u;
+inline constexpr uint32_t kMaxSaveFoliageBends = 256u;
+inline constexpr uint32_t kMaxSaveSurfaceRipples = 128u;
 
 enum class SaveFormat : uint8_t {
     Binary = 0, // Compact binary `.stsave`
@@ -1216,6 +1221,104 @@ struct SavePluginState {
     bool operator==(const SavePluginState&) const = default;
 };
 
+// P2 Rank 17: Destruction & Environmental Interaction deterministic save snapshots (DET2 bit 2 + JSON)
+struct SaveDestructibleState {
+    EntityId source_entity_id{};
+    Float3 anchor_pos{0.0f, 0.0f, 0.0f};
+    Quat anchor_rot{Quat::identity()};
+    float health = 100.0f;
+    float max_health = 100.0f;
+    float fracture_threshold = 35.0f;
+    float blast_impulse_scale = 1.0f;
+    float total_mass = 80.0f;
+    float breach_fraction = 0.25f;
+    uint32_t material_tag = 0u;
+    uint32_t net_id = 0u;
+    uint64_t debris_mesh_asset_id = 0ULL;
+    Float4 debris_color{0.78f, 0.44f, 0.20f, 1.0f};
+    float debris_metallic = 0.30f;
+    float debris_roughness = 0.50f;
+    uint32_t debris_collision_layer = 16u;
+    uint32_t debris_collision_mask = 17u;
+    uint32_t nav_obstacle_handle = UINT32_MAX;
+    Float3 nav_bounds_min{0.0f, 0.0f, 0.0f};
+    Float3 nav_bounds_max{0.0f, 0.0f, 0.0f};
+    bool nav_breached = false;
+    bool intact_mesh_hidden = false;
+    Float3 pattern_half_extents{0.5f, 0.5f, 0.5f};
+    uint64_t pattern_seed = 0ULL;
+    bool pattern_anchor_bottom = true;
+    uint32_t chunk_count = 0u;
+    std::vector<float> chunk_health;
+    std::vector<uint8_t> chunk_broken;
+    std::vector<EntityId> intact_chunk_entity_ids;
+
+    bool operator==(const SaveDestructibleState&) const = default;
+};
+
+struct SaveDebrisPieceState {
+    uint64_t debris_id = 0ULL;
+    EntityId debris_entity_id{};
+    EntityId source_entity_id{};
+    uint32_t chunk_index = 0u;
+    float age_sec = 0.0f;
+    float lifetime_sec = 8.0f;
+    Float3 half_extents{0.25f, 0.25f, 0.25f};
+    uint32_t material_tag = 0u;
+
+    constexpr bool operator==(const SaveDebrisPieceState&) const = default;
+};
+
+struct SaveFoliageBendState {
+    Float3 pos{0.0f, 0.0f, 0.0f};
+    Float3 dir{0.0f, 0.0f, 0.0f};
+    float radius = 1.5f;
+    float strength = 0.75f;
+    float decay_rate = 2.2f;
+    float age_sec = 0.0f;
+    uint32_t stamp_id = 0u;
+
+    constexpr bool operator==(const SaveFoliageBendState&) const = default;
+};
+
+struct SaveSurfaceRippleState {
+    Float3 origin{0.0f, 0.0f, 0.0f};
+    float radius = 0.0f;
+    float max_radius = 10.0f;
+    float speed = 3.2f;
+    float wavelength = 1.1f;
+    float amplitude = 0.14f;
+    float decay = 0.95f;
+    float age_sec = 0.0f;
+    uint32_t ripple_id = 0u;
+
+    constexpr bool operator==(const SaveSurfaceRippleState&) const = default;
+};
+
+struct SaveDestructionEnvState {
+    uint32_t max_active_debris = 96u;
+    float debris_lifetime_sec = 8.0f;
+    uint64_t next_event_id = 1ULL;
+    uint64_t next_debris_id = 1ULL;
+    std::vector<SaveDestructibleState> destructibles;
+    std::vector<SaveDebrisPieceState> debris_pool;
+
+    uint32_t max_foliage_bends = 256u;
+    uint32_t max_surface_ripples = 128u;
+    uint32_t next_bend_id = 1u;
+    uint32_t next_ripple_id = 1u;
+    float water_surface_y = 0.0f;
+    std::vector<SaveFoliageBendState> foliage_bends;
+    std::vector<SaveSurfaceRippleState> surface_ripples;
+
+    [[nodiscard]] bool is_empty() const noexcept {
+        return destructibles.empty() && debris_pool.empty() &&
+               foliage_bends.empty() && surface_ripples.empty();
+    }
+
+    bool operator==(const SaveDestructionEnvState&) const = default;
+};
+
 struct SaveWorldOriginState {
     double origin_x = 0.0;
     double origin_y = 0.0;
@@ -1319,6 +1422,8 @@ struct SaveGameData {
     std::vector<SaveAiPendingSound> ai_pending_sounds{};
     std::vector<SaveScriptPendingEvent> script_pending_events{};
     std::vector<SavePluginState> plugin_states{};
+    // P2 Rank 17 Destruction & Environmental Interaction state (DET2 feature bit 2 + JSON)
+    std::optional<SaveDestructionEnvState> destruction_env{};
 
     bool operator==(const SaveGameData&) const = default;
 };

@@ -595,6 +595,7 @@ void FoliageRenderer::reset_foliage() noexcept {
     }
     terrain::detail::TerrainVector<GpuFoliageInstance>().swap(cpu_instances_);
     terrain::detail::TerrainVector<GpuFoliageLayer>().swap(cpu_layers_);
+    terrain::detail::TerrainVector<terrain::FoliageBendInteract>().swap(bend_stamps_);
     cpu_version_hash_ = 0u;
     prev_shader_time_sec_ = 0.0f;
     has_prev_time_ = false;
@@ -610,6 +611,7 @@ void FoliageRenderer::shutdown() noexcept {
     }
     terrain::detail::TerrainVector<GpuFoliageInstance>().swap(cpu_instances_);
     terrain::detail::TerrainVector<GpuFoliageLayer>().swap(cpu_layers_);
+    terrain::detail::TerrainVector<terrain::FoliageBendInteract>().swap(bend_stamps_);
 
     if (ctx_ && ctx_->is_initialized()) {
         const auto& vk = ctx_->vk();
@@ -635,6 +637,11 @@ void FoliageRenderer::shutdown() noexcept {
     has_prev_time_ = false;
     gpu_stats_ = FoliageGpuStats{};
     initialized_ = false;
+}
+
+void FoliageRenderer::set_bend_stamps(std::span<const terrain::FoliageBendInteract> stamps) {
+    const size_t count = std::min<size_t>(stamps.size(), terrain::kMaxFoliageBendStamps);
+    bend_stamps_.assign(stamps.begin(), stamps.begin() + static_cast<std::ptrdiff_t>(count));
 }
 
 Status FoliageRenderer::ensure_slot_capacity(uint32_t slot,
@@ -812,6 +819,20 @@ Status FoliageRenderer::prepare_frame(
         mix_f64(world_origin_m.y);
         mix_f64(world_origin_m.z);
     }
+    if (!bend_stamps_.empty()) {
+        mix_u64(0x42454E44ULL);
+        mix_u64(static_cast<uint64_t>(bend_stamps_.size()));
+        for (const terrain::FoliageBendInteract& bs : bend_stamps_) {
+            mix_f32(bs.pos.x);
+            mix_f32(bs.pos.y);
+            mix_f32(bs.pos.z);
+            mix_f32(bs.dir.x);
+            mix_f32(bs.dir.y);
+            mix_f32(bs.dir.z);
+            mix_f32(bs.radius);
+            mix_f32(bs.strength);
+        }
+    }
 
     uint32_t active_entities = 0u;
     uint32_t active_layers = 0u;
@@ -894,6 +915,22 @@ Status FoliageRenderer::prepare_frame(
         cpu_layers_.reserve(active_layers);
         cpu_instances_.reserve(active_instances);
 
+        // When camera-relative rendering is active, convert bend stamp centers into the same
+        // camera-relative frame as foliage instances (handles WorldCoordComponent offsets at 50+ km).
+        std::vector<terrain::FoliageBendInteract> frame_bends;
+        if (camera_relative && !bend_stamps_.empty()) {
+            frame_bends.reserve(bend_stamps_.size());
+            for (const terrain::FoliageBendInteract& st : bend_stamps_) {
+                terrain::FoliageBendInteract converted = st;
+                const WorldCoord3 st_world = local_to_world(Vec3(st.pos), world_origin_m);
+                converted.pos = world_to_local(st_world, cam_world_m).to_float3();
+                frame_bends.push_back(converted);
+            }
+        }
+        const std::span<const terrain::FoliageBendInteract> active_bends =
+            camera_relative ? std::span<const terrain::FoliageBendInteract>(frame_bends)
+                            : std::span<const terrain::FoliageBendInteract>(bend_stamps_);
+
         world.each<ecs::FoliageComponent>([&](ecs::Entity e, const ecs::FoliageComponent& fc) {
             if (!fc.visible) return;
             auto fd = terrain::foliage_data_from_component(fc);
@@ -972,13 +1009,15 @@ Status FoliageRenderer::prepare_frame(
                     if (!std::isfinite(inst.scale) || inst.scale <= 0.0f) continue;
 
                     terrain::FoliageInstance safe_inst = inst;
+                    safe_inst.scale = std::clamp(inst.scale, 1e-4f, 1000.0f);
+                    safe_inst.rotation = is_valid_quat(inst.rotation) ? normalize(inst.rotation) : Quat::identity();
                     if (camera_relative) {
                         const WorldCoord3 inst_world =
                             local_to_world(Vec3(inst.position), world_origin_m) + entity_world_delta;
                         safe_inst.position = world_to_local(inst_world, cam_world_m).to_float3();
                     }
-                    safe_inst.scale = std::clamp(inst.scale, 1e-4f, 1000.0f);
-                    safe_inst.rotation = is_valid_quat(inst.rotation) ? normalize(inst.rotation) : Quat::identity();
+                    const bool was_bent = !active_bends.empty() &&
+                        terrain::apply_foliage_bend_to_instance(safe_inst, active_bends);
 
                     GpuFoliageInstance gi{};
                     safe_inst.write_rows3x4(gi.model_rows);
@@ -994,7 +1033,9 @@ Status FoliageRenderer::prepare_frame(
                     gi.layer_idx = gpu_layer_idx;
                     gi.color_rgba8 = inst.color_rgba8;
                     gi.wind_phase = std::isfinite(inst.wind_phase) ? inst.wind_phase : 0.0f;
-                    gi.cull_radius = sanitize_clamped(gl.local_sphere.w * safe_inst.scale + wind_pad, 0.1f, 100000.0f, 1.0f);
+                    const float bend_pad = was_bent ? (0.5f * safe_inst.scale) : 0.0f;
+                    gi.cull_radius = sanitize_clamped(
+                        gl.local_sphere.w * safe_inst.scale + wind_pad + bend_pad, 0.1f, 100000.0f, 1.0f);
                     cpu_instances_.push_back(gi);
                 }
             }

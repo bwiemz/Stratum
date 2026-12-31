@@ -13,6 +13,7 @@
 #include "stratum/scene/scene_migration.hpp"
 #include "stratum/scripting/script_system.hpp"
 #include "stratum/ui/ui_context.hpp"
+#include "stratum/world/destruction.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -567,6 +568,16 @@ uint64_t compute_simulation_state_hash(const SimulationStateHashContext& ctx) no
         fnv_mix_u64(h, static_cast<uint64_t>(ctx.world_origin->sector_y));
         fnv_mix_u64(h, static_cast<uint64_t>(ctx.world_origin->sector_z));
         fnv_mix_u64(h, ctx.world_origin->rebase_count);
+    }
+    if (ctx.destruction != nullptr && !ctx.destruction->empty()) {
+        constexpr uint64_t kSubsystemTagDestruction = 0x4445535452554354ULL; // "DESTRUCT"
+        fnv_mix_u64(h, kSubsystemTagDestruction);
+        fnv_mix_u64(h, ctx.destruction->compute_state_hash(ctx.world));
+    }
+    if (ctx.env_interaction != nullptr && !ctx.env_interaction->empty()) {
+        constexpr uint64_t kSubsystemTagEnvInteraction = 0x454E56494E544552ULL; // "ENVINTER"
+        fnv_mix_u64(h, kSubsystemTagEnvInteraction);
+        fnv_mix_u64(h, ctx.env_interaction->compute_state_hash());
     }
     return h;
 }
