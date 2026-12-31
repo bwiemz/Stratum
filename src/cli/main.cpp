@@ -79,12 +79,16 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  export <scene.stscene> --out <file.glb> [--entities a,b] [--no-colliders] [--json]\n"
         "                                         Export full scene or selected subtrees to binary GLB 2.0\n"
         "  assets <scan|list|deps|reimport> ...   Manage asset UUIDs, .stmeta sidecars, and dependency graph\n"
-        "  cook <scene.stscene> [--cache <dir>]   Incrementally cook scene assets into cache\n"
+        "  cook [scene.stscene] [options]         SHA-256 dependency-tracked incremental asset cooker & graph analyzer\n"
+        "      [--project <dir>] [--scene <path>] [--out <dir>] [--cache-dir <dir>]\n"
+        "      [--incremental|--clean] [--check-deps] [--find-orphans] [--reverse-deps <uri>]\n"
+        "      [--dry-run] [--strict] [--compress none|bc1|bc3|bc5] [--json]\n"
         "  partition <scene.stscene> --out <dir> [--cell-size <m>] [--load-radius <m>]\n"
         "                            [--unload-radius <m>] [--hlod-radius <m>] [--json]\n"
         "                                         Split scene into spatial grid cells + HLOD .stpartition\n"
-        "  build <scene.stscene> [--out <dir>] [--compress none|bc1|bc3|bc5]\n"
-        "                        [--deploy] [--target auto|linux|windows|macos|all]\n"
+        "  build|package <scene.stscene> [--out <dir>] [--compress none|bc1|bc3|bc5]\n"
+        "                        [--incremental|--clean] [--check-deps] [--strict]\n"
+        "                        [--deploy] [--target auto|linux|windows|macos|all] [--json]\n"
         "                                         Build relocatable standalone bundle with cooked assets & checksums\n"
         "  deploy verify <bundle_dir> [options]   Verify standalone deployment bundle (checksums, launchers, deps, relocated smoke)\n"
         "      [--target auto|linux|windows|macos|all] [--smoke-frames N]\n"
@@ -390,7 +394,7 @@ bool parse_f64(std::string_view sv, double& out) noexcept {
 bool is_authoring_command(std::string_view cmd) noexcept {
     return cmd == "init" || cmd == "inspect" || cmd == "add" ||
            cmd == "set" || cmd == "remove" || cmd == "validate" ||
-           cmd == "build" || cmd == "cook" || cmd == "assets" ||
+           cmd == "build" || cmd == "package" || cmd == "cook" || cmd == "assets" ||
            cmd == "import" || cmd == "export" || cmd == "partition" ||
            cmd == "plugin" || cmd == "deploy";
 }
@@ -6654,15 +6658,35 @@ int main(int argc, char** argv) {
     }
 
     if (is_authoring_command(cmd)) {
+        bool authoring_json = false;
+        for (int i = 2; i < sub_argc; ++i) {
+            const std::string_view a(sub_argv[i]);
+            if (a == "--json" || a == "--diff-json") {
+                authoring_json = true;
+                break;
+            }
+        }
+        struct AuthoringLogStderrGuard {
+            bool prev = false;
+            bool active = false;
+            explicit AuthoringLogStderrGuard(bool on)
+                : prev(stratum::is_log_stderr_only()), active(on) {
+                if (active) stratum::set_log_stderr_only(true);
+            }
+            ~AuthoringLogStderrGuard() noexcept {
+                if (active) stratum::set_log_stderr_only(prev);
+            }
+        } authoring_log_guard{authoring_json};
+
         std::vector<std::filesystem::path> authoring_plugins = global_plugins;
-        if (cmd == "build") {
+        if (cmd == "build" || cmd == "package") {
             std::filesystem::path build_scene_path;
             for (int i = 2; i < sub_argc; ++i) {
                 const std::string_view a(sub_argv[i]);
                 if (a == "--plugin" && i + 1 < sub_argc) {
                     authoring_plugins.emplace_back(sub_argv[++i]);
-                } else if (a == "--out" || a == "--cache" || a == "--compress" ||
-                           a == "--target" || a == "--runtime-bin" || a == "--shader-dir") {
+                } else if (a == "--out" || a == "--cache" || a == "--cache-dir" || a == "--compress" ||
+                           a == "--target" || a == "--runtime-bin" || a == "--shader-dir" || a == "--scene") {
                     ++i;
                 } else if (!a.starts_with("-") && build_scene_path.empty()) {
                     build_scene_path = a;
@@ -6670,6 +6694,17 @@ int main(int argc, char** argv) {
             }
             if (authoring_plugins.empty() && !build_scene_path.empty()) {
                 authoring_plugins = discover_soak_project_plugins(build_scene_path);
+            }
+        } else if (cmd == "cook") {
+            for (int i = 2; i < sub_argc; ++i) {
+                const std::string_view a(sub_argv[i]);
+                if (a == "--plugin" && i + 1 < sub_argc) {
+                    authoring_plugins.emplace_back(sub_argv[++i]);
+                } else if (a == "--project" || a == "--scene" || a == "--out" ||
+                           a == "--cache-dir" || a == "--cache" ||
+                           a == "--reverse-deps" || a == "--compress" || a == "--compression") {
+                    ++i;
+                }
             }
         }
         if (authoring_plugins.empty()) {

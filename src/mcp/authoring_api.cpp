@@ -2,6 +2,7 @@
 #include "stratum/core/crash_reporter.hpp"
 
 #include "stratum/assets/asset_cooker.hpp"
+#include "stratum/assets/dependency_graph.hpp"
 #include "stratum/scripting/blueprint_compiler.hpp"
 #include "stratum/scripting/blueprint_graph.hpp"
 #include "stratum/assets/asset_database.hpp"
@@ -3388,7 +3389,12 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         JsonValue p = JsonValue::make_object();
         p.set("scene_path", make_schema_prop("string", "Optional .stscene path (defaults to active scene)"));
         p.set("out_dir", make_schema_prop("string", "Output directory for relocatable standalone bundle"));
+        p.set("cache_dir", make_schema_prop("string", "Optional persistent cook cache directory"));
         p.set("compression", make_schema_prop("string", "Texture compression override: none | bc1 | bc3 | bc5"));
+        p.set("incremental", make_schema_prop("boolean", "Use SHA-256 dependency-tracked incremental cooking (default true)"));
+        p.set("check_deps", make_schema_prop("boolean", "Run SHA-256 asset dependency graph diagnostics before packaging (default true)"));
+        p.set("strict_deps", make_schema_prop("boolean", "Fail packaging if any missing asset dependencies are detected (default false)"));
+        p.set("find_orphans", make_schema_prop("boolean", "Include unreachable project orphan asset paths in dependency_graph.orphans (default false)"));
         p.set("force_recook", make_schema_prop("boolean", "Force recooking all assets"));
         p.set("deploy", make_schema_prop("boolean", "Emit standalone deployment bundle with launchers, checksums, shaders, plugins & binary (default true)"));
         p.set("target", make_schema_prop("string", "Target platform launchers: auto | linux | windows | macos | all (default auto)"));
@@ -7259,7 +7265,15 @@ Result<JsonValue> AuthoringSession::tool_project_package(const JsonValue& args) 
     if (try_get_str(args.find("cache_dir"), cache_str) && !cache_str.empty()) {
         bopts.cache_dir = cache_str;
     }
+    (void)try_get_bool(args.find("incremental"), bopts.incremental);
+    (void)try_get_bool(args.find("check_deps"), bopts.check_deps);
+    (void)try_get_bool(args.find("strict_deps"), bopts.strict_deps);
+    bool find_orphans = false;
+    (void)try_get_bool(args.find("find_orphans"), find_orphans);
     (void)try_get_bool(args.find("force_recook"), bopts.force_recook);
+    if (!bopts.incremental) {
+        bopts.force_recook = true;
+    }
     (void)try_get_bool(args.find("deploy"), bopts.deploy);
     if (try_get_str(args.find("target"), target_str) && !target_str.empty()) {
         bopts.target_platform = target_str;
@@ -7311,6 +7325,43 @@ Result<JsonValue> AuthoringSession::tool_project_package(const JsonValue& args) 
     out.set("manifest_path", manifest_path.string());
     out.set("relocatable", verify_report.passed);
     out.set("verification", scene::deploy_verify_report_to_json(verify_report));
+    if (const JsonValue* cs = manifest_json->find("cook_stats")) {
+        out.set("incremental_cook", *cs);
+    }
+    if (bopts.check_deps || find_orphans) {
+        assets::DependencyGraphBuildOptions gopts{};
+        gopts.root_assets = {target_scene};
+        gopts.exclude_dirs = {out_dir};
+        if (!bopts.cache_dir.empty()) {
+            gopts.exclude_dirs.push_back(bopts.cache_dir);
+        }
+        gopts.scan_project_for_orphans = true;
+        gopts.compression_override = bopts.compression_override;
+        if (auto gres = assets::AssetDependencyGraph::build(gopts)) {
+            JsonValue dg = JsonValue::make_object();
+            dg.set("node_count", static_cast<uint64_t>(gres->node_count()));
+            dg.set("reachable_node_count", static_cast<uint64_t>(gres->reachable_topological_order().size()));
+            dg.set("edge_count", static_cast<uint64_t>(gres->edge_count()));
+            dg.set("cycle_count", static_cast<uint64_t>(gres->diagnostics().cycles.size()));
+            dg.set("missing_dependency_count", static_cast<uint64_t>(gres->diagnostics().missing_dependencies.size()));
+            dg.set("orphan_count", static_cast<uint64_t>(gres->diagnostics().orphan_assets.size()));
+            if (!gres->root_uris().empty()) {
+                if (const auto* rnode = gres->find_node(gres->root_uris().front())) {
+                    dg.set("root_uri", rnode->uri);
+                    dg.set("root_content_sha256", rnode->content_sha256);
+                    dg.set("root_transitive_sha256", rnode->transitive_sha256);
+                }
+            }
+            if (find_orphans) {
+                JsonValue orph_arr = JsonValue::make_array();
+                for (const std::string& o : gres->diagnostics().orphan_assets) {
+                    orph_arr.push_back(o);
+                }
+                dg.set("orphans", std::move(orph_arr));
+            }
+            out.set("dependency_graph", std::move(dg));
+        }
+    }
     out.set("manifest", std::move(*manifest_json));
     return out;
 }

@@ -487,7 +487,9 @@ Status AssetDatabase::scan(const std::filesystem::path& project_root,
                 }
             }
             meta.settings_hash = meta.compute_settings_hash();
-            meta_dirty = create_missing_meta;
+            const bool suppress_auto_meta =
+                (inferred == AssetType::WorldPartition || inferred == AssetType::Shader);
+            meta_dirty = create_missing_meta && !suppress_auto_meta;
         } else {
             if (meta.asset_type == AssetType::Unknown ||
                 (meta.asset_type == AssetType::Mesh && inferred == AssetType::Skeleton)) {
@@ -556,8 +558,14 @@ Status AssetDatabase::scan(const std::filesystem::path& project_root,
             norm_deps.erase(std::unique(norm_deps.begin(), norm_deps.end()), norm_deps.end());
             if (rec.meta.dependencies != norm_deps) {
                 rec.meta.dependencies = std::move(norm_deps);
-                if (auto st = save_asset_meta(rec.meta_path, rec.meta); !st) {
-                    return st;
+                std::error_code m_ec;
+                const bool suppress_auto_meta =
+                    (rec.type == AssetType::WorldPartition || rec.type == AssetType::Shader) &&
+                    !std::filesystem::exists(rec.meta_path, m_ec);
+                if (!suppress_auto_meta) {
+                    if (auto st = save_asset_meta(rec.meta_path, rec.meta); !st) {
+                        return st;
+                    }
                 }
             }
         }

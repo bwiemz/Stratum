@@ -269,3 +269,22 @@ target_compile_definitions(test_deploy_verification
 add_dependencies(test_deploy_verification stratum_cli)
 
 add_test(NAME test_deploy_verification COMMAND test_deploy_verification)
+
+add_executable(test_asset_dependency_cook_cpu
+    test_asset_dependency_cook_cpu.cpp
+)
+
+target_link_libraries(test_asset_dependency_cook_cpu
+    PRIVATE
+        stratum_runtime_cpu
+        stratum_scene_cli
+        stratum_mcp_core
+)
+
+target_compile_definitions(test_asset_dependency_cook_cpu
+    PRIVATE
+        STRATUM_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        STRATUM_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+add_test(NAME test_asset_dependency_cook_cpu COMMAND test_asset_dependency_cook_cpu)

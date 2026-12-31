@@ -3,6 +3,7 @@
 #include "stratum/assets/asset_cooker.hpp"
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_meta.hpp"
+#include "stratum/assets/dependency_graph.hpp"
 #include "stratum/assets/gltf_export.hpp"
 #include "stratum/core/error.hpp"
 #include "stratum/scene/deploy_verifier.hpp"
@@ -42,6 +43,9 @@ struct BuildOptions {
     std::filesystem::path cache_dir;
     std::optional<assets::TextureCompression> compression_override;
     bool force_recook = false;
+    bool incremental = true;
+    bool check_deps = true;
+    bool strict_deps = false;
     bool deploy = false;
     std::string target_platform = "auto"; // "auto" | "linux" | "windows" | "macos" | "all"
     std::filesystem::path runtime_binary;
@@ -85,6 +89,11 @@ struct BuildOptions {
 
 [[nodiscard]] Result<assets::CookReport> cmd_cook(const std::filesystem::path& scene_path,
                                                   const assets::CookOptions& options = {});
+
+[[nodiscard]] Result<assets::IncrementalCookReport> cmd_cook_incremental(
+    const assets::IncrementalCookConfig& config);
+
+int run_cook_cli(int argc, char** argv);
 
 [[nodiscard]] Result<scene::GltfImportResult> cmd_import(const std::filesystem::path& input_path,
                                                          const scene::GltfImportOptions& options = {});

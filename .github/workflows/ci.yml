@@ -83,6 +83,7 @@ jobs:
           ctest --test-dir build-cpu -N | grep -q "test_perf_budget_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_material_shader_debug_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_pipeline_prewarm_cpu"
+          ctest --test-dir build-cpu -N | grep -q "test_asset_dependency_cook_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_upscaler_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_motion_matching_and_ik"
@@ -178,6 +179,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_perf_budget_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_pipeline_prewarm_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_asset_dependency_cook_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_upscaler_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_motion_matching_and_ik"
@@ -318,6 +320,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_perf_budget_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_pipeline_prewarm_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_asset_dependency_cook_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_frame_debugger_gpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_material_shader_debug_gpu"
@@ -553,6 +556,7 @@ jobs:
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_material_shader_debug_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_pipeline_prewarm_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_pipeline_prewarm_gpu"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_asset_dependency_cook_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_cinematic_sequencer_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_upscaler_cpu"
@@ -623,6 +627,7 @@ jobs:
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_perf_budget_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_material_shader_debug_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_pipeline_prewarm_cpu" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_asset_dependency_cook_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_cinematic_sequencer_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_upscaler_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_motion_matching_and_ik" || exit /b 1
@@ -706,6 +711,7 @@ jobs:
           ctest --preset macos-release -N | grep -q "test_perf_budget_cpu"
           ctest --preset macos-release -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset macos-release -N | grep -q "test_pipeline_prewarm_cpu"
+          ctest --preset macos-release -N | grep -q "test_asset_dependency_cook_cpu"
           ctest --preset macos-release -N | grep -q "test_cinematic_sequencer_cpu"
           ctest --preset macos-release -N | grep -q "test_upscaler_cpu"
           ctest --preset macos-release -N | grep -q "test_motion_matching_and_ik"

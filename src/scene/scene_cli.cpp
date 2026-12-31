@@ -3,6 +3,7 @@
 #include "stratum/assets/asset_database.hpp"
 #include "stratum/assets/asset_meta.hpp"
 #include "stratum/assets/asset_registry.hpp"
+#include "stratum/assets/dependency_graph.hpp"
 #include "stratum/assets/mesh.hpp"
 #include "stratum/assets/texture.hpp"
 #include "stratum/assets/texture_compress.hpp"
@@ -1032,9 +1033,43 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         return scene::extract_material_dependencies(mp);
     });
     const bool do_deploy = options.deploy || (target_norm != "auto");
+    const bool effective_force_recook = options.force_recook || !options.incremental;
     if (!project_root.empty() && std::filesystem::exists(project_root, ec)) {
         if (auto st = db.scan(project_root, !do_deploy, {out_dir, cache_dir}); !st) {
             return st;
+        }
+    }
+
+    // Content-addressed SHA-256 asset dependency graph check (cycles & strict missing refs)
+    std::optional<assets::AssetDependencyGraph> dep_graph;
+    if (options.check_deps) {
+        assets::DependencyGraphBuildOptions gopts{};
+        if (!project_root.empty() && std::filesystem::exists(project_root, ec)) {
+            gopts.project_root = project_root;
+        }
+        gopts.root_assets = {scene_path};
+        gopts.exclude_dirs = {out_dir, cache_dir};
+        gopts.scan_project_for_orphans = true;
+        gopts.compression_override = options.compression_override;
+        if (auto gres = assets::AssetDependencyGraph::build(gopts)) {
+            if (gres->diagnostics().has_cycles()) {
+                std::ostringstream cmsg;
+                cmsg << "Asset dependency cycle detected during build: ";
+                const auto& cpath = gres->diagnostics().cycles.front().path;
+                for (size_t ci = 0u; ci < cpath.size(); ++ci) {
+                    if (ci > 0u) cmsg << " -> ";
+                    cmsg << cpath[ci];
+                }
+                return std::unexpected(make_error(ErrorCode::ValidationError, cmsg.str()));
+            }
+            if (options.strict_deps && gres->diagnostics().has_missing_dependencies()) {
+                const auto& fm = gres->diagnostics().missing_dependencies.front();
+                return std::unexpected(make_error(
+                    ErrorCode::NotFound,
+                    std::format("Missing asset dependency during build: '{}' field '{}' references '{}'",
+                                fm.referencing_uri, fm.field, fm.missing_uri)));
+            }
+            dep_graph = std::move(*gres);
         }
     }
 
@@ -1135,7 +1170,7 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
             auto it = packed_textures.find(dedup_key);
             if (it == packed_textures.end()) {
                 auto cooked_res = cooker.cook_texture_variant(
-                    db, *db_rec, eff_srgb, eff_comp, cache_dir, options.force_recook);
+                    db, *db_rec, eff_srgb, eff_comp, cache_dir, effective_force_recook);
                 if (!cooked_res) {
                     return std::unexpected(cooked_res.error());
                 }
@@ -1256,7 +1291,7 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
             if (db_rec) {
                 assets::CookOptions copts{};
                 copts.cache_dir = cache_dir;
-                copts.force_recook = options.force_recook;
+                copts.force_recook = effective_force_recook;
                 copts.job_system = &cook_jobs;
                 auto cr = cooker.cook_assets(db, {db_rec->uuid}, copts);
                 if (!cr) {
@@ -1305,7 +1340,7 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
             if (db_rec && db_rec->type == assets::AssetType::Mesh) {
                 assets::CookOptions copts{};
                 copts.cache_dir = cache_dir;
-                copts.force_recook = options.force_recook;
+                copts.force_recook = effective_force_recook;
                 copts.job_system = &cook_jobs;
                 auto cr = cooker.cook_assets(db, {db_rec->uuid}, copts);
                 if (!cr || cr->entries.empty()) {
@@ -1940,7 +1975,31 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
     cstats.set("cooked_count", static_cast<uint64_t>(build_cooked_count));
     cstats.set("skipped_up_to_date", static_cast<uint64_t>(build_skipped_count));
     cstats.set("total_packed", static_cast<uint64_t>(packed_list.size()));
+    cstats.set("incremental", !effective_force_recook);
+    const uint64_t total_cook_ops = static_cast<uint64_t>(build_cooked_count) + static_cast<uint64_t>(build_skipped_count);
+    const double hit_rate = (total_cook_ops > 0ULL)
+        ? (static_cast<double>(build_skipped_count) / static_cast<double>(total_cook_ops))
+        : 0.0;
+    cstats.set("cache_hit_rate", hit_rate);
     manifest.set("cook_stats", std::move(cstats));
+
+    if (dep_graph) {
+        scene::JsonValue dg = scene::JsonValue::make_object();
+        dg.set("node_count", static_cast<uint64_t>(dep_graph->node_count()));
+        dg.set("reachable_node_count", static_cast<uint64_t>(dep_graph->reachable_topological_order().size()));
+        dg.set("edge_count", static_cast<uint64_t>(dep_graph->edge_count()));
+        dg.set("cycle_count", static_cast<uint64_t>(dep_graph->diagnostics().cycles.size()));
+        dg.set("missing_dependency_count", static_cast<uint64_t>(dep_graph->diagnostics().missing_dependencies.size()));
+        dg.set("orphan_count", static_cast<uint64_t>(dep_graph->diagnostics().orphan_assets.size()));
+        if (!dep_graph->root_uris().empty()) {
+            if (const auto* rnode = dep_graph->find_node(dep_graph->root_uris().front())) {
+                dg.set("root_uri", rnode->uri);
+                dg.set("root_content_sha256", rnode->content_sha256);
+                dg.set("root_transitive_sha256", rnode->transitive_sha256);
+            }
+        }
+        manifest.set("dependency_graph", std::move(dg));
+    }
 
     scene::JsonValue assets_arr = scene::JsonValue::make_array();
     for (const PackedAssetInfo& a : packed_list) {
@@ -1957,6 +2016,25 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
         }
         if (a.settings_hash != 0) {
             item.set("settings_hash", std::format("{:016x}", a.settings_hash));
+        }
+        if (dep_graph) {
+            const assets::AssetDependencyNode* gnode = !a.uuid.empty()
+                ? dep_graph->find_node(a.uuid)
+                : nullptr;
+            if (!gnode && !a.source_uri.empty()) {
+                gnode = dep_graph->find_node(a.source_uri);
+                if (!gnode && !base_dir.empty()) {
+                    std::string_view raw_su = a.source_uri;
+                    if (raw_su.starts_with("file://")) raw_su.remove_prefix(7u);
+                    const std::filesystem::path resolved_su = base_dir / std::filesystem::path(raw_su);
+                    gnode = dep_graph->find_node(resolved_su.generic_string());
+                }
+            }
+            if (gnode) {
+                item.set("content_sha256", gnode->content_sha256);
+                item.set("import_settings_sha256", gnode->import_settings_sha256);
+                item.set("transitive_sha256", gnode->transitive_sha256);
+            }
         }
         if (!a.format.empty()) {
             item.set("format", a.format);
@@ -2409,6 +2487,458 @@ Result<assets::CookReport> cmd_cook(const std::filesystem::path& scene_path,
     }
     assets::AssetCooker cooker;
     return cooker.cook_scene(db, scene_rec->uuid, eff);
+}
+
+Result<assets::IncrementalCookReport> cmd_cook_incremental(
+    const assets::IncrementalCookConfig& config) {
+    assets::IncrementalCookConfig eff = config;
+    core::JobSystem local_jobs;
+    if (!eff.job_system) {
+        eff.job_system = &local_jobs;
+    }
+    return assets::cook_incremental(eff);
+}
+
+int run_cook_cli(int argc, char** argv) {
+    bool json_out = false;
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--json") {
+            json_out = true;
+            break;
+        }
+    }
+
+    struct LogStderrGuard {
+        bool prev = false;
+        bool active = false;
+        explicit LogStderrGuard(bool on)
+            : prev(stratum::is_log_stderr_only()), active(on) {
+            if (active) stratum::set_log_stderr_only(true);
+        }
+        ~LogStderrGuard() noexcept {
+            if (active) stratum::set_log_stderr_only(prev);
+        }
+    } log_guard{json_out};
+
+    auto graph_to_json_obj = [](const assets::AssetDependencyGraph& graph,
+                                bool include_orphans_list) -> scene::JsonValue {
+        scene::JsonValue g = scene::JsonValue::make_object();
+        g.set("node_count", static_cast<uint64_t>(graph.node_count()));
+        g.set("reachable_node_count", static_cast<uint64_t>(graph.reachable_topological_order().size()));
+        g.set("root_count", static_cast<uint64_t>(graph.root_uris().size()));
+        g.set("edge_count", static_cast<uint64_t>(graph.edge_count()));
+        g.set("has_cycles", graph.diagnostics().has_cycles());
+        g.set("cycle_count", static_cast<uint64_t>(graph.diagnostics().cycles.size()));
+
+        scene::JsonValue cyc_arr = scene::JsonValue::make_array();
+        for (const auto& c : graph.diagnostics().cycles) {
+            scene::JsonValue p_arr = scene::JsonValue::make_array();
+            for (const std::string& step : c.path) {
+                p_arr.push_back(step);
+            }
+            cyc_arr.push_back(std::move(p_arr));
+        }
+        g.set("cycles", std::move(cyc_arr));
+
+        g.set("missing_dependency_count",
+              static_cast<uint64_t>(graph.diagnostics().missing_dependencies.size()));
+        scene::JsonValue miss_arr = scene::JsonValue::make_array();
+        for (const auto& m : graph.diagnostics().missing_dependencies) {
+            scene::JsonValue mj = scene::JsonValue::make_object();
+            mj.set("referencing_uri", m.referencing_uri);
+            mj.set("field", m.field);
+            mj.set("missing_uri", m.missing_uri);
+            miss_arr.push_back(std::move(mj));
+        }
+        g.set("missing_dependencies", std::move(miss_arr));
+
+        g.set("orphan_count", static_cast<uint64_t>(graph.diagnostics().orphan_assets.size()));
+        if (include_orphans_list) {
+            scene::JsonValue orph_arr = scene::JsonValue::make_array();
+            for (const std::string& o : graph.diagnostics().orphan_assets) {
+                orph_arr.push_back(o);
+            }
+            g.set("orphans", std::move(orph_arr));
+        }
+
+        scene::JsonValue topo_arr = scene::JsonValue::make_array();
+        for (const std::string& t : graph.reachable_topological_order()) {
+            topo_arr.push_back(t);
+        }
+        g.set("topological_order", std::move(topo_arr));
+        return g;
+    };
+
+    auto emit_error = [&](ErrorCode code,
+                          const std::string& message,
+                          int rc,
+                          const assets::AssetDependencyGraph* opt_graph = nullptr,
+                          bool include_orphans_list = false) -> int {
+        if (json_out) {
+            scene::JsonValue root = scene::JsonValue::make_object();
+            root.set("ok", false);
+            root.set("error_code", std::string(to_string(code)));
+            root.set("error", message);
+            if (opt_graph != nullptr) {
+                root.set("graph", graph_to_json_obj(*opt_graph, include_orphans_list));
+            }
+            root.set("live_bytes", MemoryTracker::total_live_bytes());
+            const std::string dumped = scene::dump_json(root, 2);
+            std::fwrite(dumped.data(), 1, dumped.size(), stdout);
+            std::fputc('\n', stdout);
+        } else {
+            std::fprintf(stderr, "cook failed (%.*s): %s\n",
+                         static_cast<int>(to_string(code).size()),
+                         to_string(code).data(),
+                         message.c_str());
+        }
+        return rc;
+    };
+
+    assets::IncrementalCookConfig cfg{};
+    bool check_deps = false;
+    bool find_orphans = false;
+    std::string reverse_deps_uri;
+    bool out_specified = false;
+    bool cache_specified = false;
+
+    auto need_val = [&](int& idx, std::string_view flag, std::string& err_out) -> const char* {
+        if (idx + 1 >= argc) {
+            err_out = "Missing value for " + std::string(flag);
+            return nullptr;
+        }
+        return argv[++idx];
+    };
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        std::string parse_err;
+        if (arg == "--help" || arg == "-h") {
+            std::printf(
+                "Usage: stratum cook [scene.stscene] [options]\n"
+                "  --project <dir>               Project root directory (inferred from --scene if omitted)\n"
+                "  --scene <path>                Root scene/asset (.stscene/.stworld/.stpartition) (repeatable)\n"
+                "  --out <dir>                   Output directory for self-contained cooked bundle\n"
+                "  --cache-dir <dir>             Persistent cook_manifest.json cache directory (alias: --cache)\n"
+                "  --incremental                 Reuse up-to-date cooked artifacts (default)\n"
+                "  --clean                       Force full clean rebuild (alias: --force)\n"
+                "  --check-deps                  Validate dependency graph (cycles & missing refs)\n"
+                "  --find-orphans                Report project asset files unreachable from root scenes\n"
+                "  --reverse-deps <uri>          Report direct and transitive reverse dependents of <uri>\n"
+                "  --dry-run                     Plan incremental cook without writing files to disk\n"
+                "  --strict                      Exit non-zero on missing dependencies, cycles, or cook errors\n"
+                "  --compress <none|bc1|bc3|bc5> Optional texture compression override\n"
+                "  --plugin <path>               Load Stratum plugin shared library (repeatable)\n"
+                "  --json                        Emit pure JSON to stdout (routes engine logs to stderr)\n");
+            return 0;
+        } else if (arg == "--project") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_error(ErrorCode::InvalidArgument, parse_err, 2);
+            cfg.project_root = v;
+        } else if (arg == "--scene") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_error(ErrorCode::InvalidArgument, parse_err, 2);
+            cfg.root_scenes.emplace_back(v);
+        } else if (arg == "--out") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_error(ErrorCode::InvalidArgument, parse_err, 2);
+            cfg.out_dir = v;
+            out_specified = true;
+        } else if (arg == "--cache-dir" || arg == "--cache") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_error(ErrorCode::InvalidArgument, parse_err, 2);
+            cfg.cache_dir = v;
+            cache_specified = true;
+        } else if (arg == "--incremental") {
+            cfg.incremental = true;
+        } else if (arg == "--clean" || arg == "--force") {
+            cfg.clean = true;
+            cfg.incremental = false;
+        } else if (arg == "--check-deps") {
+            check_deps = true;
+        } else if (arg == "--find-orphans") {
+            find_orphans = true;
+        } else if (arg == "--reverse-deps") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_error(ErrorCode::InvalidArgument, parse_err, 2);
+            reverse_deps_uri = v;
+        } else if (arg == "--dry-run") {
+            cfg.dry_run = true;
+        } else if (arg == "--strict") {
+            cfg.strict = true;
+        } else if (arg == "--compress" || arg == "--compression") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_error(ErrorCode::InvalidArgument, parse_err, 2);
+            auto comp = assets::parse_texture_compression(v);
+            if (!comp) return emit_error(comp.error().code, comp.error().message, 2);
+            cfg.compression_override = *comp;
+        } else if (arg == "--plugin") {
+            const char* v = need_val(i, arg, parse_err);
+            if (!v) return emit_error(ErrorCode::InvalidArgument, parse_err, 2);
+            (void)v; // handled by stratum main() before invoking run_cook_cli
+        } else if (arg == "--json") {
+            json_out = true;
+        } else if (!arg.empty() && arg.front() == '-') {
+            return emit_error(ErrorCode::InvalidArgument,
+                              "Unknown flag for cook: " + std::string(arg), 2);
+        } else {
+            cfg.root_scenes.emplace_back(arg);
+        }
+    }
+
+    if (cfg.project_root.empty() && cfg.root_scenes.empty()) {
+        return emit_error(ErrorCode::InvalidArgument,
+                          "cook requires --scene <path>, <scene.stscene>, or --project <dir>", 2);
+    }
+
+    const bool analyze_only = !out_specified && !cache_specified && !cfg.dry_run && !cfg.clean &&
+                              (check_deps || find_orphans || !reverse_deps_uri.empty());
+
+    if (analyze_only) {
+        assets::DependencyGraphBuildOptions gopts{};
+        gopts.project_root = cfg.project_root;
+        gopts.root_assets = cfg.root_scenes;
+        gopts.scan_project_for_orphans = true;
+        gopts.auto_discover_scenes_if_empty = true;
+        gopts.compression_override = cfg.compression_override;
+
+        auto gres = assets::AssetDependencyGraph::build(gopts);
+        if (!gres) {
+            return emit_error(gres.error().code, gres.error().message, 1);
+        }
+
+        const assets::AssetDependencyGraph& graph = *gres;
+        bool ok = true;
+        ErrorCode err_code = ErrorCode::Ok;
+        std::string err_msg;
+
+        if (graph.diagnostics().has_cycles()) {
+            ok = false;
+            err_code = ErrorCode::ValidationError;
+            std::ostringstream cs;
+            cs << "Dependency cycle detected: ";
+            const auto& cp = graph.diagnostics().cycles.front().path;
+            for (size_t k = 0u; k < cp.size(); ++k) {
+                if (k > 0u) cs << " -> ";
+                cs << cp[k];
+            }
+            err_msg = cs.str();
+        } else if (cfg.strict && graph.diagnostics().has_missing_dependencies()) {
+            ok = false;
+            err_code = ErrorCode::NotFound;
+            const auto& fm = graph.diagnostics().missing_dependencies.front();
+            err_msg = std::format("Missing asset dependency: '{}' field '{}' references '{}'",
+                                  fm.referencing_uri, fm.field, fm.missing_uri);
+        }
+
+        const assets::AssetDependencyNode* rev_node = nullptr;
+        std::vector<std::string> direct_rev;
+        std::vector<std::string> trans_rev;
+        if (!reverse_deps_uri.empty()) {
+            rev_node = graph.find_node(reverse_deps_uri);
+            if (rev_node) {
+                direct_rev = graph.reverse_dependents(rev_node->uri);
+                trans_rev = graph.transitive_dependents(rev_node->uri);
+            } else if (cfg.strict && ok) {
+                ok = false;
+                err_code = ErrorCode::NotFound;
+                err_msg = "Asset URI not found in dependency graph for --reverse-deps: " + reverse_deps_uri;
+            }
+        }
+
+        if (json_out) {
+            scene::JsonValue root = scene::JsonValue::make_object();
+            root.set("ok", ok);
+            root.set("mode", "analyze");
+            root.set("project_root", graph.project_root().generic_string());
+            root.set("strict", cfg.strict);
+            if (!ok) {
+                root.set("error_code", std::string(to_string(err_code)));
+                root.set("error", err_msg);
+            }
+            root.set("graph", graph_to_json_obj(graph, true));
+            if (!reverse_deps_uri.empty()) {
+                scene::JsonValue rj = scene::JsonValue::make_object();
+                rj.set("query", reverse_deps_uri);
+                rj.set("found", rev_node != nullptr);
+                rj.set("target_uri", rev_node ? rev_node->uri : std::string{});
+                scene::JsonValue d_arr = scene::JsonValue::make_array();
+                for (const std::string& s : direct_rev) d_arr.push_back(s);
+                rj.set("direct_dependents", std::move(d_arr));
+                scene::JsonValue t_arr = scene::JsonValue::make_array();
+                for (const std::string& s : trans_rev) t_arr.push_back(s);
+                rj.set("transitive_dependents", std::move(t_arr));
+                root.set("reverse_deps", std::move(rj));
+            }
+            root.set("live_bytes", MemoryTracker::total_live_bytes());
+            const std::string dumped = scene::dump_json(root, 2);
+            std::fwrite(dumped.data(), 1, dumped.size(), stdout);
+            std::fputc('\n', stdout);
+        } else {
+            if (!ok) {
+                std::fprintf(stderr, "cook check failed: %s\n", err_msg.c_str());
+            } else {
+                std::printf("Dependency graph OK: nodes=%zu, edges=%zu, cycles=%zu, missing=%zu, orphans=%zu\n",
+                            graph.node_count(),
+                            graph.edge_count(),
+                            graph.diagnostics().cycles.size(),
+                            graph.diagnostics().missing_dependencies.size(),
+                            graph.diagnostics().orphan_assets.size());
+            }
+            if (find_orphans) {
+                for (const std::string& o : graph.diagnostics().orphan_assets) {
+                    std::printf("  orphan: %s\n", o.c_str());
+                }
+            }
+            if (!reverse_deps_uri.empty()) {
+                std::printf("Reverse dependents of '%s' (%zu direct, %zu transitive):\n",
+                            rev_node ? rev_node->uri.c_str() : reverse_deps_uri.c_str(),
+                            direct_rev.size(), trans_rev.size());
+                for (const std::string& t : trans_rev) {
+                    std::printf("  <- %s\n", t.c_str());
+                }
+            }
+        }
+        return ok ? 0 : 1;
+    }
+
+    // Full incremental / clean / dry-run cook path
+    cfg.scan_orphans = true;
+    int exit_rc = 0;
+    std::string rendered_output;
+
+    {
+        auto res = cmd_cook_incremental(cfg);
+        if (!res) {
+            return emit_error(res.error().code, res.error().message, 1);
+        }
+
+        const assets::IncrementalCookReport& rep = *res;
+        bool ok = rep.ok;
+        ErrorCode err_code = rep.error_code;
+        std::string err_msg = rep.error_message;
+
+        const assets::AssetDependencyNode* rev_node = nullptr;
+        std::vector<std::string> direct_rev;
+        std::vector<std::string> trans_rev;
+        if (!reverse_deps_uri.empty()) {
+            rev_node = rep.graph.find_node(reverse_deps_uri);
+            if (rev_node) {
+                direct_rev = rep.graph.reverse_dependents(rev_node->uri);
+                trans_rev = rep.graph.transitive_dependents(rev_node->uri);
+            } else if (cfg.strict && ok) {
+                ok = false;
+                err_code = ErrorCode::NotFound;
+                err_msg = "Asset URI not found in dependency graph for --reverse-deps: " + reverse_deps_uri;
+            }
+        }
+
+        exit_rc = ok ? 0 : 1;
+
+        if (json_out) {
+            scene::JsonValue root = scene::JsonValue::make_object();
+            root.set("ok", ok);
+            root.set("mode", rep.dry_run ? "dry_run" : "cook");
+            root.set("project_root", rep.project_root.generic_string());
+            root.set("out_dir", rep.out_dir.generic_string());
+            root.set("cache_dir", rep.cache_dir.generic_string());
+            root.set("manifest_path", rep.manifest_path.generic_string());
+            root.set("incremental", rep.incremental);
+            root.set("clean", rep.clean);
+            root.set("dry_run", rep.dry_run);
+            root.set("strict", cfg.strict);
+            root.set("cooker_abi_version", static_cast<uint64_t>(assets::kCookerAbiVersion));
+            root.set("manifest_quarantined", rep.manifest_quarantined);
+            if (!ok) {
+                root.set("error_code", std::string(to_string(err_code)));
+                root.set("error", err_msg);
+            }
+            root.set("total_assets", static_cast<uint64_t>(rep.stats.total_assets));
+            root.set("cooked_count", static_cast<uint64_t>(rep.stats.cooked_count));
+            root.set("cache_hits", static_cast<uint64_t>(rep.stats.cache_hits));
+            root.set("skipped_up_to_date", static_cast<uint64_t>(rep.stats.skipped_up_to_date));
+            root.set("failed_count", static_cast<uint64_t>(rep.stats.failed_count));
+            root.set("total_cooked_bytes", rep.stats.total_cooked_bytes);
+            root.set("cache_hit_rate", rep.stats.cache_hit_rate);
+            root.set("elapsed_ms", rep.stats.elapsed_ms);
+
+            root.set("graph", graph_to_json_obj(rep.graph, find_orphans || check_deps));
+
+            if (!reverse_deps_uri.empty()) {
+                scene::JsonValue rj = scene::JsonValue::make_object();
+                rj.set("query", reverse_deps_uri);
+                rj.set("found", rev_node != nullptr);
+                rj.set("target_uri", rev_node ? rev_node->uri : std::string{});
+                scene::JsonValue d_arr = scene::JsonValue::make_array();
+                for (const std::string& s : direct_rev) d_arr.push_back(s);
+                rj.set("direct_dependents", std::move(d_arr));
+                scene::JsonValue t_arr = scene::JsonValue::make_array();
+                for (const std::string& s : trans_rev) t_arr.push_back(s);
+                rj.set("transitive_dependents", std::move(t_arr));
+                root.set("reverse_deps", std::move(rj));
+            }
+
+            scene::JsonValue assets_arr = scene::JsonValue::make_array();
+            for (const auto& item : rep.items) {
+                scene::JsonValue aj = scene::JsonValue::make_object();
+                aj.set("asset_id", item.entry.asset_id);
+                aj.set("uri", item.entry.uri);
+                aj.set("type", std::string(assets::asset_type_to_string(item.entry.type)));
+                aj.set("content_sha256", item.entry.content_sha256);
+                aj.set("import_settings_sha256", item.entry.import_settings_sha256);
+                aj.set("transitive_sha256", item.entry.transitive_sha256);
+                aj.set("cooked_rel_path", item.entry.cooked_rel_path);
+                aj.set("cooked_sha256", item.entry.cooked_sha256);
+                aj.set("cooked_bytes", item.entry.cooked_bytes);
+                aj.set("cache_hit", item.cache_hit);
+                aj.set("reason", std::string(assets::incremental_cook_reason_to_string(item.reason)));
+                assets_arr.push_back(std::move(aj));
+            }
+            root.set("assets", std::move(assets_arr));
+            root.set("live_bytes", MemoryTracker::total_live_bytes());
+            rendered_output = scene::dump_json(root, 2);
+        } else if (!ok) {
+            std::fprintf(stderr, "cook failed: %s\n", err_msg.c_str());
+        } else {
+            std::ostringstream oss;
+            oss << (rep.dry_run ? "[dry-run] " : "")
+                << "Cooked " << rep.stats.cooked_count
+                << ", cached " << rep.stats.cache_hits
+                << " (total " << rep.stats.total_assets
+                << ", " << rep.stats.total_cooked_bytes << " bytes, "
+                << std::format("{:.1f}% hit rate, {:.2f} ms",
+                               rep.stats.cache_hit_rate * 100.0, rep.stats.elapsed_ms)
+                << ") -> " << rep.out_dir.string();
+            if (find_orphans) {
+                oss << "\nOrphans (" << rep.graph.diagnostics().orphan_assets.size() << "):";
+                for (const std::string& o : rep.graph.diagnostics().orphan_assets) {
+                    oss << "\n  " << o;
+                }
+            }
+            if (!reverse_deps_uri.empty()) {
+                oss << "\nReverse dependents of '"
+                    << (rev_node ? rev_node->uri : reverse_deps_uri)
+                    << "' (" << direct_rev.size() << " direct, " << trans_rev.size() << " transitive):";
+                for (const std::string& t : trans_rev) {
+                    oss << "\n  <- " << t;
+                }
+            }
+            rendered_output = oss.str();
+        }
+    }
+
+    if (!rendered_output.empty()) {
+        std::fwrite(rendered_output.data(), 1, rendered_output.size(), stdout);
+        std::fputc('\n', stdout);
+    }
+
+    const uint64_t live_after = MemoryTracker::total_live_bytes();
+    if (live_after != 0ULL) {
+        std::fprintf(stderr, "Memory leak detected after cook: %llu bytes live\n",
+                     static_cast<unsigned long long>(live_after));
+        return 1;
+    }
+    return exit_rc;
 }
 
 Result<scene::GltfImportResult> cmd_import(const std::filesystem::path& input_path,
@@ -3124,35 +3654,81 @@ int run_authoring_cli(int argc, char** argv) {
         return 0;
     }
 
-    if (cmd == "build") {
-        if (argc < 3) {
-            std::fprintf(stderr, "build requires <scene.stscene>\n");
-            return 1;
+    if (cmd == "build" || cmd == "package") {
+        bool json_out = false;
+        for (int i = 2; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--json") {
+                json_out = true;
+                break;
+            }
         }
+        struct BuildLogStderrGuard {
+            bool prev = false;
+            bool active = false;
+            explicit BuildLogStderrGuard(bool on)
+                : prev(stratum::is_log_stderr_only()), active(on) {
+                if (active) stratum::set_log_stderr_only(true);
+            }
+            ~BuildLogStderrGuard() noexcept {
+                if (active) stratum::set_log_stderr_only(prev);
+            }
+        } build_log_guard{json_out};
+
+        auto emit_build_err = [&](ErrorCode code, const std::string& msg) -> int {
+            if (json_out) {
+                scene::JsonValue root = scene::JsonValue::make_object();
+                root.set("ok", false);
+                root.set("error_code", std::string(to_string(code)));
+                root.set("error", msg);
+                const std::string dumped = scene::dump_json(root, 2);
+                std::fwrite(dumped.data(), 1, dumped.size(), stdout);
+                std::fputc('\n', stdout);
+            } else {
+                std::fprintf(stderr, "%.*s failed: %s\n",
+                             static_cast<int>(cmd.size()), cmd.data(), msg.c_str());
+            }
+            return 1;
+        };
+
+        std::filesystem::path build_scene;
         BuildOptions opts{};
-        for (int i = 3; i < argc; ++i) {
+        if (cmd == "package") {
+            opts.deploy = true;
+        }
+        for (int i = 2; i < argc; ++i) {
             const std::string_view flag(argv[i]);
-            if (flag == "--out" && i + 1 < argc) {
+            if (flag == "--scene" && i + 1 < argc) {
+                build_scene = argv[++i];
+            } else if (flag == "--out" && i + 1 < argc) {
                 opts.out_dir = argv[++i];
-            } else if (flag == "--cache" && i + 1 < argc) {
+            } else if ((flag == "--cache" || flag == "--cache-dir") && i + 1 < argc) {
                 opts.cache_dir = argv[++i];
             } else if (flag == "--compress" && i + 1 < argc) {
                 auto comp = assets::parse_texture_compression(argv[++i]);
                 if (!comp) {
-                    std::fprintf(stderr, "build failed: %s\n", comp.error().message.c_str());
-                    return 1;
+                    return emit_build_err(comp.error().code, comp.error().message);
                 }
                 opts.compression_override = *comp;
-            } else if (flag == "--force") {
+            } else if (flag == "--force" || flag == "--clean") {
                 opts.force_recook = true;
+                opts.incremental = false;
+            } else if (flag == "--incremental") {
+                opts.incremental = true;
+            } else if (flag == "--check-deps") {
+                opts.check_deps = true;
+            } else if (flag == "--no-check-deps") {
+                opts.check_deps = false;
+            } else if (flag == "--strict") {
+                opts.strict_deps = true;
             } else if (flag == "--deploy") {
                 opts.deploy = true;
+            } else if (flag == "--no-deploy") {
+                opts.deploy = false;
             } else if (flag == "--target" && i + 1 < argc) {
                 opts.target_platform = argv[++i];
                 opts.deploy = true;
             } else if (flag == "--target") {
-                std::fprintf(stderr, "Missing value for --target\n");
-                return 1;
+                return emit_build_err(ErrorCode::InvalidArgument, "Missing value for --target");
             } else if (flag == "--runtime-bin" && i + 1 < argc) {
                 opts.runtime_binary = argv[++i];
                 opts.deploy = true;
@@ -3167,18 +3743,41 @@ int run_authoring_cli(int argc, char** argv) {
                 opts.bundle_shaders = false;
             } else if (flag == "--no-bundle-plugins") {
                 opts.bundle_plugins = false;
+            } else if (flag == "--json") {
+                json_out = true;
+            } else if (!flag.empty() && flag.front() == '-') {
+                return emit_build_err(ErrorCode::InvalidArgument,
+                                      "Unknown flag for " + std::string(cmd) + ": " + std::string(flag));
+            } else if (build_scene.empty()) {
+                build_scene = flag;
             } else {
-                std::fprintf(stderr, "Unknown flag for build: %.*s\n",
-                             static_cast<int>(flag.size()), flag.data());
-                return 1;
+                return emit_build_err(ErrorCode::InvalidArgument,
+                                      "Unexpected argument for " + std::string(cmd) + ": " + std::string(flag));
             }
         }
-        if (auto st = cmd_build(argv[2], opts); !st) {
-            std::fprintf(stderr, "build failed: %s\n", st.error().message.c_str());
-            return 1;
+        if (build_scene.empty()) {
+            return emit_build_err(ErrorCode::InvalidArgument,
+                                  std::string(cmd) + " requires <scene.stscene>");
         }
-        const std::filesystem::path resolved_out = resolve_build_out_dir(argv[2], opts.out_dir);
-        std::printf("Built scene bundle at %s\n", resolved_out.string().c_str());
+        if (auto st = cmd_build(build_scene, opts); !st) {
+            return emit_build_err(st.error().code, st.error().message);
+        }
+        const std::filesystem::path resolved_out = resolve_build_out_dir(build_scene, opts.out_dir);
+        if (json_out) {
+            scene::JsonValue root = scene::JsonValue::make_object();
+            root.set("ok", true);
+            root.set("out_dir", resolved_out.generic_string());
+            if (auto mtxt = read_text_file(resolved_out / "manifest.json")) {
+                if (auto mj = scene::parse_json(*mtxt)) {
+                    root.set("manifest", std::move(*mj));
+                }
+            }
+            const std::string dumped = scene::dump_json(root, 2);
+            std::fwrite(dumped.data(), 1, dumped.size(), stdout);
+            std::fputc('\n', stdout);
+        } else {
+            std::printf("Built scene bundle at %s\n", resolved_out.string().c_str());
+        }
         return 0;
     }
 
@@ -3547,54 +4146,7 @@ int run_authoring_cli(int argc, char** argv) {
     }
 
     if (cmd == "cook") {
-        if (argc < 3) {
-            std::fprintf(stderr, "cook requires <scene.stscene>\n");
-            return 1;
-        }
-        assets::CookOptions opts{};
-        bool json_out = false;
-        for (int i = 3; i < argc; ++i) {
-            const std::string_view flag(argv[i]);
-            if (flag == "--cache" && i + 1 < argc) {
-                opts.cache_dir = argv[++i];
-            } else if (flag == "--compress" && i + 1 < argc) {
-                auto comp = assets::parse_texture_compression(argv[++i]);
-                if (!comp) {
-                    std::fprintf(stderr, "cook failed: %s\n", comp.error().message.c_str());
-                    return 1;
-                }
-                opts.compression_override = *comp;
-            } else if (flag == "--force") {
-                opts.force_recook = true;
-            } else if (flag == "--json") {
-                json_out = true;
-            } else {
-                std::fprintf(stderr, "Unknown flag for cook: %.*s\n",
-                             static_cast<int>(flag.size()), flag.data());
-                return 1;
-            }
-        }
-        auto res = cmd_cook(argv[2], opts);
-        if (!res) {
-            std::fprintf(stderr, "cook failed: %s\n", res.error().message.c_str());
-            return 1;
-        }
-        if (json_out) {
-            scene::JsonValue root = scene::JsonValue::make_object();
-            root.set("total_assets", static_cast<uint64_t>(res->stats.total_assets));
-            root.set("cooked_count", static_cast<uint64_t>(res->stats.cooked_count));
-            root.set("skipped_up_to_date", static_cast<uint64_t>(res->stats.skipped_up_to_date));
-            root.set("total_cooked_bytes", res->stats.total_cooked_bytes);
-            const std::string dumped = scene::dump_json(root, 2);
-            std::printf("%s\n", dumped.c_str());
-        } else {
-            std::printf("Cooked %u, skipped %u (total %u, %llu bytes)\n",
-                        res->stats.cooked_count,
-                        res->stats.skipped_up_to_date,
-                        res->stats.total_assets,
-                        static_cast<unsigned long long>(res->stats.total_cooked_bytes));
-        }
-        return 0;
+        return run_cook_cli(argc, argv);
     }
 
     if (cmd == "assets") {

@@ -1,6 +1,7 @@
 add_library(stratum_assets STATIC
     asset_meta.cpp
     asset_database.cpp
+    dependency_graph.cpp
     asset_cooker.cpp
     gltf_export.cpp
     gltf_scene.cpp
