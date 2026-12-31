@@ -664,7 +664,7 @@ STRATUM_TEST(cinematic_sequencer_cli_showcase_mcp_stdio_and_editor_captures) {
         STRATUM_EXPECT_EQ(responses.size(), 4u);
         if (responses.size() == 4u) {
             const auto* tools = responses[1].find("result") ? responses[1].find("result")->find("tools") : nullptr;
-            STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 30u);
+            STRATUM_EXPECT_TRUE(tools && tools->is_array() && tools->array_val.size() == 32u);
             STRATUM_EXPECT_TRUE(responses[2].find("result") != nullptr);
             STRATUM_EXPECT_TRUE(responses[3].find("result") != nullptr);
         }

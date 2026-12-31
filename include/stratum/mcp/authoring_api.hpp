@@ -8,6 +8,7 @@
 #include "stratum/ecs/world.hpp"
 #include "stratum/editor/debug_draw.hpp"
 #include "stratum/editor/editor_commands.hpp"
+#include "stratum/editor/recovery_journal.hpp"
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/platform/input.hpp"
@@ -299,9 +300,11 @@ enum class SessionDiskBaseState : uint8_t {
 struct AuthoringSessionConfig {
     std::filesystem::path project_dir;
     std::filesystem::path scene_path;
+    std::filesystem::path recovery_dir;
     bool auto_save = false;
     bool headless = true;
     bool allow_missing_scene = false;
+    bool attach_recovery_journal = false;
 };
 
 class AuthoringSession {
@@ -402,6 +405,9 @@ public:
     [[nodiscard]] bool auto_save() const noexcept { return auto_save_; }
     void set_lock_options(const scene::SceneLockOptions& opts) noexcept { lock_options_ = opts; }
     [[nodiscard]] const scene::SceneLockOptions& lock_options() const noexcept { return lock_options_; }
+    [[nodiscard]] editor::RecoveryJournal& recovery_journal() noexcept { return recovery_journal_; }
+    [[nodiscard]] const editor::RecoveryJournal& recovery_journal() const noexcept { return recovery_journal_; }
+    [[nodiscard]] bool has_pending_recovery() const noexcept { return pending_recovery_plan_.has_value(); }
 
 private:
     struct CheckpointSnapshot {
@@ -478,6 +484,8 @@ private:
     [[nodiscard]] Result<scene::JsonValue> tool_profiler_frame_capture(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_memory_snapshot(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_editor_undo(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_editor_journal_status(const scene::JsonValue& args);
+    [[nodiscard]] Result<scene::JsonValue> tool_editor_recover(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_project_package(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_blueprint_inspect(const scene::JsonValue& args);
     [[nodiscard]] Result<scene::JsonValue> tool_blueprint_edit(const scene::JsonValue& args);
@@ -492,10 +500,14 @@ private:
     bool initialized_ = false;
     bool auto_save_ = false;
     bool headless_ = true;
+    bool attach_recovery_journal_ = false;
     bool edit_verify_external_deps_ = true;
     scene::SceneLockOptions lock_options_{};
     std::filesystem::path project_dir_;
     std::filesystem::path scene_path_;
+    std::filesystem::path recovery_dir_;
+    editor::RecoveryJournal recovery_journal_{};
+    std::optional<editor::RecoveryPlan> pending_recovery_plan_;
 
     scene::SceneDocument doc_{};
     scene::SceneDocument base_doc_{};

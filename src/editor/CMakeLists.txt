@@ -1,6 +1,7 @@
 add_library(stratum_editor_core STATIC
     debug_draw.cpp
     editor_commands.cpp
+    recovery_journal.cpp
 )
 
 add_library(Stratum::stratum_editor_core ALIAS stratum_editor_core)

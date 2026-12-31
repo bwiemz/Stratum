@@ -15,6 +15,7 @@
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/core/perf_budget.hpp"
+#include "stratum/editor/recovery_journal.hpp"
 #include "stratum/mcp/authoring_api.hpp"
 #include "stratum/mcp/mcp_server.hpp"
 #include "stratum/network/dedicated_server.hpp"
@@ -147,7 +148,9 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "      [--latency-ms M] [--jitter-ms J] [--burst-loss R] [--reorder-rate R]\n"
         "      [--dup-rate R] [--bw-kbps K] [--blackout-ms M] [--duration-ms M] [--json]\n"
         "  crash-dump [options]                   Capture atomic .stcrash.json diagnostic snapshot or test crash handler\n"
-        "      [--out <path>] [--crash-dir <dir>] [--reason <text>] [--test-signal abort|segv] [--json]\n\n"
+        "      [--out <path>] [--crash-dir <dir>] [--reason <text>] [--test-signal abort|segv] [--json]\n"
+        "  recover [scene.stscene] [options]      Inspect, apply, 3-way merge, or discard Editor crash recovery WAL/autosave\n"
+        "      [--scene <path>] [--recovery-dir <dir>] [--status|--apply|--merge|--discard] [--force] [--json]\n\n"
         "Global Options:\n"
         "  --plugin <path>                        Load a Stratum plugin shared library (repeatable)\n"
         "  -h, --help                             Show this help message\n",
@@ -6761,6 +6764,290 @@ int cmd_render_sequence(int argc, char** argv, const std::vector<std::filesystem
     return 0;
 }
 
+void print_recover_usage(FILE* stream, std::string_view argv0) {
+    std::fprintf(stream,
+        "Usage: %.*s recover [scene.stscene] [options]\n"
+        "  --scene <path>          Canonical .stscene file path (also accepts positional path)\n"
+        "  --recovery-dir <dir>    Override recovery store directory (default: <scene_dir>/.stratum_recovery/<hash>/)\n"
+        "  --status                Inspect recovery journal status without modifying disk (default)\n"
+        "  --apply                 Apply recovered scene to canonical .stscene (refuses overwrite if disk diverged)\n"
+        "  --merge                 3-way merge recovered scene with externally modified canonical .stscene\n"
+        "  --force                 Force apply/merge even when canonical scene diverged or conflicts exist\n"
+        "  --discard               Discard recovery journal, WAL, autosave, and stale crash sentinel\n"
+        "  --json                  Emit pure structured JSON to stdout (redirects logs to stderr)\n"
+        "  -h, --help              Show this help message\n",
+        static_cast<int>(argv0.size()), argv0.data());
+}
+
+int cmd_recover(int argc, char** argv) {
+    const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
+
+    bool json_out = false;
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--json") {
+            json_out = true;
+            break;
+        }
+    }
+
+    struct ScopedStderrGuard {
+        bool prev = false;
+        bool active = false;
+        explicit ScopedStderrGuard(bool on)
+            : prev(stratum::is_log_stderr_only()), active(on) {
+            if (active) {
+                stratum::set_log_stderr_only(true);
+            }
+        }
+        ~ScopedStderrGuard() noexcept {
+            if (active) {
+                stratum::set_log_stderr_only(prev);
+            }
+        }
+    } stderr_guard{json_out};
+
+    std::filesystem::path scene_path;
+    std::filesystem::path recovery_dir;
+    bool flag_status = false;
+    bool flag_apply = false;
+    bool flag_merge = false;
+    bool flag_discard = false;
+    bool flag_force = false;
+
+    auto emit_json_error = [&](std::string_view code,
+                               std::string_view message,
+                               const stratum::editor::RecoveryStatus* st = nullptr) {
+        stratum::scene::JsonValue root = st
+            ? stratum::editor::RecoveryJournal::status_to_json(*st)
+            : stratum::scene::JsonValue::make_object();
+        root.set("ok", false);
+        root.set("code", code);
+        root.set("error", message);
+        if (!scene_path.empty() && !root.find("scene_path")) {
+            root.set("scene_path", scene_path.string());
+        }
+        const std::string txt = stratum::scene::dump_json(root, 2);
+        std::fwrite(txt.data(), 1, txt.size(), stdout);
+        std::fputc('\n', stdout);
+    };
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto need_val = [&](std::string_view opt) -> const char* {
+            if (i + 1 >= argc) {
+                const std::string msg = "Missing value for " + std::string(opt);
+                if (json_out) {
+                    emit_json_error("invalid_argument", msg);
+                } else {
+                    std::fprintf(stderr, "%s\n", msg.c_str());
+                }
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (arg == "-h" || arg == "--help") {
+            print_recover_usage(stdout, argv0);
+            return 0;
+        } else if (arg == "--scene") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            scene_path = v;
+        } else if (arg == "--recovery-dir") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            recovery_dir = v;
+        } else if (arg == "--status") {
+            flag_status = true;
+        } else if (arg == "--apply") {
+            flag_apply = true;
+        } else if (arg == "--merge") {
+            flag_merge = true;
+        } else if (arg == "--discard") {
+            flag_discard = true;
+        } else if (arg == "--force") {
+            flag_force = true;
+        } else if (arg == "--json") {
+            json_out = true;
+        } else if (!arg.empty() && arg.front() == '-') {
+            const std::string msg = "Unknown option for recover: " + std::string(arg);
+            if (json_out) {
+                emit_json_error("invalid_argument", msg);
+            } else {
+                std::fprintf(stderr, "%s\n", msg.c_str());
+                print_recover_usage(stderr, argv0);
+            }
+            return 2;
+        } else if (scene_path.empty()) {
+            scene_path = arg;
+        } else {
+            const std::string msg = "Unexpected positional argument for recover: " + std::string(arg);
+            if (json_out) {
+                emit_json_error("invalid_argument", msg);
+            } else {
+                std::fprintf(stderr, "%s\n", msg.c_str());
+            }
+            return 2;
+        }
+    }
+
+    if (scene_path.empty()) {
+        const std::string msg = "recover requires --scene <path> (or positional <scene.stscene>)";
+        if (json_out) {
+            emit_json_error("invalid_argument", msg);
+        } else {
+            std::fprintf(stderr, "%s\n", msg.c_str());
+            print_recover_usage(stderr, argv0);
+        }
+        return 2;
+    }
+
+    const bool want_apply_or_merge = flag_apply || flag_merge;
+    const int mode_count = (flag_status ? 1 : 0) + (want_apply_or_merge ? 1 : 0) + (flag_discard ? 1 : 0);
+    if (mode_count > 1) {
+        const std::string msg = "Conflicting recover actions: choose one of --status, --apply/--merge, or --discard";
+        if (json_out) {
+            emit_json_error("invalid_argument", msg);
+        } else {
+            std::fprintf(stderr, "%s\n", msg.c_str());
+        }
+        return 2;
+    }
+    if (!want_apply_or_merge && !flag_discard) {
+        flag_status = true;
+    }
+
+    stratum::editor::RecoveryJournalOptions opts{};
+    opts.scene_path = scene_path;
+    opts.recovery_dir = recovery_dir;
+
+    int rc = 0;
+    {
+        if (flag_status) {
+            auto st = stratum::editor::RecoveryJournal::inspect(opts);
+            if (!st) {
+                if (json_out) {
+                    emit_json_error("error", st.error().message);
+                } else {
+                    std::fprintf(stderr, "recover --status failed: %s\n", st.error().message.c_str());
+                }
+                rc = 1;
+            } else if (json_out) {
+                stratum::scene::JsonValue out = stratum::editor::RecoveryJournal::status_to_json(*st);
+                out.set("ok", true);
+                out.set("action", "status");
+                const std::string txt = stratum::scene::dump_json(out, 2);
+                std::fwrite(txt.data(), 1, txt.size(), stdout);
+                std::fputc('\n', stdout);
+            } else {
+                std::printf("Recovery Status for %s\n"
+                            "  recovery_dir:       %s\n"
+                            "  live_peer_active:   %s\n"
+                            "  unclean_shutdown:   %s\n"
+                            "  recovery_available: %s\n"
+                            "  wal_valid_records:  %llu (last_seq=%llu, truncated=%s, discarded=%lluB)\n"
+                            "  autosave_valid:     %s (corrupt=%s)\n"
+                            "  undo/redo depth:    %u / %u\n"
+                            "  external_changed:   %s (merge_clean=%s, conflicts=%zu)\n",
+                            st->scene_path.string().c_str(),
+                            st->recovery_dir.string().c_str(),
+                            st->live_peer_active ? "true" : "false",
+                            st->unclean_shutdown ? "true" : "false",
+                            st->recovery_available ? "true" : "false",
+                            static_cast<unsigned long long>(st->wal_valid_records),
+                            static_cast<unsigned long long>(st->wal_last_seq),
+                            st->truncated_tail_detected ? "true" : "false",
+                            static_cast<unsigned long long>(st->discarded_tail_bytes),
+                            st->autosave_valid ? "true" : "false",
+                            st->autosave_corrupt ? "true" : "false",
+                            st->undo_depth,
+                            st->redo_depth,
+                            st->external_revision_changed ? "true" : "false",
+                            st->merge_clean ? "true" : "false",
+                            st->merge_conflicts.size());
+            }
+        } else if (flag_discard) {
+            auto st = stratum::editor::RecoveryJournal::discard(opts);
+            if (!st) {
+                const std::string_view code = (st.error().code == stratum::ErrorCode::Conflict)
+                    ? std::string_view("conflict")
+                    : std::string_view("error");
+                if (json_out) {
+                    emit_json_error(code, st.error().message);
+                } else {
+                    std::fprintf(stderr, "recover --discard failed: %s\n", st.error().message.c_str());
+                }
+                rc = 1;
+            } else if (json_out) {
+                stratum::scene::JsonValue out = stratum::scene::JsonValue::make_object();
+                out.set("ok", true);
+                out.set("action", "discard");
+                out.set("discarded", true);
+                out.set("scene_path", scene_path.string());
+                out.set("recovery_dir", stratum::editor::RecoveryJournal::resolve_recovery_dir(opts).string());
+                const std::string txt = stratum::scene::dump_json(out, 2);
+                std::fwrite(txt.data(), 1, txt.size(), stdout);
+                std::fputc('\n', stdout);
+            } else {
+                std::printf("Discarded recovery store for %s\n", scene_path.string().c_str());
+            }
+        } else {
+            // --apply or --merge
+            stratum::editor::RecoveryApplyMode mode = stratum::editor::RecoveryApplyMode::Strict;
+            if (flag_merge) {
+                mode = flag_force ? stratum::editor::RecoveryApplyMode::ForceMerge
+                                  : stratum::editor::RecoveryApplyMode::Merge;
+            } else if (flag_force) {
+                mode = stratum::editor::RecoveryApplyMode::ForceLocal;
+            }
+
+            auto pre_status = stratum::editor::RecoveryJournal::inspect(opts);
+            auto res = stratum::editor::RecoveryJournal::recover_to_disk(opts, mode);
+            if (!res) {
+                std::string_view code = "error";
+                if (res.error().code == stratum::ErrorCode::Conflict) {
+                    code = "conflict";
+                } else if (res.error().code == stratum::ErrorCode::NotFound) {
+                    code = "not_found";
+                }
+                if (json_out) {
+                    emit_json_error(code, res.error().message, pre_status ? &(*pre_status) : nullptr);
+                } else {
+                    std::fprintf(stderr, "recover failed: %s\n", res.error().message.c_str());
+                }
+                rc = 1;
+            } else if (json_out) {
+                stratum::scene::JsonValue out = stratum::editor::RecoveryJournal::status_to_json(res->status);
+                out.set("ok", true);
+                out.set("action", flag_merge ? "merge" : "apply");
+                out.set("applied", true);
+                out.set("merged", res->merged);
+                out.set("wrote_disk", res->wrote_disk);
+                out.set("new_revision", res->new_revision.token);
+                out.set("restored_undo_depth", res->restored_undo_depth);
+                out.set("restored_redo_depth", res->restored_redo_depth);
+                const std::string txt = stratum::scene::dump_json(out, 2);
+                std::fwrite(txt.data(), 1, txt.size(), stdout);
+                std::fputc('\n', stdout);
+            } else {
+                std::printf("Recovered %s (%s) -> new_revision=%s (undo=%u redo=%u)\n",
+                            scene_path.string().c_str(),
+                            res->merged ? "3-way merged" : "applied",
+                            res->new_revision.token.c_str(),
+                            res->restored_undo_depth,
+                            res->restored_redo_depth);
+            }
+        }
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+    if (live_bytes != 0ULL) {
+        std::fprintf(stderr, "Memory leak detected after recover: %llu bytes live\n",
+                     static_cast<unsigned long long>(live_bytes));
+        return 1;
+    }
+    return rc;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -6948,6 +7235,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "crash-dump") {
         return cmd_crash_dump(sub_argc, sub_argv);
+    }
+
+    if (cmd == "recover") {
+        return cmd_recover(sub_argc, sub_argv);
     }
 
     if (!global_plugins.empty()) {

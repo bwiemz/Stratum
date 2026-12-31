@@ -581,10 +581,10 @@ scene "Rank10Arena" {
         STRATUM_EXPECT_EQ(init_r.find("result")->find("serverInfo")->find("name")->string_val, std::string("stratum-mcp"));
         client.notify_ndjson("notifications/initialized");
 
-        // 2. tools/list -> assert all 30 tools exist!
+        // 2. tools/list -> assert all 32 tools exist!
         auto list_r = client.rpc_ndjson(id++, "tools/list");
         const auto* tools = list_r.find("result")->find("tools");
-        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 30u);
+        STRATUM_EXPECT_TRUE(tools && tools->array_val.size() == 32u);
 
         // 3. Tool #5: asset.import synthetic .glb (Rank 8) -> .stprefab
         JsonValue imp_args = JsonValue::make_object();
@@ -887,7 +887,7 @@ scene "ParityScene" {
         std::string list_out;
         STRATUM_EXPECT_EQ(run_process_capture({STRATUM_CLI_BIN, "tool", "--list"}, &list_out), 0);
         auto parsed = scene::parse_json(list_out);
-        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 30u);
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_array() && parsed->array_val.size() == 32u);
 
         std::string q_out;
         STRATUM_EXPECT_EQ(run_process_capture({

@@ -263,14 +263,48 @@ Status EditorApp::init(const EditorConfig& config) {
     }
 
     sync_.set_asset_database(&asset_db_);
+    pending_recovery_plan_.reset();
+    pending_recovery_doc_.reset();
+    cached_recovery_status_ = RecoveryStatus{};
     if (!config_.scene_path.empty()) {
         if (opening_missing_scene) {
             (void)sync_.bind_new_file(config_.scene_path, runtime_.scene_doc());
         } else {
             (void)sync_.bind_loaded_document(config_.scene_path, runtime_.scene_doc());
         }
-        if (auto rec = LiveSceneSync::detect_pending_autosave(config_.scene_path); rec && rec->has_value()) {
-            pending_recovery_doc_ = std::move(**rec);
+        if (config_.enable_recovery_journal) {
+            RecoveryJournalOptions rj_opts{};
+            rj_opts.scene_path = config_.scene_path;
+            rj_opts.recovery_dir = config_.recovery_dir;
+            rj_opts.autosave_interval_sec = config_.autosave_interval_sec;
+            rj_opts.autosave_edit_threshold = config_.autosave_edit_threshold;
+            RecoveryPlan prior_plan{};
+            const Status rj_st = recovery_journal_.open(
+                rj_opts,
+                runtime_.scene_doc(),
+                sync_.base_revision(),
+                opening_missing_scene,
+                &prior_plan);
+            if (rj_st) {
+                cached_recovery_status_ = prior_plan.status;
+                if (prior_plan.status.unclean_shutdown && prior_plan.status.recovery_available) {
+                    pending_recovery_plan_ = std::move(prior_plan);
+                }
+            } else if (rj_st.error().code == ErrorCode::Conflict) {
+                // Another live Editor/peer process owns the recovery lock: do NOT flag crash!
+                if (auto st_res = RecoveryJournal::inspect(rj_opts)) {
+                    cached_recovery_status_ = std::move(*st_res);
+                } else {
+                    cached_recovery_status_.scene_path = config_.scene_path;
+                    cached_recovery_status_.recovery_dir = RecoveryJournal::resolve_recovery_dir(rj_opts);
+                    cached_recovery_status_.live_peer_active = true;
+                }
+            }
+        }
+        if (!pending_recovery_plan_.has_value() && !cached_recovery_status_.live_peer_active) {
+            if (auto rec = LiveSceneSync::detect_pending_autosave(config_.scene_path); rec && rec->has_value()) {
+                pending_recovery_doc_ = std::move(**rec);
+            }
         }
     }
     if (!sync_.has_base_document()) {
@@ -284,7 +318,15 @@ Status EditorApp::init(const EditorConfig& config) {
     play_state_ = EditorPlayState::Edit;
     play_snapshot_ = PlayModeSnapshot{};
     frame_count_ = 0;
-    status_message_ = pending_recovery_doc_.has_value() ? "Autosave recovery available" : "Ready";
+    if (pending_recovery_plan_.has_value()) {
+        status_message_ = pending_recovery_plan_->status.external_revision_changed
+            ? "Crash recovery available (disk changed)"
+            : "Crash recovery available";
+    } else if (pending_recovery_doc_.has_value()) {
+        status_message_ = "Autosave recovery available";
+    } else {
+        status_message_ = "Ready";
+    }
     if (!core::is_crash_reporter_installed()) {
         core::CrashReporterConfig crcfg{};
         if (core::install_crash_reporter(crcfg).has_value()) {
@@ -611,9 +653,11 @@ Status EditorApp::execute_undoable(std::unique_ptr<IEditorCommand> cmd,
     }
     cancel_active_gizmo_drag();
     const std::string fallback_label = cmd->label();
+    const scene::SceneDocument before_doc = runtime_.scene_doc();
     const std::vector<std::string> prev_selected = selected_names_;
     const std::string prev_primary = selected_entity_name_;
     const LiveSceneSync::StateSnapshot prev_sync = sync_.snapshot_state();
+    const uint64_t active_merge_tok = undo_stack_.active_merge_token();
 
     EditorCommandContext ctx = make_command_context();
     auto undo_tx = undo_stack_.begin_transaction(&ctx);
@@ -631,6 +675,24 @@ Status EditorApp::execute_undoable(std::unique_ptr<IEditorCommand> cmd,
         return st;
     }
     undo_tx.commit();
+    if (recovery_journal_.is_open() && !config_.auto_save) {
+        if (pending_recovery_plan_.has_value()) {
+            pending_recovery_plan_.reset();
+            cached_recovery_status_.recovery_available = false;
+        }
+        const std::string wal_label = !success_msg.empty()
+            ? std::string(success_msg)
+            : fallback_label;
+        (void)recovery_journal_.record_execute(
+            wal_label,
+            before_doc,
+            runtime_.scene_doc(),
+            prev_selected,
+            selected_names_,
+            active_merge_tok,
+            undo_stack_.undo_count(),
+            undo_stack_.redo_count());
+    }
     if (!success_msg.empty()) {
         status_message_ = std::string(success_msg);
     } else if (!fallback_label.empty()) {
@@ -670,6 +732,10 @@ Status EditorApp::undo() {
         return st;
     }
     undo_tx.commit();
+    if (recovery_journal_.is_open() && !config_.auto_save) {
+        (void)recovery_journal_.record_undo(
+            1u, runtime_.scene_doc(), undo_stack_.undo_count(), undo_stack_.redo_count());
+    }
     status_message_ = "Undo: " + lbl;
     return {};
 }
@@ -705,6 +771,10 @@ Status EditorApp::redo() {
         return st;
     }
     undo_tx.commit();
+    if (recovery_journal_.is_open() && !config_.auto_save) {
+        (void)recovery_journal_.record_redo(
+            1u, runtime_.scene_doc(), undo_stack_.undo_count(), undo_stack_.redo_count());
+    }
     status_message_ = "Redo: " + lbl;
     return {};
 }
@@ -1112,6 +1182,13 @@ Status EditorApp::save_scene(bool force) {
             : ("Save failed: " + st.error().message);
         return st;
     }
+    if (recovery_journal_.is_open()) {
+        (void)recovery_journal_.record_save_checkpoint(runtime_.scene_doc(), sync_.base_revision());
+        pending_recovery_plan_.reset();
+        pending_recovery_doc_.reset();
+        cached_recovery_status_.recovery_available = false;
+        cached_recovery_status_.unclean_shutdown = false;
+    }
     status_message_ = force ? "Force-saved scene" : "Saved scene";
     return st;
 }
@@ -1227,30 +1304,165 @@ Status EditorApp::resolve_conflict(ConflictResolution resolution) {
     return std::unexpected(make_error(ErrorCode::InvalidArgument, "Unknown ConflictResolution"));
 }
 
-Status EditorApp::write_autosave_now() {
-    if (is_in_play_mode()) {
-        return std::unexpected(make_error(ErrorCode::InvalidArgument,
-                                          "Autosave suspended during Play mode"));
+RecoveryStatus EditorApp::recovery_status() const {
+    if (pending_recovery_plan_.has_value()) {
+        return pending_recovery_plan_->status;
     }
-    if (config_.scene_path.empty()) {
-        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No scene_path configured for autosave"));
+    RecoveryStatus st = cached_recovery_status_;
+    if (st.scene_path.empty()) {
+        st.scene_path = config_.scene_path;
     }
-    return LiveSceneSync::write_autosave(config_.scene_path, runtime_.scene_doc());
+    if (recovery_journal_.is_open()) {
+        st.recovery_dir = recovery_journal_.recovery_dir();
+        st.session_id = recovery_journal_.session_id();
+        st.base_revision = recovery_journal_.base_revision().token;
+        st.wal_last_seq = recovery_journal_.last_seq();
+        st.undo_depth = static_cast<uint32_t>(undo_stack_.undo_count());
+        st.redo_depth = static_cast<uint32_t>(undo_stack_.redo_count());
+    }
+    if (pending_recovery_doc_.has_value()) {
+        st.recovery_available = true;
+        st.autosave_present = true;
+        st.autosave_valid = true;
+        st.recovered_revision = scene::compute_scene_revision(*pending_recovery_doc_).token;
+    }
+    return st;
 }
 
-Status EditorApp::recover_autosave() {
+Status EditorApp::apply_recovery(bool merge_if_diverged, bool force_override) {
     if (!initialized_) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "EditorApp not initialized"));
     }
     if (is_in_play_mode()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument,
-                                          "Cannot recover autosave during Play mode"));
+                                          "Cannot apply recovery during Play mode"));
     }
+    if (pending_recovery_plan_.has_value()) {
+        // Refresh against live disk state so external edits made between init() and apply_recovery()
+        // are ALWAYS detected and never silently overwritten!
+        RecoveryJournal::refresh_plan_against_disk(*pending_recovery_plan_);
+        const RecoveryPlan plan = *pending_recovery_plan_;
+        scene::SceneDocument target_doc{};
+        bool used_merge = false;
+        if (plan.status.external_revision_changed) {
+            if (!merge_if_diverged && !force_override) {
+                status_message_ = "Recovery blocked: canonical scene changed externally";
+                return std::unexpected(make_error(
+                    ErrorCode::Conflict,
+                    std::format("Canonical scene changed externally (base={}, disk={}); "
+                                "use merge recovery or force override",
+                                plan.status.base_revision,
+                                plan.status.disk_revision)));
+            }
+            if (merge_if_diverged) {
+                if (!plan.has_merged_doc) {
+                    status_message_ = "Recovery merge unavailable";
+                    return std::unexpected(make_error(
+                        ErrorCode::Conflict,
+                        "Cannot 3-way merge recovery: missing base or disk document"));
+                }
+                if (!plan.status.merge_clean && !force_override) {
+                    status_message_ = std::format("Recovery merge has {} conflict(s)",
+                                                  plan.status.merge_conflicts.size());
+                    return std::unexpected(make_error(
+                        ErrorCode::Conflict,
+                        std::format("3-way recovery merge has {} overlapping conflict(s)",
+                                    plan.status.merge_conflicts.size())));
+                }
+                target_doc = plan.merged_doc;
+                used_merge = true;
+            } else {
+                target_doc = plan.recovered_doc;
+            }
+        } else {
+            target_doc = plan.recovered_doc;
+        }
+
+        auto load_st = runtime_.load_scene_document_transactional(
+            target_doc,
+            scene_base_dir(),
+            runtime::SceneTransitionMode::ReconcileInPlace,
+            scene::ReconcileOptions{true, true});
+        if (!load_st) {
+            status_message_ = "Recovery failed: " + load_st.error().message;
+            return load_st;
+        }
+
+        if (used_merge) {
+            if (plan.has_disk_doc) {
+                sync_.accept_disk_as_base(plan.disk_doc, config_.scene_path, false);
+            } else {
+                sync_.mark_dirty();
+            }
+            std::vector<std::unique_ptr<IEditorCommand>> ucmds;
+            if (plan.has_disk_doc) {
+                ucmds.push_back(std::make_unique<SceneSnapshotCommand>(
+                    plan.disk_doc, target_doc, "Merged Crash Recovery"));
+            }
+            undo_stack_.restore_stacks(std::move(ucmds), {});
+            resolve_selection_after_reconcile();
+            ensure_editor_camera();
+            if (recovery_journal_.is_open()) {
+                std::vector<RecoveredUndoEntry> adopted_undo;
+                if (plan.has_disk_doc) {
+                    adopted_undo.push_back(RecoveredUndoEntry{
+                        "Merged Crash Recovery", plan.disk_doc, target_doc, {}, selected_names_, 0u
+                    });
+                }
+                const scene::SceneDocument new_base = plan.has_disk_doc ? plan.disk_doc : target_doc;
+                const scene::SceneRevision new_base_rev = scene::compute_scene_revision(new_base);
+                (void)recovery_journal_.adopt_recovered_state(
+                    runtime_.scene_doc(), new_base, new_base_rev, false,
+                    adopted_undo, {}, selected_names_);
+            }
+            status_message_ = "Recovered merged scene (unsaved)";
+        } else {
+            plan.populate_undo_stack(undo_stack_);
+            if (!plan.recovered_selection.empty()) {
+                set_selection(plan.recovered_selection);
+            } else {
+                resolve_selection_after_reconcile();
+            }
+            ensure_editor_camera();
+            sync_.mark_dirty();
+            if (recovery_journal_.is_open()) {
+                const scene::SceneDocument new_base = plan.has_base_doc ? plan.base_doc : sync_.base_document();
+                scene::SceneRevision new_base_rev = sync_.base_revision();
+                bool adopted_base_absent = sync_.expect_disk_absent();
+                if (plan.status.external_revision_changed) {
+                    // Keep base_doc & base_revision matched (rev0) so a second crash before Save
+                    // still detects external divergence against disk (rev1)!
+                    adopted_base_absent = plan.status.base_absent;
+                    if (plan.has_base_doc) {
+                        new_base_rev = scene::compute_scene_revision(plan.base_doc);
+                    } else if (!plan.status.base_revision.empty()) {
+                        if (auto parsed_rev = scene::parse_scene_revision(plan.status.base_revision)) {
+                            new_base_rev = *parsed_rev;
+                        }
+                    }
+                }
+                (void)recovery_journal_.adopt_recovered_state(
+                    runtime_.scene_doc(), new_base, new_base_rev, adopted_base_absent,
+                    plan.undo_entries, plan.redo_entries, selected_names_);
+            }
+            status_message_ = plan.status.truncated_tail_detected
+                ? "Recovered crash WAL (truncated tail skipped; unsaved)"
+                : "Recovered crash session (unsaved)";
+        }
+
+        pending_recovery_plan_.reset();
+        pending_recovery_doc_.reset();
+        cached_recovery_status_.recovery_available = false;
+        cached_recovery_status_.unclean_shutdown = false;
+        return {};
+    }
+
     if (!pending_recovery_doc_.has_value()) {
-        return std::unexpected(make_error(ErrorCode::NotFound, "No pending autosave to recover"));
+        return std::unexpected(make_error(ErrorCode::NotFound, "No pending recovery available"));
     }
 
     const scene::SceneDocument recovered = *pending_recovery_doc_;
+    const scene::SceneDocument before_doc = runtime_.scene_doc();
     auto st = runtime_.load_scene_document_transactional(
         recovered,
         scene_base_dir(),
@@ -1262,22 +1474,70 @@ Status EditorApp::recover_autosave() {
     }
 
     pending_recovery_doc_.reset();
+    cached_recovery_status_.recovery_available = false;
     undo_stack_.clear();
     resolve_selection_after_reconcile();
     ensure_editor_camera();
     sync_.mark_dirty();
+    if (recovery_journal_.is_open()) {
+        (void)recovery_journal_.record_execute(
+            "Recovered Autosave", before_doc, runtime_.scene_doc(), {}, selected_names_, 0u, 0u, 0u);
+    }
     status_message_ = "Recovered autosave (unsaved)";
     return {};
 }
 
-void EditorApp::discard_autosave() noexcept {
+void EditorApp::discard_recovery() noexcept {
+    pending_recovery_plan_.reset();
     pending_recovery_doc_.reset();
+    cached_recovery_status_.recovery_available = false;
+    cached_recovery_status_.unclean_shutdown = false;
+    if (recovery_journal_.is_open()) {
+        (void)recovery_journal_.discard_pending_and_start_fresh(
+            runtime_.scene_doc(), sync_.base_revision(), sync_.expect_disk_absent());
+    } else if (!config_.scene_path.empty()) {
+        RecoveryJournalOptions opts{};
+        opts.scene_path = config_.scene_path;
+        opts.recovery_dir = config_.recovery_dir;
+        (void)RecoveryJournal::discard(opts);
+    }
     if (!config_.scene_path.empty()) {
         LiveSceneSync::remove_autosave(config_.scene_path);
     }
-    if (status_message_ == "Autosave recovery available") {
-        status_message_ = "Discarded autosave";
+    if (status_message_.starts_with("Autosave recovery") ||
+        status_message_.starts_with("Crash recovery")) {
+        status_message_ = "Discarded recovery";
     }
+}
+
+Status EditorApp::write_autosave_now() {
+    if (is_in_play_mode()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "Autosave suspended during Play mode"));
+    }
+    if (pending_recovery_plan_.has_value()) {
+        return std::unexpected(make_error(
+            ErrorCode::Conflict,
+            "Cannot write autosave while prior crash recovery is pending; apply or discard recovery first"));
+    }
+    if (config_.scene_path.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "No scene_path configured for autosave"));
+    }
+    if (recovery_journal_.is_open()) {
+        if (auto jst = recovery_journal_.write_autosave(
+                runtime_.scene_doc(), undo_stack_.undo_count(), undo_stack_.redo_count()); !jst) {
+            return jst;
+        }
+    }
+    return LiveSceneSync::write_autosave(config_.scene_path, runtime_.scene_doc());
+}
+
+Status EditorApp::recover_autosave() {
+    return apply_recovery(false, false);
+}
+
+void EditorApp::discard_autosave() noexcept {
+    discard_recovery();
 }
 
 Result<bool> EditorApp::poll_disk_changes() {
@@ -1884,12 +2144,28 @@ Status EditorApp::commit_inspector_mutation() {
         return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                           "Cannot commit inspector mutation during Play mode"));
     }
+    const scene::SceneDocument before_doc = runtime_.scene_doc();
     Status st = sync_.apply_editor_mutation(
         runtime_.scene_doc(), runtime_.world(), runtime_.assets(), runtime_.entity_map(),
         config_.scene_path, config_.scene_path.parent_path(),
         config_.auto_save && !config_.scene_path.empty());
     if (st && !config_.auto_save && !config_.scene_path.empty()) {
         (void)LiveSceneSync::write_autosave(config_.scene_path, runtime_.scene_doc());
+        if (recovery_journal_.is_open()) {
+            if (pending_recovery_plan_.has_value()) {
+                pending_recovery_plan_.reset();
+                cached_recovery_status_.recovery_available = false;
+            }
+            (void)recovery_journal_.record_execute(
+                "Inspector Edit",
+                before_doc,
+                runtime_.scene_doc(),
+                selected_names_,
+                selected_names_,
+                0u,
+                undo_stack_.undo_count(),
+                undo_stack_.redo_count());
+        }
     }
     return st;
 }
@@ -2488,11 +2764,11 @@ void EditorApp::build_toolbar_ui() {
     // Crash-safe autosave recovery banner controls
     if (has_pending_recovery() && !is_in_play_mode()) {
         if (ui_.button("tb_rec", "Recover", x, 4.0f, 68.0f, 24.0f, true)) {
-            (void)recover_autosave();
+            (void)apply_recovery(false, false);
         }
         x += 72.0f;
         if (ui_.button("tb_disc", "Discard", x, 4.0f, 68.0f, 24.0f, false)) {
-            discard_autosave();
+            discard_recovery();
         }
         x += 74.0f;
     }
@@ -4938,6 +5214,88 @@ void EditorApp::build_conflict_banner_ui() {
     }
 }
 
+void EditorApp::build_recovery_banner_ui() {
+    if (!has_pending_recovery() || is_in_play_mode()) {
+        return;
+    }
+    const RecoveryStatus st = recovery_status();
+    const UiRect vp = viewport_rect();
+    const float bx = vp.x + 8.0f;
+    const float by = vp.y + 8.0f + (has_sync_conflict() ? 60.0f : 0.0f);
+    const float max_w = std::max(280.0f, vp.w - 16.0f);
+    const float bw = std::min(max_w, 600.0f);
+    const float bh = 74.0f;
+
+    ui_.register_blocker_rect(bx, by, bw, bh);
+    const uint32_t bg = st.external_revision_changed
+        ? pack_rgba(92, 42, 22, 244)
+        : pack_rgba(24, 48, 82, 244);
+    const uint32_t border = st.external_revision_changed
+        ? pack_rgba(255, 138, 64, 255)
+        : pack_rgba(255, 196, 68, 255);
+    ui_.add_rect_filled(bx, by, bw, bh, bg);
+    ui_.add_rect_border(bx, by, bw, bh, 2.0f, border);
+
+    auto clip_text = [&](std::string s) {
+        const size_t max_chars = static_cast<size_t>(std::max(12.0f, std::floor((bw - 20.0f) / 8.0f)));
+        if (s.size() > max_chars) {
+            s = (max_chars > 2u) ? (s.substr(0u, max_chars - 2u) + "..") : s.substr(0u, max_chars);
+        }
+        return s;
+    };
+
+    std::string title;
+    if (st.unclean_shutdown) {
+        title = st.external_revision_changed
+            ? std::format("CRASH RECOVERY [DISK CHANGED] Undo:{} Redo:{}", st.undo_depth, st.redo_depth)
+            : std::format("CRASH RECOVERY AVAILABLE (Undo:{} Redo:{})", st.undo_depth, st.redo_depth);
+    } else {
+        title = "UNSAVED AUTOSAVE RECOVERY AVAILABLE";
+    }
+    ui_.add_text(bx + 10.0f, by + 7.0f, clip_text(std::move(title)), pack_rgba(255, 242, 210, 255), 1.0f);
+
+    std::string detail;
+    if (st.truncated_tail_detected) {
+        detail = std::format("WAL seq={} (tail truncated {}B) | Canonical untouched",
+                             st.wal_last_seq, st.discarded_tail_bytes);
+    } else if (st.external_revision_changed) {
+        detail = st.merge_clean
+            ? std::format("WAL seq={} | 3-way merge clean (0 conflicts)", st.wal_last_seq)
+            : std::format("WAL seq={} | 3-way merge has {} conflict(s)",
+                          st.wal_last_seq, st.merge_conflicts.size());
+    } else if (st.used_autosave_fallback) {
+        detail = "Restoring from atomic autosave snapshot | Canonical untouched";
+    } else {
+        detail = std::format("WAL seq={} ({} rec) | Canonical .stscene untouched",
+                             st.wal_last_seq, st.wal_valid_records);
+    }
+    ui_.add_text(bx + 10.0f, by + 25.0f, clip_text(std::move(detail)), pack_rgba(195, 218, 242, 255), 1.0f);
+
+    float btn_x = bx + 10.0f;
+    const float btn_y = by + 44.0f;
+    if (st.external_revision_changed) {
+        if (ui_.button("rb_merge", "Merge & Recover", btn_x, btn_y, 134.0f, 22.0f, st.merge_clean)) {
+            (void)apply_recovery(true, false);
+        }
+        btn_x += 140.0f;
+        if (ui_.button("rb_force", "Force Recover", btn_x, btn_y, 118.0f, 22.0f, false)) {
+            (void)apply_recovery(false, true);
+        }
+        btn_x += 124.0f;
+        if (ui_.button("rb_discard", "Discard", btn_x, btn_y, 76.0f, 22.0f, false)) {
+            discard_recovery();
+        }
+    } else {
+        if (ui_.button("rb_recover", "Recover Session", btn_x, btn_y, 134.0f, 22.0f, true)) {
+            (void)apply_recovery(false, false);
+        }
+        btn_x += 140.0f;
+        if (ui_.button("rb_discard", "Discard", btn_x, btn_y, 82.0f, 22.0f, false)) {
+            discard_recovery();
+        }
+    }
+}
+
 void EditorApp::build_ui() {
     STRATUM_PROFILE_CAT("EditorApp::build_ui", "editor");
     ui_.begin_frame(config_.width, config_.height, runtime_.input(), &runtime_.window());
@@ -4959,6 +5317,7 @@ void EditorApp::build_ui() {
     build_memory_visualizer_ui();
     build_reimport_diff_ui();
     build_conflict_banner_ui();
+    build_recovery_banner_ui();
 
     // Draw translucent marquee box selection rectangle over viewport
     if (marquee_active_) {
@@ -5117,10 +5476,28 @@ void EditorApp::handle_viewport_interaction(float dt) {
                     }
                     ensure_editor_camera();
                     sync_.restore_state(prev_sync);
-                } else if (drag_tx.has_value()) {
-                    drag_tx->commit();
+                } else {
+                    if (drag_tx.has_value()) {
+                        drag_tx->commit();
+                    }
+                    if (recovery_journal_.is_open() && !config_.auto_save) {
+                        if (pending_recovery_plan_.has_value()) {
+                            pending_recovery_plan_.reset();
+                            cached_recovery_status_.recovery_available = false;
+                        }
+                        (void)recovery_journal_.record_execute(
+                            "Gizmo Transform",
+                            gizmo_drag_before_doc_,
+                            runtime_.scene_doc(),
+                            selected_names_,
+                            selected_names_,
+                            0u,
+                            undo_stack_.undo_count(),
+                            undo_stack_.redo_count());
+                    }
                 }
             }
+            gizmo_drag_before_doc_ = {};
         }
     } else if (marquee_pending_ || marquee_active_) {
         marquee_end_ = mpos;
@@ -5169,6 +5546,7 @@ void EditorApp::handle_viewport_interaction(float dt) {
                             });
                         }
                     }
+                    gizmo_drag_before_doc_ = runtime_.scene_doc();
                     gizmo_drag_sync_snapshot_ = sync_.snapshot_state();
                     gizmo_drag_tx_.emplace(undo_stack_.begin_transaction(nullptr));
                     gizmo_drag_merge_token_ = undo_stack_.begin_merge_group();
@@ -5212,6 +5590,14 @@ Result<render::FrameStats> EditorApp::step_frame(float dt) {
 
     if (!is_in_play_mode() && config_.poll_disk && !config_.scene_path.empty()) {
         (void)poll_disk_changes();
+    }
+    if (!is_in_play_mode() && recovery_journal_.is_open() && !config_.auto_save) {
+        (void)recovery_journal_.tick_autosave(
+            dt,
+            runtime_.scene_doc(),
+            undo_stack_.undo_count(),
+            undo_stack_.redo_count(),
+            sync_.is_dirty());
     }
 
     if (!is_in_play_mode() && timeline_preview_playing_ && runtime_.sequence_player().is_active()) {
@@ -5341,6 +5727,10 @@ void EditorApp::shutdown() noexcept {
     if (initialized_ && !config_.scene_path.empty() && !sync_.is_dirty() && !pending_recovery_doc_.has_value()) {
         LiveSceneSync::remove_autosave(config_.scene_path);
     }
+    // Clean shutdown removes session.sentinel cleanly unless an unresolved prior crash is still pending.
+    recovery_journal_.close(pending_recovery_plan_.has_value());
+    pending_recovery_plan_.reset();
+    cached_recovery_status_ = RecoveryStatus{};
 
     if (runtime_.renderer().is_initialized() && runtime_.renderer().context().is_initialized() &&
         runtime_.renderer().context().vk().device_wait_idle) {

@@ -317,8 +317,9 @@ if(STRATUM_BUILD_AETHER_CITADEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/samples/
                 )
             endif()
         endforeach()
-        foreach(_aether_refl_test IN ITEMS test_authoring_api test_mcp_server test_editor)
+        foreach(_aether_refl_test IN ITEMS test_authoring_api test_mcp_server test_editor test_editor_recovery_cpu)
             if(TARGET ${_aether_refl_test})
+                add_dependencies(${_aether_refl_test} aether_game_plugin)
                 target_compile_definitions(${_aether_refl_test} PRIVATE
                     STRATUM_AETHER_PLUGIN_PATH="$<TARGET_FILE:aether_game_plugin>"
                 )

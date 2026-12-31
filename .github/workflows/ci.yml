@@ -81,6 +81,7 @@ jobs:
           ctest --test-dir build-cpu -N | grep -q "test_blender_roundtrip"
           ctest --test-dir build-cpu -N | grep -q "test_frame_debugger_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_perf_budget_cpu"
+          ctest --test-dir build-cpu -N | grep -q "test_editor_recovery_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_material_shader_debug_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_pipeline_prewarm_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_asset_dependency_cook_cpu"
@@ -178,6 +179,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_blender_roundtrip"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_frame_debugger_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_perf_budget_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_editor_recovery_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_pipeline_prewarm_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_asset_dependency_cook_cpu"
@@ -320,6 +322,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_blender_roundtrip"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_frame_debugger_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_perf_budget_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_editor_recovery_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_pipeline_prewarm_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_asset_dependency_cook_cpu"
@@ -554,6 +557,7 @@ jobs:
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_blender_roundtrip"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_frame_debugger_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_perf_budget_cpu"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_editor_recovery_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_frame_debugger_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_material_shader_debug_gpu"
@@ -629,6 +633,7 @@ jobs:
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_blender_roundtrip" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_frame_debugger_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_perf_budget_cpu" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_editor_recovery_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_material_shader_debug_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_pipeline_prewarm_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_asset_dependency_cook_cpu" || exit /b 1
@@ -714,6 +719,7 @@ jobs:
           ctest --preset macos-release -N | grep -q "test_blender_roundtrip"
           ctest --preset macos-release -N | grep -q "test_frame_debugger_cpu"
           ctest --preset macos-release -N | grep -q "test_perf_budget_cpu"
+          ctest --preset macos-release -N | grep -q "test_editor_recovery_cpu"
           ctest --preset macos-release -N | grep -q "test_material_shader_debug_cpu"
           ctest --preset macos-release -N | grep -q "test_pipeline_prewarm_cpu"
           ctest --preset macos-release -N | grep -q "test_asset_dependency_cook_cpu"

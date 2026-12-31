@@ -5196,6 +5196,196 @@ STRATUM_TEST(rank1_editor_concurrent_first_save_conflict_and_merge) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(rank12_editor_wal_recovery_undo_stack_merge_and_banner_ui) {
+    struct NvmeScratchDir {
+        fs::path path;
+        explicit NvmeScratchDir(std::string_view pfx) {
+            std::error_code ec;
+            const fs::path base = fs::current_path(ec);
+            path = (ec ? fs::path(".") : base) /
+                   (std::string(".stratum_") + std::string(pfx) + "_" + std::to_string(stratum::core::os_pid()));
+            fs::remove_all(path, ec);
+            fs::create_directories(path, ec);
+        }
+        ~NvmeScratchDir() noexcept {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } tmp("editor_rank12_recovery");
+    const fs::path scene_path = tmp.path / "citadel_rec.stscene";
+    const fs::path rec_dir_live = tmp.path / "rec_live";
+    const fs::path rec_dir_crash = tmp.path / "rec_crash";
+    const fs::path rec_dir_div = tmp.path / "rec_div";
+
+    write_text(scene_path, R"stscene(
+scene "Rank12RecoveryDemo" {
+  version: 2
+  settings { gravity: [0, -9.81, 0], ambient: [0.12, 0.14, 0.18] }
+  camera "MainCam" { pos: [0, 4, 10], look_at: [0, 0, 0] }
+  light "Sun" { type: directional, dir: [-0.4, -1.0, -0.3] }
+  entity "OriginPillar" {
+    pos: [0, 1, 0]
+    mesh: "proc://cube"
+  }
+}
+)stscene");
+    const std::string orig_disk = read_text(scene_path);
+
+    auto copy_crash_store = [](const fs::path& src, const fs::path& dst) {
+        std::error_code ec;
+        fs::create_directories(dst, ec);
+        for (const auto& entry : fs::directory_iterator(src, ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file(ec) || ec) continue;
+            if (entry.path().filename() == "session.lock") continue;
+            fs::copy_file(entry.path(), dst / entry.path().filename(),
+                          fs::copy_options::overwrite_existing, ec);
+        }
+    };
+
+    // 1. Live Editor session records WAL edits + Undo, snapshots crashed store before clean shutdown
+    {
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 960;
+        cfg.height = 600;
+        cfg.scene_path = scene_path;
+        cfg.recovery_dir = rec_dir_live;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        cfg.autosave_edit_threshold = 2u;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        STRATUM_EXPECT_FALSE(app.has_pending_recovery());
+
+        scene::SceneEntity e1{};
+        e1.name = "RecoveredStatue";
+        e1.pos = Float3{2.5f, 1.0f, -1.5f};
+        e1.mesh = "proc://sphere";
+        STRATUM_EXPECT_TRUE(app.add_entity(e1).has_value());
+
+        scene::SceneEntity e2{};
+        e2.name = "RecoveredArch";
+        e2.pos = Float3{-2.5f, 1.5f, 0.0f};
+        e2.mesh = "proc://cylinder";
+        STRATUM_EXPECT_TRUE(app.add_entity(e2).has_value());
+
+        scene::SceneEntity e3{};
+        e3.name = "UndoneLantern";
+        e3.pos = Float3{0.0f, 3.0f, 2.0f};
+        e3.mesh = "proc://cube";
+        STRATUM_EXPECT_TRUE(app.add_entity(e3).has_value());
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 2u);
+        STRATUM_EXPECT_EQ(app.undo_stack().redo_count(), 1u);
+        STRATUM_EXPECT_EQ(read_text(scene_path), orig_disk);
+        STRATUM_EXPECT_TRUE(app.recovery_journal().autosave_count() >= 1u);
+
+        copy_crash_store(rec_dir_live, rec_dir_crash);
+        copy_crash_store(rec_dir_live, rec_dir_div);
+
+        app.shutdown();
+        LiveSceneSync::remove_autosave(scene_path);
+    }
+
+    // 2. Reopen in 960x600 AND 1280x720: render Recovery Banner cleanly under VVL+SyncVal,
+    //    apply recovery restoring BOTH SceneDocument AND exact Undo/Redo stack!
+    for (auto [w, h] : std::array<std::pair<uint32_t, uint32_t>, 2>{{{960u, 600u}, {1280u, 720u}}}) {
+        const fs::path run_dir = tmp.path / std::format("rec_run_{}x{}", w, h);
+        copy_crash_store(rec_dir_crash, run_dir);
+
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = w;
+        cfg.height = h;
+        cfg.scene_path = scene_path;
+        cfg.recovery_dir = run_dir;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(app.has_pending_recovery());
+        const RecoveryStatus rst = app.recovery_status();
+        STRATUM_EXPECT_TRUE(rst.unclean_shutdown);
+        STRATUM_EXPECT_EQ(rst.undo_depth, 2u);
+        STRATUM_EXPECT_EQ(rst.redo_depth, 1u);
+
+        // Step frame to render interactive Recovery Banner UI cleanly (0 VVL/SyncVal errors!)
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        STRATUM_EXPECT_TRUE(app.ui().vertex_count() > 0u);
+
+        // Apply recovery -> restores BOTH scene AND Undo/Redo stack while canonical .stscene stays untouched!
+        STRATUM_EXPECT_TRUE(app.apply_recovery(false).has_value());
+        STRATUM_EXPECT_FALSE(app.has_pending_recovery());
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("RecoveredStatue"));
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("RecoveredArch"));
+        STRATUM_EXPECT_FALSE(app.entity_map().entities.contains("UndoneLantern"));
+        STRATUM_EXPECT_EQ(app.undo_stack().undo_count(), 2u);
+        STRATUM_EXPECT_EQ(app.undo_stack().redo_count(), 1u);
+        STRATUM_EXPECT_EQ(read_text(scene_path), orig_disk);
+
+        // Calling undo() right after recovery reverses "Add RecoveredArch"!
+        STRATUM_EXPECT_TRUE(app.undo().has_value());
+        STRATUM_EXPECT_FALSE(app.entity_map().entities.contains("RecoveredArch"));
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("RecoveredStatue"));
+        // Redo x2 restores RecoveredArch AND UndoneLantern!
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_TRUE(app.redo().has_value());
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("UndoneLantern"));
+        STRATUM_EXPECT_EQ(read_text(scene_path), orig_disk);
+
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+        app.shutdown();
+        LiveSceneSync::remove_autosave(scene_path);
+    }
+
+    // 3. External canonical scene edit while crashed -> refuses silent apply; merge_if_diverged=true preserves BOTH!
+    {
+        auto ext_doc = scene::load_stscene(scene_path);
+        STRATUM_EXPECT_TRUE(ext_doc.has_value());
+        scene::SceneEntity ext_ent{};
+        ext_ent.name = "ExternalCitadelGate";
+        ext_ent.pos = Float3{0.0f, 1.0f, -6.0f};
+        ext_ent.mesh = "proc://cube";
+        ext_doc->entities.push_back(ext_ent);
+        STRATUM_EXPECT_TRUE(scene::save_stscene_atomic(
+            scene_path, *ext_doc, scene::SceneWriteCondition::force_replace()).has_value());
+
+        EditorApp app;
+        EditorConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 960;
+        cfg.height = 600;
+        cfg.scene_path = scene_path;
+        cfg.recovery_dir = rec_dir_div;
+        cfg.auto_save = false;
+        cfg.poll_disk = false;
+        STRATUM_EXPECT_TRUE(app.init(cfg).has_value());
+        STRATUM_EXPECT_TRUE(app.has_pending_recovery());
+        STRATUM_EXPECT_TRUE(app.recovery_status().external_revision_changed);
+        STRATUM_EXPECT_TRUE(app.recovery_status().merge_clean);
+
+        // Render divergent recovery banner at 960x600 cleanly
+        STRATUM_EXPECT_TRUE(app.step_frame(1.0f / 60.0f).has_value());
+
+        // Strict apply_recovery(false) MUST refuse silent overwrite
+        Status strict_st = app.apply_recovery(false);
+        STRATUM_EXPECT_FALSE(strict_st.has_value());
+        STRATUM_EXPECT_EQ(strict_st.error().code, ErrorCode::Conflict);
+
+        // 3-way merge apply_recovery(true) preserves ExternalCitadelGate + RecoveredStatue + RecoveredArch!
+        STRATUM_EXPECT_TRUE(app.apply_recovery(true).has_value());
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("ExternalCitadelGate"));
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("RecoveredStatue"));
+        STRATUM_EXPECT_TRUE(app.entity_map().entities.contains("RecoveredArch"));
+        STRATUM_EXPECT_TRUE(app.save_scene().has_value());
+        app.shutdown();
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

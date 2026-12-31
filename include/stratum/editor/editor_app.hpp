@@ -18,6 +18,7 @@
 #include "stratum/editor/editor_viewport.hpp"
 #include "stratum/editor/gizmo.hpp"
 #include "stratum/editor/node_graph_ui.hpp"
+#include "stratum/editor/recovery_journal.hpp"
 #include "stratum/editor/scene_sync.hpp"
 #include "stratum/editor/timeline_ui.hpp"
 #include "stratum/physics/physics_world.hpp"
@@ -66,6 +67,10 @@ struct EditorConfig {
     bool enable_validation = false;
     bool auto_save = true;
     bool poll_disk = true;
+    std::filesystem::path recovery_dir;
+    bool enable_recovery_journal = true;
+    float autosave_interval_sec = 30.0f;
+    uint32_t autosave_edit_threshold = 5u;
     bool nextgen_rendering = false;
     bool enable_cloth_hair = false;
     bool auto_step_character_controllers = true;
@@ -110,8 +115,15 @@ public:
     [[nodiscard]] const SyncConflictState& sync_conflict() const noexcept { return sync_.conflict_state(); }
     [[nodiscard]] Status resolve_conflict(ConflictResolution resolution);
 
-    // Crash-safe autosave recovery (`<scene_path>.autosave`)
-    [[nodiscard]] bool has_pending_recovery() const noexcept { return pending_recovery_doc_.has_value(); }
+    // Write-ahead crash recovery journal, autosave snapshots & legacy `.autosave` recovery (Rank 12)
+    [[nodiscard]] bool has_pending_recovery() const noexcept {
+        return pending_recovery_plan_.has_value() || pending_recovery_doc_.has_value();
+    }
+    [[nodiscard]] RecoveryStatus recovery_status() const;
+    [[nodiscard]] Status apply_recovery(bool merge_if_diverged = false, bool force_override = false);
+    void discard_recovery() noexcept;
+    [[nodiscard]] RecoveryJournal& recovery_journal() noexcept { return recovery_journal_; }
+    [[nodiscard]] const RecoveryJournal& recovery_journal() const noexcept { return recovery_journal_; }
     [[nodiscard]] Status recover_autosave();
     void discard_autosave() noexcept;
     [[nodiscard]] Status write_autosave_now();
@@ -615,6 +627,7 @@ private:
     void build_ui();
     void build_toolbar_ui();
     void build_conflict_banner_ui();
+    void build_recovery_banner_ui();
     void build_hierarchy_ui();
     void build_inspector_ui();
     void build_asset_browser_ui();
@@ -661,6 +674,9 @@ private:
     std::filesystem::path play_replay_path_;
     bool play_replay_recording_ = false;
     bool play_replay_playing_ = false;
+    RecoveryJournal recovery_journal_{};
+    std::optional<RecoveryPlan> pending_recovery_plan_;
+    RecoveryStatus cached_recovery_status_{};
     std::optional<scene::SceneDocument> pending_recovery_doc_;
 
     ecs::Entity editor_camera_entity_ = ecs::Entity::null();
@@ -687,6 +703,7 @@ private:
 
     // Coalesced gizmo & inspector undo drag tracking
     std::vector<GizmoDragSnapshot> gizmo_drag_before_;
+    scene::SceneDocument gizmo_drag_before_doc_{};
     uint64_t gizmo_drag_merge_token_ = 0;
     bool gizmo_drag_pushed_ = false;
     std::optional<UndoStack::TransactionGuard> gizmo_drag_tx_;

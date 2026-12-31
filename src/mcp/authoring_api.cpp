@@ -2693,6 +2693,8 @@ void AuthoringSession::PlaySession::reset() noexcept {
 
 void AuthoringSession::reset_session_state() noexcept {
     play_.reset();
+    recovery_journal_.close(pending_recovery_plan_.has_value());
+    pending_recovery_plan_.reset();
     edit_ui_.shutdown();
     ui_specs_.clear();
     edit_physics_.clear();
@@ -2712,6 +2714,8 @@ void AuthoringSession::reset_session_state() noexcept {
     has_base_doc_ = false;
     disk_base_state_ = SessionDiskBaseState::Unbound;
     edit_verify_external_deps_ = true;
+    attach_recovery_journal_ = false;
+    recovery_dir_.clear();
     initialized_ = false;
 }
 
@@ -2720,8 +2724,10 @@ Status AuthoringSession::init(const AuthoringSessionConfig& cfg) {
     reset_session_state();
     project_dir_ = cfg.project_dir;
     scene_path_ = cfg.scene_path;
+    recovery_dir_ = cfg.recovery_dir;
     auto_save_ = cfg.auto_save;
     headless_ = cfg.headless;
+    attach_recovery_journal_ = cfg.attach_recovery_journal;
 
     doc_ = scene::SceneDocument{};
     doc_.name = "Untitled";
@@ -2759,6 +2765,19 @@ Status AuthoringSession::init(const AuthoringSessionConfig& cfg) {
             base_revision_ = scene::SceneRevision{};
             has_base_doc_ = true;
             disk_base_state_ = SessionDiskBaseState::Absent;
+        }
+        if (attach_recovery_journal_) {
+            editor::RecoveryJournalOptions rj_opts{};
+            rj_opts.scene_path = scene_path_;
+            rj_opts.recovery_dir = recovery_dir_;
+            editor::RecoveryPlan prior_plan{};
+            if (auto rj_st = recovery_journal_.open(
+                    rj_opts, doc_, base_revision_,
+                    disk_base_state_ == SessionDiskBaseState::Absent, &prior_plan); rj_st) {
+                if (prior_plan.status.unclean_shutdown && prior_plan.status.recovery_available) {
+                    pending_recovery_plan_ = std::move(prior_plan);
+                }
+            }
         }
     }
 
@@ -3026,6 +3045,10 @@ Status AuthoringSession::save_scene(const std::filesystem::path& path,
     base_revision_ = new_rev;
     has_base_doc_ = true;
     disk_base_state_ = SessionDiskBaseState::KnownRevision;
+    if (recovery_journal_.is_open() && paths_match_scene_target(target, recovery_journal_.scene_path())) {
+        (void)recovery_journal_.record_save_checkpoint(doc_, new_rev);
+        pending_recovery_plan_.reset();
+    }
     return {};
 }
 
@@ -3154,7 +3177,7 @@ Result<scene::SceneMergeResult> AuthoringSession::merge_with_disk_and_save(
 
 std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     std::vector<ToolDefinition> defs;
-    defs.reserve(20u);
+    defs.reserve(32u);
 
     {
         JsonValue p = JsonValue::make_object();
@@ -3387,6 +3410,21 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     }
     {
         JsonValue p = JsonValue::make_object();
+        p.set("scene_path", make_schema_prop("string", "Optional canonical .stscene path (defaults to active session scene)"));
+        p.set("recovery_dir", make_schema_prop("string", "Optional override recovery journal store directory"));
+        defs.push_back({"editor.journal_status", "Inspect Editor write-ahead recovery journal (WAL), crash sentinel, live peer lock, autosave snapshot, revision divergence, 3-way merge readiness, and undo/redo depths", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("action", make_schema_prop("string", "Recovery action: apply (default) | merge | discard | status"));
+        p.set("scene_path", make_schema_prop("string", "Optional canonical .stscene path (defaults to active session scene)"));
+        p.set("recovery_dir", make_schema_prop("string", "Optional override recovery journal store directory"));
+        p.set("save", make_schema_prop("boolean", "Persist recovered scene to canonical .stscene on disk (default false for active session, true for external scene_path)"));
+        p.set("force", make_schema_prop("boolean", "Force recovery override when canonical scene diverged or merge has field conflicts (default false)"));
+        defs.push_back({"editor.recover", "Apply, 3-way merge, inspect, or discard Editor crash recovery journal restoring both exact SceneDocument and Undo/Redo stack", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
         p.set("scene_path", make_schema_prop("string", "Optional .stscene path (defaults to active scene)"));
         p.set("out_dir", make_schema_prop("string", "Output directory for relocatable standalone bundle"));
         p.set("cache_dir", make_schema_prop("string", "Optional persistent cook cache directory"));
@@ -3501,13 +3539,13 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 30> kTools = {
+    static constexpr std::array<std::string_view, 32> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "asset.export_gltf", "asset.reimport_diff", "asset.query",
         "runtime.play", "runtime.step", "runtime.inspect",
         "runtime.assert", "render.capture", "render.capabilities", "render.validate_hardware", "physics.debug",
         "profiler.capture", "profiler.frame_capture", "memory.snapshot",
-        "editor.undo", "project.package",
+        "editor.undo", "editor.journal_status", "editor.recover", "project.package",
         "blueprint.inspect", "blueprint.edit", "blueprint.compile",
         "material.inspect", "material.debug",
         "sequence.inspect", "sequence.edit",
@@ -3570,6 +3608,8 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "profiler.frame_capture") return tool_profiler_frame_capture(a);
     if (tool_name == "memory.snapshot") return tool_memory_snapshot(a);
     if (tool_name == "editor.undo") return tool_editor_undo(a);
+    if (tool_name == "editor.journal_status") return tool_editor_journal_status(a);
+    if (tool_name == "editor.recover") return tool_editor_recover(a);
     if (tool_name == "project.package") return tool_project_package(a);
     if (tool_name == "blueprint.inspect") return tool_blueprint_inspect(a);
     if (tool_name == "blueprint.edit") return tool_blueprint_edit(a);
@@ -3995,6 +4035,7 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
         did_save = true;
     }
 
+    const scene::SceneDocument before_patch_doc = doc_;
     const std::vector<UiWidgetSpec> before_ui = ui_specs_;
     const std::vector<UiWidgetSpec> after_ui = built->candidate_ui;
     const bool before_verify = edit_verify_external_deps_;
@@ -4037,11 +4078,29 @@ Result<JsonValue> AuthoringSession::tool_scene_patch(const JsonValue& args) {
         has_base_doc_ = true;
         disk_base_state_ = SessionDiskBaseState::KnownRevision;
         disk_rev = saved_rev.token;
-    } else if (merged_with_disk && disk_doc) {
-        base_doc_ = *disk_doc;
-        base_revision_ = scene::compute_scene_revision(*disk_doc);
-        has_base_doc_ = true;
-        disk_base_state_ = SessionDiskBaseState::KnownRevision;
+        if (recovery_journal_.is_open()) {
+            (void)recovery_journal_.record_save_checkpoint(doc_, saved_rev);
+            pending_recovery_plan_.reset();
+        }
+    } else {
+        if (merged_with_disk && disk_doc) {
+            base_doc_ = *disk_doc;
+            base_revision_ = scene::compute_scene_revision(*disk_doc);
+            has_base_doc_ = true;
+            disk_base_state_ = SessionDiskBaseState::KnownRevision;
+        }
+        if (recovery_journal_.is_open()) {
+            pending_recovery_plan_.reset();
+            (void)recovery_journal_.record_execute(
+                built->label,
+                before_patch_doc,
+                doc_,
+                {},
+                {},
+                0u,
+                undo_stack_.undo_count(),
+                undo_stack_.redo_count());
+        }
     }
 
     JsonValue out = JsonValue::make_object();
@@ -7210,6 +7269,20 @@ Result<JsonValue> AuthoringSession::tool_editor_undo(const JsonValue& args) {
     }
     undo_tx.commit();
     held_lock.reset();
+    if (recovery_journal_.is_open()) {
+        if (did_save) {
+            (void)recovery_journal_.record_save_checkpoint(doc_, base_revision_);
+            pending_recovery_plan_.reset();
+        } else if (executed > 0u) {
+            if (dir == "undo") {
+                (void)recovery_journal_.record_undo(
+                    executed, doc_, undo_stack_.undo_count(), undo_stack_.redo_count());
+            } else {
+                (void)recovery_journal_.record_redo(
+                    executed, doc_, undo_stack_.undo_count(), undo_stack_.redo_count());
+            }
+        }
+    }
 
     JsonValue out = JsonValue::make_object();
     out.set("ok", true);
@@ -9653,6 +9726,360 @@ Result<JsonValue> AuthoringSession::tool_sequence_edit(const JsonValue& args) {
     out.set("sequence_hash", std::format("0x{:016x}", scene::compute_sequence_hash(active_sequence_doc_)));
     out.set("tracks", make_sequence_track_counts_json(active_sequence_doc_));
     out.set("undo_depth", static_cast<uint64_t>(undo_stack_.undo_count()));
+    return out;
+}
+
+// ============================================================================
+// Tools 31 & 32: editor.journal_status & editor.recover (Rank 12)
+// ============================================================================
+
+Result<JsonValue> AuthoringSession::tool_editor_journal_status(const JsonValue& args) {
+    std::string scene_str;
+    std::string rec_dir_str;
+    if (const auto* sv = args.find("scene_path")) {
+        if (!try_get_str(sv, scene_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'scene_path' (expected string)"));
+        }
+    }
+    if (const auto* rv = args.find("recovery_dir")) {
+        if (!try_get_str(rv, rec_dir_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'recovery_dir' (expected string)"));
+        }
+    }
+
+    const std::filesystem::path target_scene = scene_str.empty()
+        ? scene_path_
+        : std::filesystem::path(scene_str);
+    if (target_scene.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "editor.journal_status requires 'scene_path' or an active loaded scene"));
+    }
+
+    editor::RecoveryJournalOptions opts{};
+    opts.scene_path = target_scene;
+    opts.recovery_dir = !rec_dir_str.empty()
+        ? std::filesystem::path(rec_dir_str)
+        : (paths_match_scene_target(target_scene, scene_path_) ? recovery_dir_ : std::filesystem::path{});
+
+    const bool self_attached = recovery_journal_.is_open() &&
+                               paths_match_scene_target(target_scene, recovery_journal_.scene_path());
+    if (self_attached && pending_recovery_plan_.has_value()) {
+        JsonValue out = editor::RecoveryJournal::status_to_json(pending_recovery_plan_->status);
+        out.set("ok", true);
+        out.set("session_journal_attached", true);
+        out.set("session_wal_last_seq", recovery_journal_.last_seq());
+        out.set("session_autosave_count", recovery_journal_.autosave_count());
+        return out;
+    }
+
+    auto st = editor::RecoveryJournal::inspect(opts);
+    if (!st) {
+        return std::unexpected(st.error());
+    }
+
+    JsonValue out = editor::RecoveryJournal::status_to_json(*st);
+    out.set("ok", true);
+    out.set("session_journal_attached", self_attached);
+    if (self_attached) {
+        out.set("session_wal_last_seq", recovery_journal_.last_seq());
+        out.set("session_autosave_count", recovery_journal_.autosave_count());
+    }
+    return out;
+}
+
+Result<JsonValue> AuthoringSession::tool_editor_recover(const JsonValue& args) {
+    std::string action = "apply";
+    std::string scene_str;
+    std::string rec_dir_str;
+    bool save_explicit = false;
+    bool save_disk = false;
+    bool force = false;
+
+    if (const auto* av = args.find("action")) {
+        if (!try_get_str(av, action)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'action' (expected string)"));
+        }
+    }
+    if (const auto* sv = args.find("scene_path")) {
+        if (!try_get_str(sv, scene_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'scene_path' (expected string)"));
+        }
+    }
+    if (const auto* rv = args.find("recovery_dir")) {
+        if (!try_get_str(rv, rec_dir_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'recovery_dir' (expected string)"));
+        }
+    }
+    if (const auto* sav = args.find("save")) {
+        if (!try_get_bool(sav, save_disk)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'save' (expected boolean)"));
+        }
+        save_explicit = true;
+    }
+    if (const auto* fv = args.find("force")) {
+        if (!try_get_bool(fv, force)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                              "Invalid 'force' (expected boolean)"));
+        }
+    }
+
+    if (action != "apply" && action != "merge" && action != "discard" && action != "status") {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "Invalid 'action' (expected 'apply', 'merge', 'discard', or 'status'): " + action));
+    }
+
+    if (action == "status") {
+        return tool_editor_journal_status(args);
+    }
+
+    const std::filesystem::path target_scene = scene_str.empty()
+        ? scene_path_
+        : std::filesystem::path(scene_str);
+    if (target_scene.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "editor.recover requires 'scene_path' or an active loaded scene"));
+    }
+
+    const bool is_active_scene = !scene_path_.empty() &&
+                                 (scene_str.empty() || paths_match_scene_target(target_scene, scene_path_));
+    if (!save_explicit) {
+        save_disk = !is_active_scene;
+    }
+
+    editor::RecoveryJournalOptions opts{};
+    opts.scene_path = target_scene;
+    opts.recovery_dir = !rec_dir_str.empty()
+        ? std::filesystem::path(rec_dir_str)
+        : (is_active_scene ? recovery_dir_ : std::filesystem::path{});
+
+    if (action == "discard") {
+        if (is_active_scene && recovery_journal_.is_open()) {
+            if (auto st = recovery_journal_.discard_pending_and_start_fresh(
+                    doc_, base_revision_, disk_base_state_ == SessionDiskBaseState::Absent); !st) {
+                return std::unexpected(st.error());
+            }
+            pending_recovery_plan_.reset();
+        } else {
+            if (auto st = editor::RecoveryJournal::discard(opts); !st) {
+                return std::unexpected(st.error());
+            }
+        }
+        JsonValue out = JsonValue::make_object();
+        out.set("ok", true);
+        out.set("action", "discard");
+        out.set("discarded", true);
+        out.set("scene_path", target_scene.string());
+        out.set("recovery_dir", editor::RecoveryJournal::resolve_recovery_dir(opts).string());
+        return out;
+    }
+
+    if (!is_active_scene) {
+        editor::RecoveryApplyMode mode = editor::RecoveryApplyMode::Strict;
+        if (action == "merge") {
+            mode = force ? editor::RecoveryApplyMode::ForceMerge : editor::RecoveryApplyMode::Merge;
+        } else if (force) {
+            mode = editor::RecoveryApplyMode::ForceLocal;
+        }
+        auto apply_res = editor::RecoveryJournal::recover_to_disk(opts, mode, lock_options_);
+        if (!apply_res) {
+            return std::unexpected(apply_res.error());
+        }
+        JsonValue out = editor::RecoveryJournal::status_to_json(apply_res->status);
+        out.set("ok", true);
+        out.set("action", action);
+        out.set("applied", true);
+        out.set("merged", apply_res->merged);
+        out.set("saved", apply_res->wrote_disk);
+        out.set("revision", apply_res->new_revision.token);
+        out.set("undo_count", apply_res->restored_undo_depth);
+        out.set("redo_count", apply_res->restored_redo_depth);
+        return out;
+    }
+
+    if (play_.active) {
+        return std::unexpected(make_error(
+            ErrorCode::EditorError,
+            "Cannot recover active scene while in Play mode; stop Play mode first"));
+    }
+
+    editor::RecoveryPlan plan{};
+    if (pending_recovery_plan_.has_value()) {
+        // Refresh cached plan against current canonical disk state so external edits made
+        // between init() and editor.recover are always detected!
+        editor::RecoveryJournal::refresh_plan_against_disk(*pending_recovery_plan_);
+        plan = *pending_recovery_plan_;
+    } else {
+        auto plan_res = editor::RecoveryJournal::build_recovery_plan(opts);
+        if (!plan_res) {
+            return std::unexpected(plan_res.error());
+        }
+        plan = std::move(*plan_res);
+    }
+
+    if (plan.status.live_peer_active) {
+        return std::unexpected(make_error(
+            ErrorCode::Conflict,
+            "Cannot recover scene while a live peer session holds the recovery lock"));
+    }
+    if (!plan.status.recovery_available || !plan.has_recovered_doc) {
+        return std::unexpected(make_error(
+            ErrorCode::NotFound,
+            "No pending crash recovery found for scene: " + target_scene.string()));
+    }
+
+    scene::SceneDocument target_doc{};
+    bool used_merge = false;
+    if (plan.status.external_revision_changed) {
+        if (action == "apply" && !force) {
+            return std::unexpected(make_error(
+                ErrorCode::Conflict,
+                std::format("Canonical scene changed externally (base={}, disk={}); use action='merge' or force=true",
+                            plan.status.base_revision, plan.status.disk_revision)));
+        }
+        if (action == "merge") {
+            if (!plan.has_merged_doc) {
+                return std::unexpected(make_error(
+                    ErrorCode::Conflict,
+                    "Cannot 3-way merge recovery: missing base or canonical disk document"));
+            }
+            if (!plan.status.merge_clean && !force) {
+                return std::unexpected(make_error(
+                    ErrorCode::Conflict,
+                    std::format("3-way recovery merge has {} overlapping conflict(s)",
+                                plan.status.merge_conflicts.size())));
+            }
+            target_doc = plan.merged_doc;
+            used_merge = true;
+        } else {
+            target_doc = plan.recovered_doc;
+        }
+    } else {
+        target_doc = plan.recovered_doc;
+    }
+
+    if (auto vst = scene::validate_scene(target_doc); !vst) {
+        return std::unexpected(vst.error());
+    }
+
+    // Dry-stage candidate BEFORE touching disk or live session so validation/asset failures are 100% atomic!
+    {
+        auto probe = scene::StagedScene::stage_document(
+            target_doc, edit_assets_, resolve_base_dir(), edit_verify_external_deps_);
+        if (!probe) {
+            return std::unexpected(probe.error());
+        }
+        probe->rollback();
+    }
+
+    // If save_disk == true, perform atomic CAS write to canonical disk FIRST before mutating
+    // live session state, base_doc_, or undo_stack_ (zero partial state on CAS conflict!).
+    scene::SceneRevision saved_rev{};
+    bool did_save = false;
+    if (save_disk) {
+        if (auto pst = verify_scene_target_parent_exists(target_scene); !pst) {
+            return std::unexpected(pst.error());
+        }
+        scene::SceneWriteCondition cond = scene::SceneWriteCondition::force_replace();
+        if (!force) {
+            if (plan.status.base_absent && plan.status.disk_revision.empty()) {
+                cond = scene::SceneWriteCondition::must_be_absent();
+            } else if (!plan.status.disk_revision.empty() && plan.status.disk_revision != "<unparseable>") {
+                cond = scene::SceneWriteCondition::expected(plan.status.disk_revision);
+            }
+        }
+        if (auto sst = scene::save_stscene_atomic(
+                target_scene, target_doc, cond, &saved_rev, nullptr, lock_options_); !sst) {
+            return std::unexpected(sst.error());
+        }
+        did_save = true;
+    }
+
+    if (auto st = rebuild_edit_world_from_doc(target_doc, edit_verify_external_deps_); !st) {
+        return std::unexpected(st.error());
+    }
+
+    if (used_merge) {
+        if (plan.has_disk_doc) {
+            base_doc_ = plan.disk_doc;
+            base_revision_ = scene::compute_scene_revision(plan.disk_doc);
+            has_base_doc_ = true;
+            disk_base_state_ = SessionDiskBaseState::KnownRevision;
+        }
+        std::vector<std::unique_ptr<editor::IEditorCommand>> ucmds;
+        if (plan.has_disk_doc) {
+            ucmds.push_back(std::make_unique<editor::SceneSnapshotCommand>(
+                plan.disk_doc, target_doc, "Merged Crash Recovery"));
+        }
+        undo_stack_.restore_stacks(std::move(ucmds), {});
+    } else {
+        plan.populate_undo_stack(undo_stack_);
+    }
+
+    if (did_save) {
+        scene_path_ = target_scene;
+        base_doc_ = doc_;
+        base_revision_ = saved_rev;
+        has_base_doc_ = true;
+        disk_base_state_ = SessionDiskBaseState::KnownRevision;
+        if (recovery_journal_.is_open()) {
+            (void)recovery_journal_.record_save_checkpoint(doc_, saved_rev);
+        } else {
+            (void)editor::RecoveryJournal::discard(opts);
+        }
+    } else if (recovery_journal_.is_open()) {
+        if (used_merge) {
+            std::vector<editor::RecoveredUndoEntry> adopted_undo;
+            if (plan.has_disk_doc) {
+                adopted_undo.push_back(editor::RecoveredUndoEntry{
+                    "Merged Crash Recovery", plan.disk_doc, target_doc, {}, {}, 0u
+                });
+            }
+            const scene::SceneDocument adopt_base = plan.has_disk_doc ? plan.disk_doc : target_doc;
+            const scene::SceneRevision adopt_rev = scene::compute_scene_revision(adopt_base);
+            (void)recovery_journal_.adopt_recovered_state(
+                doc_, adopt_base, adopt_rev, false, adopted_undo, {}, {});
+        } else {
+            const scene::SceneDocument adopt_base = plan.has_base_doc ? plan.base_doc : base_doc_;
+            scene::SceneRevision adopt_rev = base_revision_;
+            bool adopt_absent = (disk_base_state_ == SessionDiskBaseState::Absent);
+            if (plan.status.external_revision_changed) {
+                adopt_absent = plan.status.base_absent;
+                if (plan.has_base_doc) {
+                    adopt_rev = scene::compute_scene_revision(plan.base_doc);
+                } else if (!plan.status.base_revision.empty()) {
+                    if (auto prev = scene::parse_scene_revision(plan.status.base_revision)) {
+                        adopt_rev = *prev;
+                    }
+                }
+            }
+            (void)recovery_journal_.adopt_recovered_state(
+                doc_, adopt_base, adopt_rev, adopt_absent, plan.undo_entries, plan.redo_entries, {});
+        }
+    }
+    pending_recovery_plan_.reset();
+
+    JsonValue out = editor::RecoveryJournal::status_to_json(plan.status);
+    out.set("ok", true);
+    out.set("action", action);
+    out.set("applied", true);
+    out.set("merged", used_merge);
+    out.set("saved", did_save);
+    out.set("revision", scene::compute_scene_revision(doc_).token);
+    out.set("undo_count", static_cast<uint64_t>(undo_stack_.undo_count()));
+    out.set("redo_count", static_cast<uint64_t>(undo_stack_.redo_count()));
+    out.set("can_undo", undo_stack_.can_undo());
+    out.set("can_redo", undo_stack_.can_redo());
+    out.set("undo_label", undo_stack_.undo_label());
+    out.set("redo_label", undo_stack_.redo_label());
     return out;
 }
 

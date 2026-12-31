@@ -144,6 +144,11 @@ public:
     [[nodiscard]] uint64_t active_merge_token() const noexcept { return active_merge_token_; }
     void discard_top_undo() noexcept;
 
+    // Replaces undo & redo stacks directly (used by crash recovery to restore pre-crash undo/redo history
+    // without re-executing commands). Clamps both stacks to kMaxUndoDepth.
+    void restore_stacks(std::vector<std::unique_ptr<IEditorCommand>> undo_entries,
+                        std::vector<std::unique_ptr<IEditorCommand>> redo_entries) noexcept;
+
     void clear() noexcept;
 
 private:
@@ -617,6 +622,38 @@ private:
     scene::GltfReimportDiff diff_{};
     std::string label_;
     ReloadAssetsCallback on_reload_assets_;
+};
+
+// Pure-CPU reversible full-document snapshot command used by crash recovery (Rank 12)
+// to restore exact pre-crash Undo/Redo stack entries across all command types.
+class SceneSnapshotCommand final : public IEditorCommand {
+public:
+    SceneSnapshotCommand(scene::SceneDocument before_doc,
+                         scene::SceneDocument after_doc,
+                         std::string action_label = "Edit Scene",
+                         std::vector<std::string> before_selection = {},
+                         std::vector<std::string> after_selection = {},
+                         uint64_t merge_token = 0u);
+
+    [[nodiscard]] Status execute(EditorCommandContext& ctx) override;
+    [[nodiscard]] Status undo(EditorCommandContext& ctx) override;
+    [[nodiscard]] bool try_merge(const IEditorCommand& next) override;
+    [[nodiscard]] std::string label() const override { return label_; }
+    [[nodiscard]] const scene::SceneDocument& before_doc() const noexcept { return before_doc_; }
+    [[nodiscard]] const scene::SceneDocument& after_doc() const noexcept { return after_doc_; }
+    [[nodiscard]] uint64_t merge_token() const noexcept { return merge_token_; }
+
+private:
+    [[nodiscard]] Status apply_transition(EditorCommandContext& ctx,
+                                          const scene::SceneDocument& target_doc,
+                                          const std::vector<std::string>& target_selection) const;
+
+    scene::SceneDocument before_doc_{};
+    scene::SceneDocument after_doc_{};
+    std::vector<std::string> before_selection_;
+    std::vector<std::string> after_selection_;
+    std::string label_;
+    uint64_t merge_token_ = 0u;
 };
 
 } // namespace stratum::editor

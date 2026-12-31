@@ -40,21 +40,22 @@ constexpr size_t kPathBufCapBytes = 4096u;
 constexpr size_t kGlslBufCapBytes = 16384u;
 
 [[nodiscard]] bool is_reserved_builtin_cli_command(std::string_view name) noexcept {
-    static constexpr std::array<std::string_view, 21> kReservedCli = {
+    static constexpr std::array<std::string_view, 22> kReservedCli = {
         "run", "editor", "bench", "mcp", "tool", "plugin",
         "init", "inspect", "add", "set", "remove", "validate",
         "build", "cook", "assets", "import", "partition",
+        "recover",
         "help", "-h", "--help", "--plugin"
     };
     return std::find(kReservedCli.begin(), kReservedCli.end(), name) != kReservedCli.end();
 }
 
 [[nodiscard]] bool is_reserved_builtin_mcp_tool(std::string_view name) noexcept {
-    static constexpr std::array<std::string_view, 18> kReservedMcp = {
+    static constexpr std::array<std::string_view, 20> kReservedMcp = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "runtime.play", "runtime.step", "runtime.inspect",
         "runtime.assert", "render.capture", "physics.debug", "profiler.capture",
-        "editor.undo", "project.package",
+        "editor.undo", "editor.journal_status", "editor.recover", "project.package",
         "blueprint.inspect", "blueprint.edit", "blueprint.compile",
         "schema.components"
     };

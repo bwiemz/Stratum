@@ -503,6 +503,35 @@ void UndoStack::clear() noexcept {
     active_merge_token_ = 0;
 }
 
+void UndoStack::restore_stacks(std::vector<std::unique_ptr<IEditorCommand>> undo_entries,
+                               std::vector<std::unique_ptr<IEditorCommand>> redo_entries) noexcept {
+    undo_stack_.clear();
+    redo_stack_.clear();
+    active_merge_token_ = 0;
+
+    if (undo_entries.size() > kMaxUndoDepth) {
+        const size_t drop = undo_entries.size() - kMaxUndoDepth;
+        undo_entries.erase(undo_entries.begin(),
+                           undo_entries.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+    if (redo_entries.size() > kMaxUndoDepth) {
+        const size_t drop = redo_entries.size() - kMaxUndoDepth;
+        redo_entries.erase(redo_entries.begin(),
+                           redo_entries.begin() + static_cast<std::ptrdiff_t>(drop));
+    }
+
+    for (auto& cmd : undo_entries) {
+        if (cmd) {
+            undo_stack_.push_back(std::move(cmd));
+        }
+    }
+    for (auto& cmd : redo_entries) {
+        if (cmd) {
+            redo_stack_.push_back(std::move(cmd));
+        }
+    }
+}
+
 // --- AddEntityCommand ---
 
 AddEntityCommand::AddEntityCommand(scene::SceneEntity entity)
@@ -1674,6 +1703,73 @@ Status ReimportGltfCommand::execute(EditorCommandContext& ctx) {
 
 Status ReimportGltfCommand::undo(EditorCommandContext& ctx) {
     return apply_transition(ctx, before_doc_, before_selection_);
+}
+
+// --- SceneSnapshotCommand ---
+
+SceneSnapshotCommand::SceneSnapshotCommand(scene::SceneDocument before_doc,
+                                           scene::SceneDocument after_doc,
+                                           std::string action_label,
+                                           std::vector<std::string> before_selection,
+                                           std::vector<std::string> after_selection,
+                                           uint64_t merge_token)
+    : before_doc_(std::move(before_doc)),
+      after_doc_(std::move(after_doc)),
+      before_selection_(std::move(before_selection)),
+      after_selection_(std::move(after_selection)),
+      label_(std::move(action_label)),
+      merge_token_(merge_token) {}
+
+Status SceneSnapshotCommand::apply_transition(EditorCommandContext& ctx,
+                                              const scene::SceneDocument& target_doc,
+                                              const std::vector<std::string>& target_selection) const {
+    if (!ctx.doc) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument,
+                                          "SceneSnapshotCommand missing SceneDocument"));
+    }
+    if (auto st = commit_candidate_doc(ctx, target_doc); !st) {
+        return st;
+    }
+    if (ctx.selected_names) {
+        std::unordered_set<std::string_view> valid_names;
+        valid_names.reserve(target_doc.entities.size() + target_doc.prefab_instances.size());
+        for (const auto& e : target_doc.entities) valid_names.insert(e.name);
+        for (const auto& pi : target_doc.prefab_instances) valid_names.insert(pi.name);
+
+        std::vector<std::string> pruned;
+        pruned.reserve(target_selection.size());
+        for (const std::string& nm : target_selection) {
+            if (valid_names.contains(nm)) {
+                pruned.push_back(nm);
+            }
+        }
+        *ctx.selected_names = std::move(pruned);
+    }
+    return {};
+}
+
+Status SceneSnapshotCommand::execute(EditorCommandContext& ctx) {
+    return apply_transition(ctx, after_doc_, after_selection_);
+}
+
+Status SceneSnapshotCommand::undo(EditorCommandContext& ctx) {
+    return apply_transition(ctx, before_doc_, before_selection_);
+}
+
+bool SceneSnapshotCommand::try_merge(const IEditorCommand& next) {
+    if (merge_token_ == 0u) {
+        return false;
+    }
+    const auto* other = dynamic_cast<const SceneSnapshotCommand*>(&next);
+    if (!other || other->merge_token_ != merge_token_) {
+        return false;
+    }
+    after_doc_ = other->after_doc_;
+    after_selection_ = other->after_selection_;
+    if (!other->label_.empty()) {
+        label_ = other->label_;
+    }
+    return true;
 }
 
 } // namespace stratum::editor
