@@ -7,6 +7,7 @@
 #include "stratum/animation/inertializer.hpp"
 #include "stratum/animation/layers.hpp"
 #include "stratum/animation/motion_matching.hpp"
+#include "stratum/animation/motion_warping.hpp"
 #include "stratum/animation/procedural_ik.hpp"
 #include "stratum/animation/retargeter.hpp"
 #include "stratum/animation/root_motion.hpp"
@@ -180,6 +181,20 @@ public:
     [[nodiscard]] const ControlRigInstance* get_control_rig(ecs::Entity entity) const noexcept;
     [[nodiscard]] bool has_control_rig(ecs::Entity entity) const noexcept;
 
+    // --- P2 Rank 14 Motion Warping & Contextual Character Interaction ---
+    void set_motion_warp_physics_world(const physics::PhysicsWorld* physics) noexcept {
+        motion_warp_physics_ = physics;
+    }
+    [[nodiscard]] const physics::PhysicsWorld* motion_warp_physics_world() const noexcept {
+        return motion_warp_physics_;
+    }
+    [[nodiscard]] Status bind_motion_warp_track(ecs::Entity entity, const MotionWarpTrack& track);
+    void bind_motion_warper(ecs::Entity entity, MotionWarpInstance warper);
+    void clear_motion_warper(ecs::Entity entity) noexcept;
+    [[nodiscard]] MotionWarpInstance* get_motion_warper(ecs::Entity entity) noexcept;
+    [[nodiscard]] const MotionWarpInstance* get_motion_warper(ecs::Entity entity) const noexcept;
+    [[nodiscard]] bool has_motion_warper(ecs::Entity entity) const noexcept;
+
     // --- Rank 12 Root Motion ---
     void set_root_motion_config(ecs::Entity entity, RootMotionConfig config);
     [[nodiscard]] RootMotionConfig root_motion_config(ecs::Entity entity) const noexcept;
@@ -263,6 +278,7 @@ public:
         std::optional<EntityRetargetBinding> retarget;
         RetargetPoseStats last_retarget_stats{};
         std::optional<ControlRigInstance> control_rig;
+        std::optional<MotionWarpInstance> motion_warper;
     };
 
     struct SkinnedAssetSnapshot {
@@ -317,6 +333,7 @@ protected:
         std::optional<EntityRetargetBinding> retarget;
         RetargetPoseStats last_retarget_stats{};
         std::optional<ControlRigInstance> control_rig;
+        std::optional<MotionWarpInstance> motion_warper;
         uint64_t tracked_bytes = 0;
 
         [[nodiscard]] bool has_advanced_anim_state() const noexcept {
@@ -341,6 +358,7 @@ protected:
     std::vector<AnimEventCallback> event_callbacks_;
     std::vector<FiredAnimEvent> last_events_;
     IkRaycastFn ik_raycast_fn_{};
+    const physics::PhysicsWorld* motion_warp_physics_ = nullptr;
     bool defer_procedural_ik_to_post_physics_ = false;
 
     const ecs::World* last_world_ = nullptr;

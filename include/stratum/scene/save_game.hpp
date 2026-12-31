@@ -557,6 +557,52 @@ struct SaveControlRigState {
     bool operator==(const SaveControlRigState&) const = default;
 };
 
+struct SaveMotionWarpTarget {
+    std::string name;
+    Float3 position{0.0f, 0.0f, 0.0f};
+    Quat rotation{Quat::identity()};
+    EntityId follow_entity_id{};
+    Float3 local_offset{0.0f, 0.0f, 0.0f};
+    Quat local_rot_offset{Quat::identity()};
+    bool offset_in_target_space = false;
+    bool use_approach_offset = false;
+    float approach_distance = 0.0f;
+    bool has_facing_pos = false;
+    Float3 facing_pos{0.0f, 0.0f, 0.0f};
+    bool has_hand_ik_anchor = false;
+    Float3 hand_ik_world_pos{0.0f, 0.0f, 0.0f};
+    bool active = true;
+
+    bool operator==(const SaveMotionWarpTarget&) const = default;
+};
+
+struct SaveMotionWarpState {
+    uint64_t track_hash = 0ULL;
+    bool enabled = true;
+    bool active = false;
+    bool auto_warp_root_motion = false;
+    uint32_t active_window_index = UINT32_MAX;
+    float current_time_sec = 0.0f;
+    float prev_time_sec = 0.0f;
+    uint32_t ticks_in_window = 0u;
+    uint32_t completed_warps = 0u;
+    uint32_t obstructed_warps = 0u;
+    uint8_t last_status = 0u;
+    uint8_t last_collision_status = 0u;
+    Float3 window_start_pos{0.0f, 0.0f, 0.0f};
+    Quat window_start_rot{Quat::identity()};
+    Float3 last_resolved_target_pos{0.0f, 0.0f, 0.0f};
+    Quat last_resolved_target_rot{Quat::identity()};
+    Float3 last_warped_delta_pos{0.0f, 0.0f, 0.0f};
+    Quat last_warped_delta_rot{Quat::identity()};
+    Float3 accumulated_warp_offset{0.0f, 0.0f, 0.0f};
+    bool has_last_hand_ik = false;
+    Float3 last_hand_ik_world_pos{0.0f, 0.0f, 0.0f};
+    std::vector<SaveMotionWarpTarget> targets{};
+
+    bool operator==(const SaveMotionWarpState&) const = default;
+};
+
 struct SaveAdvancedAnimState {
     std::optional<SaveMotionMatcherState> motion_matcher{};
     std::optional<SaveInertializerState> inertializer{};
@@ -573,6 +619,9 @@ struct SaveAdvancedAnimState {
 
     // Optional P2 Rank 13 Control Rig deterministic runtime state (DET2 bit 10 + JSON)
     std::optional<SaveControlRigState> control_rig{};
+
+    // Optional P2 Rank 14 Motion Warping deterministic runtime state (DET2 bit 11 + JSON)
+    std::optional<SaveMotionWarpState> motion_warper{};
 
     bool operator==(const SaveAdvancedAnimState&) const = default;
 };

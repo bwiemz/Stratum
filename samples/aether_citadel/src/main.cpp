@@ -2,6 +2,7 @@
 #include "stratum/animation/control_rig.hpp"
 #include "stratum/animation/inertializer.hpp"
 #include "stratum/animation/motion_matching.hpp"
+#include "stratum/animation/motion_warping.hpp"
 #include "stratum/animation/procedural_ik.hpp"
 #include "stratum/animation/retargeter.hpp"
 #if defined(STRATUM_NO_VULKAN)
@@ -726,13 +727,94 @@ animation::ControlRigGraph build_aether_hero_control_rig(const animation::Skelet
         n.twist_weights = {0.5f};
         g.nodes.push_back(std::move(n));
     }
+    // 7. P2 Rank 14 Motion-Warp Contextual Hand-Contact IK Node (world-space target driven by MotionWarp)
+    if (skel.find_joint("ShoulderR") >= 0 && skel.find_joint("ElbowR") >= 0 && skel.find_joint("HandR") >= 0) {
+        animation::ControlRigNode n{};
+        n.id = 7u;
+        n.kind = animation::ControlRigNodeKind::TwoBoneIK;
+        n.name = "WarpHandContactIK";
+        n.weight = 0.0f; // Enabled dynamically by active MotionWarp ledge/shrine hand-contact anchors
+        n.root_bone = "ShoulderR";
+        n.mid_bone = "ElbowR";
+        n.end_bone = "HandR";
+        n.target_pos = Float3{0.0f, 1.0f, 0.5f};
+        n.target_in_world_space = true;
+        n.pole_vector = Float3{0.5f, 0.3f, -0.6f};
+        n.use_pole_vector = false;
+        n.soft_extension_start = 0.94f;
+        n.max_extension_ratio = 0.999f;
+        g.nodes.push_back(std::move(n));
+    }
 
     // Explicit DAG execution order
     g.edges.push_back({1u, 3u});
     if (skel.find_joint("CrestRoot") >= 0) g.edges.push_back({3u, 4u});
     g.edges.push_back({2u, 5u});
     if (skel.find_joint("ForearmTwistR") >= 0) g.edges.push_back({1u, 6u});
+    if (skel.find_joint("ShoulderR") >= 0 && skel.find_joint("ElbowR") >= 0 && skel.find_joint("HandR") >= 0) {
+        g.edges.push_back({3u, 7u});
+    }
     return g;
+}
+
+animation::MotionWarpTrack build_aether_hero_warp_track() {
+    animation::MotionWarpTrack tr{};
+    tr.version = animation::kCurrentMotionWarpVersion;
+    tr.name = "AetherHeroContextualWarps";
+    tr.clip_index = 0u;
+    tr.clip_duration_sec = 1.8f;
+
+    // Window 0: Ledge Vault / Climb onto UpperDeck (SkewToTarget + ShortestArc + PhysicsWorld snap + Hand IK)
+    {
+        animation::MotionWarpWindow w{};
+        w.name = "LedgeStepVault";
+        w.target_name = "LedgeVault";
+        w.start_time_sec = 0.0f;
+        w.end_time_sec = 0.5f;
+        w.translation_mode = animation::WarpTranslationMode::SkewToTarget;
+        w.rotation_mode = animation::WarpRotationMode::ShortestArc;
+        w.max_translation_scale = 3.0f;
+        w.max_warp_distance = 12.0f;
+        w.enable_collision_adjust = true;
+        w.abort_on_obstruction = false;
+        w.snap_to_surface = true;
+        w.allow_step_up_sweep = true;
+        w.has_hand_ik_anchor = true;
+        w.hand_ik_node_name = "WarpHandContactIK";
+        tr.windows.push_back(std::move(w));
+    }
+    // Window 1: Dynamic Melee Gap-Closer tracking live moving Sentinel_1 (UniformScale + FaceTargetYaw)
+    {
+        animation::MotionWarpWindow w{};
+        w.name = "SentinelStrikeWarp";
+        w.target_name = "SentinelStrike";
+        w.start_time_sec = 0.6f;
+        w.end_time_sec = 1.1f;
+        w.translation_mode = animation::WarpTranslationMode::UniformScale;
+        w.rotation_mode = animation::WarpRotationMode::FaceTargetYaw;
+        w.ignore_y_axis = true;
+        w.max_translation_scale = 3.0f;
+        w.max_warp_distance = 12.0f;
+        w.enable_collision_adjust = false;
+        tr.windows.push_back(std::move(w));
+    }
+    // Window 2: World Interactable Shrine/Pedestal Align (AdditiveOffset + FaceTargetYaw + ControlRig Hand IK)
+    {
+        animation::MotionWarpWindow w{};
+        w.name = "ShrinePedestalAlign";
+        w.target_name = "ShrinePedestal";
+        w.start_time_sec = 1.2f;
+        w.end_time_sec = 1.7f;
+        w.translation_mode = animation::WarpTranslationMode::AdditiveOffset;
+        w.rotation_mode = animation::WarpRotationMode::FaceTargetYaw;
+        w.max_translation_scale = 3.0f;
+        w.max_warp_distance = 16.0f;
+        w.enable_collision_adjust = false;
+        w.has_hand_ik_anchor = true;
+        w.hand_ik_node_name = "WarpHandContactIK";
+        tr.windows.push_back(std::move(w));
+    }
+    return tr;
 }
 
 audio::AudioClip make_synth_tone(float freq_hz, float duration_sec, float decay) {
@@ -1178,6 +1260,15 @@ int main(int argc, char** argv) {
     float crig_spring_max_deg = 0.0f;
     float crig_fabrik_min_err = 99.0f;
     uint32_t crig_floor_lock_ticks = 0u;
+    // P2 Rank 14 Motion Warping & Contextual Character Interaction telemetry
+    bool mw_track_ok = false;
+    uint32_t mw_warp_ticks = 0u;
+    uint32_t mw_ledge_snaps = 0u;
+    uint32_t mw_melee_warps = 0u;
+    uint32_t mw_shrine_warps = 0u;
+    uint32_t mw_hand_ik_syncs = 0u;
+    bool mw_paired_ok = false;
+    float mw_paired_err_mm = 99.0f;
     uint32_t nav_polys = 0u;
     bool nav_detour = false;
     uint32_t crowd_agents = 0u;
@@ -2374,6 +2465,17 @@ int main(int argc, char** argv) {
                             }
                         }
 
+                        // P2 Rank 14: Strict .stwarp round-trip & bind MotionWarpInstance on hero
+                        {
+                            const animation::MotionWarpTrack mw_raw = build_aether_hero_warp_track();
+                            const std::string mw_json = animation::format_stwarp(mw_raw);
+                            if (auto mw_parsed = animation::parse_stwarp(mw_json); mw_parsed.has_value()) {
+                                if (r.animation()->bind_motion_warp_track(player_ent, *mw_parsed).has_value()) {
+                                    mw_track_ok = true;
+                                }
+                            }
+                        }
+
                         // P2 Rank 13: Auto-build + strict .stretarget round-trip + offline clip bake for 2.1m Guardian -> 1.35m Agile Scout
                         {
                             const animation::RetargetProfile rp_raw =
@@ -2674,6 +2776,141 @@ int main(int argc, char** argv) {
                         (void)cr->set_node_target("HeroFocusLookAt", focus_pos);
                         const float reach_y = 0.30f + 0.12f * std::sin(static_cast<float>(tick) * 0.08f);
                         (void)cr->set_node_target("LeftArmFabrik", Vec3(-0.48f, reach_y, 0.36f));
+
+                        // P2 Rank 14: Live Motion Warping + Contextual Interactions chained into ControlRig -> GpuSkinning!
+                        if (auto* mw = r.animation()->get_motion_warper(player_ent)) {
+                            const uint64_t cyc_tick = (tick > 0ULL) ? ((tick - 1ULL) % 108ULL) : 0ULL;
+                            const float mw_t0 = static_cast<float>(cyc_tick) * fixed_dt;
+                            const float mw_t1 = mw_t0 + fixed_dt;
+                            const Quat hero_rot = [&]() {
+                                if (const auto* htf = r.world().get<ecs::TransformComponent>(player_ent)) {
+                                    return htf->rotation.normalized();
+                                }
+                                return Quat::identity();
+                            }();
+
+                            if (mw_t0 < 0.50f) {
+                                // Contextual 1: Ledge Vault / Climb onto live EastLanding south ledge face!
+                                animation::LedgeVaultRequest lreq{};
+                                lreq.character_pos = Vec3(5.40f, 0.0f, 4.15f);
+                                lreq.character_rot = hero_rot;
+                                lreq.ledge_anchor_pos = Vec3(5.40f, 0.65f, 3.50f);
+                                lreq.ledge_outward_normal = Vec3(0.0f, 0.0f, 1.0f);
+                                lreq.landing_inset_m = 0.55f;
+                                lreq.max_warp_distance = 12.0f;
+                                lreq.target_name = "LedgeVault";
+                                lreq.hand_ik_node_name = "WarpHandContactIK";
+                                const auto lplan = animation::ContextualInteractionSolver::prepare_ledge_vault(
+                                    lreq, (current_level == 1u) ? &r.physics() : nullptr);
+                                if (lplan.valid) {
+                                    (void)mw->set_target(lplan.warp_target);
+                                    if (lplan.collision.status == animation::WarpCollisionAdjustment::SnappedToSurface) {
+                                        ++mw_ledge_snaps;
+                                    }
+                                }
+                            } else if (mw_t0 >= 0.60f && mw_t0 < 1.10f) {
+                                // Contextual 2: Dynamic Melee Gap-Closer tracking live moving Sentinel_1!
+                                ecs::Entity sentinel_ent = ecs::Entity::null();
+                                if (auto sit = r.entity_map().entities.find("Sentinel_1");
+                                    sit != r.entity_map().entities.end() && r.world().is_alive(sit->second)) {
+                                    sentinel_ent = sit->second;
+                                }
+                                animation::MeleeGapCloserRequest mreq{};
+                                mreq.attacker_pos = last_pos;
+                                mreq.attacker_rot = hero_rot;
+                                mreq.target_entity = sentinel_ent;
+                                mreq.fallback_target_pos = last_pos + Vec3(2.2f, 0.0f, -1.0f);
+                                mreq.strike_distance = 1.25f;
+                                mreq.max_warp_distance = 12.0f;
+                                mreq.target_name = "SentinelStrike";
+                                const auto mplan = animation::ContextualInteractionSolver::prepare_melee_gap_closer(
+                                    mreq, &r.world(), nullptr);
+                                if (mplan.valid) {
+                                    (void)mw->set_target(mplan.warp_target);
+                                }
+                            } else if (mw_t0 >= 1.20f && mw_t0 < 1.70f) {
+                                // Contextual 3: World Interactable Shrine/Pedestal alignment + Hand IK socket!
+                                Vec3 shrine_pos = last_pos + Vec3(1.4f, 0.0f, 0.0f);
+                                const ecs::Entity shrine_ent =
+                                    (portal_pedestal_ent.is_valid() && r.world().is_alive(portal_pedestal_ent))
+                                    ? portal_pedestal_ent
+                                    : victory_vfx_ent;
+                                if (shrine_ent.is_valid() && r.world().is_alive(shrine_ent)) {
+                                    if (const auto* stf = r.world().get<ecs::TransformComponent>(shrine_ent)) {
+                                        shrine_pos = Vec3(stf->position);
+                                    }
+                                }
+                                animation::WorldInteractableRequest wreq{};
+                                wreq.character_pos = last_pos;
+                                wreq.character_rot = hero_rot;
+                                wreq.interactable_pos = shrine_pos;
+                                wreq.interactable_rot = Quat::identity();
+                                wreq.stand_local_offset = Vec3(-0.75f, 0.0f, 0.0f);
+                                wreq.hand_socket_local_offset = Vec3(0.0f, 0.55f, 0.0f);
+                                wreq.max_warp_distance = 16.0f;
+                                wreq.target_name = "ShrinePedestal";
+                                wreq.hand_ik_node_name = "WarpHandContactIK";
+                                const auto wplan = animation::ContextualInteractionSolver::prepare_world_interactable(
+                                    wreq, nullptr);
+                                if (wplan.valid) {
+                                    (void)mw->set_target(wplan.warp_target);
+                                }
+                            }
+
+                            animation::MotionWarpStepInput mwin{};
+                            mwin.prev_time_sec = mw_t0;
+                            mwin.curr_time_sec = mw_t1;
+                            mwin.character_world_pos = (mw_t0 < 0.50f) ? Vec3(5.40f, 0.0f, 4.15f) : last_pos;
+                            mwin.character_world_rot = hero_rot;
+                            mwin.clip_step_local = animation::RootMotionDelta{Vec3(0.0f, 0.01f, 2.0f * fixed_dt), Quat::identity()};
+                            const float rem_w = std::max(fixed_dt, 0.50f - std::fmod(mw_t0, 0.60f));
+                            mwin.clip_remaining_local = animation::RootMotionDelta{Vec3(0.0f, 0.01f * (rem_w / fixed_dt), 2.0f * rem_w), Quat::identity()};
+                            mwin.world = &r.world();
+                            mwin.physics = (mw_t0 < 0.50f && current_level == 1u) ? &r.physics() : nullptr;
+
+                            const animation::MotionWarpStepResult mwres = mw->step(mwin);
+                            if (mwres.warped) {
+                                ++mw_warp_ticks;
+                                if (mwres.active_window_index == 1u) ++mw_melee_warps;
+                                if (mwres.active_window_index == 2u) ++mw_shrine_warps;
+                            }
+                            if (mwres.has_hand_ik_world_pos) {
+                                if (mw->apply_hand_ik_to_control_rig(*cr, "WarpHandContactIK", 0.55f)) {
+                                    ++mw_hand_ik_syncs;
+                                }
+                            } else {
+                                (void)cr->set_node_weight("WarpHandContactIK", 0.0f);
+                            }
+
+                            // Contextual 4: Deterministic Synced Paired Animation co-alignment check on tick 50
+                            if (current_level == 1u && tick == 50ULL && !mw_paired_ok) {
+                                animation::PairedSyncController psc{};
+                                animation::PairedSyncDesc pdesc{};
+                                pdesc.interaction_name = "HeroSentinelRiposte";
+                                pdesc.initiator = player_ent;
+                                pdesc.align_start_sec = 0.0f;
+                                pdesc.align_end_sec = 0.30f;
+                                pdesc.total_duration_sec = 0.30f;
+                                pdesc.check_collision = true;
+                                Vec3 p_init(-4.6f, 0.0f, 3.8f);
+                                Quat r_init = Quat::from_axis_angle(Vec3(0.0f, 1.0f, 0.0f), radians(35.0f));
+                                Vec3 p_resp(-3.1f, 0.0f, 4.3f);
+                                Quat r_resp = Quat::from_axis_angle(Vec3(0.0f, 1.0f, 0.0f), radians(-120.0f));
+                                if (psc.begin(pdesc, p_init, r_init, p_resp, r_resp, &r.physics())) {
+                                    animation::PairedSyncStepResult last_ps{};
+                                    for (int ps_i = 0; ps_i < 18; ++ps_i) {
+                                        last_ps = psc.step(fixed_dt, p_init, r_init, p_resp, r_resp);
+                                        p_init = p_init + last_ps.initiator_step.world_delta_pos;
+                                        r_init = (last_ps.initiator_step.world_delta_rot * r_init).normalized();
+                                        p_resp = p_resp + last_ps.responder_step.world_delta_pos;
+                                        r_resp = (last_ps.responder_step.world_delta_rot * r_resp).normalized();
+                                    }
+                                    mw_paired_err_mm = last_ps.relative_pos_error_m * 1000.0f;
+                                    mw_paired_ok = last_ps.aligned && (mw_paired_err_mm < 1.0f) &&
+                                                   (last_ps.relative_yaw_error_deg < 0.5f);
+                                }
+                            }
+                        }
                     }
                 }
                 if (hero_cape_ent.is_valid() && r.world().is_alive(hero_cape_ent)) {
@@ -4067,6 +4304,17 @@ int main(int argc, char** argv) {
         ", floor_lock_ticks=" + std::to_string(crig_floor_lock_ticks)
     });
     checks.push_back(CompletionCheck{
+        "motion_warping", true,
+        mw_track_ok && mw_warp_ticks > 0u && mw_ledge_snaps > 0u &&
+        mw_melee_warps > 0u && mw_shrine_warps > 0u && mw_hand_ik_syncs > 0u && mw_paired_ok,
+        "warp_ticks=" + std::to_string(mw_warp_ticks) +
+        ", ledge_snaps=" + std::to_string(mw_ledge_snaps) +
+        ", melee_warps=" + std::to_string(mw_melee_warps) +
+        ", shrine_warps=" + std::to_string(mw_shrine_warps) +
+        ", hand_ik_syncs=" + std::to_string(mw_hand_ik_syncs) +
+        ", paired_err_mm=" + std::to_string(mw_paired_err_mm)
+    });
+    checks.push_back(CompletionCheck{
         "plugins", !opts.no_plugin, opts.no_plugin || (plugins_loaded > 0u && plugin_ticks > 0ULL),
         opts.no_plugin
             ? "skipped (--no-plugin)"
@@ -4309,6 +4557,7 @@ int main(int argc, char** argv) {
         "mm_searches=%u | mm_cuts=%u | mm_pruned=%.1f%% | mm_skate=%.3fmm | inertial_cuts=%u | "
         "foot_ik_ticks=%u | foot_pelvis_drop=%.3f | aim_yaw=%.1fdeg | hand_ik_ticks=%u | "
         "retarget_ticks=%u | retarget_bones=%u | crig_ticks=%u | crig_spring_steps=%llu | "
+        "mw_ticks=%u | mw_ledge=%u | mw_melee=%u | mw_shrine=%u | mw_hand_ik=%u | mw_paired_err=%.3fmm | "
         "nav_polys=%u | nav_detour=%s | "
         "crowd_agents=%u | crowd_min_clear=%.3f | particles_alive=%u | sub_emits=%llu | ribbon_verts=%u | "
         "prof_frames=%llu | prof_cpu_zones=%zu | prof_gpu_spans=%llu | terrain_chunks=%u | terrain_height=%.2f | "
@@ -4360,6 +4609,12 @@ int main(int argc, char** argv) {
         retarget_bones,
         crig_eval_ticks,
         static_cast<unsigned long long>(crig_spring_steps),
+        mw_warp_ticks,
+        mw_ledge_snaps,
+        mw_melee_warps,
+        mw_shrine_warps,
+        mw_hand_ik_syncs,
+        mw_paired_err_mm,
         nav_polys,
         nav_detour ? "true" : "false",
         crowd_agents,
@@ -4632,6 +4887,14 @@ int main(int argc, char** argv) {
         metrics.set("crig_spring_max_deg", static_cast<double>(crig_spring_max_deg));
         metrics.set("crig_fabrik_min_err", static_cast<double>(crig_fabrik_min_err < 90.0f ? crig_fabrik_min_err : 0.0f));
         metrics.set("crig_floor_lock_ticks", crig_floor_lock_ticks);
+        metrics.set("mw_track_ok", mw_track_ok);
+        metrics.set("mw_warp_ticks", mw_warp_ticks);
+        metrics.set("mw_ledge_snaps", mw_ledge_snaps);
+        metrics.set("mw_melee_warps", mw_melee_warps);
+        metrics.set("mw_shrine_warps", mw_shrine_warps);
+        metrics.set("mw_hand_ik_syncs", mw_hand_ik_syncs);
+        metrics.set("mw_paired_ok", mw_paired_ok);
+        metrics.set("mw_paired_err_mm", static_cast<double>(mw_paired_err_mm < 90.0f ? mw_paired_err_mm : 0.0f));
         root.set("metrics", std::move(metrics));
 
         scene::JsonValue checks_arr = scene::JsonValue::make_array();

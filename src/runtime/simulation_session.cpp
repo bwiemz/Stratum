@@ -89,6 +89,7 @@ std::unique_ptr<animation::AnimationSystemCpu> SimulationSession::create_animati
         anim_factory_ ? anim_factory_() : std::make_unique<animation::AnimationSystemCpu>();
     if (anim) {
         anim->set_defer_procedural_ik_to_post_physics(true);
+        anim->set_motion_warp_physics_world(&physics_);
         anim->set_ik_raycast_callback([this](Vec3 origin, Vec3 dir, float max_dist) -> animation::IkRaycastHit {
             physics::QueryFilter filter{};
             filter.include_triggers = false;

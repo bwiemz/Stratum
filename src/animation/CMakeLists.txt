@@ -12,6 +12,7 @@ add_library(stratum_animation_core STATIC
     procedural_ik.cpp
     retargeter.cpp
     control_rig.cpp
+    motion_warping.cpp
     root_motion.cpp
     layers.cpp
     gltf_skin.cpp
@@ -33,6 +34,7 @@ target_link_libraries(stratum_animation_core
         stratum_ecs
         stratum_assets
         stratum_scene
+        stratum_physics
 )
 
 if(NOT STRATUM_NO_VULKAN)

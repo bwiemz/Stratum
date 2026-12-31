@@ -378,7 +378,7 @@ struct ByteReader {
            adv.foot_placement.has_value() || !adv.aim_iks.empty() || !adv.hand_iks.empty() ||
            adv.graph_motion_matcher.has_value() || adv.graph_inertializer.has_value() ||
            adv.graph_foot_placement.has_value() || !adv.graph_aim_iks.empty() || !adv.graph_hand_iks.empty() ||
-           adv.control_rig.has_value();
+           adv.control_rig.has_value() || adv.motion_warper.has_value();
 }
 
 [[nodiscard]] uint8_t entity_det2_mask(const SaveEntitySnapshot& ent) noexcept {
@@ -881,6 +881,110 @@ bool read_control_rig_le(ByteReader& r, SaveControlRigState& cr) {
     return true;
 }
 
+constexpr uint32_t kMaxSaveMotionWarpWindows = 64u;
+constexpr uint32_t kMaxSaveMotionWarpTargets = 32u;
+constexpr uint32_t kMaxSaveMotionWarpNameBytes = 128u;
+
+void write_motion_warper_le(SceneVector<uint8_t>& out, const SaveMotionWarpState& mw) {
+    write_u64_le(out, mw.track_hash);
+    uint8_t mwflags = 0u;
+    if (mw.enabled) mwflags |= (1u << 0);
+    if (mw.active) mwflags |= (1u << 1);
+    if (mw.auto_warp_root_motion) mwflags |= (1u << 2);
+    if (mw.has_last_hand_ik) mwflags |= (1u << 3);
+    write_u8(out, mwflags);
+    write_u32_le(out, mw.active_window_index);
+    write_f32_le(out, mw.current_time_sec);
+    write_f32_le(out, mw.prev_time_sec);
+    write_u32_le(out, mw.ticks_in_window);
+    write_u32_le(out, mw.completed_warps);
+    write_u32_le(out, mw.obstructed_warps);
+    write_u8(out, mw.last_status);
+    write_u8(out, mw.last_collision_status);
+    write_f3_le(out, mw.window_start_pos);
+    write_quat_le(out, mw.window_start_rot);
+    write_f3_le(out, mw.last_resolved_target_pos);
+    write_quat_le(out, mw.last_resolved_target_rot);
+    write_f3_le(out, mw.last_warped_delta_pos);
+    write_quat_le(out, mw.last_warped_delta_rot);
+    write_f3_le(out, mw.accumulated_warp_offset);
+    write_f3_le(out, mw.last_hand_ik_world_pos);
+    write_u32_le(out, static_cast<uint32_t>(mw.targets.size()));
+    for (const SaveMotionWarpTarget& t : mw.targets) {
+        write_string_le(out, t.name);
+        write_f3_le(out, t.position);
+        write_quat_le(out, t.rotation);
+        write_entity_id_le(out, t.follow_entity_id);
+        write_f3_le(out, t.local_offset);
+        write_quat_le(out, t.local_rot_offset);
+        uint8_t tflags = 0u;
+        if (t.offset_in_target_space) tflags |= (1u << 0);
+        if (t.use_approach_offset) tflags |= (1u << 1);
+        if (t.has_facing_pos) tflags |= (1u << 2);
+        if (t.has_hand_ik_anchor) tflags |= (1u << 3);
+        if (t.active) tflags |= (1u << 4);
+        write_u8(out, tflags);
+        write_f32_le(out, t.approach_distance);
+        write_f3_le(out, t.facing_pos);
+        write_f3_le(out, t.hand_ik_world_pos);
+    }
+}
+
+bool read_motion_warper_le(ByteReader& r, SaveMotionWarpState& mw) {
+    uint8_t mwflags = 0u;
+    if (!r.read_u64_le(mw.track_hash) || !r.read_u8(mwflags) || (mwflags & ~0x0Fu) != 0u) return false;
+    mw.enabled = (mwflags & (1u << 0)) != 0u;
+    mw.active = (mwflags & (1u << 1)) != 0u;
+    mw.auto_warp_root_motion = (mwflags & (1u << 2)) != 0u;
+    mw.has_last_hand_ik = (mwflags & (1u << 3)) != 0u;
+    if (!r.read_u32_le(mw.active_window_index) ||
+        !r.read_f32_le(mw.current_time_sec) ||
+        !r.read_f32_le(mw.prev_time_sec) ||
+        !r.read_u32_le(mw.ticks_in_window) ||
+        !r.read_u32_le(mw.completed_warps) ||
+        !r.read_u32_le(mw.obstructed_warps) ||
+        !r.read_u8(mw.last_status) ||
+        !r.read_u8(mw.last_collision_status) ||
+        mw.last_status > 4u || mw.last_collision_status > 4u ||
+        !r.read_f3_le(mw.window_start_pos) ||
+        !r.read_quat_le(mw.window_start_rot) ||
+        !r.read_f3_le(mw.last_resolved_target_pos) ||
+        !r.read_quat_le(mw.last_resolved_target_rot) ||
+        !r.read_f3_le(mw.last_warped_delta_pos) ||
+        !r.read_quat_le(mw.last_warped_delta_rot) ||
+        !r.read_f3_le(mw.accumulated_warp_offset) ||
+        !r.read_f3_le(mw.last_hand_ik_world_pos)) {
+        return false;
+    }
+    uint32_t n_targets = 0u;
+    if (!r.read_u32_le(n_targets) || n_targets > kMaxSaveMotionWarpTargets || !r.has_at_least(n_targets, 105u)) {
+        return false;
+    }
+    mw.targets.resize(n_targets);
+    for (uint32_t i = 0u; i < n_targets; ++i) {
+        SaveMotionWarpTarget& t = mw.targets[i];
+        uint8_t tflags = 0u;
+        if (!r.read_string_le(t.name, kMaxSaveMotionWarpNameBytes) || t.name.empty() ||
+            !r.read_f3_le(t.position) ||
+            !r.read_quat_le(t.rotation) ||
+            !r.read_entity_id_le(t.follow_entity_id) ||
+            !r.read_f3_le(t.local_offset) ||
+            !r.read_quat_le(t.local_rot_offset) ||
+            !r.read_u8(tflags) || (tflags & ~0x1Fu) != 0u ||
+            !r.read_f32_le(t.approach_distance) ||
+            !r.read_f3_le(t.facing_pos) ||
+            !r.read_f3_le(t.hand_ik_world_pos)) {
+            return false;
+        }
+        t.offset_in_target_space = (tflags & (1u << 0)) != 0u;
+        t.use_approach_offset = (tflags & (1u << 1)) != 0u;
+        t.has_facing_pos = (tflags & (1u << 2)) != 0u;
+        t.has_hand_ik_anchor = (tflags & (1u << 3)) != 0u;
+        t.active = (tflags & (1u << 4)) != 0u;
+    }
+    return true;
+}
+
 void write_adv_anim_le(SceneVector<uint8_t>& out, const SaveAdvancedAnimState& adv) {
     uint16_t flags = 0u;
     if (adv.motion_matcher) flags |= (1u << 0);
@@ -894,6 +998,7 @@ void write_adv_anim_le(SceneVector<uint8_t>& out, const SaveAdvancedAnimState& a
     if (!adv.graph_aim_iks.empty()) flags |= (1u << 8);
     if (!adv.graph_hand_iks.empty()) flags |= (1u << 9);
     if (adv.control_rig) flags |= (1u << 10);
+    if (adv.motion_warper) flags |= (1u << 11);
     write_u16_le(out, flags);
     if (adv.motion_matcher) write_motion_matcher_le(out, *adv.motion_matcher);
     if (adv.inertializer) write_inertializer_le(out, *adv.inertializer);
@@ -920,11 +1025,14 @@ void write_adv_anim_le(SceneVector<uint8_t>& out, const SaveAdvancedAnimState& a
     if (adv.control_rig) {
         write_control_rig_le(out, *adv.control_rig);
     }
+    if (adv.motion_warper) {
+        write_motion_warper_le(out, *adv.motion_warper);
+    }
 }
 
 bool read_adv_anim_le(ByteReader& r, SaveAdvancedAnimState& adv) {
     uint16_t flags = 0u;
-    if (!r.read_u16_le(flags) || (flags & ~0x07FFu) != 0u) return false;
+    if (!r.read_u16_le(flags) || (flags & ~0x0FFFu) != 0u) return false;
     if ((flags & (1u << 0)) != 0u) {
         SaveMotionMatcherState m{};
         if (!read_motion_matcher_le(r, m)) return false;
@@ -991,6 +1099,11 @@ bool read_adv_anim_le(ByteReader& r, SaveAdvancedAnimState& adv) {
         SaveControlRigState cr{};
         if (!read_control_rig_le(r, cr)) return false;
         adv.control_rig = std::move(cr);
+    }
+    if ((flags & (1u << 11)) != 0u) {
+        SaveMotionWarpState mw{};
+        if (!read_motion_warper_le(r, mw)) return false;
+        adv.motion_warper = std::move(mw);
     }
     return true;
 }
@@ -1109,6 +1222,32 @@ void canonicalize_control_rig(SaveControlRigState& cr) noexcept {
     }
 }
 
+void canonicalize_motion_warper(SaveMotionWarpState& mw) noexcept {
+    mw.current_time_sec = canonical_f32(mw.current_time_sec);
+    mw.prev_time_sec = canonical_f32(mw.prev_time_sec);
+    canonicalize_f3(mw.window_start_pos);
+    canonicalize_quat(mw.window_start_rot);
+    canonicalize_f3(mw.last_resolved_target_pos);
+    canonicalize_quat(mw.last_resolved_target_rot);
+    canonicalize_f3(mw.last_warped_delta_pos);
+    canonicalize_quat(mw.last_warped_delta_rot);
+    canonicalize_f3(mw.accumulated_warp_offset);
+    canonicalize_f3(mw.last_hand_ik_world_pos);
+    std::sort(mw.targets.begin(), mw.targets.end(),
+              [](const SaveMotionWarpTarget& a, const SaveMotionWarpTarget& b) noexcept {
+                  return a.name < b.name;
+              });
+    for (auto& t : mw.targets) {
+        canonicalize_f3(t.position);
+        canonicalize_quat(t.rotation);
+        canonicalize_f3(t.local_offset);
+        canonicalize_quat(t.local_rot_offset);
+        t.approach_distance = canonical_f32(t.approach_distance);
+        canonicalize_f3(t.facing_pos);
+        canonicalize_f3(t.hand_ik_world_pos);
+    }
+}
+
 void canonicalize_adv_anim(SaveAdvancedAnimState& adv) noexcept {
     if (adv.motion_matcher) canonicalize_motion_matcher(*adv.motion_matcher);
     if (adv.inertializer) canonicalize_inertializer(*adv.inertializer);
@@ -1121,6 +1260,7 @@ void canonicalize_adv_anim(SaveAdvancedAnimState& adv) noexcept {
     for (auto& a : adv.graph_aim_iks) canonicalize_aim_ik(a);
     for (auto& h : adv.graph_hand_iks) canonicalize_hand_ik(h);
     if (adv.control_rig) canonicalize_control_rig(*adv.control_rig);
+    if (adv.motion_warper) canonicalize_motion_warper(*adv.motion_warper);
 }
 
 void canonicalize_anim_sm(SaveAnimSmState& sm) {
@@ -4286,6 +4426,126 @@ bool json_to_control_rig_state(const JsonValue* v, SaveControlRigState& cr) {
     return true;
 }
 
+JsonValue motion_warper_state_to_json(const SaveMotionWarpState& mw) {
+    JsonValue o = JsonValue::make_object();
+    o.set("track_hash", std::to_string(mw.track_hash));
+    o.set("enabled", mw.enabled);
+    o.set("active", mw.active);
+    o.set("auto_warp_root_motion", mw.auto_warp_root_motion);
+    o.set("active_window_index", mw.active_window_index);
+    o.set("current_time_sec", static_cast<double>(canonical_f32(mw.current_time_sec)));
+    o.set("prev_time_sec", static_cast<double>(canonical_f32(mw.prev_time_sec)));
+    o.set("ticks_in_window", mw.ticks_in_window);
+    o.set("completed_warps", mw.completed_warps);
+    o.set("obstructed_warps", mw.obstructed_warps);
+    o.set("last_status", static_cast<uint32_t>(mw.last_status));
+    o.set("last_collision_status", static_cast<uint32_t>(mw.last_collision_status));
+    o.set("window_start_pos", f3_to_json(mw.window_start_pos));
+    o.set("window_start_rot", quat_to_json(mw.window_start_rot));
+    o.set("last_resolved_target_pos", f3_to_json(mw.last_resolved_target_pos));
+    o.set("last_resolved_target_rot", quat_to_json(mw.last_resolved_target_rot));
+    o.set("last_warped_delta_pos", f3_to_json(mw.last_warped_delta_pos));
+    o.set("last_warped_delta_rot", quat_to_json(mw.last_warped_delta_rot));
+    o.set("accumulated_warp_offset", f3_to_json(mw.accumulated_warp_offset));
+    o.set("has_last_hand_ik", mw.has_last_hand_ik);
+    o.set("last_hand_ik_world_pos", f3_to_json(mw.last_hand_ik_world_pos));
+    JsonValue tarr = JsonValue::make_array();
+    for (const SaveMotionWarpTarget& t : mw.targets) {
+        JsonValue jo = JsonValue::make_object();
+        jo.set("name", t.name);
+        jo.set("position", f3_to_json(t.position));
+        jo.set("rotation", quat_to_json(t.rotation));
+        jo.set("follow_entity_id", t.follow_entity_id.is_valid() ? t.follow_entity_id.to_string() : std::string{});
+        jo.set("local_offset", f3_to_json(t.local_offset));
+        jo.set("local_rot_offset", quat_to_json(t.local_rot_offset));
+        jo.set("offset_in_target_space", t.offset_in_target_space);
+        jo.set("use_approach_offset", t.use_approach_offset);
+        jo.set("approach_distance", static_cast<double>(canonical_f32(t.approach_distance)));
+        jo.set("has_facing_pos", t.has_facing_pos);
+        jo.set("facing_pos", f3_to_json(t.facing_pos));
+        jo.set("has_hand_ik_anchor", t.has_hand_ik_anchor);
+        jo.set("hand_ik_world_pos", f3_to_json(t.hand_ik_world_pos));
+        jo.set("active", t.active);
+        tarr.push_back(std::move(jo));
+    }
+    o.set("targets", std::move(tarr));
+    return o;
+}
+
+bool json_to_motion_warper_state(const JsonValue* v, SaveMotionWarpState& mw) {
+    if (!v || !v->is_object()) return false;
+    auto parse_u64_field = [](const JsonValue* jv, uint64_t& out) noexcept -> bool {
+        if (!jv) return false;
+        if (jv->is_string()) {
+            uint64_t parsed = 0ULL;
+            auto [ptr, ec] = std::from_chars(jv->string_val.data(), jv->string_val.data() + jv->string_val.size(), parsed);
+            if (ec != std::errc{} || ptr != jv->string_val.data() + jv->string_val.size()) return false;
+            out = parsed;
+            return true;
+        }
+        return json_to_u64(jv, out);
+    };
+    uint32_t last_st = 0u;
+    uint32_t last_col = 0u;
+    if (!parse_u64_field(v->find("track_hash"), mw.track_hash) ||
+        !json_to_bool(v->find("enabled"), mw.enabled) ||
+        !json_to_bool(v->find("active"), mw.active) ||
+        !json_to_bool(v->find("auto_warp_root_motion"), mw.auto_warp_root_motion) ||
+        !json_to_u32(v->find("active_window_index"), mw.active_window_index) ||
+        !json_to_f32(v->find("current_time_sec"), mw.current_time_sec) ||
+        !json_to_f32(v->find("prev_time_sec"), mw.prev_time_sec) ||
+        !json_to_u32(v->find("ticks_in_window"), mw.ticks_in_window) ||
+        !json_to_u32(v->find("completed_warps"), mw.completed_warps) ||
+        !json_to_u32(v->find("obstructed_warps"), mw.obstructed_warps) ||
+        !json_to_u32(v->find("last_status"), last_st) || last_st > 4u ||
+        !json_to_u32(v->find("last_collision_status"), last_col) || last_col > 4u ||
+        !json_to_f3(v->find("window_start_pos"), mw.window_start_pos) ||
+        !json_to_quat(v->find("window_start_rot"), mw.window_start_rot) ||
+        !json_to_f3(v->find("last_resolved_target_pos"), mw.last_resolved_target_pos) ||
+        !json_to_quat(v->find("last_resolved_target_rot"), mw.last_resolved_target_rot) ||
+        !json_to_f3(v->find("last_warped_delta_pos"), mw.last_warped_delta_pos) ||
+        !json_to_quat(v->find("last_warped_delta_rot"), mw.last_warped_delta_rot) ||
+        !json_to_f3(v->find("accumulated_warp_offset"), mw.accumulated_warp_offset) ||
+        !json_to_bool(v->find("has_last_hand_ik"), mw.has_last_hand_ik) ||
+        !json_to_f3(v->find("last_hand_ik_world_pos"), mw.last_hand_ik_world_pos)) {
+        return false;
+    }
+    mw.last_status = static_cast<uint8_t>(last_st);
+    mw.last_collision_status = static_cast<uint8_t>(last_col);
+
+    if (const JsonValue* jt = v->find("targets")) {
+        if (!jt->is_array() || jt->array_val.size() > kMaxSaveMotionWarpTargets) return false;
+        mw.targets.resize(jt->array_val.size());
+        for (size_t i = 0u; i < jt->array_val.size(); ++i) {
+            const JsonValue& e = jt->array_val[i];
+            if (!e.is_object()) return false;
+            SaveMotionWarpTarget& t = mw.targets[i];
+            const JsonValue* jnm = e.find("name");
+            if (!jnm || !jnm->is_string() || jnm->string_val.empty() ||
+                jnm->string_val.size() > kMaxSaveMotionWarpNameBytes) {
+                return false;
+            }
+            t.name = jnm->string_val;
+            if (!json_to_f3(e.find("position"), t.position) ||
+                !json_to_quat(e.find("rotation"), t.rotation) ||
+                !json_to_entity_id(e.find("follow_entity_id"), t.follow_entity_id, true) ||
+                !json_to_f3(e.find("local_offset"), t.local_offset) ||
+                !json_to_quat(e.find("local_rot_offset"), t.local_rot_offset) ||
+                !json_to_bool(e.find("offset_in_target_space"), t.offset_in_target_space) ||
+                !json_to_bool(e.find("use_approach_offset"), t.use_approach_offset) ||
+                !json_to_f32(e.find("approach_distance"), t.approach_distance) ||
+                !json_to_bool(e.find("has_facing_pos"), t.has_facing_pos) ||
+                !json_to_f3(e.find("facing_pos"), t.facing_pos) ||
+                !json_to_bool(e.find("has_hand_ik_anchor"), t.has_hand_ik_anchor) ||
+                !json_to_f3(e.find("hand_ik_world_pos"), t.hand_ik_world_pos) ||
+                !json_to_bool(e.find("active"), t.active)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 JsonValue adv_anim_to_json(const SaveAdvancedAnimState& adv) {
     JsonValue o = JsonValue::make_object();
     if (adv.motion_matcher) o.set("motion_matcher", motion_matcher_to_json(*adv.motion_matcher));
@@ -4316,6 +4576,9 @@ JsonValue adv_anim_to_json(const SaveAdvancedAnimState& adv) {
     }
     if (adv.control_rig) {
         o.set("control_rig", control_rig_state_to_json(*adv.control_rig));
+    }
+    if (adv.motion_warper) {
+        o.set("motion_warper", motion_warper_state_to_json(*adv.motion_warper));
     }
     return o;
 }
@@ -4384,6 +4647,11 @@ bool json_to_adv_anim(const JsonValue* v, SaveAdvancedAnimState& adv) {
         SaveControlRigState cr{};
         if (!json_to_control_rig_state(j, cr)) return false;
         adv.control_rig = std::move(cr);
+    }
+    if (const JsonValue* j = v->find("motion_warper")) {
+        SaveMotionWarpState mw{};
+        if (!json_to_motion_warper_state(j, mw)) return false;
+        adv.motion_warper = std::move(mw);
     }
     return true;
 }
@@ -4519,6 +4787,29 @@ bool validate_adv_anim_state(const SaveAdvancedAnimState& adv) noexcept {
             if (ov.has_pole_vector && !is_finite_f3(ov.pole_vector)) return false;
             if (ov.has_weight && !ok_unit(ov.weight)) return false;
             if (ov.has_floor_height && !is_finite_f(ov.floor_height)) return false;
+        }
+    }
+    if (adv.motion_warper) {
+        const auto& mw = *adv.motion_warper;
+        if ((mw.active_window_index != UINT32_MAX && mw.active_window_index >= kMaxSaveMotionWarpWindows) ||
+            !is_finite_f(mw.current_time_sec) || mw.current_time_sec < 0.0f ||
+            !is_finite_f(mw.prev_time_sec) || mw.prev_time_sec < 0.0f ||
+            mw.last_status > 4u || mw.last_collision_status > 4u ||
+            !is_finite_f3(mw.window_start_pos) || !is_valid_quat(mw.window_start_rot) ||
+            !is_finite_f3(mw.last_resolved_target_pos) || !is_valid_quat(mw.last_resolved_target_rot) ||
+            !is_finite_f3(mw.last_warped_delta_pos) || !is_valid_quat(mw.last_warped_delta_rot) ||
+            !is_finite_f3(mw.accumulated_warp_offset) || !is_finite_f3(mw.last_hand_ik_world_pos) ||
+            mw.targets.size() > kMaxSaveMotionWarpTargets) {
+            return false;
+        }
+        for (const SaveMotionWarpTarget& t : mw.targets) {
+            if (t.name.empty() || t.name.size() > kMaxSaveMotionWarpNameBytes ||
+                !is_finite_f3(t.position) || !is_valid_quat(t.rotation) ||
+                !is_finite_f3(t.local_offset) || !is_valid_quat(t.local_rot_offset) ||
+                !is_finite_f(t.approach_distance) || t.approach_distance < 0.0f ||
+                !is_finite_f3(t.facing_pos) || !is_finite_f3(t.hand_ik_world_pos)) {
+                return false;
+            }
         }
     }
     return true;

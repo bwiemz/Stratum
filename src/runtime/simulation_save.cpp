@@ -533,6 +533,79 @@ animation::ControlRigRuntimeState from_save_cr(const scene::SaveControlRigState&
     return o;
 }
 
+scene::SaveMotionWarpState to_save_mw(const animation::MotionWarpRuntimeState& s,
+                                      const ecs::World& world) {
+    scene::SaveMotionWarpState o{};
+    o.track_hash = s.track_hash;
+    o.enabled = s.enabled;
+    o.active = s.active;
+    o.auto_warp_root_motion = s.auto_warp_root_motion;
+    o.active_window_index = s.active_window_index;
+    o.current_time_sec = s.current_time_sec;
+    o.prev_time_sec = s.prev_time_sec;
+    o.ticks_in_window = s.ticks_in_window;
+    o.completed_warps = s.completed_warps;
+    o.obstructed_warps = s.obstructed_warps;
+    o.last_status = static_cast<uint8_t>(s.last_status);
+    o.last_collision_status = static_cast<uint8_t>(s.last_collision_status);
+    o.window_start_pos = s.window_start_pos;
+    o.window_start_rot = s.window_start_rot;
+    o.last_resolved_target_pos = s.last_resolved_target_pos;
+    o.last_resolved_target_rot = s.last_resolved_target_rot;
+    o.last_warped_delta_pos = s.last_warped_delta_pos;
+    o.last_warped_delta_rot = s.last_warped_delta_rot;
+    o.accumulated_warp_offset = s.accumulated_warp_offset;
+    o.has_last_hand_ik = s.has_last_hand_ik;
+    o.last_hand_ik_world_pos = s.last_hand_ik_world_pos;
+    o.targets.reserve(s.targets.size());
+    for (const animation::MotionWarpTarget& t : s.targets) {
+        o.targets.push_back(scene::SaveMotionWarpTarget{
+            t.name, t.position, t.rotation, entity_to_pid(world, t.follow_entity),
+            t.local_offset, t.local_rot_offset, t.offset_in_target_space,
+            t.use_approach_offset, t.approach_distance, t.has_facing_pos, t.facing_pos,
+            t.has_hand_ik_anchor, t.hand_ik_world_pos, t.active
+        });
+    }
+    return o;
+}
+
+animation::MotionWarpRuntimeState from_save_mw(const scene::SaveMotionWarpState& s,
+                                               const ecs::World& world,
+                                               const scene::EntityMap& emap) {
+    animation::MotionWarpRuntimeState o{};
+    o.track_hash = s.track_hash;
+    o.enabled = s.enabled;
+    o.active = s.active;
+    o.auto_warp_root_motion = s.auto_warp_root_motion;
+    o.active_window_index = s.active_window_index;
+    o.current_time_sec = s.current_time_sec;
+    o.prev_time_sec = s.prev_time_sec;
+    o.ticks_in_window = s.ticks_in_window;
+    o.completed_warps = s.completed_warps;
+    o.obstructed_warps = s.obstructed_warps;
+    o.last_status = static_cast<animation::WarpEvaluationStatus>(s.last_status);
+    o.last_collision_status = static_cast<animation::WarpCollisionAdjustment>(s.last_collision_status);
+    o.window_start_pos = s.window_start_pos;
+    o.window_start_rot = s.window_start_rot;
+    o.last_resolved_target_pos = s.last_resolved_target_pos;
+    o.last_resolved_target_rot = s.last_resolved_target_rot;
+    o.last_warped_delta_pos = s.last_warped_delta_pos;
+    o.last_warped_delta_rot = s.last_warped_delta_rot;
+    o.accumulated_warp_offset = s.accumulated_warp_offset;
+    o.has_last_hand_ik = s.has_last_hand_ik;
+    o.last_hand_ik_world_pos = s.last_hand_ik_world_pos;
+    o.targets.reserve(s.targets.size());
+    for (const scene::SaveMotionWarpTarget& t : s.targets) {
+        o.targets.push_back(animation::MotionWarpTarget{
+            t.name, t.position, t.rotation, pid_to_entity(world, emap, t.follow_entity_id),
+            t.local_offset, t.local_rot_offset, t.offset_in_target_space,
+            t.use_approach_offset, t.approach_distance, t.has_facing_pos, t.facing_pos,
+            t.has_hand_ik_anchor, t.hand_ik_world_pos, t.active
+        });
+    }
+    return o;
+}
+
 animation::AnimationStateMachine::StateSnapshot from_save_sm(const scene::SaveAnimSmState& s) {
     animation::AnimationStateMachine::StateSnapshot out{};
     out.current_state = s.current_state;
@@ -1073,6 +1146,10 @@ Result<scene::SaveGameData> SimulationSession::capture_save_data(
             }
             if (const auto* cr = anim_->get_control_rig(e)) {
                 adv.control_rig = to_save_cr(cr->capture_state());
+                has_adv = true;
+            }
+            if (const auto* mw = anim_->get_motion_warper(e)) {
+                adv.motion_warper = to_save_mw(mw->capture_state(), world_);
                 has_adv = true;
             }
         }
@@ -2492,12 +2569,22 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
                     } else if (auto* cr = anim_->get_control_rig(e)) {
                         cr->reset_state();
                     }
+                    if (adv.motion_warper.has_value()) {
+                        if (auto* mw = anim_->get_motion_warper(e)) {
+                            mw->restore_state(from_save_mw(*adv.motion_warper, world_, entity_map_));
+                        }
+                    } else if (auto* mw = anim_->get_motion_warper(e)) {
+                        mw->reset_state();
+                    }
                 } else {
                     anim_->clear_motion_matcher(e);
                     anim_->disable_inertializer(e);
                     anim_->clear_procedural_ik(e);
                     if (auto* cr = anim_->get_control_rig(e)) {
                         cr->reset_state();
+                    }
+                    if (auto* mw = anim_->get_motion_warper(e)) {
+                        mw->reset_state();
                     }
                 }
             };
@@ -3704,6 +3791,11 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
                     from_save_hand(adv.hand_iks[hi], hcfgs[hi], hsts[hi], world_, entity_map_);
                 }
                 anim_->set_entity_hand_iks(target, hcfgs, hsts);
+            }
+            if (adv.motion_warper.has_value()) {
+                if (auto* mw = anim_->get_motion_warper(target)) {
+                    mw->restore_state(from_save_mw(*adv.motion_warper, world_, entity_map_));
+                }
             }
         }
         if (any_adv_anim) {

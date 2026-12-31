@@ -73,6 +73,10 @@ void AnimationSystemCpu::update_entity_tracked_bytes(EntityAnimState& inst) {
         (inst.control_rig.has_value()
             ? static_cast<uint64_t>(inst.control_rig->node_count()) *
                   (sizeof(ControlRigSpringBoneState) + sizeof(ControlRigAimState) + sizeof(ControlRigTargetOverride))
+            : 0ULL) +
+        (inst.motion_warper.has_value()
+            ? (sizeof(MotionWarpRuntimeState) +
+               static_cast<uint64_t>(inst.motion_warper->track().windows.size()) * sizeof(MotionWarpWindow))
             : 0ULL);
     if (new_bytes > inst.tracked_bytes) {
         const uint64_t diff = new_bytes - inst.tracked_bytes;
@@ -148,6 +152,7 @@ void AnimationSystemCpu::shutdown_cpu() noexcept {
     event_callbacks_.clear();
     last_events_.clear();
     ik_raycast_fn_ = nullptr;
+    motion_warp_physics_ = nullptr;
     last_world_ = nullptr;
 }
 
@@ -262,6 +267,7 @@ AnimationStateMachine& AnimationSystemCpu::bind_entity(ecs::Entity entity, uint6
     inst.retarget.reset();
     inst.last_retarget_stats = RetargetPoseStats{};
     inst.control_rig.reset();
+    inst.motion_warper.reset();
 
     if (const SkinnedMeshAsset* asset = get_skinned_asset(asset_id)) {
         const uint32_t jcount = asset->skeleton.joint_count();
@@ -337,6 +343,7 @@ std::vector<AnimationSystemCpu::EntityAnimSnapshot> AnimationSystemCpu::capture_
         s.retarget = inst.retarget;
         s.last_retarget_stats = inst.last_retarget_stats;
         s.control_rig = inst.control_rig;
+        s.motion_warper = inst.motion_warper;
         out.push_back(std::move(s));
     }
     return out;
@@ -388,6 +395,7 @@ void AnimationSystemCpu::restore_entity_snapshot(ecs::Entity target, const Entit
     inst.retarget = snap.retarget;
     inst.last_retarget_stats = snap.last_retarget_stats;
     inst.control_rig = snap.control_rig;
+    inst.motion_warper = snap.motion_warper;
     inst.tracked_bytes = 0u;
     if (const SkinnedMeshAsset* asset = get_skinned_asset(inst.asset_id)) {
         inst.state_machine.bind(&asset->skeleton, asset->clips);
@@ -1246,6 +1254,52 @@ bool AnimationSystemCpu::has_control_rig(ecs::Entity entity) const noexcept {
     return get_control_rig(entity) != nullptr;
 }
 
+Status AnimationSystemCpu::bind_motion_warp_track(ecs::Entity entity, const MotionWarpTrack& track) {
+    if (!entity.is_valid()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid entity for MotionWarpTrack"));
+    }
+    MotionWarpInstance inst{};
+    if (auto st = inst.set_track(track); !st) {
+        return st;
+    }
+    bind_motion_warper(entity, std::move(inst));
+    return {};
+}
+
+void AnimationSystemCpu::bind_motion_warper(ecs::Entity entity, MotionWarpInstance warper) {
+    EntityAnimState& inst = entities_[entity.packed()];
+    inst.motion_warper.emplace(std::move(warper));
+    update_entity_tracked_bytes(inst);
+}
+
+void AnimationSystemCpu::clear_motion_warper(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it != entities_.end() && it->second.motion_warper.has_value()) {
+        it->second.motion_warper.reset();
+        update_entity_tracked_bytes(it->second);
+    }
+}
+
+MotionWarpInstance* AnimationSystemCpu::get_motion_warper(ecs::Entity entity) noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || !it->second.motion_warper.has_value() || !it->second.motion_warper->is_valid()) {
+        return nullptr;
+    }
+    return &(*it->second.motion_warper);
+}
+
+const MotionWarpInstance* AnimationSystemCpu::get_motion_warper(ecs::Entity entity) const noexcept {
+    auto it = entities_.find(entity.packed());
+    if (it == entities_.end() || !it->second.motion_warper.has_value() || !it->second.motion_warper->is_valid()) {
+        return nullptr;
+    }
+    return &(*it->second.motion_warper);
+}
+
+bool AnimationSystemCpu::has_motion_warper(ecs::Entity entity) const noexcept {
+    return get_motion_warper(entity) != nullptr;
+}
+
 void AnimationSystemCpu::set_root_motion_config(ecs::Entity entity, RootMotionConfig config) {
     EntityAnimState& inst = entities_[entity.packed()];
     inst.root_motion_cfg = config;
@@ -1643,10 +1697,34 @@ void AnimationSystemCpu::update(ecs::World& world, float dt) {
             }
         }
 
-        if (inst.root_motion_cfg.enabled) {
-            inst.last_root_motion = step_rm;
-            inst.pending_root_motion = compose_root_motion(inst.pending_root_motion, step_rm);
-        }
+            if (inst.root_motion_cfg.enabled) {
+                if (inst.motion_warper.has_value() && inst.motion_warper->is_valid() &&
+                    inst.motion_warper->is_enabled() && inst.motion_warper->auto_warp_root_motion() &&
+                    eff_dt > 0.0f && sm.active_clip_index < asset->clips.size()) {
+                    const AnimationClip& clip = asset->clips[sm.active_clip_index];
+                    const float prev_clip_t = std::max(0.0f, sm.time_sec - eff_dt);
+                    Vec3 cpos = Vec3::zero();
+                    Quat crot = Quat::identity();
+                    if (const auto* ctf = world.get<ecs::TransformComponent>(e)) {
+                        cpos = Vec3(ctf->position);
+                        crot = ctf->rotation.normalized();
+                    }
+                    const MotionWarpStepResult wres = inst.motion_warper->step_with_clip(
+                        clip, asset->skeleton, inst.root_motion_cfg,
+                        prev_clip_t, sm.time_sec, cpos, crot, &world, motion_warp_physics_);
+                    if (wres.warped || wres.status == WarpEvaluationStatus::Obstructed) {
+                        step_rm = wres.local_root_motion;
+                        if (wres.has_hand_ik_world_pos && inst.control_rig.has_value() &&
+                            inst.control_rig->is_valid()) {
+                            (void)inst.motion_warper->apply_hand_ik_to_control_rig(
+                                *inst.control_rig, {}, wres.hand_ik_weight);
+                        }
+                    }
+                    update_entity_tracked_bytes(inst);
+                }
+                inst.last_root_motion = step_rm;
+                inst.pending_root_motion = compose_root_motion(inst.pending_root_motion, step_rm);
+            }
 
         if (inst.motion_matcher.has_value() && inst.motion_matcher->is_valid() &&
             inst.motion_matcher->is_enabled()) {
@@ -2129,6 +2207,10 @@ uint64_t AnimationSystemCpu::compute_state_hash(const ecs::World* world) const n
             if (inst->control_rig.has_value() && inst->control_rig->is_valid()) {
                 mix_u8(h, 0xCBu);
                 mix_u64(h, inst->control_rig->compute_state_hash());
+            }
+            if (inst->motion_warper.has_value() && inst->motion_warper->is_valid()) {
+                mix_u8(h, 0xD4u);
+                mix_u64(h, inst->motion_warper->compute_state_hash(w));
             }
         }
     } catch (...) {

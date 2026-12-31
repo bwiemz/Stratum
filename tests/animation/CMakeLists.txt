@@ -57,6 +57,21 @@ target_link_libraries(test_retarget_control_rig_cpu
 
 add_test(NAME test_retarget_control_rig_cpu COMMAND test_retarget_control_rig_cpu)
 
+add_executable(test_motion_warping_cpu
+    test_motion_warping_cpu.cpp
+)
+
+target_compile_features(test_motion_warping_cpu PRIVATE cxx_std_23)
+
+target_link_libraries(test_motion_warping_cpu
+    PRIVATE
+        stratum_animation_core
+        stratum_physics
+        stratum_runtime_cpu
+)
+
+add_test(NAME test_motion_warping_cpu COMMAND test_motion_warping_cpu)
+
 if(NOT STRATUM_NO_VULKAN)
     add_executable(test_animation
         test_animation.cpp
