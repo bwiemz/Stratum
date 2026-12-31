@@ -75,11 +75,11 @@ std::string particle_shape_to_string(uint8_t s) {
 }
 
 Result<uint8_t> particle_shape_from_string(std::string_view s) {
-    if (s == "point") return 0u;
-    if (s == "sphere") return 1u;
-    if (s == "cone") return 2u;
-    if (s == "box") return 3u;
-    if (s == "circle") return 4u;
+    if (s == "point") return uint8_t{0};
+    if (s == "sphere") return uint8_t{1};
+    if (s == "cone") return uint8_t{2};
+    if (s == "box") return uint8_t{3};
+    if (s == "circle") return uint8_t{4};
     return std::unexpected(make_error(ErrorCode::ParseError,
                                       "Invalid particle_emitter.shape (expected point|sphere|cone|box|circle): " + std::string(s)));
 }
@@ -89,8 +89,8 @@ std::string particle_blend_to_string(uint8_t b) {
 }
 
 Result<uint8_t> particle_blend_from_string(std::string_view s) {
-    if (s == "additive" || s == "Additive") return 0u;
-    if (s == "alpha" || s == "alpha_blend" || s == "Alpha" || s == "AlphaBlend") return 1u;
+    if (s == "additive" || s == "Additive") return uint8_t{0};
+    if (s == "alpha" || s == "alpha_blend" || s == "Alpha" || s == "AlphaBlend") return uint8_t{1};
     return std::unexpected(make_error(ErrorCode::ParseError,
                                       "Invalid particle_emitter.blend_mode (expected additive|alpha): " + std::string(s)));
 }
@@ -100,8 +100,8 @@ std::string particle_space_to_string(uint8_t sp) {
 }
 
 Result<uint8_t> particle_space_from_string(std::string_view s) {
-    if (s == "world" || s == "World") return 0u;
-    if (s == "local" || s == "Local") return 1u;
+    if (s == "world" || s == "World") return uint8_t{0};
+    if (s == "local" || s == "Local") return uint8_t{1};
     return std::unexpected(make_error(ErrorCode::ParseError,
                                       "Invalid particle_emitter.space (expected world|local): " + std::string(s)));
 }
@@ -115,9 +115,9 @@ std::string sub_trigger_to_string(uint8_t t) {
 }
 
 Result<uint8_t> sub_trigger_from_string(std::string_view s) {
-    if (s == "none" || s == "None") return 0u;
-    if (s == "on_death" || s == "OnDeath") return 1u;
-    if (s == "on_birth" || s == "OnBirth") return 2u;
+    if (s == "none" || s == "None") return uint8_t{0};
+    if (s == "on_death" || s == "OnDeath") return uint8_t{1};
+    if (s == "on_birth" || s == "OnBirth") return uint8_t{2};
     return std::unexpected(make_error(ErrorCode::ParseError,
                                       "Invalid particle_emitter.sub_emitter_trigger (expected none|on_death|on_birth): " + std::string(s)));
 }
@@ -134,11 +134,11 @@ std::string cloth_pin_mode_to_string(uint8_t m) {
 }
 
 Result<uint8_t> cloth_pin_mode_from_string(std::string_view s) {
-    if (s == "top_edge" || s == "TopEdge") return 0u;
-    if (s == "top_corners" || s == "TopCorners") return 1u;
-    if (s == "left_edge" || s == "LeftEdge") return 2u;
-    if (s == "cape_shoulders" || s == "CapeShoulders") return 3u;
-    if (s == "none" || s == "None") return 4u;
+    if (s == "top_edge" || s == "TopEdge") return uint8_t{0};
+    if (s == "top_corners" || s == "TopCorners") return uint8_t{1};
+    if (s == "left_edge" || s == "LeftEdge") return uint8_t{2};
+    if (s == "cape_shoulders" || s == "CapeShoulders") return uint8_t{3};
+    if (s == "none" || s == "None") return uint8_t{4};
     return std::unexpected(make_error(ErrorCode::ParseError,
                                       "Invalid cloth.pin_mode: " + std::string(s)));
 }

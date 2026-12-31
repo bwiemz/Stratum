@@ -1903,8 +1903,8 @@ void SceneFileLock::unlock() noexcept {
             if (!lock_path_.empty() && win32_path_matches_file_id(lock_path_, lock_dev_, lock_ino_)) {
                 const LockFileInfo cur = parse_lock_payload(read_win32_handle_all(h));
                 if (cur.has_token && cur.token == owner_token_) {
-                    FILE_DISPOSITION_INFO fdi{};
-                    fdi.DeleteFile = TRUE;
+                    // Positional, because <windows.h> can rename the DeleteFile member through a macro of that name
+                    FILE_DISPOSITION_INFO fdi{TRUE};
                     (void)::SetFileInformationByHandle(h, FileDispositionInfo, &fdi, sizeof(fdi));
                 }
             }

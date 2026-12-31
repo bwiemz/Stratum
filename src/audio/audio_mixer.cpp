@@ -135,8 +135,7 @@ Status AudioMixer::init(const AudioConfig& config) {
 
 void AudioMixer::shutdown() noexcept {
     initialized_ = false;
-    voices_.clear();
-    voices_.shrink_to_fit();
+    voices_ = AudioVector<MixerVoice>{};  // MixerVoice holds atomics, so shrink_to_fit() is not available
     producer_slots_.clear();
     producer_slots_.shrink_to_fit();
     quantum_mix_buf_.clear();

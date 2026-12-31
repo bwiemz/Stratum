@@ -16,6 +16,7 @@
 #include "stratum/scene/scene.hpp"
 #include "stratum/scene/sequence.hpp"
 #include "stratum/test/test_harness.hpp"
+#include "../support/vulkan_validation.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -55,27 +56,6 @@ struct TempDirGuard {
         fs::remove_all(path, ec);
     }
 };
-
-bool ensure_host_vvl_layer_path() {
-    rhi::VulkanLayerAvailability avail = rhi::probe_vulkan_validation_layers();
-    if (avail.validation_layer_available) {
-        return true;
-    }
-    static constexpr const char* kHostVvlDir = "/home/brandon/Android/Sdk/emulator/lib64/vulkan/layers";
-    std::error_code ec;
-    const fs::path manifest = fs::path(kHostVvlDir) / "VkLayer_khronos_validation.json";
-    if (fs::is_regular_file(manifest, ec) && !ec) {
-#if !defined(_WIN32)
-        setenv("VK_ADD_LAYER_PATH", kHostVvlDir, 1);
-        if (!std::getenv("VK_LAYER_PATH") || std::getenv("VK_LAYER_PATH")[0] == '\0') {
-            setenv("VK_LAYER_PATH", kHostVvlDir, 1);
-        }
-#endif
-        avail = rhi::probe_vulkan_validation_layers();
-        return avail.validation_layer_available;
-    }
-    return false;
-}
 
 MaterialGraph make_param_animated_v2_material() {
     MaterialGraph g{};
@@ -531,7 +511,7 @@ void run_gpu_cinematic_pass(const rhi::VkDeviceSelection& dev_sel,
 
 STRATUM_TEST(cinematic_sequencer_gpu_multigpu_vvl_syncval) {
     TempDirGuard tmp("cine_gpu_multi");
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
 
     const auto gpus_res = rhi::enumerate_vulkan_devices();
     STRATUM_EXPECT_TRUE(gpus_res.has_value());
@@ -558,7 +538,7 @@ STRATUM_TEST(cinematic_sequencer_gpu_multigpu_vvl_syncval) {
 
 STRATUM_TEST(cinematic_sequencer_cli_showcase_mcp_stdio_and_editor_captures) {
     TempDirGuard tmp("cine_cli_mcp_ed");
-    const bool vvl_avail = ensure_host_vvl_layer_path();
+    const bool vvl_avail = test::ensure_validation_layer();
 
     // 1. Live CLI `stratum render-sequence` on Aether Citadel Courtyard v2 showcase (repeat-run determinism!)
 #if defined(STRATUM_SOURCE_DIR) && defined(STRATUM_CLI_PATH)
@@ -680,7 +660,7 @@ STRATUM_TEST(cinematic_sequencer_cli_showcase_mcp_stdio_and_editor_captures) {
         STRATUM_EXPECT_TRUE(save_stscene(scene_path, make_cine_test_scene({})).has_value());
         STRATUM_EXPECT_TRUE(save_stseq(seq_path, make_gpu_cinematic_v2_sequence()).has_value());
 
-        for (const auto [w, h] : std::vector<std::pair<uint32_t, uint32_t>>{{1280u, 720u}, {960u, 600u}}) {
+        for (const auto& [w, h] : std::vector<std::pair<uint32_t, uint32_t>>{{1280u, 720u}, {960u, 600u}}) {
             editor::EditorApp app;
             editor::EditorConfig ecfg{};
             ecfg.scene_path = scene_path;
