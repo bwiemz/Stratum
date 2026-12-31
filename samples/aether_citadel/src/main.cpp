@@ -37,6 +37,7 @@
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/pipeline_prewarm.hpp"
+#include "stratum/runtime/gameplay_debugger.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/soak_harness.hpp"
 #include "stratum/runtime/world_streamer.hpp"
@@ -107,6 +108,8 @@ struct GameOptions {
     std::filesystem::path dump_ppm_path;
     std::filesystem::path replay_out_path;
     std::filesystem::path replay_in_path;
+    std::filesystem::path debug_trace_path;
+    uint64_t debug_fault_tick = 0ULL;
     std::filesystem::path profile_trace_path;
     std::filesystem::path save_slot_path;
     std::filesystem::path json_report_path;
@@ -158,6 +161,8 @@ void print_usage(const char* argv0) {
         "  --dump-ppm <path>       Write final framebuffer P6 PPM\n"
         "  --replay-out <path>     Record deterministic fixed-step .streplay\n"
         "  --replay-in <path>      Play back and verify deterministic .streplay\n"
+        "  --debug-trace <path>    Record opt-in AI-assisted causal gameplay .sttrace\n"
+        "  --debug-fault-tick <N>  Inject deterministic input drop at tick N (testing/repro)\n"
         "  --profile-trace <path>  Export multi-thread CPU + GPU Chrome Trace JSON\n"
         "  --save-slot <path>      Path for .stsave save-game file\n"
         "  --verify-save-reload    Mid-game save + corrupt rejection + .bak fallback + reload\n"
@@ -303,6 +308,12 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             opts.replay_out_path = argv[++i];
         } else if (arg == "--replay-in" && i + 1 < argc) {
             opts.replay_in_path = argv[++i];
+        } else if (arg == "--debug-trace" && i + 1 < argc) {
+            opts.debug_trace_path = argv[++i];
+        } else if (arg == "--debug-fault-tick" && i + 1 < argc) {
+            uint32_t ft = 0u;
+            if (!parse_u32(argv[++i], ft) || ft == 0u) return false;
+            opts.debug_fault_tick = static_cast<uint64_t>(ft);
         } else if (arg == "--profile-trace" && i + 1 < argc) {
             opts.profile_trace_path = argv[++i];
         } else if (arg == "--save-slot" && i + 1 < argc) {
@@ -1097,6 +1108,8 @@ public:
     }
 
     void set_rng_seed(uint64_t seed) noexcept { sim_.set_rng_seed(seed); }
+    [[nodiscard]] uint64_t rng_seed() const noexcept { return sim_.rng_seed(); }
+    [[nodiscard]] uint64_t active_scene_hash() const noexcept { return sim_.active_scene_hash(); }
     void set_crowd_manager(nav::CrowdManager* c) noexcept { sim_.set_crowd_manager(c); }
     void set_navmesh(nav::NavMesh* nm) noexcept { sim_.set_navmesh(nm); }
     void set_nav_obstacle_manager(nav::NavObstacleManager* mgr) noexcept {
@@ -1135,6 +1148,34 @@ public:
     }
     [[nodiscard]] Status verify_active_replay_complete(bool allow_empty = false) {
         return sim_.verify_active_replay_complete(allow_empty);
+    }
+    [[nodiscard]] runtime::GameplayDebugger& gameplay_debugger() noexcept { return sim_.gameplay_debugger(); }
+    [[nodiscard]] const runtime::GameplayDebugger& gameplay_debugger() const noexcept { return sim_.gameplay_debugger(); }
+    [[nodiscard]] Status configure_gameplay_debugger(const runtime::GameplayDebuggerConfig& cfg) {
+        return sim_.configure_gameplay_debugger(cfg);
+    }
+    void set_gameplay_debugger_enabled(bool enabled) noexcept { sim_.set_gameplay_debugger_enabled(enabled); }
+    [[nodiscard]] bool is_gameplay_debugger_enabled() const noexcept { return sim_.is_gameplay_debugger_enabled(); }
+    uint64_t record_gameplay_event(runtime::GameplayEventCategory category,
+                                   ecs::Entity entity,
+                                   std::string_view state_tag,
+                                   std::string_view detail = {},
+                                   float value_f32 = 0.0f,
+                                   ecs::Entity peer = ecs::Entity::null(),
+                                   std::optional<Vec3> local_pos_override = std::nullopt) {
+        return sim_.record_gameplay_event(category, entity, state_tag, detail, value_f32, peer, local_pos_override);
+    }
+    uint64_t record_gameplay_event_named(runtime::GameplayEventCategory category,
+                                         std::string_view entity_name,
+                                         std::string_view state_tag,
+                                         std::string_view detail = {},
+                                         float value_f32 = 0.0f,
+                                         std::string_view peer_name = {},
+                                         WorldCoord3 world_pos = {}) {
+        return sim_.record_gameplay_event_named(category, entity_name, state_tag, detail, value_f32, peer_name, world_pos);
+    }
+    [[nodiscard]] runtime::GameplayTrace export_gameplay_trace() const {
+        return sim_.export_gameplay_trace();
     }
 
     [[nodiscard]] Status attach_world_partition(const std::filesystem::path& manifest_path,
@@ -2361,6 +2402,16 @@ int main(int argc, char** argv) {
                 const bool involves_gate = (ev.entity_a == hinge_gate_ent || ev.entity_b == hinge_gate_ent);
                 if (involves_orb && involves_gate) {
                     ccd_hit = true;
+                    if (r.is_gameplay_debugger_enabled()) [[unlikely]] {
+                        (void)r.record_gameplay_event(
+                            runtime::GameplayEventCategory::CombatHit,
+                            ccd_orb_ent,
+                            "ccd_orb_hit_gate",
+                            "CCD orb struck HingeGate",
+                            ev.impulse,
+                            hinge_gate_ent,
+                            ev.point);
+                    }
                 }
             });
 
@@ -2379,6 +2430,16 @@ int main(int argc, char** argv) {
                         ++relics_collected;
                         game_score += 250;
                         hero_energy = std::min(100.0f, hero_energy + 25.0f);
+                        if (r.is_gameplay_debugger_enabled()) [[unlikely]] {
+                            (void)r.record_gameplay_event(
+                                runtime::GameplayEventCategory::Trigger,
+                                player_ent,
+                                "relic_collected:" + tname,
+                                "Collected relic " + std::to_string(relics_collected) + "/3",
+                                static_cast<float>(relics_collected),
+                                trig,
+                                last_pos);
+                        }
 
                         // Hide collected relic crystal mesh & disable its trigger collider
                         const std::string prefix = tname.substr(0u, tname.size() - std::string("RelicTrigger").size());
@@ -2423,6 +2484,16 @@ int main(int argc, char** argv) {
                     if (!portal_triggered) {
                         ++triggers_fired;
                         portal_triggered = true;
+                        if (r.is_gameplay_debugger_enabled()) [[unlikely]] {
+                            (void)r.record_gameplay_event(
+                                runtime::GameplayEventCategory::Trigger,
+                                player_ent,
+                                "portal_entered:SanctumPortal",
+                                "Transitioning Level 1 -> Level 2",
+                                2.0f,
+                                trig,
+                                last_pos);
+                        }
                     }
                 }
             });
@@ -2800,8 +2871,16 @@ int main(int argc, char** argv) {
             // Schedule deterministic gameplay inputs per exact 1-based fixed tick via the runtime hook
             // (immune to 30/60/120/240 FPS and odd/even tick parity; skipped automatically during replay).
             hooks.on_before_fixed_tick = [&](ActiveRuntime& r, uint64_t tick, float /*fixed_dt*/) {
-                const bool hold_right = !victory && (tick >= 13ULL);
-                const bool fire_orb = (current_level == 1u && tick == 41ULL);
+                bool hold_right = !victory && (tick >= 13ULL);
+                bool fire_orb = (current_level == 1u && tick == 41ULL);
+                if (opts.debug_fault_tick > 0ULL) {
+                    if (tick >= opts.debug_fault_tick) {
+                        hold_right = false;
+                    }
+                    if (tick == opts.debug_fault_tick) {
+                        fire_orb = false;
+                    }
+                }
                 r.input().inject_action(platform::ActionId::MoveRight, hold_right);
                 r.input().inject_action(platform::ActionId::Fire, fire_orb);
             };
@@ -3510,6 +3589,15 @@ int main(int argc, char** argv) {
         }
         if (runtime_ready) {
             rt.set_rng_seed(0xAE74E2ULL);
+            if (!opts.debug_trace_path.empty()) {
+                rt.set_gameplay_debugger_enabled(true);
+                rt.gameplay_debugger().set_session_info(
+                    "AetherCitadel",
+                    rt.scene_doc().name,
+                    rt.active_scene_hash(),
+                    rt.rng_seed(),
+                    rt.clock().fixed_dt());
+            }
         }
 
         // Attach Rank 4/5 ReplayRecorder or ReplayPlayer
@@ -3599,6 +3687,13 @@ int main(int argc, char** argv) {
             if (auto w2 = rt.save_to_slot(slot_path, bag2, scene::SaveFormat::Binary, true); !w2) {
                 core::log_error("AetherCitadel", "Save #2 failed: {}", w2.error().message);
                 return false;
+            }
+            if (rt.is_gameplay_debugger_enabled()) [[unlikely]] {
+                (void)rt.record_gameplay_event_named(
+                    runtime::GameplayEventCategory::SaveLoad,
+                    "AetherCitadel",
+                    "save_slot_written",
+                    "Mid-game save #2 written with .bak rotation");
             }
 
             // Preserve original valid save #2 bytes before testing corruption & .bak fallback
@@ -4360,6 +4455,27 @@ int main(int argc, char** argv) {
         if (runtime_ready) {
             total_fixed_ticks = rt.clock().fixed_tick();
             final_state_hash = rt.compute_simulation_state_hash();
+            if (!opts.debug_trace_path.empty() && rt.is_gameplay_debugger_enabled()) {
+                if (!victory) {
+                    (void)rt.record_gameplay_event(
+                        runtime::GameplayEventCategory::AssertionFailure,
+                        player_ent,
+                        "defeat:victory_not_achieved",
+                        "Aether Citadel finished without victory (relics=" +
+                            std::to_string(relics_collected) + "/3, level=" +
+                            std::to_string(current_level) + ", triggers=" +
+                            std::to_string(triggers_fired) + ")",
+                        static_cast<float>(relics_collected),
+                        ecs::Entity::null(),
+                        last_pos);
+                }
+                rt.gameplay_debugger().set_outcome(victory, victory ? "victory" : "defeat");
+                const runtime::GameplayTrace dbg_trace = rt.export_gameplay_trace();
+                if (auto tst = runtime::save_gameplay_trace_atomic(opts.debug_trace_path, dbg_trace); !tst) {
+                    runtime_error_msg = "Gameplay debug trace save failed: " + tst.error().message;
+                    core::log_error("AetherCitadel", "{}", runtime_error_msg);
+                }
+            }
             player_disp += length(last_pos - start_pos);
             if (rt.animation() && player_ent.is_valid() && rt.world().is_alive(player_ent)) {
                 if (const auto* ag = rt.animation()->get_anim_graph(player_ent)) {

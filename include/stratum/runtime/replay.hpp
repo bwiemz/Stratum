@@ -211,6 +211,7 @@ void apply_tick_input(const ReplayTickInput& input,
                       std::vector<SimulationEntityDrive>* out_drives = nullptr);
 
 // Binary `.streplay` serialization (atomic write + strict format validation on load).
+[[nodiscard]] Result<std::vector<uint8_t>> serialize_replay_bytes(const ReplayData& data);
 [[nodiscard]] Status save_replay(const std::filesystem::path& path, const ReplayData& data);
 [[nodiscard]] Result<ReplayData> load_replay(const std::filesystem::path& path);
 

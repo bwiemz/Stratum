@@ -41,6 +41,7 @@
 #include "stratum/rhi/shader_paths.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
+#include "stratum/runtime/gameplay_debugger.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/sequence_exporter.hpp"
 #include "stratum/runtime/simulation_session.hpp"
@@ -102,6 +103,10 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  vfx-inspect --asset <file.stvfx> [options]\n"
         "                                         Validate, simulate & hot-reload check a .stvfx VFX graph\n"
         "      [--simulate-ticks N] [--dt <sec>] [--ground-y <y>] [--hot-reload-check] [--json]\n"
+        "  debug-trace --trace <a.sttrace> [options]\n"
+        "                                         Query, diff, root-cause analyze & export repro bundles from .sttrace\n"
+        "      [--baseline <b.sttrace>] [--entity <name>] [--category <cat>] [--from-tick N] [--to-tick N]\n"
+        "      [--diff] [--why-failed] [--export-repro <dir>] [--scene <path>] [--replay <path>] [--json]\n"
         "  build|package <scene.stscene> [--out <dir>] [--compress none|bc1|bc3|bc5]\n"
         "                        [--incremental|--clean] [--check-deps] [--strict]\n"
         "                        [--deploy] [--target auto|linux|windows|macos|all] [--json]\n"
@@ -7258,6 +7263,301 @@ int cmd_vfx_inspect(int argc, char** argv) {
     return 0;
 }
 
+int cmd_debug_trace(int argc, char** argv) {
+    using stratum::scene::JsonValue;
+    bool json_mode = false;
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--json") {
+            json_mode = true;
+            break;
+        }
+    }
+
+    struct DebugTraceLogGuard {
+        bool active = false;
+        explicit DebugTraceLogGuard(bool on) : active(on) {
+            if (active) stratum::core::set_log_stderr_only(true);
+        }
+        ~DebugTraceLogGuard() {
+            if (active) stratum::core::set_log_stderr_only(false);
+        }
+    } log_guard(json_mode);
+
+    std::string trace_path_str;
+    std::string baseline_path_str;
+    std::string entity_filter;
+    std::optional<stratum::runtime::GameplayEventCategory> category_filter;
+    std::optional<uint64_t> from_tick;
+    std::optional<uint64_t> to_tick;
+    std::string state_tag_filter;
+    bool do_diff = false;
+    bool do_why_failed = false;
+    std::string export_repro_dir;
+    std::string bundle_name = "repro_bundle";
+    std::string scene_path_str;
+    std::string replay_path_str;
+    uint32_t max_results = 256u;
+
+    auto fail_dbg = [&](std::string_view code, std::string_view message) -> int {
+        if (json_mode) {
+            JsonValue err = JsonValue::make_object();
+            err.set("ok", false);
+            err.set("command", "debug-trace");
+            err.set("trace", trace_path_str);
+            err.set("error_code", std::string(code));
+            err.set("error", std::string(message));
+            std::puts(stratum::scene::dump_json(err, 2).c_str());
+            std::fflush(stdout);
+        } else {
+            std::fprintf(stderr, "debug-trace error (%.*s): %.*s\n",
+                         static_cast<int>(code.size()), code.data(),
+                         static_cast<int>(message.size()), message.data());
+        }
+        return 1;
+    };
+
+    auto parse_u64_arg = [](std::string_view sv, uint64_t& out) -> bool {
+        if (sv.empty()) return false;
+        uint64_t v = 0ULL;
+        const auto [p, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+        if (ec != std::errc{} || p != sv.data() + sv.size()) return false;
+        out = v;
+        return true;
+    };
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        if (a == "--json") {
+            continue;
+        } else if (a == "--help" || a == "-h") {
+            std::fprintf(stdout,
+                "Usage: stratum debug-trace --trace <a.sttrace> [options]\n"
+                "  --trace <path>          Actual .sttrace file (required)\n"
+                "  --baseline <path>       Expected baseline .sttrace file\n"
+                "  --entity <name>         Filter timeline / trace specific entity\n"
+                "  --category <cat>        Filter by GameplayEventCategory\n"
+                "  --from-tick <N>         Inclusive start tick\n"
+                "  --to-tick <N>           Inclusive end tick\n"
+                "  --tag <substr>          Filter by state_tag/detail substring\n"
+                "  --max-results <N>       Maximum returned events/samples in [1, 4096] (default 256)\n"
+                "  --diff                  Diff --baseline vs --trace\n"
+                "  --why-failed            Run backward root-cause failure analysis\n"
+                "  --export-repro <dir>    Export minimal deterministic zero-host-path repro bundle\n"
+                "  --bundle-name <name>    Optional bundle identifier (default repro_bundle)\n"
+                "  --scene <path>          Optional .stscene to include in repro bundle\n"
+                "  --replay <path>         Optional .streplay/.strep to include in repro bundle\n"
+                "  --json                  Emit pure JSON on stdout (logs diverted to stderr)\n");
+            return 0;
+        } else if (a == "--trace" && i + 1 < argc) {
+            trace_path_str = argv[++i];
+            if (trace_path_str.empty()) return fail_dbg("invalid_argument", "--trace requires a non-empty path");
+        } else if (a == "--baseline" && i + 1 < argc) {
+            baseline_path_str = argv[++i];
+            if (baseline_path_str.empty()) return fail_dbg("invalid_argument", "--baseline requires a non-empty path");
+        } else if (a == "--entity" && i + 1 < argc) {
+            entity_filter = argv[++i];
+            if (entity_filter.empty()) return fail_dbg("invalid_argument", "--entity requires a non-empty name");
+        } else if (a == "--category" && i + 1 < argc) {
+            const std::string_view cs = argv[++i];
+            auto cat = stratum::runtime::parse_gameplay_event_category(cs);
+            if (!cat.has_value()) {
+                return fail_dbg("invalid_argument", "Unknown --category: " + std::string(cs));
+            }
+            category_filter = *cat;
+        } else if (a == "--from-tick" && i + 1 < argc) {
+            uint64_t v = 0ULL;
+            if (!parse_u64_arg(argv[++i], v)) {
+                return fail_dbg("invalid_argument", "Invalid --from-tick (expected uint64)");
+            }
+            from_tick = v;
+        } else if (a == "--to-tick" && i + 1 < argc) {
+            uint64_t v = 0ULL;
+            if (!parse_u64_arg(argv[++i], v)) {
+                return fail_dbg("invalid_argument", "Invalid --to-tick (expected uint64)");
+            }
+            to_tick = v;
+        } else if (a == "--tag" && i + 1 < argc) {
+            state_tag_filter = argv[++i];
+            if (state_tag_filter.empty()) return fail_dbg("invalid_argument", "--tag requires a non-empty value");
+        } else if (a == "--max-results" && i + 1 < argc) {
+            uint64_t v = 0ULL;
+            if (!parse_u64_arg(argv[++i], v) || v == 0ULL || v > 4096ULL) {
+                return fail_dbg("invalid_argument", "Invalid --max-results (expected integer in [1, 4096])");
+            }
+            max_results = static_cast<uint32_t>(v);
+        } else if (a == "--diff") {
+            do_diff = true;
+        } else if (a == "--why-failed") {
+            do_why_failed = true;
+        } else if (a == "--export-repro" && i + 1 < argc) {
+            export_repro_dir = argv[++i];
+            if (export_repro_dir.empty()) return fail_dbg("invalid_argument", "--export-repro requires a non-empty directory");
+        } else if (a == "--bundle-name" && i + 1 < argc) {
+            bundle_name = argv[++i];
+            if (bundle_name.empty()) return fail_dbg("invalid_argument", "--bundle-name requires a non-empty name");
+        } else if (a == "--scene" && i + 1 < argc) {
+            scene_path_str = argv[++i];
+            if (scene_path_str.empty()) return fail_dbg("invalid_argument", "--scene requires a non-empty path");
+        } else if (a == "--replay" && i + 1 < argc) {
+            replay_path_str = argv[++i];
+            if (replay_path_str.empty()) return fail_dbg("invalid_argument", "--replay requires a non-empty path");
+        } else {
+            return fail_dbg("invalid_argument", "Unknown or incomplete debug-trace option: " + std::string(a));
+        }
+    }
+
+    if (trace_path_str.empty()) {
+        return fail_dbg("invalid_argument", "Missing required --trace <file.sttrace>");
+    }
+    if (from_tick.has_value() && to_tick.has_value() && *from_tick > *to_tick) {
+        return fail_dbg("invalid_argument", "--from-tick must be <= --to-tick");
+    }
+    if (do_diff && baseline_path_str.empty()) {
+        return fail_dbg("invalid_argument", "--diff requires --baseline <expected.sttrace>");
+    }
+
+    JsonValue out = JsonValue::make_object();
+    std::string human_summary;
+    {
+        auto actual_res = stratum::runtime::load_gameplay_trace_file(std::filesystem::path(trace_path_str));
+        if (!actual_res) {
+            return fail_dbg(stratum::to_string(actual_res.error().code), actual_res.error().message);
+        }
+        const stratum::runtime::GameplayTrace& actual = *actual_res;
+
+        std::optional<stratum::runtime::GameplayTrace> baseline_opt;
+        if (!baseline_path_str.empty()) {
+            auto base_res = stratum::runtime::load_gameplay_trace_file(std::filesystem::path(baseline_path_str));
+            if (!base_res) {
+                return fail_dbg(stratum::to_string(base_res.error().code), base_res.error().message);
+            }
+            baseline_opt = std::move(*base_res);
+        }
+
+        out.set("ok", true);
+        out.set("command", "debug-trace");
+        out.set("trace", trace_path_str);
+        if (!baseline_path_str.empty()) {
+            out.set("baseline", baseline_path_str);
+        }
+        out.set("metadata", stratum::runtime::gameplay_trace_metadata_to_json(actual.meta));
+
+        // Timeline query
+        stratum::runtime::TimelineQuery tq{};
+        tq.from_tick = from_tick;
+        tq.to_tick = to_tick;
+        tq.category = category_filter;
+        tq.entity_name = entity_filter;
+        tq.state_tag_contains = state_tag_filter;
+        tq.max_results = max_results;
+        auto tq_res = stratum::runtime::query_timeline(actual, tq);
+        if (!tq_res) {
+            return fail_dbg(stratum::to_string(tq_res.error().code), tq_res.error().message);
+        }
+        out.set("timeline", stratum::runtime::timeline_query_result_to_json(*tq_res));
+
+        // Entity trace when --entity specified
+        if (!entity_filter.empty()) {
+            stratum::runtime::EntityTraceQuery eq{};
+            eq.entity_name = entity_filter;
+            eq.from_tick = from_tick;
+            eq.to_tick = to_tick;
+            eq.category = category_filter;
+            eq.max_results = max_results;
+            auto eq_res = stratum::runtime::query_entity_trace(actual, eq);
+            if (!eq_res) {
+                return fail_dbg(stratum::to_string(eq_res.error().code), eq_res.error().message);
+            }
+            out.set("entity_trace", stratum::runtime::entity_trace_result_to_json(*eq_res));
+        }
+
+        std::optional<stratum::runtime::TraceDivergenceDiff> diff_opt;
+        if (do_diff && baseline_opt.has_value()) {
+            diff_opt = stratum::runtime::diff_gameplay_traces(*baseline_opt, actual);
+            out.set("diff", stratum::runtime::trace_divergence_diff_to_json(*diff_opt));
+        }
+
+        std::optional<stratum::runtime::CausalAnalysisResult> why_opt;
+        if (do_why_failed) {
+            stratum::runtime::WhyFailedQuery wq{};
+            wq.target_entity = entity_filter;
+            wq.failure_tag = state_tag_filter;
+            why_opt = stratum::runtime::analyze_why_failed(
+                actual, baseline_opt ? &(*baseline_opt) : nullptr, wq);
+            out.set("why_failed", stratum::runtime::causal_analysis_to_json(*why_opt));
+        }
+
+        if (!export_repro_dir.empty()) {
+            stratum::runtime::ReproBundleRequest breq{};
+            breq.out_dir = std::filesystem::path(export_repro_dir);
+            breq.bundle_name = bundle_name;
+            breq.actual_trace = &actual;
+            breq.expected_trace = baseline_opt ? &(*baseline_opt) : nullptr;
+            breq.diff = diff_opt ? &(*diff_opt) : nullptr;
+            breq.analysis = why_opt ? &(*why_opt) : nullptr;
+            breq.analysis_query.target_entity = entity_filter;
+            breq.analysis_query.failure_tag = state_tag_filter;
+            if (!scene_path_str.empty()) breq.scene_file_path = std::filesystem::path(scene_path_str);
+            if (!replay_path_str.empty()) breq.replay_file_path = std::filesystem::path(replay_path_str);
+
+            auto bres = stratum::runtime::export_repro_bundle(breq);
+            if (!bres) {
+                return fail_dbg(stratum::to_string(bres.error().code), bres.error().message);
+            }
+            JsonValue bj = JsonValue::make_object();
+            bj.set("out_dir", export_repro_dir);
+            bj.set("manifest_path", bres->manifest_path.string());
+            bj.set("total_bytes_written", bres->total_bytes_written);
+            bj.set("actual_final_state_hash", std::format("0x{:016x}", bres->actual_final_state_hash));
+            if (bres->first_divergent_tick.has_value()) {
+                bj.set("first_divergent_tick", *bres->first_divergent_tick);
+            } else {
+                bj.set("first_divergent_tick", JsonValue::make_null());
+            }
+            bj.set("top_root_cause", bres->top_root_cause_summary);
+            JsonValue rfiles = JsonValue::make_array();
+            for (const std::string& rf : bres->relative_files) rfiles.push_back(rf);
+            bj.set("relative_files", std::move(rfiles));
+            out.set("repro_bundle", std::move(bj));
+        }
+
+        human_summary = std::format(
+            "debug-trace: session='{}' ticks={} events={} checkpoints={} outcome='{}'",
+            actual.meta.session_name,
+            actual.meta.total_ticks,
+            tq_res->total_matching_events,
+            tq_res->total_matching_checkpoints,
+            actual.meta.outcome_tag);
+        if (diff_opt.has_value()) {
+            human_summary += "\n  diff: " + diff_opt->summary;
+        }
+        if (why_opt.has_value()) {
+            human_summary += "\n  why_failed: " + why_opt->failure_summary;
+            if (!why_opt->hypotheses.empty()) {
+                human_summary += "\n  top_cause: " + why_opt->hypotheses.front().summary;
+            }
+        }
+        if (!export_repro_dir.empty()) {
+            human_summary += "\n  repro_bundle: " + export_repro_dir;
+        }
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+    out.set("live_bytes", live_bytes);
+    if (json_mode) {
+        std::puts(stratum::scene::dump_json(out, 2).c_str());
+        std::fflush(stdout);
+    } else {
+        std::fprintf(stdout, "%s\n", human_summary.c_str());
+    }
+    if (live_bytes != 0ULL) {
+        std::fprintf(stderr, "Memory leak detected after debug-trace: %llu bytes live\n",
+                     static_cast<unsigned long long>(live_bytes));
+        return 1;
+    }
+    return 0;
+}
+
 int cmd_pcg_generate(int argc, char** argv) {
     bool json_out = false;
     for (int i = 2; i < argc; ++i) {
@@ -8657,6 +8957,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "vfx-inspect") {
         return cmd_vfx_inspect(sub_argc, sub_argv);
+    }
+
+    if (cmd == "debug-trace") {
+        return cmd_debug_trace(sub_argc, sub_argv);
     }
 
     if (!global_plugins.empty()) {

@@ -175,6 +175,7 @@ STRATUM_TEST(relocated_cpu_sdk_second_standalone_game_e2e) {
         std::error_code ec;
         STRATUM_EXPECT_TRUE(fs::is_directory(cmake_dir, ec));
         STRATUM_EXPECT_TRUE(fs::is_regular_file(sdk_moved / "include" / "stratum" / "runtime" / "engine_runtime.hpp", ec));
+        STRATUM_EXPECT_TRUE(fs::is_regular_file(sdk_moved / "include" / "stratum" / "runtime" / "gameplay_debugger.hpp", ec));
         STRATUM_EXPECT_TRUE(fs::is_regular_file(sdk_moved / "include" / "stratum" / "network" / "impairment.hpp", ec));
         STRATUM_EXPECT_TRUE(fs::is_regular_file(sdk_moved / "include" / "stratum" / "network" / "scale_load_harness.hpp", ec));
         const fs::path installed_cli =
@@ -531,6 +532,106 @@ STRATUM_TEST(relocated_cpu_sdk_second_standalone_game_e2e) {
             const auto* passed = nrep->find("passed");
             STRATUM_EXPECT_TRUE(passed && passed->is_bool() && !passed->bool_val);
         }
+    }
+
+    // 7b. Live P2 Rank 19 Gameplay Debugger on Relocated-SDK Solaris Vanguard:
+    //     clean winning trace vs tick-69 missed grapple input -> installed SDK CLI diff + why_failed + repro replay!
+    {
+        const fs::path installed_cli =
+            sdk_moved / "bin" / (std::string("stratum") + std::string(core::os_executable_extension()));
+        const fs::path clean_tr = work.path / "solaris_clean.sttrace";
+        const fs::path fail_tr = work.path / "solaris_fail_t69.sttrace";
+        const fs::path fail_rep = work.path / "solaris_fail_t69.streplay";
+        const fs::path solaris_repro = work.path / "solaris_repro_bundle";
+
+        std::string c_out;
+        auto c_rc = core::os_run_process(
+            game_exe,
+            {
+                "--headless", "--backend", "software",
+                "--width", "160", "--height", "90",
+                "--sim-ticks", "180",
+                "--verify-completion",
+                "--debug-trace", clean_tr.string()
+            },
+            &c_out,
+            unrelated_cwd);
+        STRATUM_EXPECT_TRUE(c_rc.has_value() && *c_rc == 0);
+        STRATUM_EXPECT_TRUE(c_out.find("victory=true") != std::string::npos);
+
+        std::string f_out;
+        auto f_rc = core::os_run_process(
+            game_exe,
+            {
+                "--headless", "--backend", "software",
+                "--width", "160", "--height", "90",
+                "--sim-ticks", "180",
+                "--debug-trace", fail_tr.string(),
+                "--debug-fault-tick", "69",
+                "--replay-out", fail_rep.string()
+            },
+            &f_out,
+            unrelated_cwd);
+        STRATUM_EXPECT_TRUE(f_rc.has_value() && *f_rc == 0);
+        STRATUM_EXPECT_TRUE(f_out.find("victory=false") != std::string::npos);
+
+        std::string cli_out;
+        auto cli_rc = core::os_run_process(
+            installed_cli,
+            {
+                "debug-trace",
+                "--trace", fail_tr.string(),
+                "--baseline", clean_tr.string(),
+                "--entity", "VanguardMech",
+                "--diff",
+                "--why-failed",
+                "--export-repro", solaris_repro.string(),
+                "--replay", fail_rep.string(),
+                "--json"
+            },
+            &cli_out,
+            unrelated_cwd);
+        if (!cli_rc.has_value() || *cli_rc != 0) {
+            std::fprintf(stderr, "Installed SDK CLI debug-trace failed (rc=%d):\n%s\n",
+                         cli_rc.has_value() ? *cli_rc : -1, cli_out.c_str());
+        }
+        STRATUM_EXPECT_TRUE(cli_rc.has_value() && *cli_rc == 0);
+        auto parsed = scene::parse_json(cli_out);
+        STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_object());
+        if (parsed) {
+            STRATUM_EXPECT_TRUE(parsed->find("ok") && parsed->find("ok")->bool_val);
+            const auto* dj = parsed->find("diff");
+            STRATUM_EXPECT_TRUE(dj && dj->find("first_divergent_tick")->number_val == 69.0);
+            const auto* wj = parsed->find("why_failed");
+            STRATUM_EXPECT_TRUE(wj && wj->find("failure_detected")->bool_val);
+            const auto* hyps = wj ? wj->find("hypotheses") : nullptr;
+            STRATUM_EXPECT_TRUE(hyps && hyps->is_array() && !hyps->array_val.empty());
+            if (hyps && !hyps->array_val.empty()) {
+                STRATUM_EXPECT_EQ(hyps->array_val[0].find("tick")->number_val, 69.0);
+                STRATUM_EXPECT_EQ(hyps->array_val[0].find("category")->string_val, std::string("Input"));
+            }
+        }
+
+        // Verify zero host absolute paths inside exported Solaris repro_manifest.json
+        const std::string mtxt = read_text_file(solaris_repro / "repro_manifest.json");
+        STRATUM_EXPECT_FALSE(contains_path_token(mtxt, src_dir));
+        STRATUM_EXPECT_FALSE(contains_path_token(mtxt, bin_dir));
+        STRATUM_EXPECT_FALSE(contains_path_token(mtxt, work.path));
+
+        // Replay repro bundle input_replay.strep on relocated Solaris Vanguard -> exact failing hash!
+        std::string r_out;
+        auto r_rc = core::os_run_process(
+            game_exe,
+            {
+                "--headless", "--backend", "software",
+                "--width", "160", "--height", "90",
+                "--replay-in", (solaris_repro / "input_replay.strep").string()
+            },
+            &r_out,
+            unrelated_cwd);
+        STRATUM_EXPECT_TRUE(r_rc.has_value() && *r_rc == 0);
+        STRATUM_EXPECT_TRUE(r_out.find("replay_ok=true") != std::string::npos);
+        STRATUM_EXPECT_TRUE(r_out.find("live_bytes=0") != std::string::npos);
     }
 
     // 8. Standalone Packaged & Relocated Launch (copy bundle, DELETE build/src/SDK, run from unrelated CWD!)

@@ -94,6 +94,7 @@ jobs:
           ctest --test-dir build-cpu -N | grep -q "test_large_world_coords_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_destruction_env_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_vfx_authoring_cpu"
+          ctest --test-dir build-cpu -N | grep -q "test_gameplay_debugger_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_multiplayer_impairment"
           ctest --test-dir build-cpu -N | grep -q "test_multiplayer_scale_load"
           ctest --test-dir build-cpu -N | grep -q "test_plugin"
@@ -198,6 +199,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_large_world_coords_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_destruction_env_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_vfx_authoring_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_gameplay_debugger_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_multiplayer_impairment"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_multiplayer_scale_load"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
@@ -354,6 +356,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_large_world_coords_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_destruction_env_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_vfx_authoring_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_gameplay_debugger_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_multiplayer_impairment"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_multiplayer_scale_load"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
@@ -599,6 +602,7 @@ jobs:
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_large_world_coords_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_destruction_env_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_vfx_authoring_cpu"
+          ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_gameplay_debugger_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_destruction_env_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_vfx_authoring_gpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_multiplayer_impairment"
@@ -678,6 +682,7 @@ jobs:
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_large_world_coords_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_destruction_env_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_vfx_authoring_cpu" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_gameplay_debugger_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_multiplayer_impairment" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_multiplayer_scale_load" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_plugin" || exit /b 1
@@ -770,6 +775,7 @@ jobs:
           ctest --preset macos-release -N | grep -q "test_large_world_coords_cpu"
           ctest --preset macos-release -N | grep -q "test_destruction_env_cpu"
           ctest --preset macos-release -N | grep -q "test_vfx_authoring_cpu"
+          ctest --preset macos-release -N | grep -q "test_gameplay_debugger_cpu"
           ctest --preset macos-release -N | grep -q "test_multiplayer_impairment"
           ctest --preset macos-release -N | grep -q "test_multiplayer_scale_load"
           ctest --preset macos-release -N | grep -q "test_crash_reporter"

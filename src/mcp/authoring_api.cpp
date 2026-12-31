@@ -3270,6 +3270,8 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
         p.set("paused", make_schema_prop("boolean", "Pause/unpause simulation clock"));
         p.set("target_tick", make_schema_prop("integer", "Optional hard fixed-tick ceiling (simulation never advances past this tick)"));
         p.set("record_replay", make_schema_prop("string", "Optional output .streplay path to record deterministic simulation replay"));
+        p.set("enable_gameplay_debugger", make_schema_prop("boolean", "Enable opt-in causal gameplay trace recording during Play mode (default false, zero overhead when off)"));
+        p.set("gameplay_debugger_cap", make_schema_prop("integer", "Optional event ring capacity in [1, 65536] when enable_gameplay_debugger is true (default 4096)"));
         defs.push_back({"runtime.play", "Enter or exit isolated Play mode without mutating the authoring SceneDocument", make_tool_schema(std::move(p))});
     }
     {
@@ -3537,6 +3539,70 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     }
     {
         JsonValue p = JsonValue::make_object();
+        p.set("entity", make_schema_prop("string", "Entity name to trace across checkpoints and causal events"));
+        p.set("trace_path", make_schema_prop("string", "Optional path to .sttrace file (defaults to active Play session trace when enabled)"));
+        p.set("trace_json", make_schema_prop("string", "Optional inline .sttrace JSON string"));
+        p.set("category", make_schema_prop("string", "Optional GameplayEventCategory filter (Input|PhysicsContact|Trigger|CombatHit|AiTransition|AnimState|MotionWarp|Destruction|NetworkSnapshot|SaveLoad|AssertionFailure|Custom)"));
+        p.set("from_tick", make_schema_prop("integer", "Optional inclusive start fixed tick"));
+        p.set("to_tick", make_schema_prop("integer", "Optional inclusive end fixed tick"));
+        p.set("max_results", make_schema_prop("integer", "Maximum returned samples and events in [1, 4096] (default 256)"));
+        defs.push_back({"debug.trace_entity", "Trace an entity's chronological WorldCoord3 pose/velocity timeline and causal gameplay events across ticks", make_tool_schema(std::move(p), {"entity"})});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("trace_path", make_schema_prop("string", "Optional path to .sttrace file (defaults to active Play session trace when enabled)"));
+        p.set("trace_json", make_schema_prop("string", "Optional inline .sttrace JSON string"));
+        p.set("entity", make_schema_prop("string", "Optional entity name filter (matches entity_name or peer_entity_name)"));
+        p.set("category", make_schema_prop("string", "Optional GameplayEventCategory filter"));
+        p.set("state_tag_contains", make_schema_prop("string", "Optional case-insensitive substring filter on state_tag/detail"));
+        p.set("from_tick", make_schema_prop("integer", "Optional inclusive start fixed tick"));
+        p.set("to_tick", make_schema_prop("integer", "Optional inclusive end fixed tick"));
+        p.set("max_results", make_schema_prop("integer", "Maximum returned events in [1, 4096] (default 256)"));
+        p.set("include_checkpoints", make_schema_prop("boolean", "Include per-tick entity checkpoints in range (default false)"));
+        defs.push_back({"debug.timeline_query", "Query structured causal gameplay events and optional tick checkpoints by tick range, entity, category, or state tag", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("expected_trace_path", make_schema_prop("string", "Path to expected baseline .sttrace file"));
+        p.set("expected_trace_json", make_schema_prop("string", "Inline expected baseline .sttrace JSON string"));
+        p.set("actual_trace_path", make_schema_prop("string", "Optional path to actual .sttrace file (defaults to active Play session trace when enabled)"));
+        p.set("actual_trace_json", make_schema_prop("string", "Optional inline actual .sttrace JSON string"));
+        p.set("pos_epsilon_m", make_schema_prop("number", "Position delta threshold in meters in [0, 1000] (default 0.0001)"));
+        p.set("vel_epsilon_mps", make_schema_prop("number", "Velocity delta threshold in m/s in [0, 1000] (default 0.001)"));
+        p.set("context_window_ticks", make_schema_prop("integer", "Ticks around first_divergent_tick to include in deltas in [0, 1000] (default 8)"));
+        p.set("max_deltas", make_schema_prop("integer", "Maximum entity/event divergence entries returned in [1, 2048] (default 256)"));
+        defs.push_back({"debug.state_diff", "Diff expected vs actual gameplay traces to pinpoint exact first_divergent_tick, state_hash mismatch, entity pose/velocity/tag deltas, and missing/extra causal events", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("actual_trace_path", make_schema_prop("string", "Optional path to failing .sttrace file (defaults to active Play session trace when enabled)"));
+        p.set("actual_trace_json", make_schema_prop("string", "Optional inline failing .sttrace JSON string"));
+        p.set("expected_trace_path", make_schema_prop("string", "Optional path to expected baseline .sttrace file for baseline-guided causal attribution"));
+        p.set("expected_trace_json", make_schema_prop("string", "Optional inline expected baseline .sttrace JSON string"));
+        p.set("target_entity", make_schema_prop("string", "Optional target entity name to focus root-cause analysis"));
+        p.set("failure_tag", make_schema_prop("string", "Optional failure state_tag or detail substring to anchor analysis"));
+        p.set("failure_tick", make_schema_prop("integer", "Optional explicit failure tick anchor"));
+        p.set("max_hypotheses", make_schema_prop("integer", "Maximum ranked hypotheses in [1, 32] (default 5)"));
+        defs.push_back({"debug.why_failed", "Walk backward from an assertion failure, defeat, or divergence through the causal event ring (and optional baseline diff) to produce ranked RootCauseHypothesis diagnostics", make_tool_schema(std::move(p))});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
+        p.set("out_dir", make_schema_prop("string", "Output directory for minimal deterministic repro bundle (strictly validated: no '..' or symlink escapes)"));
+        p.set("bundle_name", make_schema_prop("string", "Optional bundle identifier (alphanumeric/._- only; default 'repro_bundle')"));
+        p.set("actual_trace_path", make_schema_prop("string", "Optional path to actual .sttrace file (defaults to active Play session trace when enabled)"));
+        p.set("actual_trace_json", make_schema_prop("string", "Optional inline actual .sttrace JSON string"));
+        p.set("expected_trace_path", make_schema_prop("string", "Optional path to expected baseline .sttrace file"));
+        p.set("expected_trace_json", make_schema_prop("string", "Optional inline expected baseline .sttrace JSON string"));
+        p.set("scene_path", make_schema_prop("string", "Optional .stscene path to include as scene.stscene"));
+        p.set("replay_path", make_schema_prop("string", "Optional .streplay/.strep path to include as input_replay.strep"));
+        p.set("include_active_scene", make_schema_prop("boolean", "Include serialized active authoring scene when scene_path is omitted (default true)"));
+        p.set("target_entity", make_schema_prop("string", "Optional entity filter for embedded causal_analysis.json"));
+        p.set("failure_tag", make_schema_prop("string", "Optional failure tag filter for embedded causal_analysis.json"));
+        p.set("failure_tick", make_schema_prop("integer", "Optional explicit failure tick for embedded causal_analysis.json"));
+        defs.push_back({"debug.repro_bundle", "Export a minimal deterministic zero-host-path repro bundle (repro_manifest.json, actual_trace.sttrace, optional expected_trace.sttrace, scene.stscene, input_replay.strep, divergence_diff.json, causal_analysis.json)", make_tool_schema(std::move(p), {"out_dir"})});
+    }
+    {
+        JsonValue p = JsonValue::make_object();
         p.set("component", make_schema_prop("string", "Optional exact component name or short_name filter"));
         p.set("category", make_schema_prop("string", "Optional component category filter (e.g. Core, Rendering, Physics, Lighting, Plugin)"));
         p.set("plugin_only", make_schema_prop("boolean", "Return only dynamically registered plugin components (default false)"));
@@ -3562,7 +3628,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
 }
 
 bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
-    static constexpr std::array<std::string_view, 34> kTools = {
+    static constexpr std::array<std::string_view, 39> kTools = {
         "scene.query", "scene.patch", "scene.diff", "scene.rollback",
         "asset.import", "asset.export_gltf", "asset.reimport_diff", "asset.query",
         "runtime.play", "runtime.step", "runtime.inspect",
@@ -3573,6 +3639,8 @@ bool AuthoringSession::is_known_tool(std::string_view tool_name) noexcept {
         "material.inspect", "material.debug",
         "sequence.inspect", "sequence.edit",
         "vfx.inspect", "vfx.edit",
+        "debug.trace_entity", "debug.timeline_query", "debug.state_diff",
+        "debug.why_failed", "debug.repro_bundle",
         "schema.components", "diagnostic.snapshot"
     };
     return std::find(kTools.begin(), kTools.end(), tool_name) != kTools.end();
@@ -3644,6 +3712,11 @@ Result<JsonValue> AuthoringSession::call_tool(std::string_view tool_name, const 
     if (tool_name == "sequence.edit") return tool_sequence_edit(a);
     if (tool_name == "vfx.inspect") return tool_vfx_inspect(a);
     if (tool_name == "vfx.edit") return tool_vfx_edit(a);
+    if (tool_name == "debug.trace_entity") return tool_debug_trace_entity(a);
+    if (tool_name == "debug.timeline_query") return tool_debug_timeline_query(a);
+    if (tool_name == "debug.state_diff") return tool_debug_state_diff(a);
+    if (tool_name == "debug.why_failed") return tool_debug_why_failed(a);
+    if (tool_name == "debug.repro_bundle") return tool_debug_repro_bundle(a);
     if (tool_name == "schema.components") return tool_schema_components(a);
     if (tool_name == "diagnostic.snapshot") return tool_diagnostic_snapshot(a);
 
@@ -4603,6 +4676,10 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
     bool restart = false;
     bool auto_step_cc = true;
     bool play_seq = true;
+    bool enable_gameplay_debugger = false;
+    bool enable_gameplay_debugger_specified = false;
+    uint32_t gameplay_debugger_cap = runtime::kDefaultEventRingCapacity;
+    bool gameplay_debugger_cap_specified = false;
     uint64_t seed = 0ULL;
     std::string replay_path_str;
     std::string playback_replay_str;
@@ -4685,6 +4762,22 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'play_sequence' (expected boolean)"));
         }
     }
+    if (const auto* v = args.find("enable_gameplay_debugger")) {
+        if (!try_get_bool(v, enable_gameplay_debugger)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'enable_gameplay_debugger' (expected boolean)"));
+        }
+        enable_gameplay_debugger_specified = true;
+    }
+    if (const auto* v = args.find("gameplay_debugger_cap")) {
+        if (!try_get_u32(v, gameplay_debugger_cap) ||
+            gameplay_debugger_cap == 0u ||
+            gameplay_debugger_cap > runtime::kMaxEventRingCapacity) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                "Invalid 'gameplay_debugger_cap' (expected integer in [1, 65536])"));
+        }
+        gameplay_debugger_cap_specified = true;
+    }
     bool target_tick_specified = false;
     std::optional<uint64_t> target_tick_opt;
     if (const auto* v = args.find("target_tick")) {
@@ -4727,6 +4820,18 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
                 play_.session.clear_target_tick();
             }
         }
+        if (gameplay_debugger_cap_specified) {
+            runtime::GameplayDebuggerConfig dcfg = play_.session.gameplay_debugger().config();
+            dcfg.enabled = enable_gameplay_debugger_specified
+                ? enable_gameplay_debugger
+                : play_.session.is_gameplay_debugger_enabled();
+            dcfg.event_ring_capacity = gameplay_debugger_cap;
+            if (auto dst = play_.session.configure_gameplay_debugger(dcfg); !dst) {
+                return std::unexpected(dst.error());
+            }
+        } else if (enable_gameplay_debugger_specified) {
+            play_.session.set_gameplay_debugger_enabled(enable_gameplay_debugger);
+        }
         play_.time_scale = static_cast<double>(play_.session.clock().time_scale());
         play_.paused = play_.session.clock().is_paused();
 
@@ -4739,6 +4844,7 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
         out.set("sim_time", play_.session.clock().sim_time());
         out.set("entity_count", static_cast<uint64_t>(play_.session.entity_map().entities.size()));
         out.set("character_controller_count", static_cast<uint64_t>(play_.session.character_controllers().size()));
+        out.set("gameplay_debugger_enabled", play_.session.is_gameplay_debugger_enabled());
         out.set("authoring_preserved", true);
         return out;
     }
@@ -4771,6 +4877,15 @@ Result<JsonValue> AuthoringSession::tool_runtime_play(const JsonValue& args) {
     if (auto st = play_.session.init(scfg); !st) {
         play_.reset();
         return std::unexpected(st.error());
+    }
+    if (enable_gameplay_debugger_specified || gameplay_debugger_cap_specified) {
+        runtime::GameplayDebuggerConfig dcfg{};
+        dcfg.enabled = enable_gameplay_debugger_specified ? enable_gameplay_debugger : true;
+        dcfg.event_ring_capacity = gameplay_debugger_cap;
+        if (auto dst = play_.session.configure_gameplay_debugger(dcfg); !dst) {
+            play_.reset();
+            return std::unexpected(dst.error());
+        }
     }
     if (edit_assets_.asset_database() != nullptr) {
         play_.session.assets().set_asset_database(edit_assets_.asset_database());
@@ -10460,6 +10575,559 @@ Result<JsonValue> AuthoringSession::tool_vfx_edit(const JsonValue& args) {
     if (auto parsed_doc = scene::parse_json(particles::serialize_stvfx_json(working, false))) {
         out.set("asset", std::move(*parsed_doc));
     }
+    return out;
+}
+
+// ============================================================================
+// Tools 35..39: AI-Assisted Gameplay Debugging (`debug.*`, P2 Rank 19)
+// ============================================================================
+
+namespace {
+
+[[nodiscard]] Status validate_mcp_debug_path(std::string_view path_str, std::string_view param_name) {
+    if (path_str.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            std::format("'{}' must be a non-empty path string", param_name)));
+    }
+    for (unsigned char c : path_str) {
+        if (c < 0x20u || c == 0x7Fu) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                std::format("'{}' contains disallowed control characters", param_name)));
+        }
+    }
+#if !defined(_WIN32)
+    if (path_str.find('\\') != std::string_view::npos || path_str.find(':') != std::string_view::npos) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            std::format("'{}' forbids '\\' and ':' characters", param_name)));
+    }
+#else
+    if (path_str.starts_with("\\\\") || path_str.starts_with("//")) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            std::format("'{}' forbids UNC paths", param_name)));
+    }
+    const size_t first_colon = path_str.find(':');
+    if (first_colon != std::string_view::npos) {
+        const bool valid_drive = (first_colon == 1u) &&
+            std::isalpha(static_cast<unsigned char>(path_str[0])) &&
+            path_str.size() >= 3u && (path_str[2] == '\\' || path_str[2] == '/');
+        if (!valid_drive || path_str.find(':', first_colon + 1u) != std::string_view::npos) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                std::format("'{}' has invalid drive/colon syntax", param_name)));
+        }
+    }
+#endif
+    size_t pos = 0u;
+    while (pos < path_str.size()) {
+        const size_t sep = path_str.find_first_of("/\\", pos);
+        const std::string_view seg = (sep == std::string_view::npos)
+            ? path_str.substr(pos)
+            : path_str.substr(pos, sep - pos);
+        if (seg == "..") {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                std::format("'{}' forbids path traversal ('..')", param_name)));
+        }
+        if (sep == std::string_view::npos) break;
+        pos = sep + 1u;
+    }
+    return {};
+}
+
+[[nodiscard]] Status parse_opt_debug_json_arg(const JsonValue& args,
+                                              std::string_view key,
+                                              std::string_view tool_name,
+                                              std::string& out_val,
+                                              bool& out_present) {
+    out_present = false;
+    if (const auto* v = args.find(key)) {
+        if (!try_get_str(v, out_val) || out_val.empty()) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                std::format("{} '{}' must be a non-empty string", tool_name, key)));
+        }
+        out_present = true;
+    }
+    return {};
+}
+
+[[nodiscard]] Status parse_opt_debug_path_arg(const JsonValue& args,
+                                              std::string_view key,
+                                              std::string_view tool_name,
+                                              std::string& out_val,
+                                              bool& out_present) {
+    out_present = false;
+    if (const auto* v = args.find(key)) {
+        if (!try_get_str(v, out_val)) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                std::format("{} '{}' must be a string", tool_name, key)));
+        }
+        if (auto st = validate_mcp_debug_path(out_val, key); !st) return st;
+        out_present = true;
+    }
+    return {};
+}
+
+} // namespace
+
+Result<JsonValue> AuthoringSession::tool_debug_trace_entity(const JsonValue& args) {
+    std::string entity_name;
+    if (!try_get_str(args.find("entity"), entity_name) || entity_name.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "debug.trace_entity requires non-empty string 'entity'"));
+    }
+
+    std::string trace_path_str;
+    std::string trace_json_str;
+    bool has_trace_path = false;
+    bool has_trace_json = false;
+    if (auto st = parse_opt_debug_path_arg(args, "trace_path", "debug.trace_entity", trace_path_str, has_trace_path); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_debug_json_arg(args, "trace_json", "debug.trace_entity", trace_json_str, has_trace_json); !st) {
+        return std::unexpected(st.error());
+    }
+    if (has_trace_path && has_trace_json) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "debug.trace_entity accepts only one of 'trace_path' or 'trace_json'"));
+    }
+
+    runtime::EntityTraceQuery q{};
+    q.entity_name = entity_name;
+    if (const auto* v = args.find("category")) {
+        std::string cat_str;
+        if (!try_get_str(v, cat_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.trace_entity 'category' must be string"));
+        }
+        auto cat = runtime::parse_gameplay_event_category(cat_str);
+        if (!cat.has_value()) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument, "Unknown gameplay event category: '" + cat_str + "'"));
+        }
+        q.category = *cat;
+    }
+    if (const auto* v = args.find("from_tick")) {
+        uint64_t t = 0ULL;
+        if (!try_get_u64(v, t)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.trace_entity 'from_tick' must be uint64"));
+        }
+        q.from_tick = t;
+    }
+    if (const auto* v = args.find("to_tick")) {
+        uint64_t t = 0ULL;
+        if (!try_get_u64(v, t)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.trace_entity 'to_tick' must be uint64"));
+        }
+        q.to_tick = t;
+    }
+    if (q.from_tick.has_value() && q.to_tick.has_value() && *q.from_tick > *q.to_tick) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.trace_entity 'from_tick' must be <= 'to_tick'"));
+    }
+    if (const auto* v = args.find("max_results")) {
+        uint32_t mr = 0u;
+        if (!try_get_u32(v, mr) || mr == 0u || mr > 4096u) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument, "debug.trace_entity 'max_results' must be in [1, 4096]"));
+        }
+        q.max_results = mr;
+    }
+
+    runtime::GameplayTrace trace{};
+    if (!trace_json_str.empty()) {
+        auto parsed = runtime::parse_gameplay_trace_json(trace_json_str);
+        if (!parsed) return std::unexpected(parsed.error());
+        trace = std::move(*parsed);
+    } else if (!trace_path_str.empty()) {
+        const std::filesystem::path raw(trace_path_str);
+        const std::filesystem::path full = (raw.is_absolute() || project_dir_.empty())
+            ? raw : (project_dir_ / raw);
+        auto loaded = runtime::load_gameplay_trace_file(full);
+        if (!loaded) return std::unexpected(loaded.error());
+        trace = std::move(*loaded);
+    } else if (play_.active && play_.session.is_gameplay_debugger_enabled()) {
+        trace = play_.session.export_gameplay_trace();
+    } else {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "debug.trace_entity requires 'trace_path', 'trace_json', or active Play mode with enable_gameplay_debugger=true"));
+    }
+
+    auto res = runtime::query_entity_trace(trace, q);
+    if (!res) return std::unexpected(res.error());
+    return runtime::entity_trace_result_to_json(*res);
+}
+
+Result<JsonValue> AuthoringSession::tool_debug_timeline_query(const JsonValue& args) {
+    std::string trace_path_str;
+    std::string trace_json_str;
+    bool has_trace_path = false;
+    bool has_trace_json = false;
+    if (auto st = parse_opt_debug_path_arg(args, "trace_path", "debug.timeline_query", trace_path_str, has_trace_path); !st) {
+        return std::unexpected(st.error());
+    }
+    if (auto st = parse_opt_debug_json_arg(args, "trace_json", "debug.timeline_query", trace_json_str, has_trace_json); !st) {
+        return std::unexpected(st.error());
+    }
+    if (has_trace_path && has_trace_json) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "debug.timeline_query accepts only one of 'trace_path' or 'trace_json'"));
+    }
+
+    runtime::TimelineQuery q{};
+    if (const auto* v = args.find("entity")) {
+        if (!try_get_str(v, q.entity_name)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.timeline_query 'entity' must be string"));
+        }
+    }
+    if (const auto* v = args.find("category")) {
+        std::string cat_str;
+        if (!try_get_str(v, cat_str)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.timeline_query 'category' must be string"));
+        }
+        auto cat = runtime::parse_gameplay_event_category(cat_str);
+        if (!cat.has_value()) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument, "Unknown gameplay event category: '" + cat_str + "'"));
+        }
+        q.category = *cat;
+    }
+    if (const auto* v = args.find("state_tag_contains")) {
+        if (!try_get_str(v, q.state_tag_contains)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.timeline_query 'state_tag_contains' must be string"));
+        }
+    }
+    if (const auto* v = args.find("from_tick")) {
+        uint64_t t = 0ULL;
+        if (!try_get_u64(v, t)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.timeline_query 'from_tick' must be uint64"));
+        }
+        q.from_tick = t;
+    }
+    if (const auto* v = args.find("to_tick")) {
+        uint64_t t = 0ULL;
+        if (!try_get_u64(v, t)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.timeline_query 'to_tick' must be uint64"));
+        }
+        q.to_tick = t;
+    }
+    if (q.from_tick.has_value() && q.to_tick.has_value() && *q.from_tick > *q.to_tick) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.timeline_query 'from_tick' must be <= 'to_tick'"));
+    }
+    if (const auto* v = args.find("max_results")) {
+        uint32_t mr = 0u;
+        if (!try_get_u32(v, mr) || mr == 0u || mr > 4096u) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument, "debug.timeline_query 'max_results' must be in [1, 4096]"));
+        }
+        q.max_results = mr;
+    }
+    if (const auto* v = args.find("include_checkpoints")) {
+        if (!try_get_bool(v, q.include_checkpoints)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.timeline_query 'include_checkpoints' must be boolean"));
+        }
+    }
+
+    runtime::GameplayTrace trace{};
+    if (!trace_json_str.empty()) {
+        auto parsed = runtime::parse_gameplay_trace_json(trace_json_str);
+        if (!parsed) return std::unexpected(parsed.error());
+        trace = std::move(*parsed);
+    } else if (!trace_path_str.empty()) {
+        const std::filesystem::path raw(trace_path_str);
+        const std::filesystem::path full = (raw.is_absolute() || project_dir_.empty())
+            ? raw : (project_dir_ / raw);
+        auto loaded = runtime::load_gameplay_trace_file(full);
+        if (!loaded) return std::unexpected(loaded.error());
+        trace = std::move(*loaded);
+    } else if (play_.active && play_.session.is_gameplay_debugger_enabled()) {
+        trace = play_.session.export_gameplay_trace();
+    } else {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "debug.timeline_query requires 'trace_path', 'trace_json', or active Play mode with enable_gameplay_debugger=true"));
+    }
+
+    auto res = runtime::query_timeline(trace, q);
+    if (!res) return std::unexpected(res.error());
+    return runtime::timeline_query_result_to_json(*res);
+}
+
+Result<JsonValue> AuthoringSession::tool_debug_state_diff(const JsonValue& args) {
+    std::string exp_path_str, exp_json_str, act_path_str, act_json_str;
+    bool has_exp_path = false, has_exp_json = false, has_act_path = false, has_act_json = false;
+    if (auto st = parse_opt_debug_path_arg(args, "expected_trace_path", "debug.state_diff", exp_path_str, has_exp_path); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_debug_json_arg(args, "expected_trace_json", "debug.state_diff", exp_json_str, has_exp_json); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_debug_path_arg(args, "actual_trace_path", "debug.state_diff", act_path_str, has_act_path); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_debug_json_arg(args, "actual_trace_json", "debug.state_diff", act_json_str, has_act_json); !st) return std::unexpected(st.error());
+    if ((has_exp_path && has_exp_json) || (has_act_path && has_act_json)) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "debug.state_diff accepts path or json per side, not both"));
+    }
+
+    runtime::TraceDiffOptions opts{};
+    if (const auto* v = args.find("pos_epsilon_m")) {
+        if (!try_get_f64(v, opts.pos_epsilon_m) || opts.pos_epsilon_m < 0.0 || opts.pos_epsilon_m > 1000.0) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.state_diff 'pos_epsilon_m' must be in [0, 1000]"));
+        }
+    }
+    if (const auto* v = args.find("vel_epsilon_mps")) {
+        if (!try_get_f32(v, opts.vel_epsilon_mps) || opts.vel_epsilon_mps < 0.0f || opts.vel_epsilon_mps > 1000.0f) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.state_diff 'vel_epsilon_mps' must be in [0, 1000]"));
+        }
+    }
+    if (const auto* v = args.find("context_window_ticks")) {
+        uint32_t w = 0u;
+        if (!try_get_u32(v, w) || w > 1000u) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.state_diff 'context_window_ticks' must be in [0, 1000]"));
+        }
+        opts.context_window_ticks = static_cast<uint64_t>(w);
+    }
+    if (const auto* v = args.find("max_deltas")) {
+        if (!try_get_u32(v, opts.max_deltas) || opts.max_deltas == 0u || opts.max_deltas > 2048u) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.state_diff 'max_deltas' must be in [1, 2048]"));
+        }
+    }
+
+    runtime::GameplayTrace expected{};
+    if (!exp_json_str.empty()) {
+        auto parsed = runtime::parse_gameplay_trace_json(exp_json_str);
+        if (!parsed) return std::unexpected(parsed.error());
+        expected = std::move(*parsed);
+    } else if (!exp_path_str.empty()) {
+        const std::filesystem::path raw(exp_path_str);
+        const std::filesystem::path full = (raw.is_absolute() || project_dir_.empty())
+            ? raw : (project_dir_ / raw);
+        auto loaded = runtime::load_gameplay_trace_file(full);
+        if (!loaded) return std::unexpected(loaded.error());
+        expected = std::move(*loaded);
+    } else {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "debug.state_diff requires 'expected_trace_path' or 'expected_trace_json'"));
+    }
+
+    runtime::GameplayTrace actual{};
+    if (!act_json_str.empty()) {
+        auto parsed = runtime::parse_gameplay_trace_json(act_json_str);
+        if (!parsed) return std::unexpected(parsed.error());
+        actual = std::move(*parsed);
+    } else if (!act_path_str.empty()) {
+        const std::filesystem::path raw(act_path_str);
+        const std::filesystem::path full = (raw.is_absolute() || project_dir_.empty())
+            ? raw : (project_dir_ / raw);
+        auto loaded = runtime::load_gameplay_trace_file(full);
+        if (!loaded) return std::unexpected(loaded.error());
+        actual = std::move(*loaded);
+    } else if (play_.active && play_.session.is_gameplay_debugger_enabled()) {
+        actual = play_.session.export_gameplay_trace();
+    } else {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "debug.state_diff requires 'actual_trace_path', 'actual_trace_json', or active Play mode with enable_gameplay_debugger=true"));
+    }
+
+    const runtime::TraceDivergenceDiff diff = runtime::diff_gameplay_traces(expected, actual, opts);
+    return runtime::trace_divergence_diff_to_json(diff);
+}
+
+Result<JsonValue> AuthoringSession::tool_debug_why_failed(const JsonValue& args) {
+    std::string act_path_str, act_json_str, exp_path_str, exp_json_str;
+    bool has_act_path = false, has_act_json = false, has_exp_path = false, has_exp_json = false;
+    if (auto st = parse_opt_debug_path_arg(args, "actual_trace_path", "debug.why_failed", act_path_str, has_act_path); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_debug_json_arg(args, "actual_trace_json", "debug.why_failed", act_json_str, has_act_json); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_debug_path_arg(args, "expected_trace_path", "debug.why_failed", exp_path_str, has_exp_path); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_debug_json_arg(args, "expected_trace_json", "debug.why_failed", exp_json_str, has_exp_json); !st) return std::unexpected(st.error());
+    if ((has_act_path && has_act_json) || (has_exp_path && has_exp_json)) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "debug.why_failed accepts path or json per side, not both"));
+    }
+
+    runtime::WhyFailedQuery q{};
+    if (const auto* v = args.find("target_entity")) {
+        if (!try_get_str(v, q.target_entity)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.why_failed 'target_entity' must be string"));
+        }
+    }
+    if (const auto* v = args.find("failure_tag")) {
+        if (!try_get_str(v, q.failure_tag)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.why_failed 'failure_tag' must be string"));
+        }
+    }
+    if (const auto* v = args.find("failure_tick")) {
+        uint64_t t = 0ULL;
+        if (!try_get_u64(v, t)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.why_failed 'failure_tick' must be uint64"));
+        }
+        q.failure_tick = t;
+    }
+    if (const auto* v = args.find("max_hypotheses")) {
+        if (!try_get_u32(v, q.max_hypotheses) || q.max_hypotheses == 0u || q.max_hypotheses > 32u) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument, "debug.why_failed 'max_hypotheses' must be in [1, 32]"));
+        }
+    }
+
+    runtime::GameplayTrace actual{};
+    if (!act_json_str.empty()) {
+        auto parsed = runtime::parse_gameplay_trace_json(act_json_str);
+        if (!parsed) return std::unexpected(parsed.error());
+        actual = std::move(*parsed);
+    } else if (!act_path_str.empty()) {
+        const std::filesystem::path raw(act_path_str);
+        const std::filesystem::path full = (raw.is_absolute() || project_dir_.empty())
+            ? raw : (project_dir_ / raw);
+        auto loaded = runtime::load_gameplay_trace_file(full);
+        if (!loaded) return std::unexpected(loaded.error());
+        actual = std::move(*loaded);
+    } else if (play_.active && play_.session.is_gameplay_debugger_enabled()) {
+        actual = play_.session.export_gameplay_trace();
+    } else {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "debug.why_failed requires 'actual_trace_path', 'actual_trace_json', or active Play mode with enable_gameplay_debugger=true"));
+    }
+
+    std::optional<runtime::GameplayTrace> expected_opt;
+    if (!exp_json_str.empty()) {
+        auto parsed = runtime::parse_gameplay_trace_json(exp_json_str);
+        if (!parsed) return std::unexpected(parsed.error());
+        expected_opt = std::move(*parsed);
+    } else if (!exp_path_str.empty()) {
+        const std::filesystem::path raw(exp_path_str);
+        const std::filesystem::path full = (raw.is_absolute() || project_dir_.empty())
+            ? raw : (project_dir_ / raw);
+        auto loaded = runtime::load_gameplay_trace_file(full);
+        if (!loaded) return std::unexpected(loaded.error());
+        expected_opt = std::move(*loaded);
+    }
+
+    const runtime::CausalAnalysisResult analysis = runtime::analyze_why_failed(
+        actual, expected_opt ? &(*expected_opt) : nullptr, q);
+    return runtime::causal_analysis_to_json(analysis);
+}
+
+Result<JsonValue> AuthoringSession::tool_debug_repro_bundle(const JsonValue& args) {
+    std::string out_dir_str;
+    if (!try_get_str(args.find("out_dir"), out_dir_str) || out_dir_str.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "debug.repro_bundle requires non-empty string 'out_dir'"));
+    }
+    if (auto st = validate_mcp_debug_path(out_dir_str, "out_dir"); !st) {
+        return std::unexpected(st.error());
+    }
+
+    std::string bundle_name = "repro_bundle";
+    if (const auto* v = args.find("bundle_name")) {
+        if (!try_get_str(v, bundle_name) || bundle_name.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.repro_bundle 'bundle_name' must be non-empty string"));
+        }
+    }
+
+    std::string act_path_str, act_json_str, exp_path_str, exp_json_str, scene_path_str, replay_path_str;
+    bool has_act_path = false, has_act_json = false, has_exp_path = false, has_exp_json = false;
+    bool has_scene_path = false, has_replay_path = false;
+    bool include_active_scene = true;
+    if (auto st = parse_opt_debug_path_arg(args, "actual_trace_path", "debug.repro_bundle", act_path_str, has_act_path); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_debug_json_arg(args, "actual_trace_json", "debug.repro_bundle", act_json_str, has_act_json); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_debug_path_arg(args, "expected_trace_path", "debug.repro_bundle", exp_path_str, has_exp_path); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_debug_json_arg(args, "expected_trace_json", "debug.repro_bundle", exp_json_str, has_exp_json); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_debug_path_arg(args, "scene_path", "debug.repro_bundle", scene_path_str, has_scene_path); !st) return std::unexpected(st.error());
+    if (auto st = parse_opt_debug_path_arg(args, "replay_path", "debug.repro_bundle", replay_path_str, has_replay_path); !st) return std::unexpected(st.error());
+    if (const auto* v = args.find("include_active_scene")) {
+        if (!try_get_bool(v, include_active_scene)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'include_active_scene'"));
+    }
+    if ((has_act_path && has_act_json) || (has_exp_path && has_exp_json)) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "debug.repro_bundle accepts path or json per side, not both"));
+    }
+
+    runtime::WhyFailedQuery q{};
+    if (const auto* v = args.find("target_entity")) {
+        if (!try_get_str(v, q.target_entity)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'target_entity'"));
+    }
+    if (const auto* v = args.find("failure_tag")) {
+        if (!try_get_str(v, q.failure_tag)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'failure_tag'"));
+    }
+    if (const auto* v = args.find("failure_tick")) {
+        uint64_t t = 0ULL;
+        if (!try_get_u64(v, t)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid 'failure_tick'"));
+        q.failure_tick = t;
+    }
+
+    auto resolve_p = [&](const std::string& s) -> std::filesystem::path {
+        const std::filesystem::path raw(s);
+        return (raw.is_absolute() || project_dir_.empty()) ? raw : (project_dir_ / raw);
+    };
+
+    runtime::GameplayTrace actual{};
+    if (!act_json_str.empty()) {
+        auto parsed = runtime::parse_gameplay_trace_json(act_json_str);
+        if (!parsed) return std::unexpected(parsed.error());
+        actual = std::move(*parsed);
+    } else if (!act_path_str.empty()) {
+        auto loaded = runtime::load_gameplay_trace_file(resolve_p(act_path_str));
+        if (!loaded) return std::unexpected(loaded.error());
+        actual = std::move(*loaded);
+    } else if (play_.active && play_.session.is_gameplay_debugger_enabled()) {
+        actual = play_.session.export_gameplay_trace();
+    } else {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument,
+            "debug.repro_bundle requires 'actual_trace_path', 'actual_trace_json', or active Play mode with enable_gameplay_debugger=true"));
+    }
+
+    std::optional<runtime::GameplayTrace> expected_opt;
+    if (!exp_json_str.empty()) {
+        auto parsed = runtime::parse_gameplay_trace_json(exp_json_str);
+        if (!parsed) return std::unexpected(parsed.error());
+        expected_opt = std::move(*parsed);
+    } else if (!exp_path_str.empty()) {
+        auto loaded = runtime::load_gameplay_trace_file(resolve_p(exp_path_str));
+        if (!loaded) return std::unexpected(loaded.error());
+        expected_opt = std::move(*loaded);
+    }
+
+    runtime::ReproBundleRequest req{};
+    req.out_dir = resolve_p(out_dir_str);
+    req.bundle_name = bundle_name;
+    req.actual_trace = &actual;
+    req.expected_trace = expected_opt ? &(*expected_opt) : nullptr;
+    req.analysis_query = q;
+    if (has_scene_path) {
+        req.scene_file_path = resolve_p(scene_path_str);
+    } else if (include_active_scene && !doc_.entities.empty()) {
+        req.scene_stscene_text = scene::format_stscene(doc_);
+    }
+    if (has_replay_path) {
+        req.replay_file_path = resolve_p(replay_path_str);
+    } else if (play_.active && play_.replay_recorder.is_recording()) {
+        req.replay_data = play_.replay_recorder.data();
+    }
+
+    auto bres = runtime::export_repro_bundle(req);
+    if (!bres) return std::unexpected(bres.error());
+
+    JsonValue out = JsonValue::make_object();
+    out.set("ok", true);
+    out.set("bundle_name", bundle_name);
+    out.set("out_dir", req.out_dir.string());
+    out.set("manifest_path", bres->manifest_path.string());
+    out.set("total_bytes_written", bres->total_bytes_written);
+    out.set("actual_final_state_hash", std::format("0x{:016x}", bres->actual_final_state_hash));
+    if (bres->first_divergent_tick.has_value()) {
+        out.set("first_divergent_tick", *bres->first_divergent_tick);
+    } else {
+        out.set("first_divergent_tick", JsonValue::make_null());
+    }
+    out.set("top_root_cause", bres->top_root_cause_summary);
+    JsonValue files_arr = JsonValue::make_array();
+    for (const std::string& rf : bres->relative_files) {
+        files_arr.push_back(rf);
+    }
+    out.set("relative_files", std::move(files_arr));
     return out;
 }
 

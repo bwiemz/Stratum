@@ -692,10 +692,7 @@ void apply_tick_input(const ReplayTickInput& input,
     }
 }
 
-Status save_replay(const std::filesystem::path& path, const ReplayData& data) {
-    if (path.empty()) {
-        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Replay path is empty"));
-    }
+Result<std::vector<uint8_t>> serialize_replay_bytes(const ReplayData& data) {
     if (!std::isfinite(data.header.fixed_dt) ||
         data.header.fixed_dt < SimulationClock::kMinFixedDt ||
         data.header.fixed_dt > SimulationClock::kMaxFixedDt) {
@@ -746,9 +743,9 @@ Status save_replay(const std::filesystem::path& path, const ReplayData& data) {
         write_u8(buf, t.mouse_pressed);
         write_u8(buf, t.mouse_released);
 
-        if (auto st = write_u16_list(t.keys_held); !st) return st;
-        if (auto st = write_u16_list(t.keys_pressed); !st) return st;
-        if (auto st = write_u16_list(t.keys_released); !st) return st;
+        if (auto st = write_u16_list(t.keys_held); !st) return std::unexpected(st.error());
+        if (auto st = write_u16_list(t.keys_pressed); !st) return std::unexpected(st.error());
+        if (auto st = write_u16_list(t.keys_released); !st) return std::unexpected(st.error());
         write_u8(buf, t.key_mods);
         if (t.text_input.size() > kMaxReplayTextBytes) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Replay text_input exceeds limit"));
@@ -798,6 +795,18 @@ Status save_replay(const std::filesystem::path& path, const ReplayData& data) {
         write_u64_le(buf, cp.tick);
         write_u64_le(buf, cp.state_hash);
     }
+    return buf;
+}
+
+Status save_replay(const std::filesystem::path& path, const ReplayData& data) {
+    if (path.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Replay path is empty"));
+    }
+    auto bytes_res = serialize_replay_bytes(data);
+    if (!bytes_res) {
+        return std::unexpected(bytes_res.error());
+    }
+    const std::vector<uint8_t>& buf = *bytes_res;
 
     std::error_code ec;
     if (path.has_parent_path()) {

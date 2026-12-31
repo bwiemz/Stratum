@@ -563,9 +563,9 @@ scene "VfxDepScene" {
     }
 #endif
 
-    // 3. MCP vfx.inspect & vfx.edit (34 built-in tools + atomic reject on cycle!)
+    // 3. MCP vfx.inspect & vfx.edit (39 built-in tools + atomic reject on cycle!)
     {
-        STRATUM_EXPECT_EQ(mcp::AuthoringSession::tool_definitions().size(), 34u);
+        STRATUM_EXPECT_EQ(mcp::AuthoringSession::tool_definitions().size(), 39u);
         STRATUM_EXPECT_TRUE(mcp::AuthoringSession::is_known_tool("vfx.inspect"));
         STRATUM_EXPECT_TRUE(mcp::AuthoringSession::is_known_tool("vfx.edit"));
 

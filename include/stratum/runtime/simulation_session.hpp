@@ -21,6 +21,7 @@
 #include "stratum/platform/input.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
 #include "stratum/runtime/fixed_step_clock.hpp"
+#include "stratum/runtime/gameplay_debugger.hpp"
 #include "stratum/runtime/input_buffer.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/sequence_player.hpp"
@@ -346,6 +347,28 @@ public:
                                                std::optional<uint64_t> expected_seed = std::nullopt);
     [[nodiscard]] Status verify_active_replay_complete(bool allow_empty_checkpoints = false);
 
+    // --- P2 Rank 19: Zero-Overhead Opt-In AI-Assisted Gameplay Debugger ---
+    [[nodiscard]] GameplayDebugger& gameplay_debugger() noexcept { return gameplay_debugger_; }
+    [[nodiscard]] const GameplayDebugger& gameplay_debugger() const noexcept { return gameplay_debugger_; }
+    [[nodiscard]] Status configure_gameplay_debugger(const GameplayDebuggerConfig& cfg);
+    void set_gameplay_debugger_enabled(bool enabled) noexcept;
+    [[nodiscard]] bool is_gameplay_debugger_enabled() const noexcept { return gameplay_debugger_.is_enabled(); }
+    uint64_t record_gameplay_event(GameplayEventCategory category,
+                                   ecs::Entity entity,
+                                   std::string_view state_tag,
+                                   std::string_view detail = {},
+                                   float value_f32 = 0.0f,
+                                   ecs::Entity peer = ecs::Entity::null(),
+                                   std::optional<Vec3> local_pos_override = std::nullopt);
+    uint64_t record_gameplay_event_named(GameplayEventCategory category,
+                                         std::string_view entity_name,
+                                         std::string_view state_tag,
+                                         std::string_view detail = {},
+                                         float value_f32 = 0.0f,
+                                         std::string_view peer_name = {},
+                                         WorldCoord3 world_pos = {});
+    [[nodiscard]] GameplayTrace export_gameplay_trace() const;
+
     // --- Particles, AnimGraphs, Sequences, World Partitioning & Plugins ---
     void trigger_particle_burst(ecs::Entity entity, uint32_t count);
 
@@ -611,10 +634,15 @@ private:
     void mix_headless_audio(float fixed_dt) noexcept;
     void sync_raw_input_from_buffer() noexcept;
     [[nodiscard]] std::string entity_name_for(ecs::Entity e) const;
+    void capture_gameplay_debug_inputs(uint64_t tick);
+    void capture_gameplay_debug_physics_events(uint64_t tick);
+    void capture_gameplay_debug_ai_and_anim_events(uint64_t tick);
+    void capture_gameplay_debug_checkpoint(uint64_t tick, double sim_time);
 
     SimulationSessionConfig config_{};
     SimulationClock clock_{};
     FixedStepInputBuffer input_buffer_{};
+    GameplayDebugger gameplay_debugger_{};
     ReplayRecorder* replay_recorder_ = nullptr;
     ReplayPlayer* replay_player_ = nullptr;
     bool replay_playback_active_ = false;

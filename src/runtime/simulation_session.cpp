@@ -915,6 +915,7 @@ void SimulationSession::reset_simulation_for_play() noexcept {
     propagate_rng_seed_to_subsystems();
     clock_.reset();
     clock_.set_paused(false);
+    gameplay_debugger_.reset();
     sync_deterministic_audio_mode();
 }
 
@@ -969,6 +970,7 @@ void SimulationSession::shutdown() noexcept {
     detach_world_partition();
     destruction_.clear(&world_, &physics_);
     env_interaction_.clear();
+    gameplay_debugger_.clear();
 
     if (ui_) {
         ui_->shutdown();
@@ -1286,10 +1288,31 @@ Result<world::DestructionImpactResult> SimulationSession::apply_destruction_impa
     float radius_m,
     float damage,
     float blast_impulse) {
-    return destruction_.apply_impact_damage(
+    auto res = destruction_.apply_impact_damage(
         entity, hit_world_pos, radius_m, damage, blast_impulse,
         world_, physics_, &assets_, navmesh_, nav_obstacles_,
         &env_interaction_, clock_.fixed_tick());
+    if (res.has_value() && gameplay_debugger_.is_enabled() &&
+        gameplay_debugger_.config().capture_destruction) [[unlikely]] {
+        const std::string tag = res->navmesh_breached_now
+            ? "fracture_nav_breach"
+            : ((res->chunks_collapsed_unsupported > 0u) ? "fracture_collapse" : "fracture");
+        const std::string detail = std::format(
+            "direct={} collapsed={} debris={} nav_breach={}",
+            res->chunks_fractured_direct,
+            res->chunks_collapsed_unsupported,
+            res->debris_spawned,
+            res->navmesh_breached_now ? "true" : "false");
+        (void)record_gameplay_event(
+            GameplayEventCategory::Destruction,
+            entity,
+            tag,
+            detail,
+            damage,
+            ecs::Entity::null(),
+            hit_world_pos);
+    }
+    return res;
 }
 
 uint64_t SimulationSession::compute_simulation_state_hash() const noexcept {
@@ -2167,6 +2190,10 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
         }
     }
 
+    if (gameplay_debugger_.is_enabled()) [[unlikely]] {
+        capture_gameplay_debug_inputs(tick);
+    }
+
     active_step_.cbs = &cbs;
     active_step_.plugin_host = cbs.plugin_host_ptr ? cbs.plugin_host_ptr : static_cast<void*>(this);
     active_step_.out_error = &out_error;
@@ -2198,6 +2225,8 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
         if (auto st = scheduler_.run_phase(ecs::SystemPhase::FixedPhysics,
                                            world_, fixed_dt, job_system_.get(), sim_time, tick); !st) {
             out_error = st.error();
+        } else if (gameplay_debugger_.is_enabled()) [[unlikely]] {
+            capture_gameplay_debug_physics_events(tick);
         }
     }
 
@@ -2213,6 +2242,9 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
             }
             if (config_.enable_particles) {
                 ++out_stats.particle_ticks;
+            }
+            if (gameplay_debugger_.is_enabled()) [[unlikely]] {
+                capture_gameplay_debug_ai_and_anim_events(tick);
             }
         }
     }
@@ -2231,7 +2263,10 @@ void SimulationSession::execute_fixed_substep(float fixed_dt,
         return;
     }
 
-    // 5. ReplayCheckpointRecord / ReplayCheckpointVerify
+    // 5. ReplayCheckpointRecord / ReplayCheckpointVerify / GameplayDebugger Checkpoint
+    if (gameplay_debugger_.is_enabled()) [[unlikely]] {
+        capture_gameplay_debug_checkpoint(tick, sim_time);
+    }
     if (replay_recorder_ && replay_recorder_->is_recording()) {
         replay_recorder_->record_checkpoint_if_due(tick, simulation_state_hash_context());
     }
@@ -3529,6 +3564,458 @@ Result<bool> SimulationSession::maybe_rebase_world_origin(Vec3 focus_local,
         *out_event = *res;
     }
     return true;
+}
+
+// ============================================================================
+// P2 Rank 19: Zero-Overhead Opt-In AI-Assisted Gameplay Debugger Hooks
+// ============================================================================
+
+namespace {
+
+[[nodiscard]] std::string_view action_id_name(platform::ActionId aid) noexcept {
+    switch (aid) {
+        case platform::ActionId::MoveForward:  return "MoveForward";
+        case platform::ActionId::MoveBackward: return "MoveBackward";
+        case platform::ActionId::MoveLeft:     return "MoveLeft";
+        case platform::ActionId::MoveRight:    return "MoveRight";
+        case platform::ActionId::Jump:         return "Jump";
+        case platform::ActionId::Fire:         return "Fire";
+        case platform::ActionId::Boost:        return "Boost";
+        case platform::ActionId::Quit:         return "Quit";
+        case platform::ActionId::Custom0:      return "Custom0";
+        case platform::ActionId::Custom1:      return "Custom1";
+        case platform::ActionId::Count:        return "Unknown";
+    }
+    return "Unknown";
+}
+
+[[nodiscard]] std::string_view warp_status_name(animation::WarpEvaluationStatus st) noexcept {
+    switch (st) {
+        case animation::WarpEvaluationStatus::Inactive:      return "inactive";
+        case animation::WarpEvaluationStatus::Active:        return "active";
+        case animation::WarpEvaluationStatus::Completed:     return "completed";
+        case animation::WarpEvaluationStatus::Obstructed:    return "obstructed";
+        case animation::WarpEvaluationStatus::TargetMissing: return "target_missing";
+    }
+    return "inactive";
+}
+
+} // namespace
+
+Status SimulationSession::configure_gameplay_debugger(const GameplayDebuggerConfig& cfg) {
+    if (auto st = gameplay_debugger_.configure(cfg); !st) {
+        return st;
+    }
+    gameplay_debugger_.set_session_info(
+        scene_doc_.name.empty() ? std::string("SimulationSession") : scene_doc_.name,
+        scene_doc_.name,
+        active_scene_hash_,
+        rng_seed_,
+        clock_.fixed_dt());
+    return {};
+}
+
+void SimulationSession::set_gameplay_debugger_enabled(bool enabled) noexcept {
+    gameplay_debugger_.set_enabled(enabled);
+    if (enabled) {
+        gameplay_debugger_.set_session_info(
+            scene_doc_.name.empty() ? std::string("SimulationSession") : scene_doc_.name,
+            scene_doc_.name,
+            active_scene_hash_,
+            rng_seed_,
+            clock_.fixed_dt());
+    }
+}
+
+uint64_t SimulationSession::record_gameplay_event(GameplayEventCategory category,
+                                                  ecs::Entity entity,
+                                                  std::string_view state_tag,
+                                                  std::string_view detail,
+                                                  float value_f32,
+                                                  ecs::Entity peer,
+                                                  std::optional<Vec3> local_pos_override) {
+    if (!gameplay_debugger_.is_enabled()) [[likely]] {
+        return 0ULL;
+    }
+    GameplayEvent ev{};
+    ev.fixed_tick = clock_.fixed_tick();
+    ev.category = category;
+    ev.entity_id = entity.is_valid() ? entity.packed() : 0ULL;
+    ev.entity_name = entity.is_valid() ? entity_name_for(entity) : std::string{};
+    ev.peer_entity_name = peer.is_valid() ? entity_name_for(peer) : std::string{};
+    if (local_pos_override.has_value()) {
+        ev.world_pos = local_to_world_coord(*local_pos_override);
+    } else if (entity.is_valid() && world_.is_alive(entity)) {
+        if (const auto* tf = world_.get<ecs::TransformComponent>(entity)) {
+            ev.world_pos = local_to_world_coord(Vec3(tf->position));
+        }
+    }
+    ev.value_f32 = value_f32;
+    ev.state_tag = std::string(state_tag);
+    ev.detail = std::string(detail);
+    return gameplay_debugger_.record_event(std::move(ev));
+}
+
+uint64_t SimulationSession::record_gameplay_event_named(GameplayEventCategory category,
+                                                        std::string_view entity_name,
+                                                        std::string_view state_tag,
+                                                        std::string_view detail,
+                                                        float value_f32,
+                                                        std::string_view peer_name,
+                                                        WorldCoord3 world_pos) {
+    if (!gameplay_debugger_.is_enabled()) [[likely]] {
+        return 0ULL;
+    }
+    GameplayEvent ev{};
+    ev.fixed_tick = clock_.fixed_tick();
+    ev.category = category;
+    if (!entity_name.empty()) {
+        if (auto it = entity_map_.entities.find(std::string(entity_name));
+            it != entity_map_.entities.end() && world_.is_alive(it->second)) {
+            ev.entity_id = it->second.packed();
+        }
+    }
+    ev.entity_name = std::string(entity_name);
+    ev.peer_entity_name = std::string(peer_name);
+    ev.world_pos = world_pos;
+    ev.value_f32 = value_f32;
+    ev.state_tag = std::string(state_tag);
+    ev.detail = std::string(detail);
+    return gameplay_debugger_.record_event(std::move(ev));
+}
+
+GameplayTrace SimulationSession::export_gameplay_trace() const {
+    GameplayTrace trace = gameplay_debugger_.export_trace(
+        clock_.fixed_tick(),
+        compute_simulation_state_hash());
+    if (trace.meta.scene_name.empty()) {
+        trace.meta.scene_name = scene_doc_.name;
+    }
+    if (trace.meta.session_name.empty()) {
+        trace.meta.session_name = scene_doc_.name.empty() ? std::string("SimulationSession") : scene_doc_.name;
+    }
+    if (trace.meta.scene_hash == 0ULL) {
+        trace.meta.scene_hash = active_scene_hash_;
+    }
+    if (trace.meta.rng_seed == 0ULL) {
+        trace.meta.rng_seed = rng_seed_;
+    }
+    trace.meta.fixed_dt = clock_.fixed_dt();
+    return trace;
+}
+
+void SimulationSession::capture_gameplay_debug_inputs(uint64_t tick) {
+    if (!gameplay_debugger_.config().capture_inputs) {
+        return;
+    }
+    const uint32_t prev_bits = gameplay_debugger_.has_prev_action_bits()
+        ? gameplay_debugger_.prev_action_bits()
+        : 0u;
+    uint32_t cur_bits = 0u;
+    constexpr size_t kNumActions = static_cast<size_t>(platform::ActionId::Count);
+    for (size_t i = 0u; i < kNumActions; ++i) {
+        const auto aid = static_cast<platform::ActionId>(i);
+        const bool held = input_buffer_.is_pressed(aid);
+        const bool jp = input_buffer_.just_pressed(aid);
+        const bool jr = input_buffer_.just_released(aid);
+        const uint32_t bit = 1u << static_cast<uint32_t>(i);
+        const bool was_held = (prev_bits & bit) != 0u;
+        if (held) {
+            cur_bits |= bit;
+        }
+        const std::string_view aname = action_id_name(aid);
+        if (jp || (held && !was_held)) {
+            GameplayEvent ev{};
+            ev.fixed_tick = tick;
+            ev.category = GameplayEventCategory::Input;
+            ev.entity_name = "Input";
+            ev.value_f32 = 1.0f;
+            ev.state_tag = std::string("action:") + std::string(aname) + ":pressed";
+            ev.detail = std::string("Action ") + std::string(aname) + " pressed";
+            (void)gameplay_debugger_.record_event(std::move(ev));
+        } else if (jr || (!held && was_held)) {
+            GameplayEvent ev{};
+            ev.fixed_tick = tick;
+            ev.category = GameplayEventCategory::Input;
+            ev.entity_name = "Input";
+            ev.value_f32 = 0.0f;
+            ev.state_tag = std::string("action:") + std::string(aname) + ":released";
+            ev.detail = std::string("Action ") + std::string(aname) + " released";
+            (void)gameplay_debugger_.record_event(std::move(ev));
+        }
+    }
+    gameplay_debugger_.set_prev_action_bits(cur_bits);
+    gameplay_debugger_.set_has_prev_action_bits(true);
+
+    for (const SimulationEntityDrive& drv : pending_drives_) {
+        if (!drv.has_move_vel && !drv.has_force && !drv.has_impulse) continue;
+        GameplayEvent ev{};
+        ev.fixed_tick = tick;
+        ev.category = GameplayEventCategory::Input;
+        ev.entity_name = drv.entity;
+        if (drv.has_impulse) {
+            ev.state_tag = "drive:impulse";
+            ev.value_f32 = std::sqrt(drv.impulse.x * drv.impulse.x +
+                                     drv.impulse.y * drv.impulse.y +
+                                     drv.impulse.z * drv.impulse.z);
+            ev.detail = std::format("impulse=({:.3f},{:.3f},{:.3f})", drv.impulse.x, drv.impulse.y, drv.impulse.z);
+        } else if (drv.has_force) {
+            ev.state_tag = "drive:force";
+            ev.value_f32 = std::sqrt(drv.force.x * drv.force.x +
+                                     drv.force.y * drv.force.y +
+                                     drv.force.z * drv.force.z);
+            ev.detail = std::format("force=({:.3f},{:.3f},{:.3f})", drv.force.x, drv.force.y, drv.force.z);
+        } else {
+            ev.state_tag = "drive:move";
+            ev.value_f32 = std::sqrt(drv.move_vel.x * drv.move_vel.x +
+                                     drv.move_vel.y * drv.move_vel.y +
+                                     drv.move_vel.z * drv.move_vel.z);
+            ev.detail = std::format("move_vel=({:.3f},{:.3f},{:.3f})", drv.move_vel.x, drv.move_vel.y, drv.move_vel.z);
+        }
+        (void)gameplay_debugger_.record_event(std::move(ev));
+    }
+}
+
+void SimulationSession::capture_gameplay_debug_physics_events(uint64_t tick) {
+    if (!gameplay_debugger_.config().capture_physics) {
+        return;
+    }
+    auto record_contact = [&](const physics::ContactEvent& ce) {
+        if (ce.type != physics::ContactEventType::Enter) {
+            return;
+        }
+        GameplayEvent ev{};
+        ev.fixed_tick = tick;
+        ev.category = ce.is_trigger ? GameplayEventCategory::Trigger
+                                    : GameplayEventCategory::PhysicsContact;
+        ev.entity_id = ce.entity_a.is_valid() ? ce.entity_a.packed() : 0ULL;
+        ev.entity_name = ce.entity_a.is_valid() ? entity_name_for(ce.entity_a) : std::string{};
+        ev.peer_entity_name = ce.entity_b.is_valid() ? entity_name_for(ce.entity_b) : std::string{};
+        ev.world_pos = local_to_world_coord(ce.point);
+        ev.value_f32 = ce.impulse;
+        ev.state_tag = ce.is_trigger ? "trigger_enter" : "contact_enter";
+        ev.detail = ce.is_trigger
+            ? std::format("trigger {} <-> {}", ev.entity_name, ev.peer_entity_name)
+            : std::format("contact {} <-> {} impulse={:.3f}", ev.entity_name, ev.peer_entity_name, ce.impulse);
+        (void)gameplay_debugger_.record_event(std::move(ev));
+    };
+
+    for (const physics::ContactEvent& ce : physics_.last_step_events()) {
+        record_contact(ce);
+    }
+    if (config_.auto_step_character_controllers && !controllers_.empty()) {
+        std::vector<std::string> cc_names;
+        cc_names.reserve(controllers_.size());
+        for (const auto& [cname, _] : controllers_) cc_names.push_back(cname);
+        std::sort(cc_names.begin(), cc_names.end());
+        for (const std::string& cname : cc_names) {
+            const auto& cc = controllers_.at(cname);
+            if (cc.proxy_body() != physics::kInvalidBody && physics_.is_valid_body(cc.proxy_body())) {
+                continue;
+            }
+            for (const physics::ContactEvent& ce : cc.last_trigger_events()) {
+                record_contact(ce);
+            }
+        }
+    }
+}
+
+void SimulationSession::capture_gameplay_debug_ai_and_anim_events(uint64_t tick) {
+    const GameplayDebuggerConfig& cfg = gameplay_debugger_.config();
+
+    if (ai_ && cfg.capture_ai) {
+        std::vector<ecs::Entity> ai_ents;
+        world_.each<ecs::AiAgentComponent>([&](ecs::Entity e, const ecs::AiAgentComponent&) {
+            ai_ents.push_back(e);
+        });
+        std::sort(ai_ents.begin(), ai_ents.end(),
+                  [](ecs::Entity a, ecs::Entity b) { return a.packed() < b.packed(); });
+        for (ecs::Entity e : ai_ents) {
+            const auto* ag = ai_->get_agent(e);
+            if (!ag) continue;
+            const bool alerted = ag->blackboard.get_bool("alerted").value_or(false) ||
+                                 ag->blackboard.get_bool("has_target").value_or(false);
+            const std::string cur_state = std::string(ai::bt_status_name(ag->bt.last_status())) +
+                                          (alerted ? ":alert" : ":calm");
+            std::string prev_state;
+            if (gameplay_debugger_.update_ai_state(e.packed(), cur_state, prev_state)) {
+                GameplayEvent ev{};
+                ev.fixed_tick = tick;
+                ev.category = GameplayEventCategory::AiTransition;
+                ev.entity_id = e.packed();
+                ev.entity_name = entity_name_for(e);
+                if (const auto* tf = world_.get<ecs::TransformComponent>(e)) {
+                    ev.world_pos = local_to_world_coord(Vec3(tf->position));
+                }
+                ev.value_f32 = alerted ? 1.0f : 0.0f;
+                ev.state_tag = cur_state;
+                ev.detail = prev_state.empty()
+                    ? ("ai_init:" + cur_state)
+                    : (prev_state + " -> " + cur_state);
+                (void)gameplay_debugger_.record_event(std::move(ev));
+            }
+        }
+    }
+
+    if (anim_ && (cfg.capture_anim || cfg.capture_motion_warp)) {
+        std::vector<ecs::Entity> sk_ents;
+        world_.each<ecs::SkinnedMeshComponent>([&](ecs::Entity e, const ecs::SkinnedMeshComponent&) {
+            sk_ents.push_back(e);
+        });
+        std::sort(sk_ents.begin(), sk_ents.end(),
+                  [](ecs::Entity a, ecs::Entity b) { return a.packed() < b.packed(); });
+        for (ecs::Entity e : sk_ents) {
+            if (cfg.capture_anim) {
+                if (const auto* ag = anim_->get_anim_graph(e)) {
+                    const std::string_view sname = ag->active_state_name();
+                    if (!sname.empty()) {
+                        std::string prev_state;
+                        if (gameplay_debugger_.update_anim_state(e.packed(), sname, prev_state)) {
+                            GameplayEvent ev{};
+                            ev.fixed_tick = tick;
+                            ev.category = GameplayEventCategory::AnimState;
+                            ev.entity_id = e.packed();
+                            ev.entity_name = entity_name_for(e);
+                            if (const auto* tf = world_.get<ecs::TransformComponent>(e)) {
+                                ev.world_pos = local_to_world_coord(Vec3(tf->position));
+                            }
+                            ev.state_tag = std::string(sname);
+                            ev.detail = prev_state.empty()
+                                ? ("anim_init:" + std::string(sname))
+                                : (prev_state + " -> " + std::string(sname));
+                            (void)gameplay_debugger_.record_event(std::move(ev));
+                        }
+                    }
+                }
+            }
+            if (cfg.capture_motion_warp) {
+                if (const auto* mw = anim_->get_motion_warper(e)) {
+                    const auto& mst = mw->state();
+                    const std::string cur_warp = std::format(
+                        "{}:win={}",
+                        warp_status_name(mst.last_status),
+                        mst.active_window_index == UINT32_MAX ? -1 : static_cast<int32_t>(mst.active_window_index));
+                    std::string prev_warp;
+                    if (gameplay_debugger_.update_warp_state(e.packed(), cur_warp, prev_warp)) {
+                        GameplayEvent ev{};
+                        ev.fixed_tick = tick;
+                        ev.category = GameplayEventCategory::MotionWarp;
+                        ev.entity_id = e.packed();
+                        ev.entity_name = entity_name_for(e);
+                        if (const auto* tf = world_.get<ecs::TransformComponent>(e)) {
+                            ev.world_pos = local_to_world_coord(Vec3(tf->position));
+                        }
+                        ev.value_f32 = static_cast<float>(mst.completed_warps);
+                        ev.state_tag = std::string(warp_status_name(mst.last_status));
+                        ev.detail = prev_warp.empty() ? cur_warp : (prev_warp + " -> " + cur_warp);
+                        (void)gameplay_debugger_.record_event(std::move(ev));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void SimulationSession::capture_gameplay_debug_checkpoint(uint64_t tick, double sim_time) {
+    const GameplayDebuggerConfig& cfg = gameplay_debugger_.config();
+    const uint32_t interval = std::max(cfg.checkpoint_interval, 1u);
+    if ((tick % static_cast<uint64_t>(interval)) != 0ULL) {
+        return;
+    }
+
+    TickCheckpoint cp{};
+    cp.tick = tick;
+    cp.sim_time = sim_time;
+    cp.state_hash = compute_simulation_state_hash();
+
+    struct RankedEntity {
+        uint8_t priority = 2u;
+        std::string name;
+        ecs::Entity entity = ecs::Entity::null();
+    };
+    std::vector<RankedEntity> ranked;
+    world_.each<ecs::TransformComponent>([&](ecs::Entity e, const ecs::TransformComponent&) {
+        std::string ename = entity_name_for(e);
+        if (ename.empty()) return;
+        uint8_t prio = 2u;
+        if (world_.has<ecs::CharacterControllerComponent>(e) ||
+            world_.has<ecs::AiAgentComponent>(e) ||
+            world_.has<ecs::SkinnedMeshComponent>(e)) {
+            prio = 0u;
+        } else if (world_.has<ecs::RigidBodyDescComponent>(e) ||
+                   world_.has<ecs::ScriptComponent>(e)) {
+            prio = 1u;
+        }
+        ranked.push_back(RankedEntity{prio, std::move(ename), e});
+    });
+
+    std::sort(ranked.begin(), ranked.end(), [](const RankedEntity& a, const RankedEntity& b) {
+        if (a.priority != b.priority) return a.priority < b.priority;
+        if (a.name != b.name) return a.name < b.name;
+        return a.entity.packed() < b.entity.packed();
+    });
+
+    const size_t limit = std::min<size_t>(ranked.size(), static_cast<size_t>(cfg.max_entities_per_checkpoint));
+    cp.entities.reserve(limit);
+    const double inv_dt = 1.0 / std::max(clock_.fixed_dt() * static_cast<double>(interval), 1e-6);
+
+    for (size_t i = 0u; i < limit; ++i) {
+        const ecs::Entity e = ranked[i].entity;
+        const auto* tf = world_.get<ecs::TransformComponent>(e);
+        if (!tf) continue;
+
+        EntityCheckpointSample sample{};
+        sample.entity_id = e.packed();
+        sample.entity_name = ranked[i].name;
+        sample.world_pos = local_to_world_coord(Vec3(tf->position));
+
+        WorldCoord3 prev_pos{};
+        const bool had_prev = gameplay_debugger_.lookup_and_update_entity_pos(
+            e.packed(), sample.world_pos, prev_pos);
+
+        bool got_vel = false;
+        if (const auto* rb = world_.get<ecs::RigidBodyDescComponent>(e);
+            rb && physics_.is_valid_body(rb->body_handle)) {
+            const Vec3 lv = physics_.body_linear_velocity(rb->body_handle);
+            sample.velocity = lv.to_float3();
+            got_vel = true;
+        }
+        if (!got_vel && had_prev) {
+            sample.velocity = Float3{
+                static_cast<float>((sample.world_pos.x - prev_pos.x) * inv_dt),
+                static_cast<float>((sample.world_pos.y - prev_pos.y) * inv_dt),
+                static_cast<float>((sample.world_pos.z - prev_pos.z) * inv_dt)
+            };
+        }
+
+        // Compact entity state tag (anim / ai / cc / mesh visibility)
+        if (anim_) {
+            if (const auto* ag = anim_->get_anim_graph(e)) {
+                const std::string_view an = ag->active_state_name();
+                if (!an.empty()) sample.state_tag = std::string("anim:") + std::string(an);
+            }
+        }
+        if (sample.state_tag.empty() && ai_) {
+            if (const auto* ag = ai_->get_agent(e)) {
+                const bool alerted = ag->blackboard.get_bool("alerted").value_or(false);
+                sample.state_tag = std::string("ai:") + std::string(ai::bt_status_name(ag->bt.last_status())) +
+                                   (alerted ? ":alert" : ":calm");
+            }
+        }
+        if (sample.state_tag.empty()) {
+            if (const auto* mr = world_.get<ecs::MeshRendererComponent>(e); mr && !mr->visible) {
+                sample.state_tag = "hidden";
+            } else if (world_.has<ecs::CharacterControllerComponent>(e)) {
+                sample.state_tag = "character";
+            } else {
+                sample.state_tag = "active";
+            }
+        }
+
+        cp.entities.push_back(std::move(sample));
+    }
+
+    gameplay_debugger_.record_checkpoint(std::move(cp));
 }
 
 } // namespace stratum::runtime

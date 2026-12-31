@@ -186,6 +186,40 @@ public:
         return sim_.verify_active_replay_complete(allow_empty_checkpoints);
     }
 
+    // P2 Rank 19: Zero-Overhead Opt-In AI-Assisted Gameplay Debugger (CPU-only parity)
+    [[nodiscard]] GameplayDebugger& gameplay_debugger() noexcept { return sim_.gameplay_debugger(); }
+    [[nodiscard]] const GameplayDebugger& gameplay_debugger() const noexcept { return sim_.gameplay_debugger(); }
+    [[nodiscard]] Status configure_gameplay_debugger(const GameplayDebuggerConfig& cfg) {
+        return sim_.configure_gameplay_debugger(cfg);
+    }
+    void set_gameplay_debugger_enabled(bool enabled) noexcept {
+        sim_.set_gameplay_debugger_enabled(enabled);
+    }
+    [[nodiscard]] bool is_gameplay_debugger_enabled() const noexcept {
+        return sim_.is_gameplay_debugger_enabled();
+    }
+    uint64_t record_gameplay_event(GameplayEventCategory category,
+                                   ecs::Entity entity,
+                                   std::string_view state_tag,
+                                   std::string_view detail = {},
+                                   float value_f32 = 0.0f,
+                                   ecs::Entity peer = ecs::Entity::null(),
+                                   std::optional<Vec3> local_pos_override = std::nullopt) {
+        return sim_.record_gameplay_event(category, entity, state_tag, detail, value_f32, peer, local_pos_override);
+    }
+    uint64_t record_gameplay_event_named(GameplayEventCategory category,
+                                         std::string_view entity_name,
+                                         std::string_view state_tag,
+                                         std::string_view detail = {},
+                                         float value_f32 = 0.0f,
+                                         std::string_view peer_name = {},
+                                         WorldCoord3 world_pos = {}) {
+        return sim_.record_gameplay_event_named(category, entity_name, state_tag, detail, value_f32, peer_name, world_pos);
+    }
+    [[nodiscard]] GameplayTrace export_gameplay_trace() const {
+        return sim_.export_gameplay_trace();
+    }
+
     [[nodiscard]] Status load_scene_transactional(
         const std::filesystem::path& scene_path,
         SceneTransitionMode mode = SceneTransitionMode::ReplaceWorld,
@@ -659,6 +693,40 @@ public:
                                                std::optional<uint64_t> expected_scene_hash = std::nullopt,
                                                std::optional<uint64_t> expected_seed = std::nullopt);
     [[nodiscard]] Status verify_active_replay_complete(bool allow_empty_checkpoints = false);
+
+    // P2 Rank 19: Zero-Overhead Opt-In AI-Assisted Gameplay Debugger
+    [[nodiscard]] GameplayDebugger& gameplay_debugger() noexcept { return sim_.gameplay_debugger(); }
+    [[nodiscard]] const GameplayDebugger& gameplay_debugger() const noexcept { return sim_.gameplay_debugger(); }
+    [[nodiscard]] Status configure_gameplay_debugger(const GameplayDebuggerConfig& cfg) {
+        return sim_.configure_gameplay_debugger(cfg);
+    }
+    void set_gameplay_debugger_enabled(bool enabled) noexcept {
+        sim_.set_gameplay_debugger_enabled(enabled);
+    }
+    [[nodiscard]] bool is_gameplay_debugger_enabled() const noexcept {
+        return sim_.is_gameplay_debugger_enabled();
+    }
+    uint64_t record_gameplay_event(GameplayEventCategory category,
+                                   ecs::Entity entity,
+                                   std::string_view state_tag,
+                                   std::string_view detail = {},
+                                   float value_f32 = 0.0f,
+                                   ecs::Entity peer = ecs::Entity::null(),
+                                   std::optional<Vec3> local_pos_override = std::nullopt) {
+        return sim_.record_gameplay_event(category, entity, state_tag, detail, value_f32, peer, local_pos_override);
+    }
+    uint64_t record_gameplay_event_named(GameplayEventCategory category,
+                                         std::string_view entity_name,
+                                         std::string_view state_tag,
+                                         std::string_view detail = {},
+                                         float value_f32 = 0.0f,
+                                         std::string_view peer_name = {},
+                                         WorldCoord3 world_pos = {}) {
+        return sim_.record_gameplay_event_named(category, entity_name, state_tag, detail, value_f32, peer_name, world_pos);
+    }
+    [[nodiscard]] GameplayTrace export_gameplay_trace() const {
+        return sim_.export_gameplay_trace();
+    }
 
     // Two-phase transactional scene loading (Stage meshes/textures/skeletons/audio/scripts
     // before mutating active state; rollback cleanly with zero leaks on any error).

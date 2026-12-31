@@ -4046,6 +4046,13 @@ Result<scene::SaveRestoreResult> SimulationSession::apply_save_data(
     if (out_custom_bag) {
         *out_custom_bag = save.custom_bag;
     }
+    if (gameplay_debugger_.is_enabled() && gameplay_debugger_.config().capture_save_load) [[unlikely]] {
+        (void)record_gameplay_event_named(
+            GameplayEventCategory::SaveLoad,
+            "SimulationSession",
+            "save_restored",
+            std::format("tick={} scene={}", clock_.fixed_tick(), scene_doc_.name));
+    }
     return restore_res;
 }
 
@@ -4114,6 +4121,14 @@ Result<scene::SaveFallbackLoadResult> SimulationSession::load_from_slot_with_fal
             primary_err.code,
             "Primary save failed (" + primary_err.message +
                 ") and backup '" + bak_path.string() + "' failed (" + applied_bak.error().message + ")"));
+    }
+
+    if (gameplay_debugger_.is_enabled() && gameplay_debugger_.config().capture_save_load) [[unlikely]] {
+        (void)record_gameplay_event_named(
+            GameplayEventCategory::SaveLoad,
+            "SimulationSession",
+            "save_backup_fallback",
+            std::format("tick={} recovered_from_bak=true", clock_.fixed_tick()));
     }
 
     return scene::SaveFallbackLoadResult{

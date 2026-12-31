@@ -22,6 +22,7 @@
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/pipeline_prewarm.hpp"
 #include "stratum/runtime/engine_runtime.hpp"
+#include "stratum/runtime/gameplay_debugger.hpp"
 #include "stratum/runtime/replay.hpp"
 #include "stratum/runtime/soak_harness.hpp"
 #include "stratum/scene/json.hpp"
@@ -144,6 +145,8 @@ struct GameOptions {
     std::filesystem::path dump_png_path;
     std::filesystem::path replay_out_path;
     std::filesystem::path replay_in_path;
+    std::filesystem::path debug_trace_path;
+    uint64_t debug_fault_tick = 0ULL;
     std::filesystem::path save_slot_path;
     std::filesystem::path json_report_path;
     std::filesystem::path cache_dir;
@@ -232,6 +235,8 @@ void print_usage(const char* argv0) {
         "  --dump-ppm <path>       Write final framebuffer P6 PPM\n"
         "  --replay-out <path>     Record deterministic fixed-step .streplay\n"
         "  --replay-in <path>      Play back and verify deterministic .streplay\n"
+        "  --debug-trace <path>    Record opt-in AI-assisted causal gameplay .sttrace\n"
+        "  --debug-fault-tick <N>  Inject deterministic input drop at tick N (testing/repro)\n"
         "  --save-slot <path>      Path for .stsave save-game file\n"
         "  --verify-save-reload    Mid-wave save + corrupt rejection + .bak fallback + bit-exact reload\n"
         "  --verify-pause-menu     Exercise paused clock + unscaled tween + controller Resume\n"
@@ -352,6 +357,12 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             opts.replay_out_path = argv[++i];
         } else if (arg == "--replay-in" && i + 1 < argc) {
             opts.replay_in_path = argv[++i];
+        } else if (arg == "--debug-trace" && i + 1 < argc) {
+            opts.debug_trace_path = argv[++i];
+        } else if (arg == "--debug-fault-tick" && i + 1 < argc) {
+            uint32_t ft = 0u;
+            if (!parse_u32(argv[++i], ft) || ft == 0u) return false;
+            opts.debug_fault_tick = static_cast<uint64_t>(ft);
         } else if (arg == "--save-slot" && i + 1 < argc) {
             opts.save_slot_path = argv[++i];
         } else if (arg == "--json-report" && i + 1 < argc) {
@@ -942,6 +953,18 @@ int main(int argc, char** argv) {
                     tf->position = Float3{0.0f, -40.0f, -40.0f};
                     tf->dirty = true;
                 }
+            }
+            if (r.is_gameplay_debugger_enabled()) [[unlikely]] {
+                (void)r.record_gameplay_event(
+                    runtime::GameplayEventCategory::CombatHit,
+                    mech_ent,
+                    via_grapple ? ("grapple_kill:" + d.name) : ("drone_destroyed:" + d.name),
+                    via_grapple ? ("Grapple orb destroyed " + d.name) : ("Railgun/turret destroyed " + d.name),
+                    via_grapple ? 400.0f : 200.0f,
+                    d.entity,
+                    blast_pos);
+            }
+            if (d.entity.is_valid() && r.world().is_alive(d.entity)) {
                 if (auto* mr = r.world().get<ecs::MeshRendererComponent>(d.entity)) {
                     mr->visible = false;
                 }
@@ -1309,6 +1332,16 @@ int main(int argc, char** argv) {
                             destroy_drone(r, d, true);
                         } else if (has_slug) {
                             ++ccd_slug_hits;
+                            if (r.is_gameplay_debugger_enabled()) [[unlikely]] {
+                                (void)r.record_gameplay_event(
+                                    runtime::GameplayEventCategory::CombatHit,
+                                    railgun_slug_ent,
+                                    "ccd_slug_hit:" + d.name,
+                                    "CCD slug struck " + d.name,
+                                    ev.impulse,
+                                    d.entity,
+                                    ev.point);
+                            }
                         }
                         break;
                     }
@@ -1326,6 +1359,16 @@ int main(int argc, char** argv) {
                 if (!triggered_pads.insert(tname).second) return;
 
                 ++triggers_fired;
+                if (r.is_gameplay_debugger_enabled()) [[unlikely]] {
+                    (void)r.record_gameplay_event(
+                        runtime::GameplayEventCategory::Trigger,
+                        mech_ent,
+                        "pad_triggered:" + tname,
+                        "Activated " + tname,
+                        static_cast<float>(triggers_fired),
+                        trig,
+                        mech_pos);
+                }
                 if (tname == "TurretPadW_Trigger" && !turret_w_deployed) {
                     turret_w_deployed = true;
                     ++turrets_deployed;
@@ -1406,11 +1449,15 @@ int main(int argc, char** argv) {
                 const bool go_east = (tick >= 31ULL && tick <= 102ULL);   // Cross Ammo Pad -> Deploy East Turret Pad
                 const bool go_west = (tick >= 113ULL && tick <= 146ULL);  // Reposition to Bastion Center
                 const bool go_south = (tick >= 123ULL && tick <= 144ULL);
-                const bool fire_gun =
+                bool fire_gun =
                     (tick == 17ULL) || (tick == 29ULL) ||
                     (tick == 97ULL) || (tick == 119ULL) ||
                     (tick == 135ULL) || (tick == 151ULL);
-                const bool fire_grapple = (tick == 69ULL);
+                bool fire_grapple = (tick == 69ULL);
+                if (opts.debug_fault_tick > 0ULL && tick == opts.debug_fault_tick) {
+                    fire_grapple = false;
+                    fire_gun = false;
+                }
 
                 r.input().inject_action(platform::ActionId::MoveForward, go_north);
                 r.input().inject_action(platform::ActionId::MoveBackward, go_south);
@@ -1886,6 +1933,15 @@ int main(int argc, char** argv) {
             active_backend_name = std::string(rt.active_backend_name());
             hw_feature_report = rt.hardware_feature_report();
             update_hud_widgets(rt);
+            if (!opts.debug_trace_path.empty()) {
+                rt.set_gameplay_debugger_enabled(true);
+                rt.gameplay_debugger().set_session_info(
+                    "SolarisVanguard",
+                    rt.scene_doc().name,
+                    rt.active_scene_hash(),
+                    rt.rng_seed(),
+                    rt.clock().fixed_dt());
+            }
         }
 
         // Attach ReplayRecorder or ReplayPlayer
@@ -1987,6 +2043,13 @@ int main(int argc, char** argv) {
             if (auto w2 = rt.save_to_slot(slot_path, bag2, scene::SaveFormat::Binary, true); !w2) {
                 core::log_error("SolarisVanguard", "Save #2 failed: {}", w2.error().message);
                 return false;
+            }
+            if (rt.is_gameplay_debugger_enabled()) [[unlikely]] {
+                (void)rt.record_gameplay_event_named(
+                    runtime::GameplayEventCategory::SaveLoad,
+                    "SolarisVanguard",
+                    "save_slot_written",
+                    "Mid-wave save #2 written with .bak rotation");
             }
 
             std::vector<uint8_t> valid_bytes;
@@ -2429,6 +2492,27 @@ int main(int argc, char** argv) {
         if (runtime_ready) {
             total_fixed_ticks = rt.clock().fixed_tick();
             final_state_hash = rt.compute_simulation_state_hash();
+            if (!opts.debug_trace_path.empty() && rt.is_gameplay_debugger_enabled()) {
+                if (!victory) {
+                    (void)rt.record_gameplay_event(
+                        runtime::GameplayEventCategory::AssertionFailure,
+                        mech_ent,
+                        "defeat:waves_incomplete",
+                        "Solaris Vanguard finished without victory (waves=" +
+                            std::to_string(waves_cleared) + "/3, drones=" +
+                            std::to_string(drones_destroyed) + "/6, grapple_kills=" +
+                            std::to_string(grapple_kills) + ")",
+                        static_cast<float>(waves_cleared),
+                        ecs::Entity::null(),
+                        mech_pos);
+                }
+                rt.gameplay_debugger().set_outcome(victory, victory ? "victory" : "defeat");
+                const runtime::GameplayTrace dbg_trace = rt.export_gameplay_trace();
+                if (auto tst = runtime::save_gameplay_trace_atomic(opts.debug_trace_path, dbg_trace); !tst) {
+                    runtime_error_msg = "Gameplay debug trace save failed: " + tst.error().message;
+                    core::log_error("SolarisVanguard", "{}", runtime_error_msg);
+                }
+            }
             custom_systems_executed =
                 thermal_state.ticks + turret_net_state.ticks + tether_sync_state.ticks;
 
