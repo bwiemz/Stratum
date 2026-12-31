@@ -101,6 +101,9 @@ void rebase_entity_uris(SceneEntity& e,
         }
     }
     if (e.foliage) {
+        if (!e.foliage->foliage_uri.empty()) {
+            e.foliage->foliage_uri = rebase_relative_uri(e.foliage->foliage_uri, from_dir, to_dir);
+        }
         for (SceneFoliageLayer& fl : e.foliage->layers) {
             if (!fl.mesh.empty()) fl.mesh = rebase_relative_uri(fl.mesh, from_dir, to_dir);
             if (!fl.albedo_tex.empty()) fl.albedo_tex = rebase_relative_uri(fl.albedo_tex, from_dir, to_dir);
@@ -818,13 +821,21 @@ std::vector<std::string> extract_prefab_dependencies(const PrefabDocument& doc) 
              ov.field_path == "skeleton.uri" ||
              ov.field_path == "skeleton.anim_graph" ||
              ov.field_path == "ai_agent.behavior_tree" ||
-             ov.field_path == "particle_emitter.texture_uri")) {
+             ov.field_path == "particle_emitter.texture_uri" ||
+             ov.field_path == "terrain.heightmap_uri" ||
+             ov.field_path == "terrain.heightmap" ||
+             ov.field_path == "foliage.foliage_uri" ||
+             ov.field_path == "foliage.uri" ||
+             (ov.field_path.starts_with("foliage.layer.") &&
+              (ov.field_path.ends_with(".mesh") || ov.field_path.ends_with(".albedo_tex"))))) {
             add_dep(ov.value.string_val);
         } else if (ov.value.is_object()) {
             if (const auto* u = ov.value.find("uri"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("anim_graph"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("behavior_tree"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("texture_uri"); u && u->is_string()) add_dep(u->string_val);
+            if (const auto* u = ov.value.find("heightmap_uri"); u && u->is_string()) add_dep(u->string_val);
+            if (const auto* u = ov.value.find("foliage_uri"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("albedo_tex"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("normal_tex"); u && u->is_string()) add_dep(u->string_val);
             if (const auto* u = ov.value.find("orm_tex"); u && u->is_string()) add_dep(u->string_val);
@@ -910,6 +921,22 @@ Status apply_prefab_override(SceneEntity& entity,
         }
         if (fp == "ai_agent.behavior_tree") {
             if (entity.ai_agent) entity.ai_agent->behavior_tree_uri.clear();
+            return {};
+        }
+        if (fp == "terrain") {
+            entity.terrain.reset();
+            return {};
+        }
+        if (fp == "terrain.heightmap_uri" || fp == "terrain.heightmap") {
+            if (entity.terrain) entity.terrain->heightmap_uri.clear();
+            return {};
+        }
+        if (fp == "foliage") {
+            entity.foliage.reset();
+            return {};
+        }
+        if (fp == "foliage.foliage_uri" || fp == "foliage.uri") {
+            if (entity.foliage) entity.foliage->foliage_uri.clear();
             return {};
         }
         return std::unexpected(make_error(ErrorCode::ValidationError,
@@ -1522,6 +1549,7 @@ Status apply_prefab_override(SceneEntity& entity,
     if (fp.starts_with("foliage.")) {
         if (!entity.foliage) entity.foliage = SceneFoliage{};
         const std::string_view sub = fp.substr(8);
+        if ((sub == "foliage_uri" || sub == "uri") && ov.value.is_string()) { entity.foliage->foliage_uri = maybe_rebase(ov.value.string_val); return {}; }
         if (sub == "terrain_entity" && ov.value.is_string()) { entity.foliage->terrain_entity = ov.value.string_val; return {}; }
         if (sub == "visible" && ov.value.is_bool()) { entity.foliage->visible = ov.value.bool_val; return {}; }
         if (sub == "cast_shadows" && ov.value.is_bool()) { entity.foliage->cast_shadows = ov.value.bool_val; return {}; }

@@ -220,6 +220,13 @@ void rebase_entity_uris(SceneEntity& e,
             rebase_uri_if_file(u, src_base_dir, dst_file_dir);
         }
     }
+    if (e.foliage) {
+        rebase_uri_if_file(e.foliage->foliage_uri, src_base_dir, dst_file_dir);
+        for (SceneFoliageLayer& fl : e.foliage->layers) {
+            rebase_uri_if_file(fl.mesh, src_base_dir, dst_file_dir);
+            rebase_uri_if_file(fl.albedo_tex, src_base_dir, dst_file_dir);
+        }
+    }
 }
 
 AABB estimate_entity_world_aabb(const SceneEntity& e, Vec3 world_pos) noexcept {

@@ -9,6 +9,7 @@
 #endif
 #include "stratum/assets/texture.hpp"
 #include "stratum/cli/scene_cli.hpp"
+#include "stratum/core/charconv.hpp"
 #include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/frame_debugger.hpp"
 #include "stratum/core/log.hpp"
@@ -45,6 +46,7 @@
 #include "stratum/scene/scene.hpp"
 #include "stratum/test/soak_harness.hpp"
 #include "stratum/test/visual_regression.hpp"
+#include "stratum/world/pcg_environment.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -88,6 +90,9 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  partition <scene.stscene> --out <dir> [--cell-size <m>] [--load-radius <m>]\n"
         "                            [--unload-radius <m>] [--hlod-radius <m>] [--json]\n"
         "                                         Split scene into spatial grid cells + HLOD .stpartition\n"
+        "  pcg-generate [options]                 Deterministic multi-biome PCG terrain, erosion, splines, settlements & scatter\n"
+        "      [--spec <file.stpcg>] [--preset <4x4km|demo>] [--seed <u64>] [--size-m <float>]\n"
+        "      [--resolution <N>] [--cells <N>] [--out <dir>] [--bake-cells] [--json]\n"
         "  build|package <scene.stscene> [--out <dir>] [--compress none|bc1|bc3|bc5]\n"
         "                        [--incremental|--clean] [--check-deps] [--strict]\n"
         "                        [--deploy] [--target auto|linux|windows|macos|all] [--json]\n"
@@ -7048,6 +7053,319 @@ int cmd_recover(int argc, char** argv) {
     return rc;
 }
 
+int cmd_pcg_generate(int argc, char** argv) {
+    bool json_out = false;
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--json") {
+            json_out = true;
+            break;
+        }
+    }
+
+    struct PcgLogStderrGuard {
+        bool prev = false;
+        bool active = false;
+        explicit PcgLogStderrGuard(bool on) : prev(stratum::is_log_stderr_only()), active(on) {
+            if (active) stratum::set_log_stderr_only(true);
+        }
+        ~PcgLogStderrGuard() noexcept {
+            if (active) stratum::set_log_stderr_only(prev);
+        }
+    } log_guard{json_out};
+
+    auto emit_json_error = [&](std::string_view code, std::string_view msg) {
+        stratum::scene::JsonValue err = stratum::scene::JsonValue::make_object();
+        err.set("ok", false);
+        err.set("command", "pcg-generate");
+        err.set("error_code", std::string(code));
+        err.set("error", std::string(msg));
+        err.set("live_bytes", stratum::MemoryTracker::total_live_bytes());
+        const std::string txt = stratum::scene::dump_json(err, 2);
+        std::fwrite(txt.data(), 1, txt.size(), stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+    };
+
+    auto fail_cmd = [&](std::string_view code, std::string_view msg) -> int {
+        if (json_out) {
+            emit_json_error(code, msg);
+        } else {
+            std::fprintf(stderr, "pcg-generate error (%.*s): %.*s\n",
+                         static_cast<int>(code.size()), code.data(),
+                         static_cast<int>(msg.size()), msg.data());
+        }
+        return 1;
+    };
+
+    std::filesystem::path spec_path;
+    std::string preset_name;
+    std::optional<uint64_t> seed_override;
+    std::optional<float> size_override;
+    std::optional<uint32_t> res_override;
+    std::optional<uint32_t> cells_override;
+    std::filesystem::path out_dir;
+    bool bake_cells = false;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view a(argv[i]);
+        if (a == "-h" || a == "--help") {
+            std::fprintf(stdout,
+                "Usage: %s pcg-generate [options]\n"
+                "  --spec <file.stpcg>      Load declarative .stpcg specification\n"
+                "  --preset <4x4km|demo>    Use built-in multi-biome preset (default: demo)\n"
+                "  --seed <u64>             Override deterministic RNG seed\n"
+                "  --size-m <float>         Override square world size in meters\n"
+                "  --resolution <N>         Override terrain grid resolution (17..2049)\n"
+                "  --cells <N>              Override streaming partition NxN cell count (1..32)\n"
+                "  --out <dir>              Output directory for baked/exported files\n"
+                "  --bake-cells             Bake World Partition streaming cells (.stworld/.stpartition/.stscene/.stheight/.stfoliage)\n"
+                "  --json                   Emit pure structured JSON to stdout\n",
+                argv[0]);
+            return 0;
+        }
+        if (a == "--json") {
+            continue;
+        }
+        if (a == "--bake-cells") {
+            bake_cells = true;
+            continue;
+        }
+        auto need_val = [&](std::string_view flag) -> std::optional<std::string_view> {
+            if (i + 1 >= argc) return std::nullopt;
+            ++i;
+            (void)flag;
+            return std::string_view(argv[i]);
+        };
+        if (a == "--spec") {
+            auto v = need_val(a);
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing path for --spec");
+            spec_path = std::filesystem::path(*v);
+        } else if (a == "--preset") {
+            auto v = need_val(a);
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing name for --preset");
+            preset_name = std::string(*v);
+        } else if (a == "--seed") {
+            auto v = need_val(a);
+            if (!v || v->empty() || (*v)[0] == '-') return fail_cmd("invalid_argument", "Invalid --seed (expected unsigned 64-bit integer)");
+            uint64_t parsed = 0ULL;
+            const auto r = std::from_chars(v->data(), v->data() + v->size(), parsed, 10);
+            if (r.ec != std::errc{} || r.ptr != v->data() + v->size()) {
+                return fail_cmd("invalid_argument", "Invalid --seed value: " + std::string(*v));
+            }
+            seed_override = parsed;
+        } else if (a == "--size-m") {
+            auto v = need_val(a);
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing value for --size-m");
+            double parsed = 0.0;
+            const auto r = stratum::core::from_chars_fp(v->data(), v->data() + v->size(), parsed);
+            if (r.ec != std::errc{} || r.ptr != v->data() + v->size() ||
+                !std::isfinite(parsed) || parsed <= 0.0 ||
+                parsed > static_cast<double>(std::numeric_limits<float>::max())) {
+                return fail_cmd("invalid_argument", "Invalid --size-m value: " + std::string(*v));
+            }
+            size_override = static_cast<float>(parsed);
+        } else if (a == "--resolution") {
+            auto v = need_val(a);
+            if (!v || v->empty() || (*v)[0] == '-') return fail_cmd("invalid_argument", "Invalid --resolution");
+            uint32_t parsed = 0u;
+            const auto r = std::from_chars(v->data(), v->data() + v->size(), parsed, 10);
+            if (r.ec != std::errc{} || r.ptr != v->data() + v->size()) {
+                return fail_cmd("invalid_argument", "Invalid --resolution value: " + std::string(*v));
+            }
+            res_override = parsed;
+        } else if (a == "--cells") {
+            auto v = need_val(a);
+            if (!v || v->empty() || (*v)[0] == '-') return fail_cmd("invalid_argument", "Invalid --cells");
+            uint32_t parsed = 0u;
+            const auto r = std::from_chars(v->data(), v->data() + v->size(), parsed, 10);
+            if (r.ec != std::errc{} || r.ptr != v->data() + v->size()) {
+                return fail_cmd("invalid_argument", "Invalid --cells value: " + std::string(*v));
+            }
+            cells_override = parsed;
+        } else if (a == "--out") {
+            auto v = need_val(a);
+            if (!v || v->empty()) return fail_cmd("invalid_argument", "Missing directory for --out");
+            out_dir = std::filesystem::path(*v);
+        } else {
+            return fail_cmd("invalid_argument", "Unknown pcg-generate option: " + std::string(a));
+        }
+    }
+
+    if (bake_cells && out_dir.empty()) {
+        return fail_cmd("invalid_argument", "--bake-cells requires --out <dir>");
+    }
+
+    stratum::scene::JsonValue summary_json = stratum::scene::JsonValue::make_object();
+    std::string human_summary;
+    std::string err_code_out;
+    std::string err_msg_out;
+    int rc = 0;
+
+    {
+        stratum::world::PcgEnvironmentSpec spec{};
+        const bool from_spec_file = !spec_path.empty();
+        if (from_spec_file) {
+            if (!preset_name.empty()) {
+                err_code_out = "invalid_argument";
+                err_msg_out = "Cannot combine --spec with --preset";
+                rc = 1;
+            } else {
+                auto loaded = stratum::world::load_stpcg(spec_path);
+                if (!loaded) {
+                    err_code_out = "parse_error";
+                    err_msg_out = loaded.error().message;
+                    rc = 1;
+                } else {
+                    spec = std::move(*loaded);
+                }
+            }
+        } else {
+            if (preset_name.empty()) preset_name = "demo";
+            if (preset_name == "4x4km") {
+                spec = stratum::world::make_pcg_preset_4x4km(seed_override.value_or(42015ULL));
+            } else if (preset_name == "demo") {
+                spec = stratum::world::make_pcg_preset_demo(seed_override.value_or(42015ULL));
+            } else {
+                err_code_out = "invalid_argument";
+                err_msg_out = "Unknown --preset '" + preset_name + "' (expected '4x4km' or 'demo')";
+                rc = 1;
+            }
+        }
+
+        if (rc == 0) {
+            if (seed_override) spec.seed = *seed_override;
+            if (res_override) spec.resolution = *res_override;
+            if (cells_override) {
+                spec.partition.cells_x = *cells_override;
+                spec.partition.cells_z = *cells_override;
+            }
+            if (size_override) {
+                const float old_size = spec.world_size_m;
+                const float new_size = *size_override;
+                spec.world_size_m = new_size;
+                if (!from_spec_file && old_size > 1e-3f && new_size >= stratum::world::kMinPcgWorldSizeM &&
+                    new_size <= stratum::world::kMaxPcgWorldSizeM) {
+                    const float ratio = new_size / old_size;
+                    spec.macro.base_frequency = std::clamp(spec.macro.base_frequency / ratio, 1e-5f, 9.0f);
+                    spec.macro.temperature_scale = std::clamp(spec.macro.temperature_scale / ratio, 1e-5f, 9.0f);
+                    spec.macro.moisture_scale = std::clamp(spec.macro.moisture_scale / ratio, 1e-5f, 9.0f);
+                    spec.macro.warp_strength_m = std::clamp(spec.macro.warp_strength_m * ratio, 0.0f, new_size * 0.25f);
+                    for (auto& sp : spec.splines) {
+                        for (auto& cp : sp.control_points_xz) {
+                            cp.x *= ratio;
+                            cp.y *= ratio;
+                        }
+                        sp.half_width_m = std::clamp(sp.half_width_m * ratio, 0.5f, new_size * 0.20f);
+                        sp.blend_width_m = std::clamp(sp.blend_width_m * ratio, 0.5f, new_size * 0.20f);
+                        sp.exclusion_margin_m = std::clamp(sp.exclusion_margin_m * ratio, 0.25f, new_size * 0.20f);
+                        sp.lantern_spacing_m = std::max(2.0f, sp.lantern_spacing_m * ratio);
+                    }
+                    const float new_half = new_size * 0.5f;
+                    for (auto& st : spec.settlements) {
+                        st.radius_m = std::clamp(st.radius_m * ratio, 5.0f, new_size * 0.30f);
+                        const float max_c = std::max(0.0f, new_half - st.radius_m - 0.5f);
+                        st.center_xz.x = std::clamp(st.center_xz.x * ratio, -max_c, max_c);
+                        st.center_xz.y = std::clamp(st.center_xz.y * ratio, -max_c, max_c);
+                        st.blend_margin_m = std::clamp(st.blend_margin_m * ratio, 1.0f, new_size * 0.30f);
+                        st.exclusion_margin_m = std::clamp(st.exclusion_margin_m * ratio, 0.25f, new_size * 0.20f);
+                        st.plaza_radius_m = std::min(st.plaza_radius_m * ratio, st.radius_m * 0.45f);
+                        st.ring_road_width_m = std::min(st.ring_road_width_m * ratio, (st.radius_m - st.plaza_radius_m) * 0.45f);
+                    }
+                    for (auto& r : spec.scatter_rules) {
+                        r.min_spacing_m = std::clamp(r.min_spacing_m * ratio, 0.5f, new_size * 0.5f);
+                        if (r.density_noise_freq > 0.0f) {
+                            r.density_noise_freq = std::clamp(r.density_noise_freq / ratio, 1e-5f, 9.0f);
+                        }
+                    }
+                    spec.partition.load_radius_m = std::max(8.0f, spec.partition.load_radius_m * ratio);
+                    spec.partition.unload_radius_m = std::max(spec.partition.load_radius_m, spec.partition.unload_radius_m * ratio);
+                    spec.partition.hlod_radius_m = (spec.partition.hlod_radius_m > 0.0f)
+                        ? std::max(spec.partition.unload_radius_m, spec.partition.hlod_radius_m * ratio)
+                        : 0.0f;
+                }
+            }
+
+            auto gen_res = stratum::world::generate_pcg_environment(spec);
+            if (!gen_res) {
+                err_code_out = "validation_error";
+                err_msg_out = gen_res.error().message;
+                rc = 1;
+            } else {
+                const stratum::world::PcgEnvironmentResult& env = *gen_res;
+                std::optional<stratum::world::PcgBakeResult> bake_opt;
+                if (bake_cells) {
+                    auto bres = stratum::world::bake_pcg_streaming_cells(env, out_dir);
+                    if (!bres) {
+                        err_code_out = "io_error";
+                        err_msg_out = bres.error().message;
+                        rc = 1;
+                    } else {
+                        bake_opt = std::move(*bres);
+                    }
+                } else if (!out_dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::create_directories(out_dir, ec);
+                    if (ec) {
+                        err_code_out = "io_error";
+                        err_msg_out = "Failed to create output dir: " + ec.message();
+                        rc = 1;
+                    } else {
+                        if (auto st = stratum::world::save_stpcg(out_dir / "world.stpcg", env.spec); !st) {
+                            err_code_out = "io_error";
+                            err_msg_out = st.error().message;
+                            rc = 1;
+                        } else if (auto hst = env.terrain->save_stheight(out_dir / "terrain.stheight"); !hst) {
+                            err_code_out = "io_error";
+                            err_msg_out = hst.error().message;
+                            rc = 1;
+                        } else if (env.foliage) {
+                            if (auto fst = env.foliage->save_stfoliage(out_dir / "foliage.stfoliage"); !fst) {
+                                err_code_out = "io_error";
+                                err_msg_out = fst.error().message;
+                                rc = 1;
+                            }
+                        }
+                    }
+                }
+
+                if (rc == 0) {
+                    summary_json = stratum::world::pcg_result_to_summary_json(
+                        env, bake_opt ? &(*bake_opt) : nullptr, preset_name);
+                    summary_json.set("command", "pcg-generate");
+                    human_summary = std::format(
+                        "PCG '{}' seed={} size={:.0f}m res={}x{} biomes={} road={:.1f}m river={:.1f}m settlements={} (slots={}, max_slope={:.2f}deg) scatter={} (violations={}) baked_cells={} hash=0x{:016x} sha256={}",
+                        env.spec.name, env.spec.seed, env.spec.world_size_m, env.spec.resolution, env.spec.resolution,
+                        env.biome_count_present, env.carved_road_length_m, env.carved_river_length_m,
+                        env.settlements.size(), env.total_settlement_slots, env.max_settlement_interior_slope_deg,
+                        env.scatter_instances.size(), env.excluded_scatter_violations,
+                        bake_opt ? bake_opt->baked_cell_count : 0u,
+                        env.hashes.combined_fnv1a, env.hashes.combined_sha256);
+                }
+            }
+        }
+    }
+
+    const uint64_t live_bytes = stratum::MemoryTracker::total_live_bytes();
+    if (rc != 0) {
+        return fail_cmd(err_code_out.empty() ? "error" : err_code_out, err_msg_out);
+    }
+    if (live_bytes != 0ULL) {
+        return fail_cmd("memory_leak",
+                        std::format("Memory leak detected after pcg-generate: {} bytes live", live_bytes));
+    }
+
+    if (json_out) {
+        summary_json.set("live_bytes", live_bytes);
+        const std::string txt = stratum::scene::dump_json(summary_json, 2);
+        std::fwrite(txt.data(), 1, txt.size(), stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+    } else {
+        std::printf("%s live_bytes=%llu\n", human_summary.c_str(), static_cast<unsigned long long>(live_bytes));
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -7239,6 +7557,10 @@ int main(int argc, char** argv) {
 
     if (cmd == "recover") {
         return cmd_recover(sub_argc, sub_argv);
+    }
+
+    if (cmd == "pcg-generate") {
+        return cmd_pcg_generate(sub_argc, sub_argv);
     }
 
     if (!global_plugins.empty()) {

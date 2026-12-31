@@ -104,6 +104,7 @@ bool looks_like_external_asset_uri(std::string_view sv) noexcept {
     const std::string ext = to_lower_ascii(sv.substr(dot));
     return infer_asset_type_from_path(fs::path("x" + ext)) != AssetType::Unknown ||
            ext == ".stclip" || ext == ".stworld" || ext == ".stpartition" ||
+           ext == ".stfoliage" || ext == ".stheight" || ext == ".stpcg" ||
            global_custom_asset_importers().has_importer(ext);
 }
 
@@ -130,7 +131,9 @@ bool is_asset_uri_field(std::string_view field_path) noexcept {
         field_path == "particle_emitter.texture_uri" ||
         field_path == "particle_emitter.texture" ||
         field_path == "terrain.heightmap_uri" ||
-        field_path == "terrain.heightmap") {
+        field_path == "terrain.heightmap" ||
+        field_path == "foliage.foliage_uri" ||
+        field_path == "foliage.uri") {
         return true;
     }
     if (field_path.starts_with("foliage.layer.") &&
@@ -876,6 +879,8 @@ void scan_stscene_or_prefab_dsl(std::string_view src, std::vector<AssetDependenc
                         field_label = "settings.world_partition";
                     } else if (ident == "heightmap_uri" || ident == "heightmap") {
                         field_label = "terrain.heightmap_uri";
+                    } else if (ident == "foliage_uri") {
+                        field_label = "foliage.foliage_uri";
                     } else if (ident == "texture_uri" || ident == "texture") {
                         field_label = (sc == "particle_emitter")
                             ? "particle_emitter.texture_uri"
@@ -946,6 +951,7 @@ void scan_stscene_or_prefab_json(const SpanJson& node,
             else if (k == "sky_hdr") label = "settings.sky_hdr";
             else if (k == "world_partition" || k == "partition") label = "settings.world_partition";
             else if (k == "heightmap_uri" || k == "heightmap") label = "terrain.heightmap_uri";
+            else if (k == "foliage_uri") label = "foliage.foliage_uri";
             else if (k == "texture_uri" || k == "texture") label = parent_key.empty() ? k : (parent_key + "." + k);
             else if (k == "uri") label = parent_key.empty() ? "uri" : (parent_key + ".uri");
 
@@ -1207,6 +1213,15 @@ void scan_stbt_dsl(std::string_view src, std::vector<AssetDependencyEdge>& out) 
 
 void scan_world_partition_json(const SpanJson& root, std::vector<AssetDependencyEdge>& out) {
     if (root.kind != SpanJson::Kind::Object) return;
+    if (const SpanJson* pm = root.find("partition_manifest")) {
+        push_json_edge_if_external(out, "world_partition.partition_manifest", *pm);
+    }
+    if (const SpanJson* bs = root.find("base_scene")) {
+        push_json_edge_if_external(out, "world_partition.base_scene", *bs);
+    }
+    if (const SpanJson* ps = root.find("pcg_spec")) {
+        push_json_edge_if_external(out, "world_partition.pcg_spec", *ps);
+    }
     if (const SpanJson* bsp = root.find("base_scene_path")) {
         push_json_edge_if_external(out, "world_partition.base_scene_path", *bsp);
     }
@@ -1912,6 +1927,8 @@ Result<AssetDependencyGraph> AssetDependencyGraph::build(const DependencyGraphBu
 
             const AssetType inferred = infer_asset_type_from_path(abs_p);
             const bool recognized = (inferred != AssetType::Unknown) ||
+                                    ext == ".stclip" || ext == ".stworld" || ext == ".stpartition" ||
+                                    ext == ".stfoliage" || ext == ".stheight" || ext == ".stpcg" ||
                                     global_custom_asset_importers().has_importer(ext);
             if (!recognized) {
                 continue;

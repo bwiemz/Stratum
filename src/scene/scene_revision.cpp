@@ -1182,6 +1182,7 @@ void merge_foliage_3way(const SceneFoliage& b,
                         SceneFoliage& out,
                         std::string_view entity_name,
                         std::vector<SceneMergeConflict>& conflicts) {
+    merge_field_3way(b.foliage_uri, l.foliage_uri, r.foliage_uri, out.foliage_uri, entity_name, "foliage.foliage_uri", fmt_str, conflicts);
     merge_field_3way(b.terrain_entity, l.terrain_entity, r.terrain_entity, out.terrain_entity, entity_name, "foliage.terrain_entity", fmt_str, conflicts);
     merge_field_3way(b.visible, l.visible, r.visible, out.visible, entity_name, "foliage.visible", fmt_bool, conflicts);
     merge_field_3way(b.cast_shadows, l.cast_shadows, r.cast_shadows, out.cast_shadows, entity_name, "foliage.cast_shadows", fmt_bool, conflicts);

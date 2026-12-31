@@ -282,6 +282,12 @@ Status verify_entity_external_deps(const SceneEntity& se,
         }
     }
 
+    if (se.foliage && !se.foliage->foliage_uri.empty()) {
+        if (auto st = verify_readable_file(se.foliage->foliage_uri, base_dir, "foliage_data", db); !st) {
+            return st;
+        }
+    }
+
     if (!se.material_graph_uri.empty()) {
         if (auto st = verify_readable_file(se.material_graph_uri, base_dir, "material_graph", db); !st) {
             return st;
@@ -489,6 +495,81 @@ Result<ResolvedEntityAssets> resolve_entity_assets_tracked(const SceneEntity& se
 
     if (se.foliage) {
         const SceneFoliage& fl = *se.foliage;
+        auto fd = std::make_shared<terrain::FoliageData>();
+        uint64_t dh = 14695981039346656037ULL;
+        auto mix_u64 = [&](uint64_t v) noexcept {
+            dh ^= v;
+            dh *= 1099511628211ULL;
+        };
+        auto mix_f32 = [&](float f) noexcept {
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &f, sizeof(bits));
+            mix_u64(bits);
+        };
+        auto mix_str = [&](std::string_view sv) noexcept {
+            mix_u64(fnv1a_64(sv));
+        };
+        mix_str(fl.foliage_uri);
+        mix_str(fl.terrain_entity);
+        mix_u64(fl.visible ? 1u : 0u);
+        mix_u64(fl.cast_shadows ? 1u : 0u);
+        mix_f32(fl.global_wind_strength);
+        mix_f32(fl.global_cull_scale);
+
+        if (!fl.foliage_uri.empty()) {
+            std::filesystem::path fl_path;
+            if (fl.foliage_uri.starts_with("asset://") && assets.asset_database()) {
+                auto r = assets.asset_database()->resolve_uri(fl.foliage_uri, base_dir);
+                if (!r) {
+                    return std::unexpected(make_error(
+                        ErrorCode::NotFound, "Unresolved foliage URI: " + fl.foliage_uri));
+                }
+                fl_path = *r;
+            } else {
+                std::string_view raw = fl.foliage_uri;
+                if (raw.starts_with("file://")) raw = raw.substr(7);
+                fl_path = std::filesystem::path(raw);
+                if (fl_path.is_relative() && !base_dir.empty()) {
+                    fl_path = base_dir / fl_path;
+                }
+            }
+            auto loaded = terrain::FoliageData::load_stfoliage(fl_path);
+            if (!loaded) {
+                return std::unexpected(loaded.error());
+            }
+            *fd = std::move(*loaded);
+            resolved.foliage_layer_mesh_ids.reserve(fd->layers().size());
+            resolved.foliage_layer_tex_ids.reserve(fd->layers().size());
+            for (auto& layer : fd->layers()) {
+                uint64_t mid = 0u;
+                if (!layer.desc.mesh_uri.empty()) {
+                    auto mesh_res = assets.load_mesh(layer.desc.mesh_uri, base_dir);
+                    if (!mesh_res) {
+                        return std::unexpected(mesh_res.error());
+                    }
+                    tracker.record_mesh(*mesh_res);
+                    mid = *mesh_res;
+                }
+                uint64_t tid = 0u;
+                if (!layer.desc.albedo_tex_uri.empty()) {
+                    auto tex_res = assets.load_texture(layer.desc.albedo_tex_uri, base_dir, true);
+                    if (!tex_res) {
+                        return std::unexpected(tex_res.error());
+                    }
+                    tracker.record_texture(*tex_res);
+                    tid = *tex_res;
+                }
+                layer.desc.mesh_asset_id = mid;
+                layer.desc.albedo_tex_id = tid;
+                resolved.foliage_layer_mesh_ids.push_back(mid);
+                resolved.foliage_layer_tex_ids.push_back(tid);
+                mix_u64(mid);
+                mix_u64(tid);
+            }
+            mix_u64(fd->compute_checksum());
+            resolved.foliage_desc_hash = (dh == 0u) ? 1u : dh;
+            resolved.foliage_data = std::move(fd);
+        } else {
         resolved.foliage_layer_mesh_ids.reserve(fl.layers.size());
         resolved.foliage_layer_tex_ids.reserve(fl.layers.size());
         for (const SceneFoliageLayer& layer : fl.layers) {
@@ -516,26 +597,6 @@ Result<ResolvedEntityAssets> resolve_entity_assets_tracked(const SceneEntity& se
 
         // Build base FoliageData + deterministic descriptor hash; final terrain scatter runs in
         // stage_document once all entities' terrains are staged (or immediately if own terrain exists).
-        auto fd = std::make_shared<terrain::FoliageData>();
-        uint64_t dh = 14695981039346656037ULL;
-        auto mix_u64 = [&](uint64_t v) noexcept {
-            dh ^= v;
-            dh *= 1099511628211ULL;
-        };
-        auto mix_f32 = [&](float f) noexcept {
-            uint32_t bits = 0u;
-            std::memcpy(&bits, &f, sizeof(bits));
-            mix_u64(bits);
-        };
-        auto mix_str = [&](std::string_view sv) noexcept {
-            mix_u64(fnv1a_64(sv));
-        };
-        mix_str(fl.terrain_entity);
-        mix_u64(fl.visible ? 1u : 0u);
-        mix_u64(fl.cast_shadows ? 1u : 0u);
-        mix_f32(fl.global_wind_strength);
-        mix_f32(fl.global_cull_scale);
-
         for (size_t li = 0u; li < fl.layers.size(); ++li) {
             const SceneFoliageLayer& sl = fl.layers[li];
             terrain::FoliageLayerDesc desc{};
@@ -618,6 +679,7 @@ Result<ResolvedEntityAssets> resolve_entity_assets_tracked(const SceneEntity& se
         }
         resolved.foliage_desc_hash = (dh == 0u) ? 1u : dh;
         resolved.foliage_data = std::move(fd);
+        }
     }
 
     return resolved;
@@ -1413,10 +1475,12 @@ void StagedScene::apply_entity_components(const SceneEntity& se,
         const bool preserve_existing =
             existing_fc != nullptr &&
             existing_fc->foliage_data != nullptr &&
+            existing_fc->foliage_uri == fl.foliage_uri &&
             existing_fc->source_desc_hash != 0u &&
             existing_fc->source_desc_hash == resolved.foliage_desc_hash;
 
         ecs::FoliageComponent fc{};
+        fc.foliage_uri = fl.foliage_uri;
         fc.terrain_entity_name = fl.terrain_entity;
         fc.visible = fl.visible;
         fc.cast_shadows = fl.cast_shadows;
@@ -1479,6 +1543,10 @@ Result<StagedScene> StagedScene::stage_document(const SceneDocument& doc,
     for (size_t i = 0u; i < expanded.entities.size(); ++i) {
         const SceneEntity& se = expanded.entities[i];
         if (!se.foliage || !resolved_entities[i].foliage_data) continue;
+        // Pre-baked .stfoliage preserves exact saved instances without regenerating!
+        if (!se.foliage->foliage_uri.empty()) {
+            continue;
+        }
         // Already scattered if foliage is attached directly to a terrain entity with no override target
         if (resolved_entities[i].terrain_data && se.foliage->terrain_entity.empty()) {
             continue;

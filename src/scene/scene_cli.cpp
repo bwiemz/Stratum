@@ -1669,6 +1669,9 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
             }
         }
         if (e.foliage) {
+            if (!e.foliage->foliage_uri.empty()) {
+                if (auto st = pack_copied_dep(e.foliage->foliage_uri, "terrain", packed_terrain, cur_base_dir, strip_assets_prefix); !st) return st;
+            }
             for (scene::SceneFoliageLayer& fl : e.foliage->layers) {
                 if (!fl.mesh.empty()) {
                     if (auto st = pack_mesh_uri(fl.mesh, cur_base_dir, strip_assets_prefix); !st) return st;
@@ -1712,6 +1715,10 @@ Status cmd_build(const std::filesystem::path& scene_path, const BuildOptions& op
             }
             if (ov.field_path == "ai_agent.behavior_tree") {
                 return pack_copied_dep(ov.value.string_val, "behavior_tree", packed_behavior_trees, cur_base_dir, strip_assets_prefix);
+            }
+            if (ov.field_path == "terrain.heightmap_uri" || ov.field_path == "terrain.heightmap" ||
+                ov.field_path == "foliage.foliage_uri" || ov.field_path == "foliage.uri") {
+                return pack_copied_dep(ov.value.string_val, "terrain", packed_terrain, cur_base_dir, strip_assets_prefix);
             }
             if (ov.field_path.starts_with("foliage.layer.") && ov.field_path.ends_with(".mesh")) {
                 return pack_mesh_uri(ov.value.string_val, cur_base_dir, strip_assets_prefix);

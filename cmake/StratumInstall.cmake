@@ -22,6 +22,7 @@ set(_stratum_export_targets
     stratum_lighting_core
     stratum_particles_core
     stratum_scene
+    stratum_world
     stratum_scene_cli
     stratum_physics
     stratum_nav

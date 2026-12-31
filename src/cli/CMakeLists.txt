@@ -13,6 +13,7 @@ if(STRATUM_NO_VULKAN)
     target_link_libraries(stratum_cli
         PRIVATE
             stratum_scene_cli
+            stratum_world
             stratum_plugin
             stratum_runtime_cpu
             stratum_mcp_core
@@ -22,6 +23,7 @@ else()
     target_link_libraries(stratum_cli
         PRIVATE
             stratum_scene_cli
+            stratum_world
             stratum_plugin
             stratum_runtime
             stratum_editor

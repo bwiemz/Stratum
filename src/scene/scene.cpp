@@ -2047,7 +2047,11 @@ private:
 
     Status parse_foliage(SceneFoliage& f) {
         return parse_block([&](const std::string& key) -> Status {
-            if (key == "terrain_entity" || key == "terrain") {
+            if (key == "foliage_uri" || key == "uri") {
+                auto v = parse_string();
+                if (!v) return std::unexpected(v.error());
+                f.foliage_uri = std::move(*v);
+            } else if (key == "terrain_entity" || key == "terrain") {
                 auto v = parse_string();
                 if (!v) return std::unexpected(v.error());
                 f.terrain_entity = std::move(*v);
@@ -3164,6 +3168,9 @@ void write_entity_dsl(std::ostringstream& out, const SceneEntity& e, std::string
     if (e.foliage) {
         const SceneFoliage& fl = *e.foliage;
         out << inner << "foliage: { ";
+        if (!fl.foliage_uri.empty()) {
+            out << "foliage_uri: " << escape_st_string(fl.foliage_uri) << ", ";
+        }
         if (!fl.terrain_entity.empty()) {
             out << "terrain_entity: " << escape_st_string(fl.terrain_entity) << ", ";
         }
@@ -3844,6 +3851,7 @@ JsonValue entity_to_json(const SceneEntity& e) {
     if (e.foliage) {
         const SceneFoliage& fl = *e.foliage;
         JsonValue fj = JsonValue::make_object();
+        if (!fl.foliage_uri.empty()) fj.set("foliage_uri", fl.foliage_uri);
         if (!fl.terrain_entity.empty()) fj.set("terrain_entity", fl.terrain_entity);
         fj.set("visible", fl.visible);
         fj.set("cast_shadows", fl.cast_shadows);
@@ -4754,6 +4762,7 @@ Result<SceneEntity> entity_from_json(const JsonValue& ej) {
             }
             return static_cast<uint32_t>(v->number_val);
         };
+        if (const auto* v = fj->find("foliage_uri"); v && v->is_string()) fl.foliage_uri = v->string_val;
         if (const auto* v = fj->find("terrain_entity"); v && v->is_string()) fl.terrain_entity = v->string_val;
         if (const auto* v = fj->find("visible"); v && v->is_bool()) fl.visible = v->bool_val;
         if (const auto* v = fj->find("cast_shadows"); v && v->is_bool()) fl.cast_shadows = v->bool_val;
@@ -6167,6 +6176,7 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
             }
         }
         if (e.foliage) {
+            add_dep(e.foliage->foliage_uri);
             for (const SceneFoliageLayer& fl : e.foliage->layers) {
                 add_dep(fl.mesh);
                 add_dep(fl.albedo_tex);
@@ -6189,12 +6199,22 @@ std::vector<std::string> extract_scene_dependencies(const SceneDocument& doc) {
                  ov.field_path == "script.uri" ||
                  ov.field_path == "skeleton.uri" ||
                  ov.field_path == "skeleton.anim_graph" ||
-                 ov.field_path == "ai_agent.behavior_tree")) {
+                 ov.field_path == "ai_agent.behavior_tree" ||
+                 ov.field_path == "particle_emitter.texture_uri" ||
+                 ov.field_path == "terrain.heightmap_uri" ||
+                 ov.field_path == "terrain.heightmap" ||
+                 ov.field_path == "foliage.foliage_uri" ||
+                 ov.field_path == "foliage.uri" ||
+                 (ov.field_path.starts_with("foliage.layer.") &&
+                  (ov.field_path.ends_with(".mesh") || ov.field_path.ends_with(".albedo_tex"))))) {
                 add_dep(ov.value.string_val);
             } else if (ov.value.is_object()) {
                 if (const auto* u = ov.value.find("uri"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("anim_graph"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("behavior_tree"); u && u->is_string()) add_dep(u->string_val);
+                if (const auto* u = ov.value.find("texture_uri"); u && u->is_string()) add_dep(u->string_val);
+                if (const auto* u = ov.value.find("heightmap_uri"); u && u->is_string()) add_dep(u->string_val);
+                if (const auto* u = ov.value.find("foliage_uri"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("albedo_tex"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("normal_tex"); u && u->is_string()) add_dep(u->string_val);
                 if (const auto* u = ov.value.find("orm_tex"); u && u->is_string()) add_dep(u->string_val);

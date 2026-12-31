@@ -1116,7 +1116,9 @@ Status parse_foliage_patch(scene::SceneFoliage& fl, const JsonValue& j) {
     }
     for (const auto& [k, val] : j.object_val) {
         const JsonValue* v = &val;
-        if (k == "terrain_entity" || k == "terrain") {
+        if (k == "foliage_uri" || k == "uri") {
+            if (!try_get_str(v, fl.foliage_uri)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.foliage_uri"));
+        } else if (k == "terrain_entity" || k == "terrain") {
             if (!try_get_str(v, fl.terrain_entity)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.terrain_entity"));
         } else if (k == "visible") {
             if (!try_get_bool(v, fl.visible)) return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid foliage.visible"));
@@ -5263,6 +5265,7 @@ Result<JsonValue> AuthoringSession::tool_runtime_inspect(const JsonValue& args) 
         }
         if (const auto* fc = w.get<ecs::FoliageComponent>(e)) {
             JsonValue fj = JsonValue::make_object();
+            fj.set("foliage_uri", fc->foliage_uri);
             fj.set("terrain_entity", fc->terrain_entity_name);
             fj.set("visible", fc->visible);
             fj.set("cast_shadows", fc->cast_shadows);

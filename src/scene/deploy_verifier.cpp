@@ -542,6 +542,7 @@ void audit_scene_uri_portability(VerifyContext& ctx,
             }
         }
         if (e.foliage) {
+            check_uri(e.name + ".foliage.foliage_uri", e.foliage->foliage_uri);
             for (const SceneFoliageLayer& fl : e.foliage->layers) {
                 check_uri(e.name + ".foliage.mesh", fl.mesh);
                 check_uri(e.name + ".foliage.albedo_tex", fl.albedo_tex);
@@ -566,13 +567,18 @@ void audit_scene_uri_portability(VerifyContext& ctx,
                  ov.field_path == "skeleton.anim_graph" ||
                  ov.field_path == "ai_agent.behavior_tree" ||
                  ov.field_path == "particle_emitter.texture_uri" ||
+                 ov.field_path == "terrain.heightmap_uri" ||
+                 ov.field_path == "terrain.heightmap" ||
+                 ov.field_path == "foliage.foliage_uri" ||
+                 ov.field_path == "foliage.uri" ||
                  (ov.field_path.starts_with("foliage.layer.") &&
                   (ov.field_path.ends_with(".mesh") || ov.field_path.ends_with(".albedo_tex"))))) {
                 check_uri("prefab_override." + ov.field_path, ov.value.string_val);
             } else if (ov.value.is_object()) {
                 for (std::string_view k : {"uri", "anim_graph", "behavior_tree",
                                            "albedo_tex", "normal_tex", "orm_tex",
-                                           "emissive_tex", "virtual_tex", "texture_uri"}) {
+                                           "emissive_tex", "virtual_tex", "texture_uri",
+                                           "heightmap_uri", "foliage_uri"}) {
                     if (const auto* u = ov.value.find(k); u && u->is_string()) {
                         check_uri("prefab_override." + ov.field_path + "." + std::string(k), u->string_val);
                     }

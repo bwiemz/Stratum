@@ -110,6 +110,7 @@ set(_stratum_subdirs
     src/terrain
     src/rhi
     src/scene
+    src/world
     src/particles
     src/render
     src/physics
@@ -138,6 +139,7 @@ if(NOT STRATUM_NO_VULKAN)
         src/terrain
         src/rhi
         src/scene
+        src/world
         src/particles
         src/render
         src/physics
@@ -221,6 +223,7 @@ if(STRATUM_NO_VULKAN)
             stratum_animation_core
             stratum_nav
             stratum_particles_core
+            stratum_world
             stratum_scene
             stratum_physics
             stratum_terrain_core
@@ -248,6 +251,7 @@ else()
             stratum_ai
             stratum_nav
             stratum_particles_core
+            stratum_world
             stratum_scene
             stratum_physics
             stratum_terrain_core

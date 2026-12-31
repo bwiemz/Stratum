@@ -73,6 +73,7 @@ foreach(_stratum_lib IN ITEMS
     stratum_ai
     stratum_nav
     stratum_scene_cli
+    stratum_world
     stratum_scene
     stratum_network
     stratum_scripting

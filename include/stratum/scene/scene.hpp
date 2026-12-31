@@ -351,6 +351,7 @@ struct SceneFoliageLayer {
 };
 
 struct SceneFoliage {
+    std::string foliage_uri;
     std::string terrain_entity;
     bool visible = true;
     bool cast_shadows = true;

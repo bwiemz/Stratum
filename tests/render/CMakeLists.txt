@@ -449,4 +449,25 @@ if(NOT STRATUM_NO_VULKAN)
     add_dependencies(test_backend_maturity_gpu stratum_render stratum_ui stratum_animation)
 
     add_test(NAME test_backend_maturity_gpu COMMAND test_backend_maturity_gpu)
+
+    add_executable(test_pcg_environment_gpu
+        test_pcg_environment_gpu.cpp
+    )
+
+    target_compile_features(test_pcg_environment_gpu PRIVATE cxx_std_23)
+
+    target_link_libraries(test_pcg_environment_gpu
+        PRIVATE
+            stratum_world
+            stratum_runtime
+            stratum_render
+    )
+
+    target_compile_definitions(test_pcg_environment_gpu
+        PRIVATE
+            STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+            STRATUM_BINARY_DIR="${CMAKE_BINARY_DIR}"
+    )
+
+    add_test(NAME test_pcg_environment_gpu COMMAND test_pcg_environment_gpu)
 endif()

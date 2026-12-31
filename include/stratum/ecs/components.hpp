@@ -404,6 +404,7 @@ struct TerrainComponent {
 };
 
 struct FoliageComponent {
+    std::string foliage_uri;         // Optional pre-baked .stfoliage; empty => procedural layers
     std::string terrain_entity_name; // Optional; empty binds to same entity's terrain or first terrain in world
     bool visible = true;
     bool cast_shadows = true;
