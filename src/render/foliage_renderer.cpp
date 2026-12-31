@@ -1102,7 +1102,7 @@ void FoliageRenderer::record_cull(VkCommandBuffer cmd,
     {
         VkBufferMemoryBarrier2 bmb{};
         bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-        bmb.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        bmb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
         bmb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         bmb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         bmb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;

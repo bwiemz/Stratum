@@ -4,6 +4,7 @@
 #include "stratum/core/memory.hpp"
 #include "stratum/render/gi_core.hpp"
 #include "stratum/render/renderer.hpp"
+#include "stratum/rhi/vk_barriers.hpp"
 #include "stratum_shaders.hpp"
 
 #include <algorithm>
@@ -1391,6 +1392,8 @@ void RayTracingRenderer::record_shadow_denoise_step(VkCommandBuffer cmd,
                                 denoise_pipe_layout_, 0u, 1u, &fs.denoise_shadow_sets[variant], 0u, nullptr);
     const RtDenoisePush pc{0u, step_size, 0u, 0u};
     vk.cmd_push_constants(cmd, denoise_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+    // The output this mode leaves alone is a placeholder image that the previous step also bound
+    rhi::cmd_compute_write_barrier(vk, cmd);
     vk.cmd_dispatch(cmd, (width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
 }
 
@@ -1427,6 +1430,8 @@ void RayTracingRenderer::record_refl_denoise_step(VkCommandBuffer cmd,
                                 denoise_pipe_layout_, 0u, 1u, &fs.denoise_refl_sets[variant], 0u, nullptr);
     const RtDenoisePush pc{1u, step_size, 0u, 0u};
     vk.cmd_push_constants(cmd, denoise_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+    // The output this mode leaves alone is a placeholder image that the previous step also bound
+    rhi::cmd_compute_write_barrier(vk, cmd);
     vk.cmd_dispatch(cmd, (width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
 }
 
@@ -1441,6 +1446,8 @@ void RayTracingRenderer::record_refl_composite(VkCommandBuffer cmd, uint32_t fra
                                 denoise_pipe_layout_, 0u, 1u, &fs.composite_refl_set, 0u, nullptr);
     const RtDenoisePush pc{2u, 0, 0u, 0u};
     vk.cmd_push_constants(cmd, denoise_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+    // The output this mode leaves alone is a placeholder image that the previous step also bound
+    rhi::cmd_compute_write_barrier(vk, cmd);
     vk.cmd_dispatch(cmd, (width_ + 7u) / 8u, (height_ + 7u) / 8u, 1u);
 }
 

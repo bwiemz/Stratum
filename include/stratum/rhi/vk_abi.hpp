@@ -165,6 +165,7 @@ typedef enum VkStructureType {
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 = 1000059006,
     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO = 1000060000,
     VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT = 1000128003,
+    VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT = 1000128002,
     VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT = 1000128004,
     VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO = 1000157000,
     VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO = 1000157001,
@@ -173,6 +174,7 @@ typedef enum VkStructureType {
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT = 1000237000,
     VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO = 1000244001,
     VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT = 1000247000,
+    VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT = 1000496000,
     VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 = 1000314000,
     VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2 = 1000314001,
     VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 = 1000314002,
@@ -2307,6 +2309,13 @@ typedef enum VkDebugUtilsMessageTypeFlagBitsEXT {
 } VkDebugUtilsMessageTypeFlagBitsEXT;
 typedef VkFlags VkDebugUtilsMessageTypeFlagsEXT;
 
+typedef struct VkDebugUtilsLabelEXT {
+    VkStructureType sType;
+    const void* pNext;
+    const char* pLabelName;
+    float color[4];
+} VkDebugUtilsLabelEXT;
+
 typedef struct VkDebugUtilsMessengerCallbackDataEXT {
     VkStructureType sType;
     const void* pNext;
@@ -2315,9 +2324,9 @@ typedef struct VkDebugUtilsMessengerCallbackDataEXT {
     int32_t messageIdNumber;
     const char* pMessage;
     uint32_t queueLabelCount;
-    const void* pQueueLabels;
+    const VkDebugUtilsLabelEXT* pQueueLabels;
     uint32_t cmdBufLabelCount;
-    const void* pCmdBufLabels;
+    const VkDebugUtilsLabelEXT* pCmdBufLabels;
     uint32_t objectCount;
     const void* pObjects;
 } VkDebugUtilsMessengerCallbackDataEXT;
@@ -2369,6 +2378,28 @@ typedef struct VkValidationFeaturesEXT {
     const VkValidationFeatureDisableEXT* pDisabledValidationFeatures;
 } VkValidationFeaturesEXT;
 
+// VK_EXT_layer_settings (exact Khronos C ABI)
+#define VK_EXT_LAYER_SETTINGS_EXTENSION_NAME "VK_EXT_layer_settings"
+
+typedef enum VkLayerSettingTypeEXT {
+    VK_LAYER_SETTING_TYPE_BOOL32_EXT = 0,
+} VkLayerSettingTypeEXT;
+
+typedef struct VkLayerSettingEXT {
+    const char* pLayerName;
+    const char* pSettingName;
+    VkLayerSettingTypeEXT type;
+    uint32_t valueCount;
+    const void* pValues;
+} VkLayerSettingEXT;
+
+typedef struct VkLayerSettingsCreateInfoEXT {
+    VkStructureType sType;
+    const void* pNext;
+    uint32_t settingCount;
+    const VkLayerSettingEXT* pSettings;
+} VkLayerSettingsCreateInfoEXT;
+
 // ABI Size & Alignment Verification
 static_assert(sizeof(VkInstance) == 8);
 static_assert(sizeof(VkBuffer) == 8);
@@ -2401,6 +2432,9 @@ static_assert(sizeof(VkRenderingInfo) == 72);
 static_assert(sizeof(VkPhysicalDeviceMemoryBudgetPropertiesEXT) == 272);
 static_assert(sizeof(VkPhysicalDeviceLimits) == 504);
 static_assert(sizeof(VkPhysicalDeviceProperties) == 824);
+static_assert(sizeof(VkDebugUtilsLabelEXT) == 40);
+static_assert(sizeof(VkLayerSettingEXT) == 32);
+static_assert(sizeof(VkLayerSettingsCreateInfoEXT) == 32);
 static_assert(sizeof(VkDebugUtilsMessengerCallbackDataEXT) == 96);
 static_assert(sizeof(VkDebugUtilsMessengerCreateInfoEXT) == 48);
 static_assert(sizeof(VkValidationFeaturesEXT) == 48);
@@ -2449,6 +2483,8 @@ typedef VkResult (*PFN_vkCreateInstance)(const VkInstanceCreateInfo* pCreateInfo
 typedef void (*PFN_vkDestroyInstance)(VkInstance instance, const VkAllocationCallbacks* pAllocator);
 typedef VkResult (*PFN_vkCreateDebugUtilsMessengerEXT)(VkInstance instance, const VkDebugUtilsMessengerCreateInfoEXT* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkDebugUtilsMessengerEXT* pMessenger);
 typedef void (*PFN_vkDestroyDebugUtilsMessengerEXT)(VkInstance instance, VkDebugUtilsMessengerEXT messenger, const VkAllocationCallbacks* pAllocator);
+typedef void (*PFN_vkCmdBeginDebugUtilsLabelEXT)(VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT* pLabelInfo);
+typedef void (*PFN_vkCmdEndDebugUtilsLabelEXT)(VkCommandBuffer commandBuffer);
 typedef VkResult (*PFN_vkEnumeratePhysicalDevices)(VkInstance instance, uint32_t* pPhysicalDeviceCount, VkPhysicalDevice* pPhysicalDevices);
 typedef void (*PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties);
 typedef void (*PFN_vkGetPhysicalDeviceProperties2)(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties);

@@ -1,5 +1,6 @@
 #include "stratum/render/ddgi_renderer.hpp"
 #include "stratum/render/renderer.hpp"
+#include "stratum/rhi/vk_barriers.hpp"
 #include "stratum_shaders.hpp"
 
 #include <algorithm>
@@ -884,7 +885,7 @@ void DdgiRenderer::record_update(VkCommandBuffer cmd, uint32_t frame_slot) {
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
         mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-        mb.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
         mb.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         VkDependencyInfo dep{};
         dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -900,7 +901,7 @@ void DdgiRenderer::record_update(VkCommandBuffer cmd, uint32_t frame_slot) {
     {
         VkMemoryBarrier2 mb{};
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        mb.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT |
                            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
         mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -923,17 +924,7 @@ void DdgiRenderer::record_update(VkCommandBuffer cmd, uint32_t frame_slot) {
         vk.cmd_push_constants(cmd, voxelize_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc0), &pc0);
         vk.cmd_dispatch(cmd, (sb.submitted_tris + 63u) / 64u, 1u, 1u);
 
-        VkMemoryBarrier2 mb{};
-        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-        mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
-        VkDependencyInfo dep{};
-        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        dep.memoryBarrierCount = 1u;
-        dep.pMemoryBarriers = &mb;
-        vk.cmd_pipeline_barrier2(cmd, &dep);
+        rhi::cmd_compute_write_barrier(vk, cmd);
     }
 
     {
@@ -1020,6 +1011,8 @@ void DdgiRenderer::record_probe_update_only(VkCommandBuffer cmd, uint32_t frame_
         const DdgiModePush pc_irr{0u, 0u, 0u, 0u};
         vk.cmd_push_constants(cmd, update_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc_irr), &pc_irr);
         vk.cmd_dispatch(cmd, cols, rows, 1u);
+
+        rhi::cmd_compute_write_barrier(vk, cmd);
 
         const DdgiModePush pc_vis{1u, 0u, 0u, 0u};
         vk.cmd_push_constants(cmd, update_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc_vis), &pc_vis);

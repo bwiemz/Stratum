@@ -2,8 +2,8 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, rg16f) uniform writeonly image2D out_brdf_lut;
-layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D out_cube_face;
+// BRDF LUT, irradiance face or prefilter mip face, depending on pc.mode
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D out_image;
 
 layout(push_constant) uniform IblPush {
     uint mode;      // 0 = BRDF LUT, 1 = Irradiance face, 2 = Specular Prefilter mip face
@@ -120,7 +120,7 @@ void main() {
 
     if (pc.mode == 0u) {
         vec2 brdf = integrate_brdf(max(uv.x, 1e-4), max(uv.y, 0.02));
-        imageStore(out_brdf_lut, px, vec4(brdf, 0.0, 1.0));
+        imageStore(out_image, px, vec4(brdf, 0.0, 1.0));
         return;
     }
 
@@ -150,7 +150,7 @@ void main() {
             }
         }
         irradiance = PI * irradiance / max(sample_count, 1.0);
-        imageStore(out_cube_face, px, vec4(irradiance, 1.0));
+        imageStore(out_image, px, vec4(irradiance, 1.0));
         return;
     }
 
@@ -173,5 +173,5 @@ void main() {
         }
     }
     prefiltered /= max(total_weight, 1e-4);
-    imageStore(out_cube_face, px, vec4(prefiltered, 1.0));
+    imageStore(out_image, px, vec4(prefiltered, 1.0));
 }

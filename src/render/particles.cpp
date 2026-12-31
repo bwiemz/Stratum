@@ -2,6 +2,7 @@
 
 #include "stratum/ecs/components.hpp"
 #include "stratum/particles/vfx_graph.hpp"
+#include "stratum/rhi/vk_barriers.hpp"
 #include "stratum_shaders.hpp"
 
 #include <algorithm>
@@ -1701,6 +1702,7 @@ void ParticleRenderer::record_compute(VkCommandBuffer cmd, uint32_t frame_slot) 
                                     sim_pipe_layout_, 0u, 1u, &fd.sim_set, 0u, nullptr);
 
         uint32_t cur_step = fd.dispatches[0].step_index;
+        bool step_has_dispatch = false;
         for (const ComputeDispatchItem& d : fd.dispatches) {
             if (d.step_index != cur_step) {
                 VkBufferMemoryBarrier2 step_bar{};
@@ -1721,9 +1723,15 @@ void ParticleRenderer::record_compute(VkCommandBuffer cmd, uint32_t frame_slot) 
                 dep.pBufferMemoryBarriers = &step_bar;
                 vk.cmd_pipeline_barrier2(cmd, &dep);
                 cur_step = d.step_index;
+                step_has_dispatch = false;
             }
             const ParticleSimPush pc{d.param_index};
             vk.cmd_push_constants(cmd, sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
+            // Every emitter owns its own range of the pool, so dispatches of one step need no barrier between them.
+            if (step_has_dispatch) {
+                rhi::declare_disjoint_compute_writes(vk, cmd, particle_pool_buf_.buffer);
+            }
+            step_has_dispatch = true;
             vk.cmd_dispatch(cmd, d.group_count, 1u, 1u);
         }
 

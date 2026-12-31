@@ -335,6 +335,16 @@ Status VkDispatchTable::load_device(VkDevice device,
     return {};
 }
 
+void VkDispatchTable::load_debug_labels(VkDevice device) noexcept {
+    (void)resolve_device_fn(get_device_proc_addr, device, "vkCmdBeginDebugUtilsLabelEXT",
+                            cmd_begin_debug_utils_label_ext, false, nullptr);
+    (void)resolve_device_fn(get_device_proc_addr, device, "vkCmdEndDebugUtilsLabelEXT",
+                            cmd_end_debug_utils_label_ext, false, nullptr);
+    if (!cmd_end_debug_utils_label_ext) {
+        cmd_begin_debug_utils_label_ext = nullptr;
+    }
+}
+
 void VkDispatchTable::pin_driver_modules_for_sanitizer() noexcept {
 #if defined(__linux__)
     bool under_asan = false;

@@ -282,6 +282,26 @@ private:
         bool owns_vk_handles = false;
     };
 
+    // Everything one pass does to one resource, merged so that it needs a single barrier.
+    struct PassSync {
+        uint32_t resource_index = 0;
+        bool is_image = true;
+        bool is_write = false;
+        VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_NONE;
+        VkAccessFlags2 access = VK_ACCESS_2_NONE;
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    };
+    static void collect_pass_sync(const PassNode& node, std::vector<PassSync>& out);
+
+    // Moves a resource's tracked state past `use` and returns whether a barrier must come first.
+    // Consecutive reads accumulate in `stage`/`access`: a reader in a stage the last write (or
+    // layout transition) was not made visible to needs its own barrier, and the next write has to
+    // wait for every reader, not only the latest.
+    [[nodiscard]] static bool advance_sync_state(const PassSync& use,
+                                                 VkImageLayout& layout,
+                                                 VkPipelineStageFlags2& stage,
+                                                 VkAccessFlags2& access) noexcept;
+
     uint32_t add_pass_internal(std::string name, RGPassType type, SetupFn setup, ExecFn exec);
     void release_transient_vk_resources(rhi::VkContext* ctx) noexcept;
 

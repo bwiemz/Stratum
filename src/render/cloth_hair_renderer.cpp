@@ -1,5 +1,6 @@
 #include "stratum/render/cloth_hair_renderer.hpp"
 #include "stratum/render/renderer.hpp"
+#include "stratum/rhi/vk_barriers.hpp"
 
 #include "stratum_shaders.hpp"
 
@@ -42,28 +43,6 @@ inline uint32_t pack_half2x16_cpu(Float2 uv) noexcept {
     const uint32_t hx = static_cast<uint32_t>(assets::float_to_f16(uv.x));
     const uint32_t hy = static_cast<uint32_t>(assets::float_to_f16(uv.y));
     return hx | (hy << 16u);
-}
-
-inline void emit_compute_rw_barrier(const rhi::VkDispatchTable& vk,
-                                    VkCommandBuffer cmd,
-                                    VkBuffer buf) noexcept {
-    VkBufferMemoryBarrier2 bmb{};
-    bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-    bmb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    bmb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-    bmb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    bmb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-    bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    bmb.buffer = buf;
-    bmb.offset = 0u;
-    bmb.size = VK_WHOLE_SIZE;
-
-    VkDependencyInfo dep{};
-    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dep.bufferMemoryBarrierCount = 1u;
-    dep.pBufferMemoryBarriers = &bmb;
-    vk.cmd_pipeline_barrier2(cmd, &dep);
 }
 
 [[nodiscard]] Status upload_device_local_buffer(rhi::VkContext& ctx,
@@ -1423,6 +1402,15 @@ bool ClothHairRenderer::record_compute(VkCommandBuffer cmd,
     }
 
     // 1. Record CPU-fallback staging copies first (cloth -> vertex_buf_, hair -> hair_ribbon_buf)
+    if (!sb.cloth_cpu_copies.empty()) {
+        // Every frame slot has its own vertex ranges, so the previous frame can still be drawing from the rest
+        rhi::declare_disjoint_copy_writes(
+            vk, cmd, renderer_vertex_buf,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                (ctx_->has_acceleration_structure()
+                    ? VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+                    : 0ULL));
+    }
     for (const BufferCopyTask& cpy : sb.cloth_cpu_copies) {
         VkBufferCopy region{cpy.src_offset, cpy.dst_offset, cpy.size};
         vk.cmd_copy_buffer(cmd, cpy.src, cpy.dst, 1u, &region);
@@ -1495,23 +1483,20 @@ bool ClothHairRenderer::record_compute(VkCommandBuffer cmd,
             max_substeps = std::max(max_substeps, task.total_substeps);
         }
 
-        auto emit_global_compute_barrier = [&]() {
-            VkMemoryBarrier2 mb{};
-            mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-            mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-            VkDependencyInfo dep{};
-            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-            dep.memoryBarrierCount = 1u;
-            dep.pMemoryBarriers = &mb;
-            vk.cmd_pipeline_barrier2(cmd, &dep);
+        // Every cloth owns its own range of the renderer's vertex buffer
+        auto dispatch_cloth = [&](uint32_t groups) {
+            rhi::declare_disjoint_compute_writes(
+                vk, cmd, renderer_vertex_buf,
+                VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                    (ctx_->has_acceleration_structure()
+                        ? VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+                        : 0ULL));
+            vk.cmd_dispatch(cmd, groups, 1u, 1u);
         };
 
         if (!runs.empty()) {
             // Cross-frame cache visibility barrier on all persistent cloth buffers
-            emit_global_compute_barrier();
+            rhi::cmd_compute_write_barrier(vk, cmd);
 
             for (uint32_t sub = 0u; sub < max_substeps; ++sub) {
                 uint32_t max_iters = 0u;
@@ -1526,16 +1511,20 @@ bool ClothHairRenderer::record_compute(VkCommandBuffer cmd,
                                                 cloth_sim_pipe_layout_, 0u, 1u, &r.gpu->sim_sets[slot], 0u, nullptr);
                     ClothPushConstants pc0{0u, 0u, 0u, r.cur_t};
                     vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc0), &pc0);
-                    vk.cmd_dispatch(cmd, r.vtx_groups, 1u, 1u);
-
-                    if (r.c_groups > 0u) {
-                        ClothPushConstants pc1{1u, 0u, 0u, r.cur_t};
-                        vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc1), &pc1);
-                        vk.cmd_dispatch(cmd, r.c_groups, 1u, 1u);
-                    }
+                    dispatch_cloth(r.vtx_groups);
                 }
                 if (!any_sub) continue;
-                emit_global_compute_barrier();
+                rhi::cmd_compute_write_barrier(vk, cmd);
+
+                for (const ActiveClothRun& r : runs) {
+                    if (sub >= r.task->total_substeps || r.c_groups == 0u) continue;
+                    vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                cloth_sim_pipe_layout_, 0u, 1u, &r.gpu->sim_sets[slot], 0u, nullptr);
+                    ClothPushConstants pc1{1u, 0u, 0u, r.cur_t};
+                    vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc1), &pc1);
+                    dispatch_cloth(r.c_groups);
+                }
+                rhi::cmd_compute_write_barrier(vk, cmd);
 
                 for (uint32_t iter = 0u; iter < max_iters; ++iter) {
                     size_t max_sb = 0u;
@@ -1557,10 +1546,10 @@ bool ClothHairRenderer::record_compute(VkCommandBuffer cmd,
                                                         cloth_sim_pipe_layout_, 0u, 1u, &r.gpu->sim_sets[slot], 0u, nullptr);
                             ClothPushConstants pc2{2u, batch.offset, batch.count, r.cur_t};
                             vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc2), &pc2);
-                            vk.cmd_dispatch(cmd, (batch.count + 63u) / 64u, 1u, 1u);
+                            dispatch_cloth((batch.count + 63u) / 64u);
                             dispatched = true;
                         }
-                        if (dispatched) emit_global_compute_barrier();
+                        if (dispatched) rhi::cmd_compute_write_barrier(vk, cmd);
                     }
                     for (size_t bi = 0u; bi < max_bb; ++bi) {
                         bool dispatched = false;
@@ -1573,10 +1562,10 @@ bool ClothHairRenderer::record_compute(VkCommandBuffer cmd,
                                                         cloth_sim_pipe_layout_, 0u, 1u, &r.gpu->sim_sets[slot], 0u, nullptr);
                             ClothPushConstants pc3{3u, batch.offset, batch.count, r.cur_t};
                             vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc3), &pc3);
-                            vk.cmd_dispatch(cmd, (batch.count + 63u) / 64u, 1u, 1u);
+                            dispatch_cloth((batch.count + 63u) / 64u);
                             dispatched = true;
                         }
-                        if (dispatched) emit_global_compute_barrier();
+                        if (dispatched) rhi::cmd_compute_write_barrier(vk, cmd);
                     }
                     bool disp4 = false;
                     for (const ActiveClothRun& r : runs) {
@@ -1585,10 +1574,10 @@ bool ClothHairRenderer::record_compute(VkCommandBuffer cmd,
                                                     cloth_sim_pipe_layout_, 0u, 1u, &r.gpu->sim_sets[slot], 0u, nullptr);
                         ClothPushConstants pc4{4u, 0u, 0u, r.cur_t};
                         vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc4), &pc4);
-                        vk.cmd_dispatch(cmd, r.vtx_groups, 1u, 1u);
+                        dispatch_cloth(r.vtx_groups);
                         disp4 = true;
                     }
-                    if (disp4) emit_global_compute_barrier();
+                    if (disp4) rhi::cmd_compute_write_barrier(vk, cmd);
                 }
 
                 // Phase 7 + Phase 8: GPU Shared-Memory Tiled Self-Collision + Collider/Pin Re-projection
@@ -1599,20 +1588,20 @@ bool ClothHairRenderer::record_compute(VkCommandBuffer cmd,
                                                 cloth_sim_pipe_layout_, 0u, 1u, &r.gpu->sim_sets[slot], 0u, nullptr);
                     ClothPushConstants pc7{7u, 0u, 0u, r.cur_t};
                     vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc7), &pc7);
-                    vk.cmd_dispatch(cmd, r.vtx_groups, 1u, 1u);
+                    dispatch_cloth(r.vtx_groups);
                     disp_sc = true;
                 }
                 if (disp_sc) {
-                    emit_global_compute_barrier();
+                    rhi::cmd_compute_write_barrier(vk, cmd);
                     for (const ActiveClothRun& r : runs) {
                         if (sub >= r.task->total_substeps || !r.task->enable_self_collision) continue;
                         vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                                     cloth_sim_pipe_layout_, 0u, 1u, &r.gpu->sim_sets[slot], 0u, nullptr);
                         ClothPushConstants pc8{8u, 0u, 0u, r.cur_t};
                         vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc8), &pc8);
-                        vk.cmd_dispatch(cmd, r.vtx_groups, 1u, 1u);
+                        dispatch_cloth(r.vtx_groups);
                     }
-                    emit_global_compute_barrier();
+                    rhi::cmd_compute_write_barrier(vk, cmd);
                 }
 
                 // Phase 9 + Phase 10: Optional Stress-Based Tearing Evaluation
@@ -1623,11 +1612,11 @@ bool ClothHairRenderer::record_compute(VkCommandBuffer cmd,
                                                 cloth_sim_pipe_layout_, 0u, 1u, &r.gpu->sim_sets[slot], 0u, nullptr);
                     ClothPushConstants pc9{9u, 0u, 0u, r.cur_t};
                     vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc9), &pc9);
-                    vk.cmd_dispatch(cmd, (r.gpu->stretch_count + 63u) / 64u, 1u, 1u);
+                    dispatch_cloth((r.gpu->stretch_count + 63u) / 64u);
                     disp_tear = true;
                 }
                 if (disp_tear) {
-                    emit_global_compute_barrier();
+                    rhi::cmd_compute_write_barrier(vk, cmd);
                     bool disp_tb = false;
                     for (const ActiveClothRun& r : runs) {
                         if (sub >= r.task->total_substeps || !r.task->enable_tearing || r.gpu->bend_count == 0u) continue;
@@ -1635,10 +1624,10 @@ bool ClothHairRenderer::record_compute(VkCommandBuffer cmd,
                                                     cloth_sim_pipe_layout_, 0u, 1u, &r.gpu->sim_sets[slot], 0u, nullptr);
                         ClothPushConstants pc10{10u, 0u, 0u, r.cur_t};
                         vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc10), &pc10);
-                        vk.cmd_dispatch(cmd, (r.gpu->bend_count + 63u) / 64u, 1u, 1u);
+                        dispatch_cloth((r.gpu->bend_count + 63u) / 64u);
                         disp_tb = true;
                     }
-                    if (disp_tb) emit_global_compute_barrier();
+                    if (disp_tb) rhi::cmd_compute_write_barrier(vk, cmd);
                 }
 
                 // Phase 5: Velocity Update
@@ -1648,9 +1637,9 @@ bool ClothHairRenderer::record_compute(VkCommandBuffer cmd,
                                                 cloth_sim_pipe_layout_, 0u, 1u, &r.gpu->sim_sets[slot], 0u, nullptr);
                     ClothPushConstants pc5{5u, 0u, 0u, r.cur_t};
                     vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc5), &pc5);
-                    vk.cmd_dispatch(cmd, r.vtx_groups, 1u, 1u);
+                    dispatch_cloth(r.vtx_groups);
                 }
-                emit_global_compute_barrier();
+                rhi::cmd_compute_write_barrier(vk, cmd);
             }
 
             // Phase 6 (shared 2N verts) or Phase 11 (per-triangle 6T verts for live tearing)
@@ -1660,11 +1649,11 @@ bool ClothHairRenderer::record_compute(VkCommandBuffer cmd,
                 if (r.task->enable_tearing) {
                     ClothPushConstants pc11{11u, 0u, 0u, r.cur_t};
                     vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc11), &pc11);
-                    vk.cmd_dispatch(cmd, (r.gpu->triangle_count + 63u) / 64u, 1u, 1u);
+                    dispatch_cloth((r.gpu->triangle_count + 63u) / 64u);
                 } else {
                     ClothPushConstants pc6{6u, 0u, 0u, r.cur_t};
                     vk.cmd_push_constants(cmd, cloth_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc6), &pc6);
-                    vk.cmd_dispatch(cmd, r.vtx_groups, 1u, 1u);
+                    dispatch_cloth(r.vtx_groups);
                 }
             }
         }
@@ -1682,14 +1671,14 @@ bool ClothHairRenderer::record_compute(VkCommandBuffer cmd,
                                         hair_sim_pipe_layout_, 0u, 1u, &g.sim_sets[slot], 0u, nullptr);
 
             // Cross-frame cache visibility barrier on persistent guide buffer
-            emit_compute_rw_barrier(vk, cmd, g.guide_buf.buffer);
+            rhi::cmd_compute_write_barrier(vk, cmd);
 
             // Phase 0: Guide-strand XPBD simulation (also updates prev_frame_arc even if substeps == 0)
             HairPushConstants hpc0{0u, htask.total_substeps, htask.solver_iterations, 0u};
             vk.cmd_push_constants(cmd, hair_sim_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(hpc0), &hpc0);
             vk.cmd_dispatch(cmd, (g.guide_count + 63u) / 64u, 1u, 1u);
 
-            emit_compute_rw_barrier(vk, cmd, g.guide_buf.buffer);
+            rhi::cmd_compute_write_barrier(vk, cmd);
 
             // Phase 1: Catmull-Rom child-strand spline interpolation into slots_[slot].hair_ribbon_buf
             const uint32_t total_children = g.guide_count * g.children_per_guide;

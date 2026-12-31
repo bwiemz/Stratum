@@ -1214,7 +1214,7 @@ void VirtualGeometryRenderer::record_cull_phase1(VkCommandBuffer cmd, uint32_t f
         mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | gfx_read_stages;
         mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
                            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
-        mb.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
         mb.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         VkDependencyInfo dep{};
         dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -1228,7 +1228,7 @@ void VirtualGeometryRenderer::record_cull_phase1(VkCommandBuffer cmd, uint32_t f
     {
         VkMemoryBarrier2 mb{};
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        mb.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
         mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
         mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
@@ -1258,7 +1258,8 @@ void VirtualGeometryRenderer::record_cull_phase1(VkCommandBuffer cmd, uint32_t f
     mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     mb.dstStageMask = gfx_read_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    mb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     VkDependencyInfo dep{};
     dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     dep.memoryBarrierCount = 1u;
@@ -1272,6 +1273,24 @@ void VirtualGeometryRenderer::record_cull_phase2(VkCommandBuffer cmd, uint32_t f
     const auto& vk = ctx_->vk();
 
     if (sb.submitted_candidates > 0u) {
+        const VkPipelineStageFlags2 gfx_read_stages =
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+            (ctx_->has_mesh_shader()
+                ? (VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT)
+                : 0ULL);
+
+        // The phase 1 draw reads the counters and cluster list that this shader can write. The Hi-Z build in
+        // between already waits for that draw's depth, so this ordering adds no stall.
+        VkMemoryBarrier2 after_draw{};
+        after_draw.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        after_draw.srcStageMask = gfx_read_stages;
+        after_draw.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        VkDependencyInfo after_draw_dep{};
+        after_draw_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        after_draw_dep.memoryBarrierCount = 1u;
+        after_draw_dep.pMemoryBarriers = &after_draw;
+        vk.cmd_pipeline_barrier2(cmd, &after_draw_dep);
+
         vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cull_pipeline_);
         vk.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                     cull_pipe_layout_, 0u, 1u, &sb.cull_set, 0u, nullptr);
@@ -1279,12 +1298,6 @@ void VirtualGeometryRenderer::record_cull_phase2(VkCommandBuffer cmd, uint32_t f
         vk.cmd_push_constants(cmd, cull_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc), &pc);
         // Offset 32 in GpuVGeoCounters holds VkDispatchIndirectCommand (phase2_cull_x/y/z)
         vk.cmd_dispatch_indirect(cmd, sb.counters_buf.buffer, 32u);
-
-        const VkPipelineStageFlags2 gfx_read_stages =
-            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-            (ctx_->has_mesh_shader()
-                ? (VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT)
-                : 0ULL);
 
         VkMemoryBarrier2 mb{};
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;

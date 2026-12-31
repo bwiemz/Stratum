@@ -2,6 +2,7 @@
 #include "stratum/assets/mesh.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/rhi/vk_barriers.hpp"
 #include "stratum_animation_shaders.hpp"
 
 #include <algorithm>
@@ -657,6 +658,13 @@ Status GpuSkinningSystem::dispatch(VkCommandBuffer cmd,
         0u, 0u, 0u
     };
     vk.cmd_push_constants(cmd, pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    // Every skinned instance owns its own vertex range, and every frame slot its own region
+    rhi::declare_disjoint_compute_writes(
+        vk, cmd, dst_buf,
+        VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+            (ctx_->has_acceleration_structure()
+                ? VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+                : 0ULL));
     vk.cmd_dispatch(cmd, (rm.vertex_count + 63u) / 64u, 1, 1);
     return {};
 }

@@ -1,4 +1,5 @@
 #include "stratum/render/renderer.hpp"
+#include "stratum/rhi/vk_barriers.hpp"
 #include "stratum/rhi/shader_cache.hpp"
 #include "stratum/rhi/shader_inspector.hpp"
 #include "stratum/assets/texture.hpp"
@@ -1193,7 +1194,7 @@ Status Renderer::ensure_nextgen_targets(uint32_t width, uint32_t height) {
     {
         auto brdf_res = ctx_.create_image_ex(
             kIblBrdfLutSize, kIblBrdfLutSize, 1, 1,
-            VK_FORMAT_R16G16_SFLOAT,
+            VK_FORMAT_R16G16B16A16_SFLOAT, // two channels used; shares ibl_prefilter.comp's output binding
             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT,
             VK_IMAGE_VIEW_TYPE_2D);
@@ -1471,7 +1472,7 @@ Status Renderer::generate_ibl_maps(Vec3 sun_dir, float sun_intensity, Float3 amb
     VkDevice dev = ctx_.device();
 
     constexpr uint32_t kTotalSets = 1u + 6u + kIblPrefilterMips * 6u; // 37
-    const VkDescriptorPoolSize psz{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kTotalSets * 2u};
+    const VkDescriptorPoolSize psz{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kTotalSets};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.maxSets = kTotalSets;
@@ -1545,28 +1546,24 @@ Status Renderer::generate_ibl_maps(Vec3 sun_dir, float sun_intensity, Float3 amb
         return std::unexpected(make_error(ErrorCode::VulkanError, "Failed to allocate temporary IBL descriptor sets"));
     }
 
-    std::array<VkDescriptorImageInfo, kTotalSets * 2> img_infos{};
-    std::array<VkWriteDescriptorSet, kTotalSets * 2> writes{};
-    auto write_pair = [&](uint32_t set_idx, VkImageView cube_face_view) {
-        const uint32_t base = set_idx * 2u;
-        img_infos[base + 0] = VkDescriptorImageInfo{VK_NULL_HANDLE, ibl_brdf_lut_img_.view, VK_IMAGE_LAYOUT_GENERAL};
-        img_infos[base + 1] = VkDescriptorImageInfo{VK_NULL_HANDLE, cube_face_view, VK_IMAGE_LAYOUT_GENERAL};
-        for (uint32_t b = 0; b < 2u; ++b) {
-            writes[base + b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[base + b].dstSet = sets[set_idx];
-            writes[base + b].dstBinding = b;
-            writes[base + b].descriptorCount = 1;
-            writes[base + b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            writes[base + b].pImageInfo = &img_infos[base + b];
-        }
+    std::array<VkDescriptorImageInfo, kTotalSets> img_infos{};
+    std::array<VkWriteDescriptorSet, kTotalSets> writes{};
+    auto write_output = [&](uint32_t set_idx, VkImageView view) {
+        img_infos[set_idx] = VkDescriptorImageInfo{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+        writes[set_idx].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[set_idx].dstSet = sets[set_idx];
+        writes[set_idx].dstBinding = 0u;
+        writes[set_idx].descriptorCount = 1;
+        writes[set_idx].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[set_idx].pImageInfo = &img_infos[set_idx];
     };
-    write_pair(0u, irr_views[0]);
+    write_output(0u, ibl_brdf_lut_img_.view);
     for (uint32_t f = 0; f < 6u; ++f) {
-        write_pair(1u + f, irr_views[f]);
+        write_output(1u + f, irr_views[f]);
     }
     for (uint32_t m = 0; m < kIblPrefilterMips; ++m) {
         for (uint32_t f = 0; f < 6u; ++f) {
-            write_pair(7u + m * 6u + f, pref_views[m * 6u + f]);
+            write_output(7u + m * 6u + f, pref_views[m * 6u + f]);
         }
     }
     vk.update_descriptor_sets(dev, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
@@ -2136,7 +2133,7 @@ Status Renderer::create_pipelines() {
         if (auto st = make_set_layout(b, 8, tonemap_set_layout_); !st) return st;
     }
 
-    // 12. Rank 11 Light Cluster Set Layout (bindings 0..4) & IBL Prefilter Set Layout (bindings 0..1)
+    // 12. Rank 11 Light Cluster Set Layout (bindings 0..4) & IBL Prefilter Set Layout (binding 0)
     {
         const VkDescriptorSetLayoutBinding b_cl[] = {
             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -2147,11 +2144,9 @@ Status Renderer::create_pipelines() {
         };
         if (auto st = make_set_layout(b_cl, 5, light_cluster_set_layout_); !st) return st;
 
-        const VkDescriptorSetLayoutBinding b_ibl[] = {
-            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        };
-        if (auto st = make_set_layout(b_ibl, 2, ibl_prefilter_set_layout_); !st) return st;
+        const VkDescriptorSetLayoutBinding b_ibl{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+                                                 VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        if (auto st = make_set_layout(&b_ibl, 1, ibl_prefilter_set_layout_); !st) return st;
     }
 
     auto make_pipe_layout = [&](const VkDescriptorSetLayout* dsls, uint32_t dsl_count,
@@ -8767,6 +8762,8 @@ Result<FrameStats> Renderer::render_world(const ecs::World& world,
         const VkDeviceSize dst_off =
             static_cast<VkDeviceSize>(cpu_mesh_descs_.size() + slot * fr.skinned_desc_capacity) * sizeof(GpuMeshDesc);
         VkBufferCopy cpy{0, dst_off, copy_bytes};
+        // Each frame slot has its own range, so the previous frame can still be reading the rest
+        rhi::declare_disjoint_copy_writes(vk, fr.cmd, mesh_desc_buf_.buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
         vk.cmd_copy_buffer(fr.cmd, fr.skinned_desc_staging_buf.buffer, mesh_desc_buf_.buffer, 1, &cpy);
 
         VkBufferMemoryBarrier2 bmbs[2]{};
