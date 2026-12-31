@@ -1,5 +1,6 @@
 #include "stratum/bench/perf_regression.hpp"
 
+#include "stratum/core/perf_budget.hpp"
 #include "stratum/scene/json.hpp"
 
 #include <cmath>
@@ -37,6 +38,19 @@ ScenePerfBaseline parse_scene_entry(const std::string& name, const stratum::scen
 Status save_perf_baseline(const std::filesystem::path& path, const BenchSuiteResult& suite) {
     if (path.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Baseline path is empty"));
+    }
+    for (const SceneBenchResult& s : suite.scenes) {
+        if (s.measured_frames < core::kMinPerfBudgetMeasuredFrames) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                std::format("Scene '{}' has {} measured frames; a baseline needs at least {}",
+                            s.name, s.measured_frames, core::kMinPerfBudgetMeasuredFrames)));
+        }
+        if (!(s.avg_frame_ms > 0.0) || !(s.p95_frame_ms > 0.0) || !(s.cpu_ms > 0.0)) {
+            return std::unexpected(make_error(
+                ErrorCode::InvalidArgument,
+                std::format("Scene '{}' has no measured frame or CPU time to use as a baseline", s.name)));
+        }
     }
 
     using stratum::scene::JsonValue;
@@ -165,6 +179,22 @@ PerfRegressionReport evaluate_perf_regression(const BenchSuiteResult& suite,
         }
     };
 
+    // For metrics that are never 0 when they were measured. A baseline may leave out any but the average frame time.
+    auto check_measured = [&](const std::string& scene_name,
+                              const char* metric,
+                              double actual,
+                              double base,
+                              double max_ratio,
+                              bool baseline_required = false) {
+        if ((base > 0.0 && !(actual > 0.0)) || (baseline_required && !(base > 0.0))) {
+            report.passed = false;
+            report.violations.push_back(PerfViolation{
+                scene_name, metric, actual, base, 0.0, 0.0, PerfViolationKind::Unmeasured});
+            return;
+        }
+        check_metric(scene_name, metric, actual, base, max_ratio);
+    };
+
     for (const SceneBenchResult& s : suite.scenes) {
         if (thresholds.require_clean_teardown && s.live_bytes_after_teardown != 0ULL) {
             report.passed = false;
@@ -180,18 +210,32 @@ PerfRegressionReport evaluate_perf_regression(const BenchSuiteResult& suite,
 
         const auto it = baseline.scenes.find(s.name);
         if (it == baseline.scenes.end()) {
+            report.scenes_without_baseline.push_back(s.name);
             continue;
         }
         ++report.scenes_checked;
         const ScenePerfBaseline& b = it->second;
 
-        check_metric(s.name, "avg_frame_ms", s.avg_frame_ms, b.avg_frame_ms, thresholds.max_frame_ratio);
-        check_metric(s.name, "p95_frame_ms", s.p95_frame_ms, b.p95_frame_ms, thresholds.max_frame_ratio);
-        check_metric(s.name, "cpu_ms", s.cpu_ms, b.cpu_ms, thresholds.max_frame_ratio);
-        if (b.physics_ms > 0.05) {
-            check_metric(s.name, "physics_ms", s.physics_ms, b.physics_ms, thresholds.max_frame_ratio);
+        if (s.measured_frames < core::kMinPerfBudgetMeasuredFrames) {
+            report.passed = false;
+            report.violations.push_back(PerfViolation{
+                s.name,
+                "measured_frames",
+                static_cast<double>(s.measured_frames),
+                0.0,
+                static_cast<double>(core::kMinPerfBudgetMeasuredFrames),
+                0.0,
+                PerfViolationKind::TooFewSamples
+            });
+        } else {
+            check_measured(s.name, "avg_frame_ms", s.avg_frame_ms, b.avg_frame_ms, thresholds.max_frame_ratio, true);
+            check_measured(s.name, "p95_frame_ms", s.p95_frame_ms, b.p95_frame_ms, thresholds.max_frame_ratio);
+            check_measured(s.name, "cpu_ms", s.cpu_ms, b.cpu_ms, thresholds.max_frame_ratio);
+            if (b.physics_ms > 0.05) {
+                check_measured(s.name, "physics_ms", s.physics_ms, b.physics_ms, thresholds.max_frame_ratio);
+            }
         }
-        check_metric(s.name, "steady_rss_mb", s.steady_rss_mb, b.steady_rss_mb, thresholds.max_mem_ratio);
+        check_measured(s.name, "steady_rss_mb", s.steady_rss_mb, b.steady_rss_mb, thresholds.max_mem_ratio);
         check_metric(s.name, "peak_vram_mb", s.peak_vram_mb, b.peak_vram_mb, thresholds.max_mem_ratio);
     }
 
@@ -217,7 +261,20 @@ std::string format_perf_regression_report(const PerfRegressionReport& report) {
         report.passed ? "PASS" : "FAIL",
         report.scenes_checked,
         report.violations.size());
+    for (const std::string& scene : report.scenes_without_baseline) {
+        out << std::format("  [NOT CHECKED] {} has no entry in the baseline\n", scene);
+    }
     for (const PerfViolation& v : report.violations) {
+        if (v.kind == PerfViolationKind::TooFewSamples) {
+            out << std::format("  [FAIL] {}.{} actual={:.0f} < required={:.0f}; timings were not compared\n",
+                               v.scene, v.metric, v.actual, v.limit);
+            continue;
+        }
+        if (v.kind == PerfViolationKind::Unmeasured) {
+            out << std::format("  [FAIL] {}.{} was not measured (actual={:.3f}, baseline={:.3f})\n",
+                               v.scene, v.metric, v.actual, v.baseline);
+            continue;
+        }
         out << std::format(
             "  [FAIL] {}.{} actual={:.3f} > limit={:.3f} (baseline={:.3f}, ratio={:.2f}x)\n",
             v.scene, v.metric, v.actual, v.limit, v.baseline, v.ratio);

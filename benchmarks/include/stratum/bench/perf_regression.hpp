@@ -33,6 +33,12 @@ struct PerfRegressionThresholds {
     bool require_clean_teardown = true;
 };
 
+enum class PerfViolationKind : uint8_t {
+    AboveLimit,    // actual > limit
+    TooFewSamples, // actual < limit (measured frames)
+    Unmeasured     // A time that must be compared is 0 in the run or in the baseline
+};
+
 struct PerfViolation {
     std::string scene;
     std::string metric;
@@ -40,19 +46,26 @@ struct PerfViolation {
     double baseline = 0.0;
     double limit = 0.0;
     double ratio = 0.0;
+    PerfViolationKind kind = PerfViolationKind::AboveLimit;
 };
 
 struct PerfRegressionReport {
     bool passed = true;
     uint32_t scenes_checked = 0;
     std::vector<PerfViolation> violations;
+    std::vector<std::string> scenes_without_baseline; // Ran, but there was nothing to compare them with
 };
 
+// Fails without writing when a scene has fewer than core::kMinPerfBudgetMeasuredFrames measured frames or no
+// frame or CPU time, because later runs would be judged against noise.
 [[nodiscard]] Status save_perf_baseline(const std::filesystem::path& path,
                                         const BenchSuiteResult& suite);
 
 [[nodiscard]] Result<PerfBaseline> load_perf_baseline(const std::filesystem::path& path);
 
+// Fails closed: timings only count with at least core::kMinPerfBudgetMeasuredFrames measured frames, and a time
+// or RSS value that the baseline has but the run did not measure (0), or a baseline without a frame time, is a
+// violation rather than a pass.
 [[nodiscard]] PerfRegressionReport evaluate_perf_regression(
     const BenchSuiteResult& suite,
     const PerfBaseline& baseline,

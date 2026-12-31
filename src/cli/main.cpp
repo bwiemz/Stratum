@@ -64,6 +64,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -1755,10 +1756,16 @@ int cmd_bench(int argc, char** argv) {
         } else if (arg == "--baseline") {
             const char* v = need_val(arg);
             if (!v) return 2;
+            if (*v == '\0') {
+                return emit_bench_error("--baseline requires a non-empty path", stratum::ErrorCode::InvalidArgument, 2);
+            }
             baseline_path = v;
         } else if (arg == "--save-baseline") {
             const char* v = need_val(arg);
             if (!v) return 2;
+            if (*v == '\0') {
+                return emit_bench_error("--save-baseline requires a non-empty path", stratum::ErrorCode::InvalidArgument, 2);
+            }
             save_baseline_path = v;
         } else if (arg == "--max-frame-ratio") {
             const char* v = need_val(arg);
@@ -1923,17 +1930,6 @@ int cmd_bench(int argc, char** argv) {
         }
     }
 
-    if (!save_baseline_path.empty()) {
-        if (auto st = stratum::bench::save_perf_baseline(save_baseline_path, *res); !st) {
-            std::fprintf(stderr, "Failed saving baseline '%s': %s\n",
-                         save_baseline_path.string().c_str(), st.error().message.c_str());
-            return 1;
-        }
-        if (!json_stdout) {
-            std::printf("Saved performance baseline to: %s\n", save_baseline_path.string().c_str());
-        }
-    }
-
     if (!res->all_teardowns_clean) {
         std::fprintf(stderr, "Memory leak detected after benchmark teardown!\n");
         return 1;
@@ -1951,12 +1947,25 @@ int cmd_bench(int argc, char** argv) {
             return 1;
         }
         const auto report = stratum::bench::evaluate_perf_regression(*res, *base_res, perf_thresh);
-        if (!json_stdout) {
+        if (!json_stdout || !report.passed || !report.scenes_without_baseline.empty()) {
             const std::string rep_str = stratum::bench::format_perf_regression_report(report);
-            std::fwrite(rep_str.data(), 1, rep_str.size(), stdout);
+            std::fwrite(rep_str.data(), 1, rep_str.size(), json_stdout ? stderr : stdout);
         }
         if (!report.passed) {
             return 1;
+        }
+    }
+
+    // Saved last: a run that failed a check must not become the baseline, and with the same path for both options
+    // the comparison has to read the old file first.
+    if (!save_baseline_path.empty()) {
+        if (auto st = stratum::bench::save_perf_baseline(save_baseline_path, *res); !st) {
+            std::fprintf(stderr, "Failed saving baseline '%s': %s\n",
+                         save_baseline_path.string().c_str(), st.error().message.c_str());
+            return 1;
+        }
+        if (!json_stdout) {
+            std::printf("Saved performance baseline to: %s\n", save_baseline_path.string().c_str());
         }
     }
 
