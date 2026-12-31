@@ -2751,6 +2751,22 @@ TypeRegistry& TypeRegistry::instance() {
     return raw_instance();
 }
 
+std::shared_lock<std::shared_mutex> TypeRegistry::lock_for_read() const {
+    for (uint32_t n = waiting_writers_.load(std::memory_order_acquire); n != 0u;
+         n = waiting_writers_.load(std::memory_order_acquire)) {
+        waiting_writers_.wait(n, std::memory_order_acquire);
+    }
+    return std::shared_lock<std::shared_mutex>(mutex_);
+}
+
+std::unique_lock<std::shared_mutex> TypeRegistry::lock_for_write() {
+    waiting_writers_.fetch_add(1u, std::memory_order_acq_rel);
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    waiting_writers_.fetch_sub(1u, std::memory_order_acq_rel);
+    waiting_writers_.notify_all();
+    return lock;
+}
+
 Status TypeRegistry::register_type(ComponentTypeDesc desc, bool allow_overwrite) {
     if (desc.name.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument,
@@ -2818,7 +2834,7 @@ Status TypeRegistry::register_type(ComponentTypeDesc desc, bool allow_overwrite)
         };
     }
 
-    std::unique_lock<std::shared_mutex> lock(mutex_);
+    const auto lock = lock_for_write();
     const auto existing_it = by_name_.find(sp->name);
     if (existing_it != by_name_.end()) {
         if (!allow_overwrite) {
@@ -2858,7 +2874,7 @@ bool TypeRegistry::unregister_type(std::string_view name) {
     if (name.empty()) {
         return false;
     }
-    std::unique_lock<std::shared_mutex> lock(mutex_);
+    const auto lock = lock_for_write();
     std::string canonical(name);
     auto it = by_name_.find(canonical);
     if (it == by_name_.end()) {
@@ -2896,7 +2912,7 @@ size_t TypeRegistry::unregister_by_plugin(std::string_view plugin_name) {
     if (plugin_name.empty()) {
         return 0u;
     }
-    std::unique_lock<std::shared_mutex> lock(mutex_);
+    const auto lock = lock_for_write();
     std::vector<std::string> doomed;
     for (const auto& [cname, desc] : by_name_) {
         if (desc && desc->is_plugin_component && desc->plugin_name == plugin_name) {
@@ -2930,7 +2946,7 @@ std::shared_ptr<const ComponentTypeDesc> TypeRegistry::find_by_name(std::string_
     if (name.empty()) {
         return nullptr;
     }
-    std::shared_lock<std::shared_mutex> lock(mutex_);
+    const auto lock = lock_for_read();
     const std::string key(name);
     if (auto it = by_name_.find(key); it != by_name_.end()) {
         return it->second;
@@ -2947,7 +2963,7 @@ std::shared_ptr<const ComponentTypeDesc> TypeRegistry::find_by_id(ComponentId id
     if (id == 0u) {
         return nullptr;
     }
-    std::shared_lock<std::shared_mutex> lock(mutex_);
+    const auto lock = lock_for_read();
     auto it = id_to_canonical_.find(id);
     if (it == id_to_canonical_.end()) {
         return nullptr;
@@ -2961,12 +2977,12 @@ bool TypeRegistry::has_type(std::string_view name) const {
 }
 
 size_t TypeRegistry::type_count() const {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
+    const auto lock = lock_for_read();
     return by_name_.size();
 }
 
 std::vector<std::shared_ptr<const ComponentTypeDesc>> TypeRegistry::all_types() const {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
+    const auto lock = lock_for_read();
     std::vector<std::shared_ptr<const ComponentTypeDesc>> out;
     out.reserve(insertion_order_.size());
     for (const std::string& cname : insertion_order_) {
@@ -2978,7 +2994,7 @@ std::vector<std::shared_ptr<const ComponentTypeDesc>> TypeRegistry::all_types() 
 }
 
 std::vector<std::shared_ptr<const ComponentTypeDesc>> TypeRegistry::builtin_types() const {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
+    const auto lock = lock_for_read();
     std::vector<std::shared_ptr<const ComponentTypeDesc>> out;
     for (const std::string& cname : insertion_order_) {
         if (auto it = by_name_.find(cname); it != by_name_.end() && it->second && !it->second->is_plugin_component) {
@@ -2989,7 +3005,7 @@ std::vector<std::shared_ptr<const ComponentTypeDesc>> TypeRegistry::builtin_type
 }
 
 std::vector<std::shared_ptr<const ComponentTypeDesc>> TypeRegistry::plugin_types() const {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
+    const auto lock = lock_for_read();
     std::vector<std::shared_ptr<const ComponentTypeDesc>> out;
     for (const std::string& cname : insertion_order_) {
         if (auto it = by_name_.find(cname); it != by_name_.end() && it->second && it->second->is_plugin_component) {
