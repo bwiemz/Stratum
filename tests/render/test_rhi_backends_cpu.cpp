@@ -297,6 +297,8 @@ STRATUM_TEST(SoftwareRhiBackend_SceneRasterizationOcclusionLightingAndPpm) {
 
         auto rres = sw.render_world(world, assets);
         STRATUM_EXPECT_TRUE(rres.has_value());
+        // A CPU rasterizer has no GPU time to report.
+        STRATUM_EXPECT_TRUE(rres && rres->cpu_ms > 0.0f && rres->gpu_ms == 0.0f);
         STRATUM_EXPECT_TRUE(rres->visible_draws >= 4u);
         STRATUM_EXPECT_TRUE(rres->triangles_rendered >= 40u);
         STRATUM_EXPECT_TRUE(rres->shadow_draws >= 2u);

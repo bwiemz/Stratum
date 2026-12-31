@@ -161,12 +161,16 @@ struct RenderCaptureResponse {
 
 struct GpuProfileSample {
     bool gpu_active = false;
-    uint32_t frames = 0;
+    uint32_t frames = 0;              // Frames actually timed
+    uint32_t measured_gpu_frames = 0; // Frames with a resolved GPU timestamp
     double avg_frame_ms = 0.0;
     double p50_frame_ms = 0.0;
     double p95_frame_ms = 0.0;
     double p99_frame_ms = 0.0;
     double avg_cpu_ms = 0.0;
+    double p50_cpu_ms = 0.0;
+    double p95_cpu_ms = 0.0;
+    double p99_cpu_ms = 0.0;
     double avg_gpu_ms = 0.0;
     double p50_gpu_ms = 0.0;
     double p95_gpu_ms = 0.0;

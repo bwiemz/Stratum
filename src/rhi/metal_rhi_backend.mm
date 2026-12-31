@@ -234,7 +234,7 @@ Status create_metal_pipelines(MetalNativeState* st) {
 
         auto build_pso = [&](NSString* vs_name, NSString* fs_name, MTLVertexDescriptor* vd,
                              MTLPixelFormat color_fmt, MTLPixelFormat depth_fmt, bool alpha_blend,
-                             id<MTLRenderPipelineState>& out_pso) -> Status {
+                             id<MTLRenderPipelineState> __strong& out_pso) -> Status {
             MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
             pd.vertexFunction = [st->library newFunctionWithName:vs_name];
             if (fs_name != nil) {
@@ -856,7 +856,6 @@ Result<RhiFrameStats> MetalRhiBackend::render_world(
 
     const auto t1 = std::chrono::steady_clock::now();
     stats.cpu_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
-    stats.gpu_ms = stats.cpu_ms;
     return stats;
 }
 

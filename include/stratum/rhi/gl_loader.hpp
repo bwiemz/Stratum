@@ -51,6 +51,12 @@ struct GlDispatchTable {
     gl::PFN_glPixelStorei pixel_storei = nullptr;
     gl::PFN_glReadPixels read_pixels = nullptr;
     gl::PFN_glFinish finish = nullptr;
+    // Timer queries (optional: without them the backend reports no GPU time)
+    gl::PFN_glGenQueries gen_queries = nullptr;
+    gl::PFN_glDeleteQueries delete_queries = nullptr;
+    gl::PFN_glBeginQuery begin_query = nullptr;
+    gl::PFN_glEndQuery end_query = nullptr;
+    gl::PFN_glGetQueryObjectui64v get_query_object_ui64v = nullptr;
     gl::PFN_glDrawBuffer draw_buffer = nullptr;
     gl::PFN_glReadBuffer read_buffer = nullptr;
     gl::PFN_glDrawArrays draw_arrays = nullptr;

@@ -176,6 +176,8 @@ private:
     gl::GLuint ui_prog_ = 0u;
     CachedGlLocs locs_{};
 
+    gl::GLuint frame_timer_query_ = 0u;
+
     // Dynamic GPU buffers for skinned meshes & billboard particles
     gl::GLuint skinned_vao_ = 0u;
     gl::GLuint skinned_vbo_ = 0u;

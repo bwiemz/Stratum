@@ -879,6 +879,7 @@ struct AetherCpuConfig {
     std::string title;
     bool nextgen = false;
     bool enable_cloth_hair = false;
+    uint32_t software_render_interval = 15u; // Rasterize every Nth step
     std::filesystem::path pipeline_cache_dir;
     bool enable_pipeline_cache = true;
     std::filesystem::path scene_path;
@@ -925,6 +926,7 @@ public:
         hooks_ = std::move(hooks);
         frames_stepped_ = 0ULL;
         sw_frames_rendered_ = 0ULL;
+        sw_draw_calls_ = 0u;
 
         runtime::SimulationSessionConfig scfg{};
         scfg.headless_audio = true;
@@ -1073,7 +1075,7 @@ public:
         }
 
         if (config_.enable_renderer && sw_rhi_.is_initialized()) {
-            if ((frames_stepped_ % 15ULL) == 0ULL) {
+            if ((frames_stepped_ % static_cast<uint64_t>(std::max(1u, config_.software_render_interval))) == 0ULL) {
                 auto rres = sw_rhi_.render_world(sim_.world(), sim_.assets());
                 if (!rres) {
                     if (config_.defer_input_begin_frame) {
@@ -1083,6 +1085,7 @@ public:
                     return std::unexpected(rres.error());
                 }
                 ++sw_frames_rendered_;
+                sw_draw_calls_ = rres->visible_draws + rres->shadow_draws;
             }
         }
 
@@ -1240,6 +1243,9 @@ public:
     [[nodiscard]] scene::SceneDocument& scene_doc() noexcept { return sim_.scene_doc(); }
     [[nodiscard]] scene::EntityMap& entity_map() noexcept { return sim_.entity_map(); }
     [[nodiscard]] uint64_t software_frames_rendered() const noexcept { return sw_frames_rendered_; }
+    // Same contracts as EngineRuntime.
+    [[nodiscard]] uint64_t rendered_frame_count() const noexcept { return sw_frames_rendered_; }
+    [[nodiscard]] uint32_t rendered_draw_calls() const noexcept { return sw_draw_calls_; }
 
 private:
     AetherCpuConfig config_{};
@@ -1248,6 +1254,7 @@ private:
     rhi::SoftwareRhiBackend sw_rhi_{};
     uint64_t frames_stepped_ = 0ULL;
     uint64_t sw_frames_rendered_ = 0ULL;
+    uint32_t sw_draw_calls_ = 0u;
     bool initialized_ = false;
 };
 
@@ -1534,6 +1541,9 @@ int main(int argc, char** argv) {
             : opts.backend;
         cfg.nextgen = opts.nextgen;
         cfg.enable_cloth_hair = opts.p3_all;
+        if (opts.check_budget) {
+            cfg.software_render_interval = 1u; // a budget run has to draw every frame it is judged on
+        }
 #else
         cfg.backend = opts.backend;
         cfg.device_selection = opts.gpu_selection;
@@ -4233,6 +4243,7 @@ int main(int argc, char** argv) {
                 rt.set_target_tick(target_ticks);
                 uint32_t frames_run = 0u;
                 while (!rt.target_tick_reached() && frames_run < max_frame_cap) {
+                    const uint64_t rendered_before = rt.rendered_frame_count();
                     const auto f_t0 = std::chrono::steady_clock::now();
                     if (auto st = rt.step_frame(frame_dt); !st) {
                         runtime_error_msg = "Frame " + std::to_string(frames_run) + " failed: " + st.error().message;
@@ -4245,19 +4256,21 @@ int main(int argc, char** argv) {
                     const auto f_t1 = std::chrono::steady_clock::now();
                     const double f_ms = std::chrono::duration<double, std::milli>(f_t1 - f_t0).count();
                     cycle_frame_ms.push_back(f_ms);
-                    if (soak_cycle == 0u && frames_run >= 4u) {
+                    // Steps that drew nothing are not frames; counting them hides the real frame cost.
+                    const bool perf_frame = soak_cycle == 0u && frames_run >= 4u &&
+                                            rt.rendered_frame_count() > rendered_before;
+                    if (perf_frame) {
                         perf_frame_times_ms.push_back(f_ms);
                     }
 #if !defined(STRATUM_NO_VULKAN)
                     if (rt.renderer().is_initialized()) {
                         const auto& lfs = rt.renderer().last_frame_stats();
-                        if (soak_cycle == 0u && frames_run >= 4u && lfs.total_gpu_ms > 0.0f) {
+                        if (perf_frame && lfs.total_gpu_ms > 0.0f) {
                             perf_gpu_times_ms.push_back(static_cast<double>(lfs.total_gpu_ms));
                         }
-                        perf_max_draw_calls = std::max(
-                            perf_max_draw_calls, lfs.main_visible_draws + lfs.shadow_visible_draws);
                     }
 #endif
+                    perf_max_draw_calls = std::max(perf_max_draw_calls, rt.rendered_draw_calls());
                     ++frames_run;
 
                     // Mid-game Save/Reload + Corrupt Rejection + .bak Fallback (once Relic 2 is collected in Level 1)
@@ -4901,6 +4914,7 @@ int main(int argc, char** argv) {
     core::PerfBudgetSample perf_sample{};
     perf_sample.scene = "aether_citadel";
     perf_sample.measured_frames = static_cast<uint32_t>(perf_frame_times_ms.size());
+    perf_sample.measured_gpu_frames = static_cast<uint32_t>(perf_gpu_times_ms.size());
     if (!perf_frame_times_ms.empty()) {
         double sum = 0.0;
         for (double v : perf_frame_times_ms) sum += v;
@@ -4909,6 +4923,9 @@ int main(int argc, char** argv) {
         perf_sample.p95_frame_ms = calc_pct(perf_frame_times_ms, 0.95);
         perf_sample.p99_frame_ms = calc_pct(perf_frame_times_ms, 0.99);
         perf_sample.avg_cpu_ms = perf_sample.avg_frame_ms;
+        perf_sample.p50_cpu_ms = perf_sample.p50_frame_ms;
+        perf_sample.p95_cpu_ms = perf_sample.p95_frame_ms;
+        perf_sample.p99_cpu_ms = perf_sample.p99_frame_ms;
     }
     if (!perf_gpu_times_ms.empty()) {
         double gsum = 0.0;
@@ -5241,6 +5258,7 @@ int main(int argc, char** argv) {
         {
             scene::JsonValue pmj = scene::JsonValue::make_object();
             pmj.set("measured_frames", perf_sample.measured_frames);
+            pmj.set("measured_gpu_frames", perf_sample.measured_gpu_frames);
             pmj.set("avg_frame_ms", perf_sample.avg_frame_ms);
             pmj.set("p50_frame_ms", perf_sample.p50_frame_ms);
             pmj.set("p95_frame_ms", perf_sample.p95_frame_ms);

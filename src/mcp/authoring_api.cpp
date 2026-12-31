@@ -3362,7 +3362,7 @@ std::vector<ToolDefinition> AuthoringSession::tool_definitions() {
     }
     {
         JsonValue p = JsonValue::make_object();
-        p.set("frames", make_schema_prop("integer", "Number of frames to profile (default 10)"));
+        p.set("frames", make_schema_prop("integer", "Number of frames to profile, 1-300 (default 40). hardware_budget can only pass on a GPU capture with at least 30 rendered frames, and 30 GPU-timed frames for GPU limits; GPU timings start about 2 frames late"));
         p.set("width", make_schema_prop("integer", "GPU profile render width (default 640)"));
         p.set("height", make_schema_prop("integer", "GPU profile render height (default 480)"));
         p.set("nextgen", make_schema_prop("boolean", "Use Next-Gen GPU pipeline if GPU active"));
@@ -6609,8 +6609,11 @@ Result<JsonValue> AuthoringSession::tool_physics_debug(const JsonValue& args) {
 // Tool 12: profiler.capture
 // ============================================================================
 
+// Enough for a budget verdict on both paths, allowing for the frames-in-flight GPU timestamp lag.
+static constexpr uint32_t kDefaultProfilerCaptureFrames = core::kMinPerfBudgetMeasuredFrames + 10u;
+
 Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args) {
-    uint32_t frames = 10u;
+    uint32_t frames = kDefaultProfilerCaptureFrames;
     uint32_t width = 640u;
     uint32_t height = 480u;
     bool nextgen = false;
@@ -6686,7 +6689,6 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
     budget_sample.scene = budget_scene_str.empty()
         ? (doc_.name.empty() ? std::string("*") : doc_.name)
         : budget_scene_str;
-    budget_sample.measured_frames = frames;
 
     if (gpu_backend_ && include_gpu) {
         ecs::World& w = play_.active ? play_.session.world() : edit_world_;
@@ -6707,11 +6709,16 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
             gres->vendor_id,
             gres->device_id,
             gres->device_name);
+        budget_sample.measured_frames = gres->frames;
+        budget_sample.measured_gpu_frames = gres->measured_gpu_frames;
         budget_sample.avg_frame_ms = gres->avg_frame_ms;
-        budget_sample.p50_frame_ms = (gres->p50_frame_ms > 0.0) ? gres->p50_frame_ms : gres->avg_frame_ms;
-        budget_sample.p95_frame_ms = (gres->p95_frame_ms > 0.0) ? gres->p95_frame_ms : gres->avg_frame_ms;
-        budget_sample.p99_frame_ms = (gres->p99_frame_ms > 0.0) ? gres->p99_frame_ms : budget_sample.p95_frame_ms;
-        budget_sample.avg_cpu_ms = (gres->avg_cpu_ms > 0.0) ? gres->avg_cpu_ms : gres->avg_frame_ms;
+        budget_sample.p50_frame_ms = gres->p50_frame_ms;
+        budget_sample.p95_frame_ms = gres->p95_frame_ms;
+        budget_sample.p99_frame_ms = gres->p99_frame_ms;
+        budget_sample.avg_cpu_ms = gres->avg_cpu_ms;
+        budget_sample.p50_cpu_ms = gres->p50_cpu_ms;
+        budget_sample.p95_cpu_ms = gres->p95_cpu_ms;
+        budget_sample.p99_cpu_ms = gres->p99_cpu_ms;
         budget_sample.avg_gpu_ms = gres->avg_gpu_ms;
         budget_sample.p50_gpu_ms = gres->p50_gpu_ms;
         budget_sample.p95_gpu_ms = gres->p95_gpu_ms;
@@ -6771,14 +6778,8 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
             return cpu_frame_ms[lo] * (1.0 - frac) + cpu_frame_ms[hi] * frac;
         };
 
-        budget_sample.avg_frame_ms = total_ms / static_cast<double>(frames);
-        budget_sample.p50_frame_ms = pct_cpu(0.50);
-        budget_sample.p95_frame_ms = pct_cpu(0.95);
-        budget_sample.p99_frame_ms = pct_cpu(0.99);
-        budget_sample.avg_cpu_ms = budget_sample.avg_frame_ms;
-        budget_sample.p50_cpu_ms = budget_sample.p50_frame_ms;
-        budget_sample.p95_cpu_ms = budget_sample.p95_frame_ms;
-        budget_sample.p99_cpu_ms = budget_sample.p99_frame_ms;
+        // budget_sample keeps zero measured frames: this path updates transforms and UI but draws
+        // nothing, so its timings say nothing about frame cost.
 
         pipeline_hitch.p99_frame_ms = pct_cpu(0.99);
         pipeline_hitch.p999_frame_ms = pct_cpu(0.999);
@@ -7028,7 +7029,7 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
         // Active MCP session holds live scene/asset allocations mid-session; teardown leak check
         // applies only at full process/workload teardown, so record session_live_bytes separately.
         const uint64_t session_live_bytes = MemoryTracker::total_live_bytes();
-        budget_sample.live_bytes_after_teardown = 0ULL;
+        budget_sample.teardown_measured = false;
 
         auto resolve_opt_path = [&](const std::string& raw) -> std::filesystem::path {
             std::filesystem::path p(raw);
@@ -7077,6 +7078,10 @@ Result<JsonValue> AuthoringSession::tool_profiler_capture(const JsonValue& args)
             if (auto parsed_br = scene::parse_json(core::format_perf_budget_report_json(*brep))) {
                 JsonValue bj = std::move(*parsed_br);
                 bj.set("available", true);
+                if (budget_sample.measured_frames == 0u) {
+                    bj.set("reason", "This capture rendered no frames (include_gpu=false or no GPU backend); "
+                                     "a frame budget verdict needs a GPU capture");
+                }
                 bj.set("teardown_leak_checked", false);
                 bj.set("session_live_bytes", session_live_bytes);
                 out.set("hardware_budget", std::move(bj));

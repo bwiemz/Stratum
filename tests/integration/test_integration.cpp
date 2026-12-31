@@ -12734,8 +12734,8 @@ STRATUM_TEST(rank7_hardware_perf_budget_and_honest_bench_separation) {
         const int rc1 = run_process({
             STRATUM_BENCH_BIN,
             "--scene", "empty",
-            "--frames", "10",
-            "--warmup", "2",
+            "--frames", "40",
+            "--warmup", "4",
             "--width", "320",
             "--height", "240",
             "--check-budget",
@@ -12743,14 +12743,14 @@ STRATUM_TEST(rank7_hardware_perf_budget_and_honest_bench_separation) {
         }, {}, &fail_out);
         STRATUM_EXPECT_NE(rc1, 0);
         STRATUM_EXPECT_TRUE(fail_out.find("Hardware Performance Regression Budget Gate: FAIL") != std::string::npos);
-        STRATUM_EXPECT_TRUE(fail_out.find("[VIOLATION]") != std::string::npos);
+        STRATUM_EXPECT_TRUE(fail_out.find("[VIOLATION] empty.p99_frame_ms") != std::string::npos);
 
         std::string fail_cli_out;
         const int rc2 = run_process({
             STRATUM_CLI_BIN, "bench",
             "--scene", "empty",
-            "--frames", "10",
-            "--warmup", "2",
+            "--frames", "40",
+            "--warmup", "4",
             "--width", "320",
             "--height", "240",
             "--check-budget",
@@ -12758,6 +12758,7 @@ STRATUM_TEST(rank7_hardware_perf_budget_and_honest_bench_separation) {
         }, {}, &fail_cli_out);
         STRATUM_EXPECT_NE(rc2, 0);
         STRATUM_EXPECT_TRUE(fail_cli_out.find("Hardware Performance Regression Budget Gate: FAIL") != std::string::npos);
+        STRATUM_EXPECT_TRUE(fail_cli_out.find("[VIOLATION] empty.p99_frame_ms") != std::string::npos);
     }
 
     // 4. Strict negative: malformed & missing budget JSON MUST fail fast with non-zero exit + structured JSON in --json mode!

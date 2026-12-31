@@ -45,6 +45,8 @@ Status EngineRuntime::init(const RuntimeConfig& config, RuntimeHooks hooks) {
     hooks_ = std::move(hooks);
     quit_requested_ = false;
     frames_stepped_ = 0ULL;
+    rendered_frames_ = 0ULL;
+    rendered_draw_calls_ = 0u;
     sw_frame_dirty_ = true;
     last_stats_ = CpuFrameStats{};
     cpu_hitch_tracker_.set_hitch_threshold_ms(config_.hitch_threshold_ms);
@@ -108,6 +110,8 @@ void EngineRuntime::shutdown() noexcept {
     last_stats_ = CpuFrameStats{};
     hooks_ = RuntimeHooks{};
     frames_stepped_ = 0ULL;
+    rendered_frames_ = 0ULL;
+    rendered_draw_calls_ = 0u;
     sw_frame_dirty_ = true;
     quit_requested_ = false;
     initialized_ = false;
@@ -240,8 +244,10 @@ Status EngineRuntime::ensure_sw_rendered() {
             return std::unexpected(rres.error());
         }
         last_stats_.draw_calls = rres->visible_draws;
+        rendered_draw_calls_ = rres->visible_draws + rres->shadow_draws;
         last_stats_.triangles = rres->triangles_rendered;
         sw_frame_dirty_ = false;
+        ++rendered_frames_;
     }
     return {};
 }

@@ -1747,7 +1747,6 @@ Result<RhiFrameStats> SoftwareRhiBackend::render_world(
 
     const auto t1 = std::chrono::steady_clock::now();
     stats.cpu_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
-    stats.gpu_ms = stats.cpu_ms;
     stats.tracked_memory_bytes = tracked_bytes_;
     return stats;
 }

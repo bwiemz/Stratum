@@ -486,6 +486,8 @@ STRATUM_TEST(CrossBackendVisualParity_VulkanGpu0Gpu1_OpenGL46_Software) {
         gl_dev.set_ui_overlay(&scene.ui_overlay);
         auto fr = gl_dev.render_world(scene.world, scene.assets);
         STRATUM_EXPECT_TRUE(fr.has_value());
+        // GPU time comes from a GL timer query, never from the CPU clock.
+        STRATUM_EXPECT_TRUE(fr && fr->gpu_ms > 0.0f && fr->gpu_ms != fr->cpu_ms);
         STRATUM_EXPECT_TRUE(gl_dev.readback_rgba8(gl_rgba, rw, rh).has_value());
         STRATUM_EXPECT_EQ(rw, kW);
         STRATUM_EXPECT_EQ(rh, kH);

@@ -267,6 +267,16 @@ Status GlDispatchTable::load(gl::PFN_eglGetProcAddress egl_gpa,
         return std::unexpected(make_error(ErrorCode::Internal,
                                           "Failed to resolve OpenGL 4.6 Core symbol: " + missing));
     }
+
+    std::string missing_optional;
+    auto opt = [&](const char* name, auto& fn) {
+        (void)resolve_gl_proc(name, egl_gpa, extra_resolver, gl_lib, fn, missing_optional);
+    };
+    opt("glGenQueries", gen_queries);
+    opt("glDeleteQueries", delete_queries);
+    opt("glBeginQuery", begin_query);
+    opt("glEndQuery", end_query);
+    opt("glGetQueryObjectui64v", get_query_object_ui64v);
     return {};
 }
 

@@ -478,6 +478,11 @@ public:
     [[nodiscard]] const std::filesystem::path& scene_path() const noexcept { return sim_.scene_path(); }
     [[nodiscard]] const std::filesystem::path& scene_base_dir() const noexcept { return sim_.scene_base_dir(); }
     [[nodiscard]] const CpuFrameStats& last_frame_stats() const noexcept { return last_stats_; }
+    // Frames actually drawn, which can be fewer than step_frame() calls: software_render_interval
+    // skips rasterization, and last_frame_stats() then repeats the previous frame's values.
+    [[nodiscard]] uint64_t rendered_frame_count() const noexcept { return rendered_frames_; }
+    // Draws in the last rendered frame, shadow passes included.
+    [[nodiscard]] uint32_t rendered_draw_calls() const noexcept { return rendered_draw_calls_; }
 
 private:
     struct PendingSceneTransition {
@@ -503,6 +508,8 @@ private:
     core::FrameDebugCaptureOptions pending_frame_debug_opts_{};
     bool frame_debug_capture_requested_ = false;
     uint64_t frames_stepped_ = 0ULL;
+    uint64_t rendered_frames_ = 0ULL;
+    uint32_t rendered_draw_calls_ = 0u;
     bool sw_frame_dirty_ = true;
     bool quit_requested_ = false;
     bool initialized_ = false;
@@ -1015,6 +1022,17 @@ public:
     [[nodiscard]] const std::filesystem::path& scene_path() const noexcept { return sim_.scene_path(); }
     [[nodiscard]] const std::filesystem::path& scene_base_dir() const noexcept { return sim_.scene_base_dir(); }
     [[nodiscard]] const render::FrameStats& last_frame_stats() const noexcept { return last_stats_; }
+    // Frames actually drawn, which can be fewer than step_frame() calls: software_render_interval
+    // skips rasterization, and last_frame_stats() then repeats the previous frame's values.
+    [[nodiscard]] uint64_t rendered_frame_count() const noexcept {
+        return renderer_.is_initialized() ? renderer_.frame_index() : 0ULL;
+    }
+    // Draws in the last rendered frame, shadow passes included.
+    [[nodiscard]] uint32_t rendered_draw_calls() const noexcept {
+        if (!renderer_.is_initialized()) return 0u;
+        const auto& stats = renderer_.last_frame_stats();
+        return stats.main_visible_draws + stats.shadow_visible_draws;
+    }
 
 private:
     struct PendingSceneTransition {

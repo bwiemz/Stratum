@@ -678,6 +678,7 @@ Result<ScenePerfBudget> parse_scene_budget(const MiniJson& obj, std::string_view
     if (auto st = validate_allowed_keys(obj,
                                         {"scene",
                                          "backend",
+                                         "min_measured_frames",
                                          "max_avg_frame_ms",
                                          "max_p50_frame_ms",
                                          "max_p95_frame_ms",
@@ -738,6 +739,13 @@ Result<ScenePerfBudget> parse_scene_budget(const MiniJson& obj, std::string_view
     if (auto st = read_optional_nonneg_double(obj, "max_peak_ram_mib", s.max_peak_ram_mib); !st) return std::unexpected(st.error());
     if (auto st = read_optional_nonneg_double(obj, "max_peak_vram_mib", s.max_peak_vram_mib); !st) return std::unexpected(st.error());
     if (auto st = read_optional_u32_field(obj, "max_draw_calls", s.max_draw_calls); !st) return std::unexpected(st.error());
+    if (auto st = read_optional_u32_field(obj, "min_measured_frames", s.min_measured_frames); !st) return std::unexpected(st.error());
+    if (s.min_measured_frames < kMinPerfBudgetMeasuredFrames) {
+        return std::unexpected(make_error(
+            ErrorCode::ParseError,
+            "Scene '" + s.scene + "' min_measured_frames=" + std::to_string(s.min_measured_frames) +
+                " is below the engine minimum of " + std::to_string(kMinPerfBudgetMeasuredFrames)));
+    }
 
     if (const MiniJson* rz = obj.find("require_zero_live_bytes"); rz && !rz->is_null()) {
         if (!rz->is_bool()) {
@@ -932,6 +940,15 @@ std::string_view to_string(PerfBudgetMatchTier tier) noexcept {
         case PerfBudgetMatchTier::ExactVendorAndDevice: return "exact_vendor_and_device";
     }
     return "none";
+}
+
+std::string_view to_string(PerfBudgetCheckKind kind) noexcept {
+    switch (kind) {
+        case PerfBudgetCheckKind::UpperLimit:      return "upper_limit";
+        case PerfBudgetCheckKind::MinimumRequired: return "minimum_required";
+        case PerfBudgetCheckKind::Unmeasured:      return "unmeasured";
+    }
+    return "upper_limit";
 }
 
 std::string current_cpu_arch() {
@@ -1400,20 +1417,28 @@ PerfBudgetReport evaluate_perf_budget(const HardwareFingerprint& hw,
 
         ++report.scenes_checked;
         sres.matched_budget_scene = budget->scene;
+        sres.measured_frames = sample.measured_frames;
+        sres.measured_gpu_frames = sample.measured_gpu_frames;
+        sres.min_measured_frames = std::max(budget->min_measured_frames, kMinPerfBudgetMeasuredFrames);
 
         bool scene_has_headroom = false;
         double scene_min_headroom = 0.0;
 
-        auto record_check = [&](std::string_view metric, double actual, double limit, bool is_leak_check) {
+        auto record_check = [&](std::string_view metric, double actual, double limit, bool is_leak_check,
+                                PerfBudgetCheckKind kind = PerfBudgetCheckKind::UpperLimit) {
             PerfBudgetMetricCheck c{};
             c.scene = sample.scene;
             c.metric = std::string(metric);
+            c.kind = kind;
             c.actual = actual;
             c.limit = limit;
 
-            if (!std::isfinite(actual) || actual < 0.0) {
+            if (!std::isfinite(actual) || actual < 0.0 || kind == PerfBudgetCheckKind::Unmeasured) {
                 c.passed = false;
                 c.headroom_pct = -100.0;
+            } else if (kind == PerfBudgetCheckKind::MinimumRequired) {
+                c.passed = (actual >= limit);
+                c.headroom_pct = (limit > 0.0) ? (((actual - limit) / limit) * 100.0) : 0.0;
             } else if (is_leak_check) {
                 c.passed = (actual == 0.0);
                 c.headroom_pct = c.passed ? 100.0 : -100.0;
@@ -1422,11 +1447,13 @@ PerfBudgetReport evaluate_perf_budget(const HardwareFingerprint& hw,
                 c.headroom_pct = (limit > 0.0) ? (((limit - actual) / limit) * 100.0) : 0.0;
             }
 
-            if (!scene_has_headroom || c.headroom_pct < scene_min_headroom) {
+            // Spare samples are not performance headroom, so a satisfied minimum leaves it untouched.
+            const bool counts_as_headroom = (kind != PerfBudgetCheckKind::MinimumRequired) || !c.passed;
+            if (counts_as_headroom && (!scene_has_headroom || c.headroom_pct < scene_min_headroom)) {
                 scene_min_headroom = c.headroom_pct;
                 scene_has_headroom = true;
             }
-            if (!have_any_headroom || c.headroom_pct < overall_min_headroom) {
+            if (counts_as_headroom && (!have_any_headroom || c.headroom_pct < overall_min_headroom)) {
                 overall_min_headroom = c.headroom_pct;
                 have_any_headroom = true;
             }
@@ -1449,22 +1476,53 @@ PerfBudgetReport evaluate_perf_budget(const HardwareFingerprint& hw,
             record_check(metric, actual, eff_limit, false);
         };
 
-        check_limit("avg_frame_ms", sample.avg_frame_ms, budget->max_avg_frame_ms, true);
-        check_limit("p50_frame_ms", sample.p50_frame_ms, budget->max_p50_frame_ms, true);
-        check_limit("p95_frame_ms", sample.p95_frame_ms, budget->max_p95_frame_ms, true);
-        check_limit("p99_frame_ms", sample.p99_frame_ms, budget->max_p99_frame_ms, true);
+        // For metrics that cannot truly be zero: a zero means the caller never measured it.
+        auto check_measured_limit = [&](std::string_view metric, double actual, double raw_limit, bool scale_time) {
+            if (raw_limit > 0.0 && actual == 0.0) {
+                record_check(metric, actual, scale_time ? (raw_limit * time_scale) : raw_limit, false,
+                             PerfBudgetCheckKind::Unmeasured);
+                return;
+            }
+            check_limit(metric, actual, raw_limit, scale_time);
+        };
 
-        check_limit("avg_cpu_ms", sample.avg_cpu_ms, budget->max_cpu_frame_ms, true);
-        check_limit("p50_cpu_ms", sample.p50_cpu_ms, budget->max_p50_cpu_ms, true);
-        check_limit("p95_cpu_ms", sample.p95_cpu_ms, budget->max_p95_cpu_ms, true);
-        check_limit("p99_cpu_ms", sample.p99_cpu_ms, budget->max_p99_cpu_ms, true);
+        // Sample counts gate everything derived from them. Timings without enough samples behind
+        // them are left out of the report instead of being listed as passing.
+        auto check_sample_count = [&](std::string_view metric, uint32_t measured, std::string_view what) -> bool {
+            record_check(metric, static_cast<double>(measured), static_cast<double>(sres.min_measured_frames),
+                         false, PerfBudgetCheckKind::MinimumRequired);
+            if (measured >= sres.min_measured_frames) return true;
+            if (!report.error_reason.empty()) report.error_reason += "; ";
+            report.error_reason += "Scene '" + sample.scene + "' measured " + std::to_string(measured) + " " +
+                                   std::string(what) + "; at least " +
+                                   std::to_string(sres.min_measured_frames) + " are required for a performance verdict";
+            return false;
+        };
 
-        check_limit("avg_gpu_ms", sample.avg_gpu_ms, budget->max_gpu_frame_ms, true);
-        check_limit("p50_gpu_ms", sample.p50_gpu_ms, budget->max_p50_gpu_ms, true);
-        check_limit("p95_gpu_ms", sample.p95_gpu_ms, budget->max_p95_gpu_ms, true);
-        check_limit("p99_gpu_ms", sample.p99_gpu_ms, budget->max_p99_gpu_ms, true);
+        const bool frames_sufficient = check_sample_count("measured_frames", sample.measured_frames, "frame(s)");
+        if (frames_sufficient) {
+            check_measured_limit("avg_frame_ms", sample.avg_frame_ms, budget->max_avg_frame_ms, true);
+            check_measured_limit("p50_frame_ms", sample.p50_frame_ms, budget->max_p50_frame_ms, true);
+            check_measured_limit("p95_frame_ms", sample.p95_frame_ms, budget->max_p95_frame_ms, true);
+            check_measured_limit("p99_frame_ms", sample.p99_frame_ms, budget->max_p99_frame_ms, true);
 
-        check_limit("peak_ram_mib", sample.peak_ram_mib, budget->max_peak_ram_mib, false);
+            check_measured_limit("avg_cpu_ms", sample.avg_cpu_ms, budget->max_cpu_frame_ms, true);
+            check_measured_limit("p50_cpu_ms", sample.p50_cpu_ms, budget->max_p50_cpu_ms, true);
+            check_measured_limit("p95_cpu_ms", sample.p95_cpu_ms, budget->max_p95_cpu_ms, true);
+            check_measured_limit("p99_cpu_ms", sample.p99_cpu_ms, budget->max_p99_cpu_ms, true);
+        }
+
+        const bool has_gpu_limit = budget->max_gpu_frame_ms > 0.0 || budget->max_p50_gpu_ms > 0.0 ||
+                                   budget->max_p95_gpu_ms > 0.0 || budget->max_p99_gpu_ms > 0.0;
+        if (has_gpu_limit &&
+            check_sample_count("measured_gpu_frames", sample.measured_gpu_frames, "GPU-timed frame(s)")) {
+            check_measured_limit("avg_gpu_ms", sample.avg_gpu_ms, budget->max_gpu_frame_ms, true);
+            check_measured_limit("p50_gpu_ms", sample.p50_gpu_ms, budget->max_p50_gpu_ms, true);
+            check_measured_limit("p95_gpu_ms", sample.p95_gpu_ms, budget->max_p95_gpu_ms, true);
+            check_measured_limit("p99_gpu_ms", sample.p99_gpu_ms, budget->max_p99_gpu_ms, true);
+        }
+
+        check_measured_limit("peak_ram_mib", sample.peak_ram_mib, budget->max_peak_ram_mib, false);
         check_limit("peak_vram_mib", sample.peak_vram_mib, budget->max_peak_vram_mib, false);
         if (budget->max_draw_calls > 0u) {
             record_check("draw_calls",
@@ -1472,7 +1530,7 @@ PerfBudgetReport evaluate_perf_budget(const HardwareFingerprint& hw,
                          static_cast<double>(budget->max_draw_calls),
                          false);
         }
-        if (budget->require_zero_live_bytes) {
+        if (budget->require_zero_live_bytes && sample.teardown_measured) {
             record_check("live_bytes_after_teardown",
                          static_cast<double>(sample.live_bytes_after_teardown),
                          0.0,
@@ -1537,6 +1595,10 @@ std::string format_perf_budget_report_json(const PerfBudgetReport& report) {
         append_indent(out, indent + 2);
         out += "\"metric\": ";
         append_json_string(out, c.metric);
+        out += ",\n";
+        append_indent(out, indent + 2);
+        out += "\"kind\": ";
+        append_json_string(out, to_string(c.kind));
         out += ",\n";
         append_indent(out, indent + 2);
         out += "\"actual\": ";
@@ -1626,6 +1688,9 @@ std::string format_perf_budget_report_json(const PerfBudgetReport& report) {
             out += "      \"matched_budget_scene\": ";
             append_json_string(out, sr.matched_budget_scene);
             out += ",\n";
+            out += "      \"measured_frames\": " + std::to_string(sr.measured_frames) + ",\n";
+            out += "      \"measured_gpu_frames\": " + std::to_string(sr.measured_gpu_frames) + ",\n";
+            out += "      \"min_measured_frames\": " + std::to_string(sr.min_measured_frames) + ",\n";
             out += "      \"passed\": ";
             out += (sr.passed ? "true,\n" : "false,\n");
             out += "      \"min_headroom_pct\": ";
@@ -1702,6 +1767,18 @@ std::string format_perf_budget_report_summary(const PerfBudgetReport& report) {
     }
 
     for (const PerfBudgetMetricCheck& v : report.violations) {
+        if (v.kind == PerfBudgetCheckKind::MinimumRequired) {
+            std::snprintf(line_buf, sizeof(line_buf), "  [VIOLATION] %s.%s actual=%.0f < required=%.0f\n",
+                          v.scene.c_str(), v.metric.c_str(), v.actual, v.limit);
+            out << line_buf;
+            continue;
+        }
+        if (v.kind == PerfBudgetCheckKind::Unmeasured) {
+            std::snprintf(line_buf, sizeof(line_buf), "  [VIOLATION] %s.%s was not measured (limit=%.4f)\n",
+                          v.scene.c_str(), v.metric.c_str(), v.limit);
+            out << line_buf;
+            continue;
+        }
         std::snprintf(line_buf, sizeof(line_buf),
                       "  [VIOLATION] %s.%s actual=%.4f > limit=%.4f (headroom=%.1f%%)\n",
                       v.scene.c_str(),

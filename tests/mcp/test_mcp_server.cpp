@@ -742,6 +742,22 @@ scene "Rank10Arena" {
             STRATUM_EXPECT_TRUE(cj->find("shader_cache_misses") && cj->find("shader_cache_misses")->is_number());
         }
 
+        // A GPU capture reports the samples behind its budget verdict (default frame count).
+        JsonValue budget_args = JsonValue::make_object();
+        budget_args.set("width", 320u);
+        budget_args.set("height", 240u);
+        budget_args.set("budget_dir", (fs::path(STRATUM_SOURCE_DIR) / "benchmarks" / "budgets").string());
+        auto prof_b = client.call_tool(id++, "profiler.capture", std::move(budget_args));
+        const auto* hb = prof_b.find("hardware_budget");
+        const auto* hb_scenes = hb ? hb->find("scenes") : nullptr;
+        STRATUM_EXPECT_TRUE(hb_scenes && hb_scenes->is_array() && hb_scenes->array_val.size() == 1u);
+        if (hb_scenes && hb_scenes->is_array() && !hb_scenes->array_val.empty()) {
+            const auto* mf = hb_scenes->array_val[0].find("measured_frames");
+            const auto* mg = hb_scenes->array_val[0].find("measured_gpu_frames");
+            STRATUM_EXPECT_TRUE(mf && mf->is_number() && mf->number_val == 40.0);
+            STRATUM_EXPECT_TRUE(mg && mg->is_number() && mg->number_val >= 30.0);
+        }
+
         // 13b. Rank 14 diagnostic.snapshot via live stdio JSON-RPC server
         const fs::path diag_path = tmp.path / "mcp_live_diag.stcrash.json";
         JsonValue diag_args = JsonValue::make_object();
