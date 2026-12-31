@@ -58,113 +58,195 @@ bool write_text_file(const std::filesystem::path& path, std::string_view text) {
     return ofs.good();
 }
 
+struct SpvBuilder {
+    std::vector<uint32_t> words;
+
+    void emit(uint16_t op, std::initializer_list<uint32_t> ops) {
+        words.push_back((static_cast<uint32_t>(ops.size() + 1u) << 16u) | static_cast<uint32_t>(op));
+        words.insert(words.end(), ops);
+    }
+
+    void emit_str(uint16_t op, std::initializer_list<uint32_t> prefix, std::string_view s,
+                  std::initializer_list<uint32_t> suffix = {}) {
+        const size_t str_words = (s.size() / 4u) + 1u;
+        const size_t total = 1u + prefix.size() + str_words + suffix.size();
+        words.push_back((static_cast<uint32_t>(total) << 16u) | static_cast<uint32_t>(op));
+        words.insert(words.end(), prefix);
+        for (size_t i = 0u; i < str_words; ++i) {
+            uint32_t word = 0u;
+            for (size_t c = 0u; c < 4u; ++c) {
+                const size_t idx = i * 4u + c;
+                if (idx < s.size()) word |= (static_cast<uint32_t>(static_cast<uint8_t>(s[idx])) << (c * 8u));
+            }
+            words.push_back(word);
+        }
+        words.insert(words.end(), suffix);
+    }
+};
+
 // Builds a valid minimal SPIR-V 1.3 fragment shader binary WITH a real OpFunction body
 // (arithmetic, OpFMul/OpFAdd, OpSelectionMerge/OpBranchConditional/OpPhi, OpStore)
 // for pure-CPU / sanitizer verification when compiled .spv files are absent.
 std::vector<uint32_t> build_synthetic_decompile_fragment_spv() {
-    std::vector<uint32_t> w;
-    auto emit = [&](uint16_t op, std::initializer_list<uint32_t> ops) {
-        w.push_back((static_cast<uint32_t>(ops.size() + 1u) << 16u) | static_cast<uint32_t>(op));
-        for (uint32_t v : ops) w.push_back(v);
-    };
-    auto emit_str = [&](uint16_t op, std::initializer_list<uint32_t> prefix, std::string_view s,
-                        std::initializer_list<uint32_t> suffix = {}) {
-        const size_t str_words = (s.size() / 4u) + 1u;
-        const size_t total = 1u + prefix.size() + str_words + suffix.size();
-        w.push_back((static_cast<uint32_t>(total) << 16u) | static_cast<uint32_t>(op));
-        for (uint32_t v : prefix) w.push_back(v);
-        for (size_t i = 0u; i < str_words; ++i) {
-            uint32_t word = 0u;
-            for (size_t b = 0u; b < 4u; ++b) {
-                const size_t idx = i * 4u + b;
-                if (idx < s.size()) word |= (static_cast<uint32_t>(static_cast<uint8_t>(s[idx])) << (b * 8u));
-            }
-            w.push_back(word);
-        }
-        for (uint32_t v : suffix) w.push_back(v);
-    };
-
+    SpvBuilder b;
     // Header: Magic, SPIR-V 1.3, Generator 0, Bound 40, Schema 0
-    w.push_back(ShaderCrossCompiler::kSpirvMagic);
-    w.push_back(0x00010300u);
-    w.push_back(0u);
-    w.push_back(40u);
-    w.push_back(0u);
+    b.words.push_back(ShaderCrossCompiler::kSpirvMagic);
+    b.words.push_back(0x00010300u);
+    b.words.push_back(0u);
+    b.words.push_back(40u);
+    b.words.push_back(0u);
 
-    emit(17u, {1u});                         // OpCapability Shader
-    emit(14u, {0u, 1u});                     // OpMemoryModel Logical GLSL450
-    emit_str(15u, {4u, 4u}, "main", {10u, 12u}); // OpEntryPoint Fragment %4 "main" %10 %12
-    emit(16u, {4u, 7u});                     // OpExecutionMode %4 OriginUpperLeft
+    b.emit(17u, {1u});                         // OpCapability Shader
+    b.emit(14u, {0u, 1u});                     // OpMemoryModel Logical GLSL450
+    b.emit_str(15u, {4u, 4u}, "main", {10u, 12u}); // OpEntryPoint Fragment %4 "main" %10 %12
+    b.emit(16u, {4u, 7u});                     // OpExecutionMode %4 OriginUpperLeft
 
-    emit_str(5u, {10u}, "in_color");
-    emit_str(5u, {12u}, "out_color");
-    emit_str(5u, {15u}, "Params");
-    emit_str(6u, {14u, 0u}, "tint");
-    emit_str(6u, {14u, 1u}, "gain");
+    b.emit_str(5u, {10u}, "in_color");
+    b.emit_str(5u, {12u}, "out_color");
+    b.emit_str(5u, {15u}, "Params");
+    b.emit_str(6u, {14u, 0u}, "tint");
+    b.emit_str(6u, {14u, 1u}, "gain");
 
-    emit(71u, {10u, 30u, 0u});               // Location 0
-    emit(71u, {12u, 30u, 0u});               // Location 0
-    emit(71u, {14u, 2u});                    // Block
-    emit(72u, {14u, 0u, 35u, 0u});           // Offset 0
-    emit(72u, {14u, 1u, 35u, 16u});          // Offset 16
-    emit(71u, {15u, 34u, 0u});               // DescriptorSet 0
-    emit(71u, {15u, 33u, 0u});               // Binding 0
+    b.emit(71u, {10u, 30u, 0u});               // Location 0
+    b.emit(71u, {12u, 30u, 0u});               // Location 0
+    b.emit(71u, {14u, 2u});                    // Block
+    b.emit(72u, {14u, 0u, 35u, 0u});           // Offset 0
+    b.emit(72u, {14u, 1u, 35u, 16u});          // Offset 16
+    b.emit(71u, {15u, 34u, 0u});               // DescriptorSet 0
+    b.emit(71u, {15u, 33u, 0u});               // Binding 0
 
     // Types
-    emit(19u, {2u});                         // %2 = OpTypeVoid
-    emit(33u, {3u, 2u});                     // %3 = OpTypeFunction %2
-    emit(22u, {5u, 32u});                    // %5 = float
-    emit(23u, {6u, 5u, 4u});                 // %6 = vec4
-    emit(20u, {7u});                         // %7 = bool
-    emit(21u, {8u, 32u, 1u});                // %8 = int
-    emit(32u, {9u, 1u, 6u});                 // %9 = ptr Input vec4
-    emit(59u, {9u, 10u, 1u});                // %10 = var Input in_color
-    emit(32u, {11u, 3u, 6u});                // %11 = ptr Output vec4
-    emit(59u, {11u, 12u, 3u});               // %12 = var Output out_color
-    emit(30u, {14u, 6u, 5u});                // %14 = struct { vec4 tint; float gain; }
-    emit(32u, {13u, 2u, 14u});               // %13 = ptr Uniform %14
-    emit(59u, {13u, 15u, 2u});               // %15 = var Uniform Params
-    emit(32u, {16u, 2u, 6u});                // %16 = ptr Uniform vec4
-    emit(32u, {17u, 2u, 5u});                // %17 = ptr Uniform float
+    b.emit(19u, {2u});                         // %2 = OpTypeVoid
+    b.emit(33u, {3u, 2u});                     // %3 = OpTypeFunction %2
+    b.emit(22u, {5u, 32u});                    // %5 = float
+    b.emit(23u, {6u, 5u, 4u});                 // %6 = vec4
+    b.emit(20u, {7u});                         // %7 = bool
+    b.emit(21u, {8u, 32u, 1u});                // %8 = int
+    b.emit(32u, {9u, 1u, 6u});                 // %9 = ptr Input vec4
+    b.emit(59u, {9u, 10u, 1u});                // %10 = var Input in_color
+    b.emit(32u, {11u, 3u, 6u});                // %11 = ptr Output vec4
+    b.emit(59u, {11u, 12u, 3u});               // %12 = var Output out_color
+    b.emit(30u, {14u, 6u, 5u});                // %14 = struct { vec4 tint; float gain; }
+    b.emit(32u, {13u, 2u, 14u});               // %13 = ptr Uniform %14
+    b.emit(59u, {13u, 15u, 2u});               // %15 = var Uniform Params
+    b.emit(32u, {16u, 2u, 6u});                // %16 = ptr Uniform vec4
+    b.emit(32u, {17u, 2u, 5u});                // %17 = ptr Uniform float
 
     // Constants
-    emit(43u, {8u, 18u, 0u});                // %18 = int 0
-    emit(43u, {8u, 19u, 1u});                // %19 = int 1
-    emit(43u, {5u, 20u, 0x3F000000u});       // %20 = float 0.5
-    emit(43u, {5u, 21u, 0x40000000u});       // %21 = float 2.0
+    b.emit(43u, {8u, 18u, 0u});                // %18 = int 0
+    b.emit(43u, {8u, 19u, 1u});                // %19 = int 1
+    b.emit(43u, {5u, 20u, 0x3F000000u});       // %20 = float 0.5
+    b.emit(43u, {5u, 21u, 0x40000000u});       // %21 = float 2.0
 
     // Function %4:
     //   c = in_color * Params.tint;
     //   g = Params.gain;
     //   scale = (g > 0.5) ? (g * 2.0) : 0.5;
     //   out_color = c * scale;
-    emit(54u, {2u, 4u, 0u, 3u});             // OpFunction
-    emit(248u, {22u});                       // Label %22
-    emit(61u, {6u, 23u, 10u});               // %23 = Load in_color
-    emit(65u, {16u, 24u, 15u, 18u});         // %24 = AccessChain &Params.tint
-    emit(61u, {6u, 25u, 24u});               // %25 = Load tint
-    emit(133u, {6u, 26u, 23u, 25u});         // %26 = FMul in_color * tint
-    emit(65u, {17u, 27u, 15u, 19u});         // %27 = AccessChain &Params.gain
-    emit(61u, {5u, 28u, 27u});               // %28 = Load gain
-    emit(186u, {7u, 29u, 28u, 20u});         // %29 = FOrdGreaterThan gain > 0.5
-    emit(247u, {32u, 0u});                   // OpSelectionMerge %32 None
-    emit(250u, {29u, 30u, 31u});             // OpBranchConditional %29 %30 %31
+    b.emit(54u, {2u, 4u, 0u, 3u});             // OpFunction
+    b.emit(248u, {22u});                       // Label %22
+    b.emit(61u, {6u, 23u, 10u});               // %23 = Load in_color
+    b.emit(65u, {16u, 24u, 15u, 18u});         // %24 = AccessChain &Params.tint
+    b.emit(61u, {6u, 25u, 24u});               // %25 = Load tint
+    b.emit(133u, {6u, 26u, 23u, 25u});         // %26 = FMul in_color * tint
+    b.emit(65u, {17u, 27u, 15u, 19u});         // %27 = AccessChain &Params.gain
+    b.emit(61u, {5u, 28u, 27u});               // %28 = Load gain
+    b.emit(186u, {7u, 29u, 28u, 20u});         // %29 = FOrdGreaterThan gain > 0.5
+    b.emit(247u, {32u, 0u});                   // OpSelectionMerge %32 None
+    b.emit(250u, {29u, 30u, 31u});             // OpBranchConditional %29 %30 %31
 
-    emit(248u, {30u});                       // Label %30 (then)
-    emit(133u, {5u, 33u, 28u, 21u});         // %33 = gain * 2.0
-    emit(249u, {32u});                       // OpBranch %32
+    b.emit(248u, {30u});                       // Label %30 (then)
+    b.emit(133u, {5u, 33u, 28u, 21u});         // %33 = gain * 2.0
+    b.emit(249u, {32u});                       // OpBranch %32
 
-    emit(248u, {31u});                       // Label %31 (else)
-    emit(249u, {32u});                       // OpBranch %32
+    b.emit(248u, {31u});                       // Label %31 (else)
+    b.emit(249u, {32u});                       // OpBranch %32
 
-    emit(248u, {32u});                       // Label %32 (merge)
-    emit(245u, {5u, 34u, 33u, 30u, 20u, 31u}); // %34 = OpPhi %33 %30 %20 %31
-    emit(142u, {6u, 35u, 26u, 34u});         // %35 = VectorTimesScalar %26 * %34
-    emit(62u, {12u, 35u});                   // OpStore out_color %35
-    emit(253u, {});                          // OpReturn
-    emit(56u, {});                           // OpFunctionEnd
-    return w;
+    b.emit(248u, {32u});                       // Label %32 (merge)
+    b.emit(245u, {5u, 34u, 33u, 30u, 20u, 31u}); // %34 = OpPhi %33 %30 %20 %31
+    b.emit(142u, {6u, 35u, 26u, 34u});         // %35 = VectorTimesScalar %26 * %34
+    b.emit(62u, {12u, 35u});                   // OpStore out_color %35
+    b.emit(253u, {});                          // OpReturn
+    b.emit(56u, {});                           // OpFunctionEnd
+    return std::move(b.words);
 }
+
+#if !defined(STRATUM_NO_VULKAN) && defined(STRATUM_COMPILED_SHADERS_DIR)
+// Fragment shader that copies a uniform-block struct into the same struct without layout decorations through
+// OpCopyLogical, as older glslc releases do. %33 is used in a later block, %34 only in its own block.
+std::vector<uint32_t> build_copy_logical_fragment_spv() {
+    SpvBuilder b;
+    b.words = {ShaderCrossCompiler::kSpirvMagic, 0x00010400u, 0u, 50u, 0u};
+
+    b.emit(17u, {1u});                               // OpCapability Shader
+    b.emit(14u, {0u, 1u});                           // OpMemoryModel Logical GLSL450
+    b.emit_str(15u, {4u, 4u}, "main", {16u, 20u});   // OpEntryPoint Fragment %4 "main" %16 %20
+    b.emit(16u, {4u, 7u});                           // OpExecutionMode %4 OriginUpperLeft
+
+    b.emit_str(5u, {12u}, "PackedItem");
+    b.emit_str(6u, {12u, 0u}, "tint");
+    b.emit_str(6u, {12u, 1u}, "weights");
+    b.emit_str(5u, {13u}, "LocalItem");
+    b.emit_str(6u, {13u, 0u}, "tint");
+    b.emit_str(6u, {13u, 1u}, "weights");
+    b.emit_str(5u, {14u}, "ItemBlock");
+    b.emit_str(6u, {14u, 0u}, "item");
+    b.emit_str(5u, {16u}, "Items");
+    b.emit_str(5u, {20u}, "out_color");
+
+    b.emit(71u, {10u, 6u, 16u});                     // ArrayStride 16
+    b.emit(72u, {12u, 0u, 35u, 0u});                 // Offset 0
+    b.emit(72u, {12u, 1u, 35u, 16u});                // Offset 16
+    b.emit(71u, {14u, 2u});                          // Block
+    b.emit(72u, {14u, 0u, 35u, 0u});                 // Offset 0
+    b.emit(71u, {16u, 34u, 0u});                     // DescriptorSet 0
+    b.emit(71u, {16u, 33u, 0u});                     // Binding 0
+    b.emit(71u, {20u, 30u, 0u});                     // Location 0
+
+    b.emit(19u, {2u});                               // %2 = void
+    b.emit(33u, {3u, 2u});                           // %3 = function type
+    b.emit(22u, {5u, 32u});                          // %5 = float
+    b.emit(23u, {6u, 5u, 4u});                       // %6 = vec4
+    b.emit(20u, {7u});                               // %7 = bool
+    b.emit(21u, {8u, 32u, 0u});                      // %8 = uint
+    b.emit(43u, {8u, 9u, 2u});                       // %9 = uint 2
+    b.emit(28u, {10u, 5u, 9u});                      // %10 = float[2], stride 16
+    b.emit(28u, {11u, 5u, 9u});                      // %11 = float[2]
+    b.emit(30u, {12u, 6u, 10u});                     // %12 = PackedItem
+    b.emit(30u, {13u, 6u, 11u});                     // %13 = LocalItem
+    b.emit(30u, {14u, 12u});                         // %14 = ItemBlock
+    b.emit(32u, {15u, 2u, 14u});                     // %15 = ptr Uniform ItemBlock
+    b.emit(59u, {15u, 16u, 2u});                     // %16 = var Items
+    b.emit(32u, {17u, 2u, 12u});                     // %17 = ptr Uniform PackedItem
+    b.emit(43u, {8u, 18u, 0u});                      // %18 = uint 0
+    b.emit(32u, {19u, 3u, 6u});                      // %19 = ptr Output vec4
+    b.emit(59u, {19u, 20u, 3u});                     // %20 = var out_color
+    b.emit(43u, {5u, 21u, 0x3F000000u});             // %21 = 0.5
+
+    b.emit(54u, {2u, 4u, 0u, 3u});                   // OpFunction
+    b.emit(248u, {30u});                             // Label %30
+    b.emit(65u, {17u, 31u, 16u, 18u});               // %31 = &Items.item
+    b.emit(61u, {12u, 32u, 31u});                    // %32 = Load
+    b.emit(400u, {13u, 33u, 32u});                   // %33 = CopyLogical
+    b.emit(400u, {13u, 34u, 32u});                   // %34 = CopyLogical
+    b.emit(81u, {5u, 35u, 34u, 1u, 0u});             // %35 = %34.weights[0]
+    b.emit(80u, {6u, 36u, 35u, 35u, 35u, 35u});      // %36 = vec4(%35)
+    b.emit(62u, {20u, 36u});                         // out_color = %36
+    b.emit(186u, {7u, 37u, 35u, 21u});               // %37 = %35 > 0.5
+    b.emit(247u, {42u, 0u});                         // SelectionMerge %42
+    b.emit(250u, {37u, 38u, 42u});                   // BranchConditional %37 %38 %42
+    b.emit(248u, {38u});                             // Label %38
+    b.emit(81u, {6u, 39u, 33u, 0u});                 // %39 = %33.tint
+    b.emit(81u, {5u, 40u, 33u, 1u, 1u});             // %40 = %33.weights[1]
+    b.emit(142u, {6u, 41u, 39u, 40u});               // %41 = %39 * %40
+    b.emit(62u, {20u, 41u});                         // out_color = %41
+    b.emit(249u, {42u});                             // Branch %42
+    b.emit(248u, {42u});                             // Label %42
+    b.emit(253u, {});                                // OpReturn
+    b.emit(56u, {});                                 // OpFunctionEnd
+    return std::move(b.words);
+}
+#endif
 
 } // namespace
 
@@ -271,6 +353,68 @@ STRATUM_TEST(SyntheticSpirv_RealBodyDecompile_AllFourTargets_AndCompilers) {
 }
 
 #if !defined(STRATUM_NO_VULKAN) && defined(STRATUM_COMPILED_SHADERS_DIR)
+STRATUM_TEST(OpCopyLogical_CopiesEveryMember_AllFourTargets) {
+    const std::vector<uint32_t> spv = build_copy_logical_fragment_spv();
+    ScopedScratchDir scratch("shader_cross_copy_logical");
+
+    const std::filesystem::path spirv_val = core::os_find_executable("spirv-val");
+    if (!spirv_val.empty()) {
+        const std::filesystem::path spv_path = scratch.dir / "copy_logical.frag.spv";
+        {
+            std::ofstream ofs(spv_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(spv.data()),
+                      static_cast<std::streamsize>(spv.size() * sizeof(uint32_t)));
+        }
+        std::string log;
+        auto r = core::os_run_process(spirv_val, {"--target-env", "vulkan1.3", spv_path.string()}, &log);
+        STRATUM_EXPECT_TRUE(r.has_value() && *r == 0);
+        if (r && *r != 0) std::fprintf(stderr, "spirv-val: %s\n", log.c_str());
+    }
+
+    const std::filesystem::path glslang = core::os_find_executable("glslangValidator");
+    ShaderCache local_cache;
+    local_cache.configure(ShaderCacheConfig{
+        .cache_dir = scratch.dir / "cache",
+        .max_memory_entries = 64u,
+        .enable_disk_persistence = false
+    });
+
+    for (ShaderTargetLanguage target : {ShaderTargetLanguage::Glsl460, ShaderTargetLanguage::HlslSm6,
+                                        ShaderTargetLanguage::Msl23, ShaderTargetLanguage::Wgsl}) {
+        ShaderCrossOptions opts{};
+        opts.target = target;
+        auto res = ShaderCrossCompiler::cross_compile(spv, opts, local_cache, nullptr);
+        STRATUM_EXPECT_TRUE(res.has_value());
+        if (!res) continue;
+
+        STRATUM_EXPECT_TRUE(res->decompiled_body);
+        for (const char* copied : {"v_33.tint = ", "v_33.weights[", "v_34.tint = ", "v_34.weights["}) {
+            const bool found = res->source.find(copied) != std::string::npos;
+            STRATUM_EXPECT_TRUE(found);
+            if (!found) std::fprintf(stderr, "missing '%s' in:\n%s\n", copied, res->source.c_str());
+        }
+        STRATUM_EXPECT_TRUE(validate_shader_source_structure(target, res->source, "copy_logical").has_value());
+
+        std::vector<std::string> args;
+        if (target == ShaderTargetLanguage::Glsl460) {
+            args = {"-G", "-S", "frag"};
+        } else if (target == ShaderTargetLanguage::HlslSm6) {
+            args = {"-D", "-V", "-e", "main", "-S", "frag"};
+        }
+        if (args.empty() || glslang.empty()) continue;
+        const std::filesystem::path src_path = scratch.dir / "copy_logical.txt";
+        STRATUM_EXPECT_TRUE(write_text_file(src_path, res->source));
+        args.insert(args.end(), {"-o", (scratch.dir / "copy_logical.out.spv").string(), src_path.string()});
+        std::string log;
+        auto cr = core::os_run_process(glslang, args, &log);
+        STRATUM_EXPECT_TRUE(cr.has_value() && *cr == 0);
+        if (cr && *cr != 0) std::fprintf(stderr, "glslang: %s\nSRC:\n%s\n", log.c_str(), res->source.c_str());
+    }
+
+    local_cache.clear(true);
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 STRATUM_TEST(SpirvVal_AllCompiledShadersPassVulkan13) {
     const std::filesystem::path shader_dir(STRATUM_COMPILED_SHADERS_DIR);
     STRATUM_EXPECT_TRUE(std::filesystem::is_directory(shader_dir));
@@ -466,6 +610,11 @@ STRATUM_TEST(CrossCompile_CoreStratumShaders_AllFourTargets_GlslangAndLiveGL) {
                 STRATUM_EXPECT_TRUE(res->decompiled_body);
                 STRATUM_EXPECT_TRUE(res->translated_instruction_count > 0u);
                 STRATUM_EXPECT_EQ(res->remapped_bindings.size(), res->reflection.bindings.size());
+                if (std::string_view(fname) == "terrain_base_fallback.frag.spv") {
+                    // The virtual texture feedback image holds uint texels; Metal rejects uint4 writes to texture2d<float>
+                    STRATUM_EXPECT_TRUE(res->source.find("texture2d<uint, access::read_write>") != std::string::npos);
+                    STRATUM_EXPECT_TRUE(res->source.find(".write(uint4(") != std::string::npos);
+                }
                 const Status sv = validate_shader_source_structure(ShaderTargetLanguage::Msl23, res->source, fname);
                 if (!sv) {
                     std::fprintf(stderr, "MSL structural validation FAILED for %s: %s\n", fname, sv.error().message.c_str());
