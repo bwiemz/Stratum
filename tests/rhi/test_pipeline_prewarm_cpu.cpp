@@ -339,6 +339,8 @@ STRATUM_TEST(prewarm_queue_priority_dedup_cancellation_and_superseding) {
         struct CancelPayload {
             std::atomic<uint64_t>* counter = nullptr;
             ~CancelPayload() noexcept {
+                // Slow, like destroying a pipeline can be: the queue must not count as idle before this is done.
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
                 if (counter) counter->fetch_add(1ULL, std::memory_order_acq_rel);
             }
         };
@@ -408,6 +410,53 @@ STRATUM_TEST(prewarm_queue_priority_dedup_cancellation_and_superseding) {
             STRATUM_EXPECT_FALSE(cj.result.has_value());
         }
         STRATUM_EXPECT_EQ(cancel_payload_destroyed.load(std::memory_order_acquire), 2ULL);
+    }
+
+    // What a compile function holds on to is released before the queue counts as idle, too, whether it ran or not.
+    {
+        std::atomic<uint64_t> released{0ULL};
+        struct Held {
+            std::atomic<uint64_t>* counter = nullptr;
+            explicit Held(std::atomic<uint64_t>* c) : counter(c) {}
+            Held(const Held&) = delete;
+            Held& operator=(const Held&) = delete;
+            ~Held() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                counter->fetch_add(1ULL, std::memory_order_acq_rel);
+            }
+        };
+        std::atomic<bool> entered{false};
+        std::atomic<bool> release{false};
+        const auto submit_holder = [&](uint64_t material) {
+            PrewarmJobRequest r{};
+            r.material_id = material;
+            r.dedup_hash = material * 10ULL;
+            r.debug_name = "holder";
+            r.compile_fn = [held = std::make_shared<Held>(&released), &entered, &release](
+                               const std::atomic<bool>&) -> Result<PrewarmJobArtifact> {
+                entered.store(true, std::memory_order_release);
+                for (int i = 0; i < 500 && !release.load(std::memory_order_acquire); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                PrewarmJobArtifact a{};
+                a.spv_words = make_synthetic_spv(3u);
+                return a;
+            };
+            return queue.submit(std::move(r));
+        };
+        STRATUM_EXPECT_TRUE(submit_holder(900ULL).accepted);
+        for (int i = 0; i < 500 && !entered.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const auto waiting = submit_holder(901ULL); // stays in the queue, because there is one worker
+        STRATUM_EXPECT_TRUE(queue.cancel_job(waiting.job_id));
+        release.store(true, std::memory_order_release);
+        STRATUM_EXPECT_TRUE(queue.wait_idle(5000u));
+        STRATUM_EXPECT_EQ(released.load(std::memory_order_acquire), 2ULL);
+        // Alone in the queue: taking the next job from it cannot be what releases this one.
+        STRATUM_EXPECT_TRUE(submit_holder(902ULL).accepted);
+        STRATUM_EXPECT_TRUE(queue.wait_idle(5000u));
+        STRATUM_EXPECT_EQ(released.load(std::memory_order_acquire), 3ULL);
     }
 
     queue.shutdown();

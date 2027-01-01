@@ -1064,10 +1064,17 @@ void PipelinePrewarmQueue::worker_loop() {
             }
             job = queue_.top();
             queue_.pop();
+            pre_cancelled = (job->cancel_flag && job->cancel_flag->load(std::memory_order_acquire));
+            if (pre_cancelled) {
+                // Release what the callback holds outside mutex_, and while the job still counts as pending:
+                // after wait_idle() the caller may destroy things that it refers to.
+                lock.unlock();
+                job->compile_fn = nullptr;
+                lock.lock();
+            }
             if (pending_live_jobs_ > 0ULL) {
                 --pending_live_jobs_;
             }
-            pre_cancelled = (job->cancel_flag && job->cancel_flag->load(std::memory_order_acquire));
             if (pre_cancelled) {
                 active_by_id_.erase(job->job_id);
                 if (job->dedup_hash != 0ULL) {
@@ -1115,9 +1122,27 @@ void PipelinePrewarmQueue::worker_loop() {
         }
         const auto t1 = std::chrono::steady_clock::now();
         const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        job->compile_fn = nullptr; // releases its captures before the job counts as done
 
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
+            // Load cancellation flag strictly INSIDE mutex_ so a concurrent cancel_job() /
+            // cancel_material() / cancel_all() is serialized with completion and can never race.
+            const bool was_cancelled =
+                (job->cancel_flag && job->cancel_flag->load(std::memory_order_acquire));
+            bool is_superseded = false;
+            if (job->material_id != 0ULL) {
+                auto git = material_latest_gen_.find(job->material_id);
+                is_superseded = (git != material_latest_gen_.end() && git->second > job->material_generation);
+            }
+            if (was_cancelled || is_superseded) {
+                // Destroy the artifact outside mutex_, but while the job still counts as in flight: after
+                // wait_idle() the caller may destroy the device that a discarded pipeline belongs to.
+                lock.unlock();
+                compile_res = std::unexpected(make_error(ErrorCode::Internal, "Prewarm job superseded or cancelled"));
+                lock.lock();
+            }
+
             if (in_flight_jobs_ > 0ULL) {
                 --in_flight_jobs_;
             }
@@ -1131,18 +1156,7 @@ void PipelinePrewarmQueue::worker_loop() {
 
             stats_.total_bg_compile_ms += elapsed_ms;
 
-            // Load cancellation flag strictly INSIDE mutex_ so a concurrent cancel_job() /
-            // cancel_material() / cancel_all() is serialized with completion and can never race.
-            const bool was_cancelled =
-                (job->cancel_flag && job->cancel_flag->load(std::memory_order_acquire));
-            bool is_superseded = false;
-            if (job->material_id != 0ULL) {
-                auto git = material_latest_gen_.find(job->material_id);
-                is_superseded = (git != material_latest_gen_.end() && git->second > job->material_generation);
-            }
-
             if (was_cancelled || is_superseded) {
-                // Leave compile_res untouched so any created artifact destroys outside mutex_.
                 PrewarmCompletedJob cj{};
                 cj.job_id = job->job_id;
                 cj.material_id = job->material_id;
@@ -1153,7 +1167,7 @@ void PipelinePrewarmQueue::worker_loop() {
                 cj.superseded = is_superseded;
                 cj.bg_compile_ms = elapsed_ms;
                 cj.debug_name = std::move(job->debug_name);
-                cj.result = std::unexpected(make_error(ErrorCode::Internal, "Prewarm job superseded or cancelled"));
+                cj.result = std::move(compile_res);
                 completed_.push_back(std::move(cj));
             } else {
                 if (compile_res.has_value()) {
