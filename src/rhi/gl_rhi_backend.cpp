@@ -860,6 +860,11 @@ uint32_t query_context_glsl_version_num(const GlDispatchTable& g) noexcept {
     return (ver >= 330u && ver <= 460u) ? ver : 460u;
 }
 
+// Compute shaders and storage buffers are core since OpenGL 4.3. macOS stops at 4.1, and a context can fall back to 3.3.
+bool context_has_compute(const GlDispatchTable& g) noexcept {
+    return query_context_glsl_version_num(g) >= 430u;
+}
+
 bool is_software_gl_renderer(std::string_view device_name) noexcept {
     std::string lower;
     lower.reserve(device_name.size());
@@ -1496,7 +1501,7 @@ Status GlRhiBackend::init(const RhiDeviceConfig& config) {
     gl_.get_integerv(gl::kGlMaxTextureSize, &max_tex);
     caps_.max_texture_dim = static_cast<uint32_t>(std::max<gl::GLint>(1024, max_tex));
     caps_.hardware_accelerated = !is_software_gl_renderer(caps_.device_name);
-    caps_.supports_compute = true;
+    caps_.supports_compute = context_has_compute(gl_);
     caps_.supports_headless = true;
     caps_.supports_shadows = true;
     caps_.supports_textures = true;
@@ -2768,7 +2773,7 @@ RhiBackendInfo probe_opengl_backend() {
 #endif
 
     info.runtime_available = true;
-    info.caps.supports_compute = true;
+    info.caps.supports_compute = context_has_compute(g);
     info.caps.supports_headless = true;
     info.caps.supports_shadows = true;
     info.caps.supports_textures = true;
@@ -2785,7 +2790,7 @@ RhiBackendInfo probe_opengl_backend() {
     gl::GLint max_tex = 4096;
     g.get_integerv(gl::kGlMaxTextureSize, &max_tex);
     info.caps.max_texture_dim = static_cast<uint32_t>(std::max<gl::GLint>(1024, max_tex));
-    info.detail = std::format("{} OpenGL 4.6 Core ready ({})", ctx_label, info.caps.device_name);
+    info.detail = std::format("{} OpenGL {} ready ({})", ctx_label, info.caps.api_version, info.caps.device_name);
 #if defined(_WIN32)
     wgl.shutdown();
 #elif defined(__APPLE__)

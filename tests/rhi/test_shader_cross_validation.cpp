@@ -466,7 +466,13 @@ STRATUM_TEST(CrossCompile_CoreStratumShaders_AllFourTargets_GlslangAndLiveGL) {
         gcfg.width = 64u;
         gcfg.height = 64u;
         if (auto st = gl_dev.init(gcfg); st) {
-            gl_ready = true;
+            // These shaders use storage buffers and compute, which the OpenGL 4.1 of macOS does not have.
+            gl_ready = gl_dev.capabilities().supports_compute;
+            if (!gl_ready) {
+                std::printf("[ShaderCrossVal] Live GL compile skipped: '%s' has no storage buffers or compute\n",
+                            gl_dev.capabilities().api_version.c_str());
+                gl_dev.shutdown();
+            }
         }
     }
 #endif

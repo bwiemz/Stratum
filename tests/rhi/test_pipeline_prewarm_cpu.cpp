@@ -665,6 +665,26 @@ STRATUM_TEST(hitch_telemetry_frame_capture_and_mcp_json_exposure) {
 }
 
 #if defined(STRATUM_CLI_PATH)
+#if !defined(STRATUM_NO_VULKAN)
+// Asks the CLI itself whether this machine has a usable Vulkan driver.
+bool cli_reports_vulkan_driver(const fs::path& cli_exe) {
+    std::string out;
+    const auto rc = core::os_run_process(cli_exe, {"info", "--backends", "--json"}, &out);
+    STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+    const size_t pos = out.find('{');
+    const auto info = scene::parse_json(pos != std::string::npos ? std::string_view(out).substr(pos) : std::string_view(out));
+    const auto* backends = (info && info->is_object()) ? info->find("backends") : nullptr;
+    STRATUM_EXPECT_TRUE(backends && backends->is_array());
+    if (!backends || !backends->is_array()) return false;
+    for (const scene::JsonValue& b : backends->array_val) {
+        const auto* name = b.find("name");
+        const auto* available = b.find("runtime_available");
+        if (name && name->string_val == "vulkan") return available && available->bool_val;
+    }
+    return false;
+}
+#endif
+
 STRATUM_TEST(cli_prewarm_cache_cpu_and_structured_json_errors) {
     NvmeTempDir tmp("cli");
     const fs::path cli_exe(STRATUM_CLI_PATH);
@@ -744,11 +764,17 @@ STRATUM_TEST(cli_prewarm_cache_cpu_and_structured_json_errors) {
                 "--json"
             },
             &out);
-        if (!rc.has_value() || *rc != 0) {
+#if defined(STRATUM_NO_VULKAN)
+        bool can_prewarm = true; // not const, because MSVC warns about conditions that are constant
+#else
+        // A full build prewarms on a Vulkan device. Without a driver the command has to fail and say why.
+        const bool can_prewarm = cli_reports_vulkan_driver(cli_exe);
+#endif
+        if (can_prewarm && (!rc.has_value() || *rc != 0)) {
             std::fprintf(stderr, "stratum prewarm-cache failed (rc=%d):\n%s\n",
                          rc.has_value() ? *rc : -1, out.c_str());
         }
-        STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+        STRATUM_EXPECT_TRUE(rc.has_value() && (*rc == 0) == can_prewarm);
         // core::os_run_process merges stderr logs ahead of stdout JSON; slice from first '{'.
         std::string_view jsv(out);
         if (const size_t pos = jsv.find('{'); pos != std::string_view::npos) {
@@ -756,7 +782,13 @@ STRATUM_TEST(cli_prewarm_cache_cpu_and_structured_json_errors) {
         }
         auto pj = scene::parse_json(jsv);
         STRATUM_EXPECT_TRUE(pj.has_value() && pj->is_object());
-        if (pj && pj->is_object()) {
+        if (pj && pj->is_object() && !can_prewarm) {
+            STRATUM_EXPECT_TRUE(pj->find("passed") && !pj->find("passed")->bool_val);
+            const auto* errs = pj->find("errors");
+            STRATUM_EXPECT_TRUE(errs && errs->is_array() && !errs->array_val.empty() &&
+                                errs->array_val[0].string_val.starts_with("Renderer init failed: "));
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(pj->find("live_bytes")->number_val), 0ULL);
+        } else if (pj && pj->is_object()) {
             STRATUM_EXPECT_TRUE(pj->find("passed") && pj->find("passed")->bool_val);
             STRATUM_EXPECT_TRUE(pj->find("warm_verified") && pj->find("warm_verified")->bool_val);
             STRATUM_EXPECT_EQ(static_cast<uint64_t>(pj->find("materials_discovered")->number_val), 1ULL);
