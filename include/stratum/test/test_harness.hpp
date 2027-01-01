@@ -29,6 +29,7 @@
 #include <psapi.h>
 #include <process.h>
 #if defined(_MSC_VER)
+#include <crtdbg.h>
 #pragma comment(lib, "psapi.lib")
 #endif
 #else
@@ -391,6 +392,13 @@ inline int run_all_tests() {
             const auto stamp = static_cast<unsigned long long>(
                 std::chrono::steady_clock::now().time_since_epoch().count());
 #if defined(_WIN32)
+#if defined(_MSC_VER) && defined(_DEBUG)
+    // Print failed library assertions. The default is a dialog, which blocks an unattended run until its timeout.
+    for (const int kind : {_CRT_ERROR, _CRT_ASSERT}) {
+        (void)::_CrtSetReportMode(kind, _CRTDBG_MODE_FILE);
+        (void)::_CrtSetReportFile(kind, _CRTDBG_FILE_STDERR);
+    }
+#endif
             const auto pid = static_cast<unsigned long long>(::_getpid());
 #else
             const auto pid = static_cast<unsigned long long>(::getpid());
