@@ -1,3 +1,7 @@
+#include "obstacle_map.hpp"
+#include "player_mode.hpp"
+#include "player_session.hpp"
+
 #include "stratum/ai/ai_system.hpp"
 #include "stratum/animation/control_rig.hpp"
 #include "stratum/animation/motion_warping.hpp"
@@ -53,6 +57,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <optional>
 #include <sstream>
@@ -68,8 +73,10 @@ namespace fs = std::filesystem;
 
 constexpr uint32_t kDefaultSimTicks = 300u;
 constexpr uint32_t kVerticalSlice10MinTicks = 36000u; // 10 minutes @ 60 Hz
+constexpr uint64_t kPlayerBotTickLimit = 36000ULL;     // 10 minutes @ 60 Hz
 constexpr uint32_t kPopulationNpcCount = 64u;         // 32 Riverwatch + 32 MesaOutpost
 constexpr uint64_t kFrontiersRngSeed = 0xAF202644ULL;
+constexpr Float3 kBarricadeHalf{3.5f, 1.4f, 0.7f};    // half its width, height and depth; it stands on the ground
 
 // Custom Host Reflected ECS Components registered into stratum::ecs::TypeRegistry
 struct FrontiersExpeditionTracker {
@@ -149,6 +156,9 @@ struct GameOptions {
     network::NetworkImpairmentPreset net_profile = network::NetworkImpairmentPreset::Hostile;
     bool cook_verify = false;
     bool no_plugin = false;
+    bool player = false;     // a person plays; the default when a window opens
+    bool player_bot = false; // a test player operates the same controls
+    bool autopilot = false;  // the scripted run, in a window
     bool verify_save_reload = false;
     bool vertical_slice_10min = false;
     double soak_hours = 0.0;
@@ -240,6 +250,10 @@ void print_usage(const char* argv0) {
     std::fprintf(stderr,
         "Aether Frontiers: Shattered Horizons (4x4 km Flagship Standalone Pure-SDK Stratum Action RPG)\n"
         "Usage: %s [options]\n"
+        "  --autopilot                Watch the scripted run in a window instead of playing\n"
+        "  --player-bot               Let a test player win the game through the real controls (also works headless)\n"
+        "  --player                   Player-controlled mode for --replay-in; the default when a window opens\n"
+        "  --save-slot <path>         Saved game file (default: in the user's data folder when playing)\n"
         "  --headless                 Run offscreen headless vertical slice\n"
         "  --cpu-only                 Force pure-CPU headless Software RHI mode\n"
         "  --backend <name>           RHI backend: auto|vulkan|opengl|software (default auto)\n"
@@ -303,6 +317,12 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             opts.mp_scale_check = true;
         } else if (arg == "--cook-verify") {
             opts.cook_verify = true;
+        } else if (arg == "--player") {
+            opts.player = true;
+        } else if (arg == "--player-bot") {
+            opts.player_bot = true;
+        } else if (arg == "--autopilot") {
+            opts.autopilot = true;
         } else if (arg == "--no-plugin") {
             opts.no_plugin = true;
         } else if (arg == "--check-budget") {
@@ -388,7 +408,39 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             return false;
         }
     }
+    const bool scripted_only = opts.verify_completion || opts.verify_save_reload || opts.check_budget ||
+                               opts.vertical_slice_10min || opts.soak_hours > 0.0 || opts.soak_cycles > 0u ||
+                               opts.debug_fault_tick != 0u;
+    if ((opts.player || opts.player_bot) && (scripted_only || opts.autopilot)) {
+        std::fprintf(stderr, "--player and --player-bot do not work with the checks of the scripted run\n");
+        return false;
+    }
+    if (opts.player && opts.headless && !opts.player_bot && opts.replay_in_path.empty()) {
+        std::fprintf(stderr, "--player needs a window, --player-bot or --replay-in\n");
+        return false;
+    }
+    opts.player = opts.player || opts.player_bot ||
+                  (!opts.headless && !opts.autopilot && !scripted_only && opts.replay_in_path.empty());
     return true;
+}
+
+// Where a game keeps what the user wants to find again next time.
+fs::path user_data_dir() {
+    const auto from_env = [](const char* name) {
+        const char* value = std::getenv(name);
+        return fs::path(value != nullptr ? value : "");
+    };
+#if defined(_WIN32)
+    const fs::path base = from_env("LOCALAPPDATA");
+#elif defined(__APPLE__)
+    const fs::path home = from_env("HOME");
+    const fs::path base = home.empty() ? home : home / "Library" / "Application Support";
+#else
+    const fs::path home = from_env("HOME");
+    fs::path base = from_env("XDG_DATA_HOME");
+    if (base.empty() && !home.empty()) base = home / ".local" / "share";
+#endif
+    return base.empty() ? base : base / "AetherFrontiers";
 }
 
 fs::path find_asset_root(const fs::path& exe_dir) {
@@ -504,6 +556,10 @@ animation::SkinnedMeshAsset build_procedural_skinned_character(
     animation::SkinnedMeshAsset asset{};
     asset.skeleton = skel;
     asset.rest_mesh = assets::make_capsule_mesh(0.32f * height_scale, 0.65f * height_scale, 12u, 6u);
+    for (assets::PackedVertex& v : asset.rest_mesh.vertices) {
+        v.pos[1] += 1.0f * height_scale; // the origin of a character is between its feet
+    }
+    assets::compute_mesh_bounds(asset.rest_mesh);
     asset.skinned_vertices.resize(asset.rest_mesh.vertices.size());
 
     const uint32_t pelvis_j = static_cast<uint32_t>(std::max(0, skel.find_joint("Pelvis") >= 0
@@ -516,7 +572,6 @@ animation::SkinnedMeshAsset build_procedural_skinned_character(
     for (size_t i = 0u; i < asset.rest_mesh.vertices.size(); ++i) {
         animation::SkinnedVertex sv{};
         sv.base = asset.rest_mesh.vertices[i];
-        sv.base.pos[1] += 1.0f * height_scale;
         const float t = std::clamp(sv.base.pos[1] / (2.0f * height_scale), 0.0f, 1.0f);
         sv.joints[0] = static_cast<uint16_t>(pelvis_j);
         sv.joints[1] = static_cast<uint16_t>(spine_j);
@@ -907,6 +962,10 @@ int main(int argc, char** argv) {
     }
     bool own_save_path = false;
     fs::path save_slot_path = opts.save_slot_path;
+    if (save_slot_path.empty() && opts.player && !opts.headless && !opts.player_bot) {
+        const fs::path data_dir = user_data_dir();
+        save_slot_path = (data_dir.empty() ? exe_dir : data_dir) / "player.stsave";
+    }
     if (save_slot_path.empty()) {
         save_slot_path = exe_dir / ("_aether_frontiers_slot_" + std::to_string(core::os_pid()) + ".stsave");
         own_save_path = true;
@@ -983,6 +1042,13 @@ int main(int argc, char** argv) {
     uint32_t vfx_mesh_alive = 0u;
     bool shrine_activated = false;
     bool victory = false;
+
+    // Player-controlled mode
+    std::string player_objective;
+    float player_time_s = 0.0f;
+    uint32_t player_deaths = 0u;
+    uint64_t player_state_hash = 0ULL;
+    bool player_menu_ok = false;
 
     // Plugin, Scripting, Custom Material, Reflection, Replay, Save/Reload, Upscaler metrics
     size_t plugins_loaded = 0u;
@@ -1417,13 +1483,37 @@ int main(int argc, char** argv) {
 
                 add_char_entity("HeroVanguard", 0xAF200010ULL, 10ULL, rw_center_w,
                                 Float3{1.0f, 1.0f, 1.0f}, Float4{0.16f, 0.72f, 0.96f, 1.0f},
-                                0.42f, 0.22f, 0.8f, mat_rel);
+                                // The glowing material would fill the player's view with plain white.
+                                0.42f, opts.player ? 0.45f : 0.22f, opts.player ? 0.0f : 0.8f,
+                                opts.player ? std::string{} : mat_rel);
                 add_char_entity("AgileCompanion", 0xAF200011ULL, 11ULL, rw_center_w + WorldCoord3(2.2, 0.0, -1.6),
                                 Float3{0.85f, 0.85f, 0.85f}, Float4{0.24f, 0.86f, 0.44f, 1.0f},
                                 0.15f, 0.45f, 0.0f);
                 add_char_entity("RaiderCaptain", 0xAF200012ULL, 12ULL, captain_world_pos,
                                 Float3{1.15f, 1.15f, 1.15f}, Float4{0.92f, 0.22f, 0.16f, 1.0f},
                                 0.55f, 0.30f, 0.45f);
+
+                // Weapons show the player which way everyone faces and when an attack comes.
+                uint64_t next_blade_id = 0xAF500000ULL;
+                const auto add_blade = [&](const std::string& owner, const WorldCoord3& at) {
+                    scene::SceneEntity b{};
+                    b.id = scene::EntityId{next_blade_id, next_blade_id};
+                    ++next_blade_id;
+                    b.name = frontiers::PlayerSession::blade_name(owner);
+                    b.pos = Float3{static_cast<float>(at.x), static_cast<float>(at.y) + 1.0f, static_cast<float>(at.z)};
+                    b.scale = Float3{0.05f, 0.11f, 1.1f};
+                    b.mesh = "proc://cube";
+                    scene::SceneMaterial sm{};
+                    sm.albedo = Float4{0.80f, 0.84f, 0.90f, 1.0f};
+                    sm.metallic = 0.9f;
+                    sm.roughness = 0.25f;
+                    b.material = sm;
+                    doc.entities.push_back(std::move(b));
+                };
+                if (opts.player) {
+                    add_blade("HeroVanguard", rw_center_w);
+                    add_blade("RaiderCaptain", captain_world_pos);
+                }
 
                 // MesaOutpost Shrine Pedestal
                 {
@@ -1474,6 +1564,8 @@ int main(int argc, char** argv) {
                     pem.vfx_uri = fs::is_regular_file(stvfx_path) ? "vfx/frontiers_combat_vfx.stvfx" : "";
                     pem.looping = true;
                     pem.enabled = true;
+                    // Besides the effect file, an emitter sends out plain sparks, which would follow the player around.
+                    if (opts.player) pem.spawn_rate = 0.0f;
                     vx.particle_emitter = pem;
                     doc.entities.push_back(std::move(vx));
                 }
@@ -1485,7 +1577,7 @@ int main(int argc, char** argv) {
                     br.id = scene::EntityId{0xAF300001ULL, 100ULL};
                     br.name = "MesaBarricade";
                     br.pos = bar_w.to_float3_lossy();
-                    br.scale = Float3{7.0f, 2.8f, 1.4f};
+                    br.scale = Float3{kBarricadeHalf.x * 2.0f, kBarricadeHalf.y * 2.0f, kBarricadeHalf.z * 2.0f};
                     br.mesh = "proc://cube";
                     scene::SceneMaterial sm{};
                     sm.albedo = Float4{0.62f, 0.36f, 0.22f, 1.0f};
@@ -1533,6 +1625,7 @@ int main(int argc, char** argv) {
                     add_char_entity(a.name, 0xAF400000ULL + idx, 1000ULL + idx, a.home_world,
                                     Float3{0.85f, 0.95f, 0.85f}, npc_col, 0.20f, 0.58f, 0.0f,
                                     {}, {}, ai_opt);
+                    if (opts.player && role_id == 3u) add_blade(a.name, a.home_world);
                     npcs.push_back(std::move(a));
                 }
 
@@ -1626,7 +1719,7 @@ int main(int argc, char** argv) {
 
         auto arm_barricade_and_nav = [&](bool initial_setup) -> bool {
             const Vec3 mo_local = world_to_local(mo_center_w, rt.world_origin());
-            const Vec3 bar_local = mo_local + Vec3(-18.0f, 2.4f, -12.0f);
+            const Vec3 bar_local = mo_local + Vec3(-18.0f, kBarricadeHalf.y, -12.0f);
 
             if (initial_setup) {
                 nav::NavGeometryInput geom{};
@@ -1683,7 +1776,7 @@ int main(int argc, char** argv) {
                 barricade_nav_handle = *hres;
             }
 
-            auto pat = world::generate_voronoi_fracture_pattern(Float3{1.6f, 2.4f, 0.8f}, 16u, 202617ULL, true);
+            auto pat = world::generate_voronoi_fracture_pattern(kBarricadeHalf, 16u, 202617ULL, true);
             if (!pat) {
                 runtime_error_msg = "Voronoi fracture pattern failed: " + pat.error().message;
                 return false;
@@ -1722,13 +1815,19 @@ int main(int argc, char** argv) {
                 agile_skin_asset_id = anim->register_skinned_asset(
                     "proc://agile_ranger", build_procedural_skinned_character(agile_skel, 0.68f), &rt.assets());
 
+                // The drawn mesh has to be the one that the animation deforms.
+                const auto show_skin = [&](ecs::Entity e, uint64_t skin_asset_id) {
+                    if (auto* mr = rt.world().get<ecs::MeshRendererComponent>(e)) mr->mesh_asset_id = skin_asset_id;
+                };
                 if (hero_ent.is_valid() && rt.world().is_alive(hero_ent)) {
+                    show_skin(hero_ent, hero_skin_asset_id);
                     rt.world().add_component<ecs::SkinnedMeshComponent>(hero_ent, ecs::SkinnedMeshComponent{
                         .skeleton_asset_id = hero_skin_asset_id, .active_clip_index = 0u, .playing = true, .looping = true
                     });
                     (void)anim->bind_entity(hero_ent, hero_skin_asset_id);
                 }
                 if (companion_ent.is_valid() && rt.world().is_alive(companion_ent)) {
+                    show_skin(companion_ent, agile_skin_asset_id);
                     rt.world().add_component<ecs::SkinnedMeshComponent>(companion_ent, ecs::SkinnedMeshComponent{
                         .skeleton_asset_id = agile_skin_asset_id, .active_clip_index = 0u, .playing = true, .looping = true
                     });
@@ -1771,6 +1870,7 @@ int main(int argc, char** argv) {
                     rt.ai()->register_target_entity(hero_ent, 0u, 1.0f);
                 }
                 for (NpcActor& a : npcs) {
+                    if (opts.player && a.role_id == 3u) continue; // the rules of the player mode move the raiders
                     if (a.town_id == 1u && a.entity.is_valid() && rt.world().is_alive(a.entity)) {
                         nav::CrowdAgentParams cp{};
                         cp.max_speed = (a.role_id == 3u) ? 4.2f : 2.6f;
@@ -1962,6 +2062,79 @@ int main(int argc, char** argv) {
             er.input().inject_action(platform::ActionId::Custom1, !fault_now && (ctick == 268ULL));
         };
 
+        // Shared by the scripted run and the player-controlled mode
+        auto strike_barricade = [&](runtime::EngineRuntime& er, const Vec3& hero_local) {
+            if (barricade_ent.is_valid() && er.world().is_alive(barricade_ent)) {
+                const auto* btf = er.world().get<ecs::TransformComponent>(barricade_ent);
+                const Vec3 hit_pos = btf ? (Vec3(btf->position) - Vec3(0.0f, kBarricadeHalf.y - 0.5f, 0.0f)) : hero_local;
+                if (auto dres = er.apply_destruction_impact(
+                        barricade_ent, hit_pos, 2.2f, 190.0f, 18.0f); dres) {
+                    barricade_chunks_fractured += dres->chunks_fractured_direct;
+                    barricade_chunks_collapsed += dres->chunks_collapsed_unsupported;
+                    debris_spawned_total += dres->debris_spawned;
+                    barricade_destroyed = dres->navmesh_breached_now || (dres->chunks_fractured_direct >= 3u);
+                    barricade_breached = barricade_breached || barricade_destroyed;
+                }
+                (void)er.environment_interaction().stamp_foliage_bend(
+                    hit_pos.to_float3(), Float3{0.0f, 0.0f, 1.0f}, 6.0f, 1.0f, 1.6f);
+                ++foliage_bends_stamped;
+                (void)er.environment_interaction().emit_surface_ripple(
+                    hit_pos.to_float3(), 10.0f, 3.8f, 1.0f, 0.25f, 0.9f);
+                ++water_ripples_emitted;
+
+                const Vec3 mo_local = world_to_local(mo_center_w, er.world_origin());
+                const Vec3 p_before = mo_local + Vec3(-18.0f, 0.0f, -20.0f);
+                const Vec3 p_after = mo_local + Vec3(-18.0f, 0.0f, -4.0f);
+                const auto path_post = nav::NavPathfinder::find_path(navmesh, p_before, p_after);
+                nav_post_breach_open = path_post.has_value() && path_post->complete && (path_post->total_length < 22.0f);
+
+                if (auto* vg = er.particles().find_vfx_graph(vfx_ent)) {
+                    (void)vg->trigger_burst("breach_smoke", 16u, hit_pos);
+                    (void)vg->trigger_burst("aether_shards", 18u, hit_pos);
+                    (void)vg->trigger_burst("impact_sparks", 24u, hit_pos);
+                }
+            }
+        };
+
+        // Moves the world origin when the hero is too far away from it. Returns the hero's new local position.
+        auto keep_origin_near = [&](runtime::EngineRuntime& er) -> Vec3 {
+            Vec3 hero_local = world_to_local(hero_world_pos, er.world_origin());
+            WorldOriginRebaseEvent rev{};
+            if (auto rres = er.maybe_rebase_world_origin(hero_local, &rev); rres && *rres) {
+                lwc_rebase_count = er.world_origin().rebase_count;
+                hero_local = world_to_local(hero_world_pos, er.world_origin());
+                if (er.is_gameplay_debugger_enabled()) {
+                    (void)er.record_gameplay_event(
+                        runtime::GameplayEventCategory::Custom,
+                        hero_ent,
+                        "lwc:origin_rebased",
+                        "Rebased floating origin sector (" + std::to_string(rev.new_sector.x) + "," +
+                            std::to_string(rev.new_sector.z) + ")",
+                        static_cast<float>(lwc_rebase_count),
+                        ecs::Entity::null(),
+                        hero_local);
+                }
+            }
+            return hero_local;
+        };
+
+        auto step_town_crowd = [&](runtime::EngineRuntime& er, float fixed_dt) {
+            // Step CrowdManager for MesaOutpost agents & sync NPC transforms
+            crowd.update(fixed_dt);
+            combat_sys_state.active_enemies = 0u;
+            for (const NpcActor& a : npcs) {
+                if (!a.alive) continue;
+                if (a.role_id == 3u) ++combat_sys_state.active_enemies;
+                if (a.crowd_handle != nav::kInvalidCrowdAgent) {
+                    if (const auto* ca = crowd.get_agent(a.crowd_handle)) {
+                        if (auto* ntf = er.world().get<ecs::TransformComponent>(a.entity)) {
+                            ntf->position = (ca->position + Vec3(0.0f, 0.9f, 0.0f)).to_float3();
+                        }
+                    }
+                }
+            }
+        };
+
         auto on_fixed_step = [&](runtime::EngineRuntime& er, float fixed_dt) {
             const uint64_t tick = er.clock().fixed_tick(); // 1-based current executing tick (already incremented by clock!)
             const uint64_t ctick = (tick > cycle_tick_offset) ? (tick - cycle_tick_offset) : tick;
@@ -2006,23 +2179,7 @@ int main(int argc, char** argv) {
             biome_sys_state.biomes_mask = visited_biomes_mask;
 
             // 2. Rank 16: Automatic Atomic Floating-Origin Rebase when Hero moves >= 512 m from origin!
-            Vec3 hero_local = world_to_local(hero_world_pos, er.world_origin());
-            WorldOriginRebaseEvent rev{};
-            if (auto rres = er.maybe_rebase_world_origin(hero_local, &rev); rres && *rres) {
-                lwc_rebase_count = er.world_origin().rebase_count;
-                hero_local = world_to_local(hero_world_pos, er.world_origin());
-                if (er.is_gameplay_debugger_enabled()) {
-                    (void)er.record_gameplay_event(
-                        runtime::GameplayEventCategory::Custom,
-                        hero_ent,
-                        "lwc:origin_rebased",
-                        "Rebased floating origin sector (" + std::to_string(rev.new_sector.x) + "," +
-                            std::to_string(rev.new_sector.z) + ")",
-                        static_cast<float>(lwc_rebase_count),
-                        ecs::Entity::null(),
-                        hero_local);
-                }
-            }
+            Vec3 hero_local = keep_origin_near(er);
 
             if (step_dist > 1e-4) {
                 hero_rot = look_rotation_xz(world_to_local(prev_hero_w, er.world_origin()), hero_local);
@@ -2106,36 +2263,7 @@ int main(int argc, char** argv) {
             }
             if (ctick == 165ULL && !barricade_destroyed) {
                 if (ib.is_pressed(platform::ActionId::Fire)) {
-                    if (barricade_ent.is_valid() && er.world().is_alive(barricade_ent)) {
-                        const auto* btf = er.world().get<ecs::TransformComponent>(barricade_ent);
-                        const Vec3 hit_pos = btf ? (Vec3(btf->position) - Vec3(0.0f, 1.9f, 0.0f)) : hero_local;
-                        if (auto dres = er.apply_destruction_impact(
-                                barricade_ent, hit_pos, 2.2f, 190.0f, 18.0f); dres) {
-                            barricade_chunks_fractured += dres->chunks_fractured_direct;
-                            barricade_chunks_collapsed += dres->chunks_collapsed_unsupported;
-                            debris_spawned_total += dres->debris_spawned;
-                            barricade_destroyed = dres->navmesh_breached_now || (dres->chunks_fractured_direct >= 3u);
-                            barricade_breached = barricade_breached || barricade_destroyed;
-                        }
-                        (void)er.environment_interaction().stamp_foliage_bend(
-                            hit_pos.to_float3(), Float3{0.0f, 0.0f, 1.0f}, 6.0f, 1.0f, 1.6f);
-                        ++foliage_bends_stamped;
-                        (void)er.environment_interaction().emit_surface_ripple(
-                            hit_pos.to_float3(), 10.0f, 3.8f, 1.0f, 0.25f, 0.9f);
-                        ++water_ripples_emitted;
-
-                        const Vec3 mo_local = world_to_local(mo_center_w, er.world_origin());
-                        const Vec3 p_before = mo_local + Vec3(-18.0f, 0.0f, -20.0f);
-                        const Vec3 p_after = mo_local + Vec3(-18.0f, 0.0f, -4.0f);
-                        const auto path_post = nav::NavPathfinder::find_path(navmesh, p_before, p_after);
-                        nav_post_breach_open = path_post.has_value() && path_post->complete && (path_post->total_length < 22.0f);
-
-                        if (auto* vg = er.particles().find_vfx_graph(vfx_ent)) {
-                            (void)vg->trigger_burst("breach_smoke", 16u, hit_pos);
-                            (void)vg->trigger_burst("aether_shards", 18u, hit_pos);
-                            (void)vg->trigger_burst("impact_sparks", 24u, hit_pos);
-                        }
-                    }
+                    strike_barricade(er, hero_local);
                     if (er.is_gameplay_debugger_enabled()) {
                         (void)er.record_gameplay_event(
                             runtime::GameplayEventCategory::Destruction, barricade_ent,
@@ -2312,20 +2440,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Step CrowdManager for MesaOutpost agents & sync NPC transforms
-            crowd.update(fixed_dt);
-            combat_sys_state.active_enemies = 0u;
-            for (const NpcActor& a : npcs) {
-                if (!a.alive) continue;
-                if (a.role_id == 3u) ++combat_sys_state.active_enemies;
-                if (a.crowd_handle != nav::kInvalidCrowdAgent) {
-                    if (const auto* ca = crowd.get_agent(a.crowd_handle)) {
-                        if (auto* ntf = er.world().get<ecs::TransformComponent>(a.entity)) {
-                            ntf->position = (ca->position + Vec3(0.0f, 0.9f, 0.0f)).to_float3();
-                        }
-                    }
-                }
-            }
+            step_town_crowd(er, fixed_dt);
 
             // Periodically update deterministic WorldStreamer (every 15 ticks so 30/60/120 FPS & soak stay fast & exact!)
             if (auto* ws = er.world_streamer()) {
@@ -2336,11 +2451,158 @@ int main(int argc, char** argv) {
             }
         };
 
+        // Player-controlled mode: the same world, but the input decides what happens
+        frontiers::ObstacleMap obstacles;
+        size_t barricade_obstacle = 0u;
+        std::unique_ptr<frontiers::PlayerSession> session;
+        if (runtime_error_msg.empty() && opts.player) {
+            for (const world::SettlementResult& town : pcg_env.settlements) {
+                for (const world::SettlementSlot& s : town.slots) {
+                    const double x = static_cast<double>(s.position.x);
+                    const double z = static_cast<double>(s.position.z);
+                    const double top = static_cast<double>(s.position.y + s.size.y * 0.5f);
+                    switch (s.kind) {
+                        case world::SettlementSlotKind::TownHall:
+                        case world::SettlementSlotKind::House:
+                        case world::SettlementSlotKind::MarketStall:
+                        case world::SettlementSlotKind::Watchtower:
+                        case world::SettlementSlotKind::WallSegment:
+                            (void)obstacles.add_box(x, z, static_cast<double>(s.size.x) * 0.5,
+                                                    static_cast<double>(s.size.z) * 0.5,
+                                                    static_cast<double>(s.yaw_rad), top);
+                            break;
+                        case world::SettlementSlotKind::Lantern:
+                        case world::SettlementSlotKind::PlazaCenter:
+                            (void)obstacles.add_cylinder(x, z, static_cast<double>(s.size.x) * 0.5, top);
+                            break;
+                        case world::SettlementSlotKind::NpcSpawn: break;
+                    }
+                }
+            }
+            for (const world::PcgScatterInstance& s : pcg_env.scatter_instances) {
+                double radius = 0.0; // at the height of a person, for an instance of scale 1
+                double height = 0.0;
+                switch (s.category) {
+                    case world::ScatterCategory::Tree: radius = 0.22; height = 4.2; break;
+                    case world::ScatterCategory::Boulder: radius = 0.45; height = 0.5; break;
+                    case world::ScatterCategory::CliffProp: radius = 0.85; height = 4.4; break;
+                    case world::ScatterCategory::Ruin: radius = 0.6; height = 0.5; break;
+                    case world::ScatterCategory::RoadsideLantern: radius = 0.5; height = 0.5; break;
+                    case world::ScatterCategory::GrassCluster: continue;
+                }
+                const double scale = static_cast<double>(s.scale);
+                (void)obstacles.add_cylinder(static_cast<double>(s.position.x), static_cast<double>(s.position.z),
+                                             radius * scale, static_cast<double>(s.position.y) + height * scale);
+            }
+            const WorldCoord3 barricade_w = mo_center_w + WorldCoord3(-18.0, 0.0, -12.0);
+            const WorldCoord3 shrine_w = mo_center_w + WorldCoord3(6.0, 0.0, 4.0);
+            barricade_obstacle =
+                obstacles.add_box(barricade_w.x, barricade_w.z, static_cast<double>(kBarricadeHalf.x),
+                                  static_cast<double>(kBarricadeHalf.z), 0.0,
+                                  barricade_w.y + static_cast<double>(kBarricadeHalf.y) * 2.0);
+            (void)obstacles.add_cylinder(shrine_w.x, shrine_w.z, 0.7, shrine_w.y + 2.8);
+
+            frontiers::PlayerWorld pw{};
+            pw.ground_y = sample_ground_y;
+            pw.river = river_cross_w;
+            pw.gate = barricade_w;
+            pw.shrine = shrine_w;
+            pw.slide = [&](const WorldCoord3& from, const WorldCoord3& to) {
+                const double edge = static_cast<double>(world_size_m) * 0.5 - 20.0;
+                const WorldCoord3 inside(std::clamp(to.x, -edge, edge), to.y, std::clamp(to.z, -edge, edge));
+                return obstacles.slide(from, inside, 0.4);
+            };
+            pw.clear = [&](const WorldCoord3& a, const WorldCoord3& b) {
+                return obstacles.free_fraction(a, b, 0.0) >= 1.0;
+            };
+            pw.strike_gate = [&]() {
+                strike_barricade(rt, world_to_local(hero_world_pos, rt.world_origin()));
+                return barricade_destroyed;
+            };
+            // At the edge of the market square, on the side of the river
+            const float yaw = frontiers::yaw_towards(rw_center_w, river_cross_w);
+            const WorldCoord3 start(rw_center_w.x + static_cast<double>(std::sin(yaw)) * 14.0, rw_center_w.y,
+                                    rw_center_w.z + static_cast<double>(std::cos(yaw)) * 14.0);
+            frontiers::PlayerMode rules_state(std::move(pw), start, yaw);
+            rules_state.add_enemy(captain_world_pos, true);
+
+            frontiers::PlayerSession::Config pcfg{};
+            pcfg.save_path = save_slot_path;
+            for (const NpcActor& a : npcs) {
+                if (a.role_id != 3u) continue;
+                rules_state.add_enemy(a.home_world, false);
+                pcfg.raiders.push_back(a.name);
+            }
+            pcfg.camera_reach = [&](const WorldCoord3& target, const WorldCoord3& eye) {
+                return obstacles.free_fraction(target, eye, 0.25);
+            };
+            pcfg.pack = pack_custom_bag;
+            pcfg.unpack = [&](const scene::SaveCustomBag& bag) {
+                unpack_custom_bag(bag);
+                resolve_scene_handles();
+            };
+            pcfg.bot = opts.player_bot && !is_replaying;
+            pcfg.replay = is_replaying || !opts.replay_out_path.empty();
+            pcfg.test_menu = pcfg.bot && !pcfg.replay; // the test loads a saved game
+            hero_world_pos = rules_state.position();
+            session = std::make_unique<frontiers::PlayerSession>(rt, std::move(rules_state), std::move(pcfg));
+        }
+
+        auto on_player_step = [&](runtime::EngineRuntime& er, float fixed_dt) {
+            const uint64_t tick = er.clock().fixed_tick();
+            const frontiers::PlayerMode& g = session->mode();
+            obstacles.set_solid(barricade_obstacle, !g.gate_open());
+            session->tick(fixed_dt);
+
+            hero_distance_traveled_m += frontiers::distance_xz(hero_world_pos, g.position());
+            hero_world_pos = g.position();
+            captain_world_pos = g.enemies().front().pos;
+            visited_biomes_mask |= 1u << static_cast<uint32_t>(pcg_env.biome_at_world(
+                static_cast<float>(hero_world_pos.x), static_cast<float>(hero_world_pos.z)));
+            biome_sys_state.biomes_mask = visited_biomes_mask;
+            river_crossed = g.river_crossed();
+            shrine_done = shrine_activated = victory = g.victory();
+            const Vec3 hero_local = keep_origin_near(er);
+
+            for (const frontiers::PlayerEvent e : g.events()) {
+                const char* name = nullptr;
+                switch (e) {
+                    case frontiers::PlayerEvent::LightHit: combo_light_hits = ++light_hits; break;
+                    case frontiers::PlayerEvent::HeavyHit: combo_heavy_hits = ++heavy_hits; break;
+                    case frontiers::PlayerEvent::Dodged: ++dodges_done; break;
+                    case frontiers::PlayerEvent::Riposte: ++parry_ripostes_done; break;
+                    case frontiers::PlayerEvent::RiverCrossed: name = "player:river_crossed"; break;
+                    case frontiers::PlayerEvent::GateBreached: name = "player:barricade_breached"; break;
+                    case frontiers::PlayerEvent::CaptainDefeated: name = "player:captain_defeated"; break;
+                    case frontiers::PlayerEvent::ShrineActivated: name = "player:shrine_activated"; break;
+                    case frontiers::PlayerEvent::Died: name = "player:died"; break;
+                    default: break;
+                }
+                if (name != nullptr && er.is_gameplay_debugger_enabled()) {
+                    (void)er.record_gameplay_event(runtime::GameplayEventCategory::Custom, hero_ent, name, "", 0.0f,
+                                                   ecs::Entity::null(), hero_local);
+                }
+            }
+
+            session->show(fixed_dt);
+            ecs::propagate_transforms(er.world());
+            step_town_crowd(er, fixed_dt);
+            if (auto* ws = er.world_streamer(); ws != nullptr && (tick == 1ULL || tick % 15ULL == 0ULL)) {
+                ws->set_primary_source(hero_local, 1.0f);
+                (void)ws->update_deterministic(tick);
+            }
+        };
+
         // Install hooks on EngineRuntime
         if (runtime_error_msg.empty()) {
             runtime::RuntimeHooks hooks{};
-            hooks.on_before_fixed_tick = on_before_tick;
-            hooks.on_fixed_update = on_fixed_step;
+            if (session) {
+                hooks.on_frame_input = [&](runtime::EngineRuntime&, float raw_dt) { session->on_frame_input(raw_dt); };
+                hooks.on_fixed_update = on_player_step;
+            } else {
+                hooks.on_before_fixed_tick = on_before_tick;
+                hooks.on_fixed_update = on_fixed_step;
+            }
             rt.set_hooks(std::move(hooks));
         }
 
@@ -2363,7 +2625,44 @@ int main(int argc, char** argv) {
             }
             expected_target_ticks = total_target_ticks;
 
-            if (opts.headless && !accelerated_slice) {
+            if (session && opts.headless) {
+                // The test player plays until it wins, or a recorded game is played back. Most frames can be left
+                // undrawn: the input, the simulation and the menu work the same way without them.
+                const uint64_t tick_limit = is_replaying ? single_cycle_ticks
+                                            : opts.sim_ticks_specified ? static_cast<uint64_t>(opts.sim_ticks)
+                                                                       : kPlayerBotTickLimit;
+                const uint32_t draw_every = std::max(1u, opts.render_interval);
+                runtime::SimulationStepCallbacks scbs{};
+                scbs.plugin_host_ptr = &rt;
+                scbs.on_fixed_update = [&](float fdt) { on_player_step(rt, fdt); };
+                uint64_t won_at = 0ULL;
+                const uint64_t frame_limit = tick_limit * (1ULL + static_cast<uint64_t>(opts.fps) / 60ULL) + 256ULL;
+                for (uint64_t frame = 0ULL; frame < frame_limit && rt.clock().fixed_tick() < tick_limit; ++frame) {
+                    Status st{};
+                    if (frame % draw_every == 0ULL) {
+                        auto drawn = rt.step_frame(frame_dt);
+                        if (!drawn) st = std::unexpected(drawn.error());
+                    } else {
+                        rt.input().begin_frame();
+                        session->on_frame_input(frame_dt);
+                        auto stepped = rt.sim_session().step_frame_simulation(frame_dt, scbs);
+                        if (!stepped) st = std::unexpected(stepped.error());
+                    }
+                    session->after_frame();
+                    if (!st) runtime_error_msg = "Player frame " + std::to_string(frame) + " failed: " + st.error().message;
+                    else if (!session->error().empty()) runtime_error_msg = session->error();
+                    if (!runtime_error_msg.empty()) break;
+                    if (victory && won_at == 0ULL) won_at = rt.clock().fixed_tick();
+                    // One more second, so that the last picture shows the end of the game
+                    if (!is_replaying && won_at != 0ULL && rt.clock().fixed_tick() >= won_at + 60ULL) break;
+                }
+                if (runtime_error_msg.empty() && draw_every > 1u) {
+                    if (auto last = rt.step_frame(0.0f); !last) {
+                        runtime_error_msg = "Final render frame failed: " + last.error().message;
+                    }
+                }
+                expected_target_ticks = is_replaying ? tick_limit : rt.clock().fixed_tick();
+            } else if (opts.headless && !accelerated_slice) {
                 // Standard full-frame mode (--sim-ticks N, --fps 30/60/120, --check-budget, 1440p perf, replay, debug-trace!)
                 rt.set_target_tick(total_target_ticks);
                 const uint64_t frames_per_tick = std::max<uint64_t>(
@@ -2589,10 +2888,23 @@ int main(int argc, char** argv) {
                 ++soak_cycles_completed;
             } else {
 #if !defined(STRATUM_NO_VULKAN)
+                // The scripted run advances one tick per frame. A game for a person has to run at the speed of the
+                // clock, whatever the refresh rate of the display is.
+                auto last_frame = std::chrono::steady_clock::now();
                 while (!rt.quit_requested() && !(rt.window().is_initialized() && rt.window().should_close())) {
-                    if (auto st = rt.step_frame(1.0f / 60.0f); !st) {
+                    const auto now = std::chrono::steady_clock::now();
+                    const float elapsed = std::min(0.1f, std::chrono::duration<float>(now - last_frame).count());
+                    last_frame = now;
+                    if (auto st = rt.step_frame(session ? elapsed : 1.0f / 60.0f); !st) {
                         runtime_error_msg = "Windowed frame failed: " + st.error().message;
                         break;
+                    }
+                    if (session) {
+                        session->after_frame();
+                        if (!session->error().empty()) {
+                            runtime_error_msg = session->error();
+                            break;
+                        }
                     }
                 }
 #else
@@ -2630,6 +2942,14 @@ int main(int argc, char** argv) {
                     runtime_error_msg = "Replay save failed: " + st.error().message;
                 }
             }
+        }
+
+        if (session) {
+            player_objective = frontiers::PlayerMode::text_for(session->mode().objective());
+            player_time_s = session->mode().play_time();
+            player_deaths = session->mode().deaths();
+            player_state_hash = session->mode().state_hash();
+            player_menu_ok = session->menu_tested();
         }
 
         // Collect Final Telemetry Before Clean Teardown
@@ -2747,6 +3067,8 @@ int main(int argc, char** argv) {
             std::max(pm_end.peak_rss_bytes, pm_end.rss_bytes)) / (1024.0 * 1024.0);
 
         // Clean ordered teardown (zero live bytes!)
+        rt.set_hooks({});
+        session.reset();
         rt.set_crowd_manager(nullptr);
         rt.set_nav_obstacle_manager(nullptr);
         rt.set_navmesh(nullptr);
@@ -3010,7 +3332,11 @@ int main(int argc, char** argv) {
         (!opts.check_budget || budget_passed) &&
         (!opts.mp_scale_check || mp_scale_ok) &&
         (!opts.cook_verify || content_rep.ok) &&
-        (!soak_mode || soak_passed);
+        (!soak_mode || soak_passed) &&
+        // The test player has to win and to get through the menu. Recorded games leave out the menu, and a run that
+        // was given a length with --sim-ticks ends wherever the test player is by then.
+        (!opts.player_bot || opts.sim_ticks_specified ||
+         (victory && (player_menu_ok || !opts.replay_out_path.empty() || !opts.replay_in_path.empty())));
     const bool overall_passed = opts.verify_completion ? (failed_checks == 0u) : base_passed;
 
     std::printf(
@@ -3053,6 +3379,16 @@ int main(int argc, char** argv) {
         budget_passed ? "true" : "false",
         mp_scale_ok ? "true" : "false",
         static_cast<unsigned long long>(live_bytes));
+
+    if (opts.player) {
+        std::printf("AetherFrontiers player | victory=%s | time=%.1fs | deaths=%u | menu=%s | state=0x%016llx | %s\n",
+                    victory ? "true" : "false", static_cast<double>(player_time_s), player_deaths,
+                    player_menu_ok ? "ok" : "not tested", static_cast<unsigned long long>(player_state_hash),
+                    player_objective.c_str());
+    }
+    if (!runtime_error_msg.empty()) {
+        std::fprintf(stderr, "Aether Frontiers: %s\n", runtime_error_msg.c_str());
+    }
 
     if (opts.verify_completion && failed_checks > 0u) {
         for (const auto& c : checks) {
@@ -3185,6 +3521,21 @@ int main(int argc, char** argv) {
         ph_j.set("hitch_count", scene::JsonValue(pipeline_hitch_stats.hitch_count));
         root.set("pipeline_hitch", std::move(ph_j));
 
+        if (opts.player) {
+            scene::JsonValue pj = scene::JsonValue::make_object();
+            pj.set("controlled_by", scene::JsonValue(std::string(!opts.replay_in_path.empty() ? "replay"
+                                                                 : opts.player_bot            ? "test_player"
+                                                                                              : "person")));
+            pj.set("victory", scene::JsonValue(victory));
+            pj.set("objective", scene::JsonValue(player_objective));
+            pj.set("play_time_s", scene::JsonValue(static_cast<double>(player_time_s)));
+            pj.set("deaths", scene::JsonValue(player_deaths));
+            pj.set("menu_save_load_ok", scene::JsonValue(player_menu_ok));
+            char hash_text[19];
+            std::snprintf(hash_text, sizeof(hash_text), "0x%016llx", static_cast<unsigned long long>(player_state_hash));
+            pj.set("state_hash", scene::JsonValue(std::string(hash_text)));
+            root.set("player", std::move(pj));
+        }
         if (opts.cook_verify) {
             scene::JsonValue cj = scene::JsonValue::make_object();
             cj.set("ok", scene::JsonValue(content_rep.ok));

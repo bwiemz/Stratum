@@ -273,6 +273,19 @@ target_compile_definitions(test_flagship_vertical_slice_cpu
 
 add_test(NAME test_flagship_vertical_slice_cpu COMMAND test_flagship_vertical_slice_cpu)
 
+add_executable(test_frontiers_player_mode
+    test_frontiers_player_mode.cpp
+)
+
+# The test starts an EngineRuntime, which is in a different library when the GPU parts are built.
+target_link_libraries(test_frontiers_player_mode
+    PRIVATE
+        $<IF:$<TARGET_EXISTS:stratum_runtime>,stratum_runtime,stratum_runtime_cpu>
+        stratum_scene
+)
+
+add_test(NAME test_frontiers_player_mode COMMAND test_frontiers_player_mode)
+
 add_executable(test_deploy_verification
     test_deploy_verification.cpp
 )
