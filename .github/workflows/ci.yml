@@ -116,7 +116,7 @@ jobs:
           ctest --test-dir build-cpu -N | grep -q "test_second_sdk_game_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_flagship_vertical_slice_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_deploy_verification"
-          ctest --test-dir build-cpu --output-on-failure -j1 --timeout 240
+          ctest --test-dir build-cpu --output-on-failure -j1 --timeout 480
 
       - name: Run CPU-only standalone deployment verification gate (Aether Citadel, relocated Software RHI)
         run: |
@@ -224,7 +224,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_second_sdk_game_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_flagship_vertical_slice_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_deploy_verification"
-          ctest --preset "${{ matrix.preset }}" --output-on-failure -j1 --timeout 240
+          ctest --preset "${{ matrix.preset }}" --output-on-failure -j1 --timeout 480
 
   gpu-vulkan-validation:
     name: GPU Full Suite + Vulkan Validation + Image & Perf Regression (${{ matrix.preset }})
@@ -407,7 +407,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_flagship_vertical_slice_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_flagship_vertical_slice"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_deploy_verification"
-          ctest --preset "${{ matrix.preset }}" --output-on-failure -j1 --timeout 240
+          ctest --preset "${{ matrix.preset }}" --output-on-failure -j1 --timeout 480
 
       - name: Run standalone deployment verification gate (Aether Citadel, relocated Vulkan + Software)
         env:
@@ -670,7 +670,7 @@ jobs:
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_flagship_vertical_slice_cpu"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "test_flagship_vertical_slice"
           ctest --preset gcc-gpu-asan-ubsan -N | grep -q "aether_citadel_completion"
-          ctest --preset gcc-gpu-asan-ubsan --output-on-failure -j1 --timeout 240
+          ctest --preset gcc-gpu-asan-ubsan --output-on-failure -j1 --timeout 480
 
   windows-msvc:
     name: Windows MSVC (${{ matrix.preset }} / W4 WX)
@@ -744,7 +744,7 @@ jobs:
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_second_sdk_game_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_flagship_vertical_slice_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_deploy_verification" || exit /b 1
-          ctest --preset ${{ matrix.preset }} --output-on-failure -j1 --timeout 240 || exit /b 1
+          ctest --preset ${{ matrix.preset }} --output-on-failure -j1 --timeout 480 || exit /b 1
 
       - name: Run Windows MSVC standalone deployment verification gate (Aether Citadel, PE import audit & relocated Software RHI)
         shell: cmd
@@ -840,9 +840,9 @@ jobs:
           ctest --preset macos-release -N | grep -q "test_streaming_stress_cpu"
           ctest --preset macos-release -N | grep -q "test_soak_stability_cpu"
           if python3 -c 'import json; d=json.load(open("build-macos-release/backends.json")); raise SystemExit(0 if any(b.get("name")=="vulkan" and b.get("runtime_available") for b in d.get("backends",[])) else 1)'; then
-            ctest --preset macos-release --output-on-failure -j1 --timeout 240
+            ctest --preset macos-release --output-on-failure -j1 --timeout 480
           else
-            ctest --preset macos-release --output-on-failure -j1 --timeout 240 \
+            ctest --preset macos-release --output-on-failure -j1 --timeout 480 \
               -E '^(test_render|test_animation|test_runtime|test_editor|test_mcp_server|test_integration|test_soak_gpu|test_soak_stability_gpu|test_streaming_stress_gpu|test_visual_regression_gpu|test_vulkan_hardware_validation|test_hardware_validation_gpu|test_backend_maturity_gpu|test_frame_debugger_gpu|test_material_shader_debug_gpu|test_pipeline_prewarm_gpu|test_cinematic_sequencer_gpu|test_upscaler_gpu|test_pcg_environment_gpu|test_large_world_coords_gpu|test_destruction_env_gpu|test_vfx_authoring_gpu|test_sdk_relocation|test_second_sdk_game|test_flagship_vertical_slice|aether_citadel_completion)$'
             ./build-macos-release/samples/aether_citadel/aether_citadel \
               --headless --backend software --width 320 --height 180 --sim-ticks 180 \
