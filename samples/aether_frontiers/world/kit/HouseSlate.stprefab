@@ -1,0 +1,63 @@
+prefab "HouseSlate" {
+  version: 2
+  entity "HouseSlate" {
+    id: "00280288-8fbb-4f05-9e09-31b9299faade"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+  }
+  entity "HouseSlate_prim0" {
+    id: "b7aa6d4e-c4d5-4270-b77c-a735101bf499"
+    parent: "HouseSlate"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m2_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img20.sttex", normal_tex: "assets/textures/Town_normal_img18.sttex", orm_tex: "assets/textures/Town_orm_mat8.sttex" }
+  }
+  entity "HouseSlate_prim1" {
+    id: "93985d57-1016-4e1c-a586-cd6103ca258f"
+    parent: "HouseSlate"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m2_p1.stmesh"
+    material: { albedo: [0.95, 0.74, 0.64], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img5.sttex", normal_tex: "assets/textures/Town_normal_img3.sttex", orm_tex: "assets/textures/Town_orm_mat1.sttex" }
+  }
+  entity "HouseSlate_prim2" {
+    id: "94e4a5fc-3cf1-467a-b051-a4b1afffd2d1"
+    parent: "HouseSlate"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m2_p2.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img8.sttex", normal_tex: "assets/textures/Town_normal_img6.sttex", orm_tex: "assets/textures/Town_orm_mat2.sttex" }
+  }
+  entity "HouseSlate_prim3" {
+    id: "b0a2a223-2a39-4bcc-a160-f9f73e45618e"
+    parent: "HouseSlate"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m2_p3.stmesh"
+    material: { albedo: [0.03, 0.045, 0.055], roughness: 0.12, metallic: 0, emissive: 0 }
+  }
+  entity "HouseSlate_prim4" {
+    id: "b2b29955-8742-468e-a0c5-db4a60364d63"
+    parent: "HouseSlate"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m2_p4.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img11.sttex", normal_tex: "assets/textures/Town_normal_img9.sttex", orm_tex: "assets/textures/Town_orm_mat4.sttex" }
+  }
+  entity "HouseSlate_prim5" {
+    id: "af43fa4b-6705-4d8d-a870-e5fe62e6fe74"
+    parent: "HouseSlate"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m2_p5.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img14.sttex", normal_tex: "assets/textures/Town_normal_img12.sttex", orm_tex: "assets/textures/Town_orm_mat5.sttex" }
+  }
+  entity "HouseSlate_prim6" {
+    id: "b7d193da-9851-4952-8421-3714e06d6119"
+    parent: "HouseSlate"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m2_p6.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img17.sttex", normal_tex: "assets/textures/Town_normal_img15.sttex", orm_tex: "assets/textures/Town_orm_mat6.sttex" }
+  }
+  entity "HouseSlate_prim7" {
+    id: "702c9d69-77f8-4e2c-973e-18e7074ca581"
+    parent: "HouseSlate"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m2_p7.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img2.sttex", normal_tex: "assets/textures/Town_normal_img0.sttex", orm_tex: "assets/textures/Town_orm_mat0.sttex" }
+  }
+}

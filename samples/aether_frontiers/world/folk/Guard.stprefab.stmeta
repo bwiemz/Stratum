@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "6ac97721-ebe1-41da-8454-e375e9845cbb",
+  "source_path": "Guard.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "cd1067c1d5ed02de",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Folk_m2_p0.stmesh",
+    "assets/textures/Folk_albedo_img0.sttex"
+  ]
+}

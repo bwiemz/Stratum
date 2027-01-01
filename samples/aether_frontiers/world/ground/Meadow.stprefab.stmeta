@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "dbcca061-6a0b-48d2-a2fc-d19ed2a91bdc",
+  "source_path": "Meadow.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "da71ff836d8edcc6",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Ground_m1_p0.stmesh",
+    "assets/textures/Ground_albedo_img1.sttex"
+  ]
+}

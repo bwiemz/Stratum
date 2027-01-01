@@ -1,0 +1,42 @@
+{
+  "meta_version": 1,
+  "uuid": "dee880ad-2c60-4e6b-8486-70a14c74a2c6",
+  "source_path": "HouseSlate.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "59a95eed80cb7a8c",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Town_m2_p0.stmesh",
+    "assets/meshes/Town_m2_p1.stmesh",
+    "assets/meshes/Town_m2_p2.stmesh",
+    "assets/meshes/Town_m2_p3.stmesh",
+    "assets/meshes/Town_m2_p4.stmesh",
+    "assets/meshes/Town_m2_p5.stmesh",
+    "assets/meshes/Town_m2_p6.stmesh",
+    "assets/meshes/Town_m2_p7.stmesh",
+    "assets/textures/Town_albedo_img11.sttex",
+    "assets/textures/Town_albedo_img14.sttex",
+    "assets/textures/Town_albedo_img17.sttex",
+    "assets/textures/Town_albedo_img2.sttex",
+    "assets/textures/Town_albedo_img20.sttex",
+    "assets/textures/Town_albedo_img5.sttex",
+    "assets/textures/Town_albedo_img8.sttex",
+    "assets/textures/Town_normal_img0.sttex",
+    "assets/textures/Town_normal_img12.sttex",
+    "assets/textures/Town_normal_img15.sttex",
+    "assets/textures/Town_normal_img18.sttex",
+    "assets/textures/Town_normal_img3.sttex",
+    "assets/textures/Town_normal_img6.sttex",
+    "assets/textures/Town_normal_img9.sttex",
+    "assets/textures/Town_orm_mat0.sttex",
+    "assets/textures/Town_orm_mat1.sttex",
+    "assets/textures/Town_orm_mat2.sttex",
+    "assets/textures/Town_orm_mat4.sttex",
+    "assets/textures/Town_orm_mat5.sttex",
+    "assets/textures/Town_orm_mat6.sttex",
+    "assets/textures/Town_orm_mat8.sttex"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "d348ba17-c35b-486e-ab81-5e567b2426f7",
+  "source_path": "Townswoman.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "bc2715ad36b884ab",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Folk_m4_p0.stmesh",
+    "assets/textures/Folk_albedo_img0.sttex"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "4db525bb-5a6e-4ec9-aebc-3ca3e15acfd9",
+  "source_path": "Boulders.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "4b5f31cf5d26a4d5",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Nature_m0_p0.stmesh",
+    "assets/textures/Nature_albedo_img0.sttex"
+  ]
+}

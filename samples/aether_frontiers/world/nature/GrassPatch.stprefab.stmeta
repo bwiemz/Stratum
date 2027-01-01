@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "0864412c-0877-414d-bc64-ecdd92e9337f",
+  "source_path": "GrassPatch.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "9631639d030b78e1",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Nature_m1_p0.stmesh",
+    "assets/textures/Nature_albedo_img1.sttex"
+  ]
+}

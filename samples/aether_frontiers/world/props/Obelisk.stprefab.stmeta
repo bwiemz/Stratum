@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "59e28324-d78c-479e-a983-5a9b675ea973",
+  "source_path": "Obelisk.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "66339cc83631c4a7",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Props_m2_p0.stmesh",
+    "assets/textures/Props_albedo_img0.sttex"
+  ]
+}

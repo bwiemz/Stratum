@@ -1,0 +1,26 @@
+{
+  "meta_version": 1,
+  "uuid": "ba1a4861-290b-4d28-b09b-47975d2d5ae5",
+  "source_path": "TownGate.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "b2861b8999821ce9",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Town_m7_p0.stmesh",
+    "assets/meshes/Town_m7_p1.stmesh",
+    "assets/meshes/Town_m7_p2.stmesh",
+    "assets/meshes/Town_m7_p3.stmesh",
+    "assets/textures/Town_albedo_img14.sttex",
+    "assets/textures/Town_albedo_img17.sttex",
+    "assets/textures/Town_albedo_img26.sttex",
+    "assets/textures/Town_normal_img12.sttex",
+    "assets/textures/Town_normal_img15.sttex",
+    "assets/textures/Town_normal_img24.sttex",
+    "assets/textures/Town_orm_mat12.sttex",
+    "assets/textures/Town_orm_mat5.sttex",
+    "assets/textures/Town_orm_mat6.sttex"
+  ]
+}

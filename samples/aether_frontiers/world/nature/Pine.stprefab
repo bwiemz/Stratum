@@ -1,0 +1,9 @@
+prefab "Pine" {
+  version: 2
+  entity "Pine" {
+    id: "8e2ee8c0-69bc-4396-b406-2ba099e732ee"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Nature_m2_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 0.85, metallic: 0, emissive: 0, flags: 32773, albedo_tex: "assets/textures/Nature_albedo_img2.sttex", alpha_mode: mask }
+  }
+}

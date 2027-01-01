@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "69ef3994-e9d9-4e54-846c-b2d420ddcbb4",
+  "source_path": "assets/meshes/Town_m2_p4.stmesh",
+  "asset_type": "mesh",
+  "content_hash": "0afdf08a0d2082d2",
+  "settings_hash": "dd0cd8f3fcb176ff",
+  "import_settings": {
+    "generate_meshlets": true,
+    "generate_lods": true,
+    "recompute_normals": false,
+    "mesh_scale": 1
+  },
+  "dependencies": []
+}

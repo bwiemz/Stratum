@@ -1,0 +1,23 @@
+{
+  "meta_version": 1,
+  "uuid": "6be802ef-cf63-476f-a339-139b0bad4b23",
+  "source_path": "StreetLantern.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "36d142129b2d8e3e",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Town_m6_p0.stmesh",
+    "assets/meshes/Town_m6_p1.stmesh",
+    "assets/meshes/Town_m6_p2.stmesh",
+    "assets/meshes/Town_m6_p3.stmesh",
+    "assets/textures/Town_albedo_img17.sttex",
+    "assets/textures/Town_albedo_img8.sttex",
+    "assets/textures/Town_normal_img15.sttex",
+    "assets/textures/Town_normal_img6.sttex",
+    "assets/textures/Town_orm_mat2.sttex",
+    "assets/textures/Town_orm_mat6.sttex"
+  ]
+}

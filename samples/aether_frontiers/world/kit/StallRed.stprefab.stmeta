@@ -1,0 +1,30 @@
+{
+  "meta_version": 1,
+  "uuid": "4a8781fe-d537-4d99-a02b-7dd905ec54bf",
+  "source_path": "StallRed.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "addaab892ba237a0",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Town_m5_p0.stmesh",
+    "assets/meshes/Town_m5_p1.stmesh",
+    "assets/meshes/Town_m5_p2.stmesh",
+    "assets/meshes/Town_m5_p3.stmesh",
+    "assets/meshes/Town_m5_p4.stmesh",
+    "assets/meshes/Town_m5_p5.stmesh",
+    "assets/meshes/Town_m5_p6.stmesh",
+    "assets/meshes/Town_m5_p7.stmesh",
+    "assets/textures/Town_albedo_img11.sttex",
+    "assets/textures/Town_albedo_img26.sttex",
+    "assets/textures/Town_albedo_img8.sttex",
+    "assets/textures/Town_normal_img24.sttex",
+    "assets/textures/Town_normal_img6.sttex",
+    "assets/textures/Town_normal_img9.sttex",
+    "assets/textures/Town_orm_mat12.sttex",
+    "assets/textures/Town_orm_mat2.sttex",
+    "assets/textures/Town_orm_mat4.sttex"
+  ]
+}

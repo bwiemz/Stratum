@@ -1,0 +1,9 @@
+prefab "Rock" {
+  version: 2
+  entity "Rock" {
+    id: "55309f3b-2377-4c85-a8a1-7b694afc8465"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Ground_m2_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 0.86, metallic: 0, emissive: 0, flags: 4, albedo_tex: "assets/textures/Ground_albedo_img2.sttex" }
+  }
+}

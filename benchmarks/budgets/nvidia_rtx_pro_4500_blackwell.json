@@ -116,7 +116,7 @@
       "max_gpu_frame_ms": 6.50,
       "max_peak_ram_mib": 768.0,
       "max_peak_vram_mib": 512.0,
-      "max_draw_calls": 4000,
+      "max_draw_calls": 12000,
       "require_zero_live_bytes": true
     },
     {

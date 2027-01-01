@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "7fc8306b-6dbd-41a2-b6c4-75f72e96a31d",
+  "source_path": "Captain.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "9fa7fffa9b3f70a3",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Folk_m0_p0.stmesh",
+    "assets/textures/Folk_albedo_img0.sttex"
+  ]
+}

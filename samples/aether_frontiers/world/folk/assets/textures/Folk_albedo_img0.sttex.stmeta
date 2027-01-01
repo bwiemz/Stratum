@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "eddb46d9-8525-4aaf-94d2-81f590f2601b",
+  "source_path": "assets/textures/Folk_albedo_img0.sttex",
+  "asset_type": "texture",
+  "content_hash": "c2f39b9f68188305",
+  "settings_hash": "bb1b5b0dbbe9b99f",
+  "import_settings": {
+    "srgb": true,
+    "generate_mipmaps": true,
+    "flip_y": false,
+    "is_normal_map": false,
+    "compression": "bc1",
+    "max_size": 0
+  },
+  "dependencies": []
+}

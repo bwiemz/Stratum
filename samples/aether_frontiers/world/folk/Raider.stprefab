@@ -1,0 +1,9 @@
+prefab "Raider" {
+  version: 2
+  entity "Raider" {
+    id: "de84dfae-4577-4138-bbbd-d61b95dbdfc9"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Folk_m3_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 0.85, metallic: 0, emissive: 0, flags: 4, albedo_tex: "assets/textures/Folk_albedo_img0.sttex" }
+  }
+}

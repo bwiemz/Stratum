@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "93c66546-7135-407c-adbf-710676d0686c",
+  "source_path": "Barricade.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "ddf1c60187796c1c",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Props_m0_p0.stmesh",
+    "assets/textures/Props_albedo_img0.sttex"
+  ]
+}

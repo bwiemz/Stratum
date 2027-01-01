@@ -1,0 +1,9 @@
+prefab "Meadow" {
+  version: 2
+  entity "Meadow" {
+    id: "03dfb127-a902-4a04-a518-5927fe967e22"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Ground_m1_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 0.92, metallic: 0, emissive: 0, flags: 4, albedo_tex: "assets/textures/Ground_albedo_img1.sttex" }
+  }
+}

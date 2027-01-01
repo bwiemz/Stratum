@@ -1,0 +1,35 @@
+prefab "StreetLantern" {
+  version: 2
+  entity "StreetLantern" {
+    id: "bf2d81cd-7af5-4650-879d-8968ca2623e3"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+  }
+  entity "StreetLantern_prim0" {
+    id: "f3851eef-e234-4129-9042-645bdf2aeca8"
+    parent: "StreetLantern"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m6_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img17.sttex", normal_tex: "assets/textures/Town_normal_img15.sttex", orm_tex: "assets/textures/Town_orm_mat6.sttex" }
+  }
+  entity "StreetLantern_prim1" {
+    id: "75a58c8f-6365-478f-8667-f250b887e404"
+    parent: "StreetLantern"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m6_p1.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img8.sttex", normal_tex: "assets/textures/Town_normal_img6.sttex", orm_tex: "assets/textures/Town_orm_mat2.sttex" }
+  }
+  entity "StreetLantern_prim2" {
+    id: "1c2cda05-61d3-427f-b7cb-e50ba88973bd"
+    parent: "StreetLantern"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m6_p2.stmesh"
+    material: { albedo: [0.045, 0.045, 0.05], roughness: 0.55, metallic: 0.9, emissive: 0 }
+  }
+  entity "StreetLantern_prim3" {
+    id: "a021c4b9-33a5-4e20-b0e4-deda931b47d1"
+    parent: "StreetLantern"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m6_p3.stmesh"
+    material: { albedo: [1, 0.62, 0.25], roughness: 0.4, metallic: 0, emissive: 6, emissive_color: [1, 0.62, 0.25] }
+  }
+}

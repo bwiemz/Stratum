@@ -1,0 +1,29 @@
+{
+  "meta_version": 1,
+  "uuid": "722d054f-2a23-4ad4-8371-22c8945f1527",
+  "source_path": "Watchtower.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "6c5d82d87fa7dbc3",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Town_m10_p0.stmesh",
+    "assets/meshes/Town_m10_p1.stmesh",
+    "assets/meshes/Town_m10_p2.stmesh",
+    "assets/meshes/Town_m10_p3.stmesh",
+    "assets/textures/Town_albedo_img14.sttex",
+    "assets/textures/Town_albedo_img17.sttex",
+    "assets/textures/Town_albedo_img20.sttex",
+    "assets/textures/Town_albedo_img8.sttex",
+    "assets/textures/Town_normal_img12.sttex",
+    "assets/textures/Town_normal_img15.sttex",
+    "assets/textures/Town_normal_img18.sttex",
+    "assets/textures/Town_normal_img6.sttex",
+    "assets/textures/Town_orm_mat2.sttex",
+    "assets/textures/Town_orm_mat5.sttex",
+    "assets/textures/Town_orm_mat6.sttex",
+    "assets/textures/Town_orm_mat8.sttex"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "c8e26b08-63c9-43d3-a9e1-8fab01dcd5aa",
+  "source_path": "assets/textures/Props_albedo_img0.sttex",
+  "asset_type": "texture",
+  "content_hash": "edf8605b632d69cd",
+  "settings_hash": "bb1b5b0dbbe9b99f",
+  "import_settings": {
+    "srgb": true,
+    "generate_mipmaps": true,
+    "flip_y": false,
+    "is_normal_map": false,
+    "compression": "bc1",
+    "max_size": 0
+  },
+  "dependencies": []
+}

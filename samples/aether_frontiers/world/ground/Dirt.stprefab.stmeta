@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "0ad72bc2-1117-4994-8271-99a1ce08b983",
+  "source_path": "Dirt.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "ffe846873a80bf2c",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Ground_m0_p0.stmesh",
+    "assets/textures/Ground_albedo_img0.sttex"
+  ]
+}

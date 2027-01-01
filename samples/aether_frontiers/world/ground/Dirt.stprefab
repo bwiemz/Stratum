@@ -1,0 +1,9 @@
+prefab "Dirt" {
+  version: 2
+  entity "Dirt" {
+    id: "aa2eb099-90e6-465c-bfb4-1b0f583c1a01"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Ground_m0_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 0.94, metallic: 0, emissive: 0, flags: 4, albedo_tex: "assets/textures/Ground_albedo_img0.sttex" }
+  }
+}

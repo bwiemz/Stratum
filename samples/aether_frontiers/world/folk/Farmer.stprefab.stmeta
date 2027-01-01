@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "14767125-b7be-420e-a823-fd5a5e03db5d",
+  "source_path": "Farmer.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "d2e2812b9a2562a3",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Folk_m1_p0.stmesh",
+    "assets/textures/Folk_albedo_img0.sttex"
+  ]
+}
