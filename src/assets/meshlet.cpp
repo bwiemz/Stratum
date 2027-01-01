@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,58 +31,152 @@ struct Triangle {
     uint32_t i[3]{};
 };
 
-std::vector<Triangle> simplify_spatial_clustering(const MeshData& mesh,
-                                                  const std::vector<Triangle>& src_tris,
-                                                  uint32_t grid_res) {
+constexpr uint32_t kMaxGridRes = 64u;
+
+Vec3 vertex_pos(const PackedVertex& v) noexcept {
+    return {v.pos[0], v.pos[1], v.pos[2]};
+}
+
+Vec3 unit_or_zero(Vec3 v) noexcept {
+    const float len = length(v);
+    return len > 1e-12f ? v * (1.0f / len) : Vec3(0.0f, 0.0f, 0.0f);
+}
+
+struct SimplifiedMesh {
+    std::vector<Triangle> triangles;
+    float old_area = 0.0f;
+    float new_area = 0.0f;
+    float misfit_area = 0.0f; // where the normals face away from the surface, because no vertex there suits it
+
+    // Thin bars and boards get crushed when the grid is coarser than they are. That costs more than it saves.
+    [[nodiscard]] bool looks_like_the_original() const noexcept {
+        return new_area > 0.85f * old_area && new_area < 1.15f * old_area && misfit_area < 0.05f * new_area;
+    }
+};
+
+// Moves the corners of every grid cell to one place, the outermost corner of that cell, so that the outline stays. The
+// result uses only vertices of `mesh`. Several vertices can share that place, one for each face that meets there; every
+// triangle takes the ones that suit it, because the normal and the picture of a neighbouring face would show as a dark
+// or smeared patch.
+SimplifiedMesh simplify_spatial_clustering(const MeshData& mesh, const std::vector<Triangle>& src_tris, uint32_t grid_res) {
     if (src_tris.empty()) {
         return {};
     }
     const Vec3 bmin(mesh.aabb_min);
     const Vec3 bmax(mesh.aabb_max);
     const Vec3 extent = max(bmax - bmin, Vec3(1e-5f));
-    const float g = static_cast<float>(std::max<uint32_t>(grid_res, 2u));
+    const float g = static_cast<float>(std::clamp(grid_res, 2u, kMaxGridRes));
 
-    std::unordered_map<uint64_t, uint32_t> cell_rep;
-    cell_rep.reserve(mesh.vertices.size());
-    std::vector<uint32_t> remap(mesh.vertices.size(), 0);
+    struct Cell {
+        uint32_t anchor = 0;
+        float outwardness = -1.0f;
+        std::vector<uint32_t> at_anchor; // the vertices in the same place as `anchor`
+    };
+    std::unordered_map<uint64_t, uint32_t> cell_ids;
+    cell_ids.reserve(mesh.vertices.size());
+    std::vector<Cell> cells;
+    std::vector<uint32_t> cell_of(mesh.vertices.size(), 0);
 
     for (uint32_t vi = 0; vi < static_cast<uint32_t>(mesh.vertices.size()); ++vi) {
         const PackedVertex& pv = mesh.vertices[vi];
         const float nx = std::clamp((pv.pos[0] - bmin.x) / extent.x, 0.0f, 0.9999f);
         const float ny = std::clamp((pv.pos[1] - bmin.y) / extent.y, 0.0f, 0.9999f);
         const float nz = std::clamp((pv.pos[2] - bmin.z) / extent.z, 0.0f, 0.9999f);
-        const uint32_t cx = static_cast<uint32_t>(nx * g);
-        const uint32_t cy = static_cast<uint32_t>(ny * g);
-        const uint32_t cz = static_cast<uint32_t>(nz * g);
-        const uint64_t key = (static_cast<uint64_t>(cx) << 40) |
-                             (static_cast<uint64_t>(cy) << 20) |
-                             static_cast<uint64_t>(cz);
-        auto [it, inserted] = cell_rep.emplace(key, vi);
-        remap[vi] = it->second;
+        const uint64_t key = (static_cast<uint64_t>(nx * g) << 40) |
+                             (static_cast<uint64_t>(ny * g) << 20) |
+                             static_cast<uint64_t>(nz * g);
+        const auto [it, inserted] = cell_ids.emplace(key, static_cast<uint32_t>(cells.size()));
+        if (inserted) {
+            cells.emplace_back();
+        }
+        cell_of[vi] = it->second;
+        Cell& cell = cells[it->second];
+        const float outwardness = std::abs(nx - 0.5f) + std::abs(ny - 0.5f) + std::abs(nz - 0.5f);
+        if (outwardness > cell.outwardness) {
+            cell.anchor = vi;
+            cell.outwardness = outwardness;
+        }
+    }
+    for (uint32_t vi = 0; vi < static_cast<uint32_t>(mesh.vertices.size()); ++vi) {
+        Cell& cell = cells[cell_of[vi]];
+        const PackedVertex& anchor = mesh.vertices[cell.anchor];
+        if (std::equal(std::begin(anchor.pos), std::end(anchor.pos), std::begin(mesh.vertices[vi].pos))) {
+            cell.at_anchor.push_back(vi);
+        }
     }
 
-    std::vector<Triangle> out;
-    out.reserve(src_tris.size());
-    std::unordered_set<uint64_t> seen_tris;
-    seen_tris.reserve(src_tris.size());
+    // The vertex at the anchor of `from`'s cell whose normal is closest to `wanted`; among equals, the one whose place in
+    // the picture is closest to the old one.
+    const auto pick_vertex = [&](uint32_t from, Vec3 wanted) {
+        const Cell& cell = cells[cell_of[from]];
+        if (cell.at_anchor.size() == 1) {
+            return cell.at_anchor.front();
+        }
+        float best_match = -2.0f;
+        for (const uint32_t vi : cell.at_anchor) {
+            best_match = std::max(best_match, dot(Vec3(decode_oct_snorm16x2(mesh.vertices[vi].normal_oct)), wanted));
+        }
+        const float u = f16_to_float(mesh.vertices[from].uv[0]);
+        const float v = f16_to_float(mesh.vertices[from].uv[1]);
+        uint32_t best = cell.anchor;
+        float best_distance = std::numeric_limits<float>::max();
+        for (const uint32_t vi : cell.at_anchor) {
+            const PackedVertex& cand = mesh.vertices[vi];
+            if (dot(Vec3(decode_oct_snorm16x2(cand.normal_oct)), wanted) < best_match - 0.05f) {
+                continue;
+            }
+            const float distance = std::abs(f16_to_float(cand.uv[0]) - u) + std::abs(f16_to_float(cand.uv[1]) - v);
+            if (distance < best_distance) {
+                best = vi;
+                best_distance = distance;
+            }
+        }
+        return best;
+    };
+
+    SimplifiedMesh out;
+    out.triangles.reserve(src_tris.size());
+    std::unordered_set<uint64_t> seen; // three cells in winding order: the two sides of a sheet are two triangles
+    seen.reserve(src_tris.size());
+    constexpr uint32_t kCellBits = 21;
+    static_assert(uint64_t{kMaxGridRes} * kMaxGridRes * kMaxGridRes <= (uint64_t{1} << kCellBits));
+    const auto twice_normal = [&](uint32_t a, uint32_t b, uint32_t c) {
+        const Vec3 pa = vertex_pos(mesh.vertices[a]);
+        return cross(vertex_pos(mesh.vertices[b]) - pa, vertex_pos(mesh.vertices[c]) - pa);
+    };
 
     for (const Triangle& t : src_tris) {
-        const uint32_t a = remap[t.i[0]];
-        const uint32_t b = remap[t.i[1]];
-        const uint32_t c = remap[t.i[2]];
-        if (a == b || b == c || c == a) {
+        const Vec3 old_cross = twice_normal(t.i[0], t.i[1], t.i[2]);
+        out.old_area += length(old_cross) * 0.5f;
+        std::array<uint32_t, 3> corner_cells{cell_of[t.i[0]], cell_of[t.i[1]], cell_of[t.i[2]]};
+        if (corner_cells[0] == corner_cells[1] || corner_cells[1] == corner_cells[2] || corner_cells[2] == corner_cells[0]) {
             continue;
         }
-        uint32_t s0 = a, s1 = b, s2 = c;
-        if (s0 > s1) std::swap(s0, s1);
-        if (s1 > s2) std::swap(s1, s2);
-        if (s0 > s1) std::swap(s0, s1);
-        const uint64_t tri_hash = (static_cast<uint64_t>(s0) * 73856093ULL) ^
-                                  (static_cast<uint64_t>(s1) * 19349663ULL) ^
-                                  (static_cast<uint64_t>(s2) * 83492791ULL);
-        if (seen_tris.insert(tri_hash).second) {
-            out.push_back(Triangle{{a, b, c}});
+        const Vec3 new_cross = twice_normal(
+            cells[corner_cells[0]].anchor, cells[corner_cells[1]].anchor, cells[corner_cells[2]].anchor);
+        const Vec3 old_normal = unit_or_zero(old_cross);
+        const Vec3 new_normal = unit_or_zero(new_cross);
+        if (dot(new_normal, new_normal) < 0.5f || dot(old_normal, new_normal) < 0.0f) {
+            continue; // squeezed flat or folded over
         }
+        std::rotate(corner_cells.begin(), std::min_element(corner_cells.begin(), corner_cells.end()), corner_cells.end());
+        if (!seen.insert((uint64_t{corner_cells[0]} << (2 * kCellBits)) | (uint64_t{corner_cells[1]} << kCellBits) |
+                         corner_cells[2]).second) {
+            continue;
+        }
+        const float new_area = length(new_cross) * 0.5f;
+        out.new_area += new_area;
+        Triangle moved{};
+        for (size_t k = 0; k < 3; ++k) {
+            // The shading normal turns along with the surface: on a hard-edged model it becomes the new face normal.
+            const Vec3 shading(decode_oct_snorm16x2(mesh.vertices[t.i[k]].normal_oct));
+            const Vec3 wanted = unit_or_zero(shading + new_normal - old_normal);
+            moved.i[k] = pick_vertex(t.i[k], wanted);
+            if (dot(Vec3(decode_oct_snorm16x2(mesh.vertices[moved.i[k]].normal_oct)), wanted) < 0.5f) {
+                out.misfit_area += new_area / 3.0f;
+            }
+        }
+        out.triangles.push_back(moved);
     }
     return out;
 }
@@ -89,41 +184,37 @@ std::vector<Triangle> simplify_spatial_clustering(const MeshData& mesh,
 std::vector<Triangle> build_lod_triangles(const MeshData& mesh,
                                           const std::vector<Triangle>& base_tris,
                                           size_t target_tris) {
-    if (base_tris.size() <= 4 || target_tris >= base_tris.size()) {
+    // One meshlet is one draw however few triangles it holds, so a small mesh would lose quality and gain nothing.
+    if (base_tris.size() <= kMaxMeshletTriangles || target_tris >= base_tris.size()) {
         return base_tris;
     }
 
     uint32_t lo = 2;
-    uint32_t hi = 64;
-    std::vector<Triangle> best;
-    size_t best_diff = std::numeric_limits<size_t>::max();
+    uint32_t hi = kMaxGridRes;
+    std::vector<Triangle> best = base_tris; // stays when no coarser mesh looks like the original
+    size_t best_diff = base_tris.size() - target_tris;
 
-    for (int iter = 0; iter < 8 && lo <= hi; ++iter) {
+    while (lo <= hi) {
         const uint32_t mid = (lo + hi) / 2;
-        std::vector<Triangle> cand = simplify_spatial_clustering(mesh, base_tris, mid);
-        if (!cand.empty()) {
-            const size_t diff = (cand.size() > target_tris)
-                ? (cand.size() - target_tris)
-                : (target_tris - cand.size());
-            if (diff < best_diff) {
-                best_diff = diff;
-                best = std::move(cand);
-                if (best_diff == 0) break;
-            }
-            if (best.size() < target_tris) {
-                lo = mid + 1;
-            } else {
-                hi = mid - 1;
-            }
-        } else {
+        SimplifiedMesh cand = simplify_spatial_clustering(mesh, base_tris, mid);
+        const size_t count = cand.triangles.size();
+        if (!cand.looks_like_the_original()) {
             lo = mid + 1;
+            continue;
         }
-    }
-
-    if (best.empty()) {
-        // Guarantee non-empty LOD fallback
-        const size_t fallback_cnt = std::min(base_tris.size(), std::max<size_t>(1, target_tris));
-        best.assign(base_tris.begin(), base_tris.begin() + static_cast<std::ptrdiff_t>(fallback_cnt));
+        const size_t diff = (count > target_tris) ? (count - target_tris) : (target_tris - count);
+        if (diff < best_diff) {
+            best_diff = diff;
+            best = std::move(cand.triangles);
+        }
+        if (count == target_tris) {
+            break;
+        }
+        if (count < target_tris) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
     }
     return best;
 }
@@ -347,8 +438,12 @@ MeshletBuildResult build_mesh_lods_and_meshlets(const MeshData& mesh) {
     const size_t target_lod1 = std::max<size_t>(1, lod0_tris.size() / 2);
     const size_t target_lod2 = std::max<size_t>(1, lod0_tris.size() / 4);
 
-    std::vector<Triangle> lod1_tris = build_lod_triangles(bounded, lod0_tris, target_lod1);
-    std::vector<Triangle> lod2_tris = build_lod_triangles(bounded, lod1_tris, target_lod2);
+    // Both start from the full mesh: a copy of a copy would add up the errors of both steps.
+    const std::vector<Triangle> lod1_tris = build_lod_triangles(bounded, lod0_tris, target_lod1);
+    std::vector<Triangle> lod2_tris = build_lod_triangles(bounded, lod0_tris, target_lod2);
+    if (lod2_tris.size() > lod1_tris.size()) {
+        lod2_tris = lod1_tris;
+    }
 
     cluster_lod_into_meshlets(bounded, lod0_tris, 0, 0.18f, res);
     cluster_lod_into_meshlets(bounded, lod1_tris, 1, 0.06f, res);

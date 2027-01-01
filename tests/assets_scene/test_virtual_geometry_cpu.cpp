@@ -1,13 +1,17 @@
 #include "stratum/assets/mesh.hpp"
+#include "stratum/assets/meshlet.hpp"
 #include "stratum/assets/virtual_geometry.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <utility>
 #include <vector>
 
 using namespace stratum;
@@ -29,7 +33,180 @@ struct TempDirGuard {
     }
 };
 
+// A block with hard edges: every face has its own four vertices, and its picture is laid out at one tile per metre.
+void add_block(MeshData& mesh, Vec3 lo, Vec3 hi) {
+    for (int axis = 0; axis < 3; ++axis) {
+        const int u = (axis + 1) % 3;
+        const int v = (axis + 2) % 3;
+        for (const float side : {-1.0f, 1.0f}) {
+            Vec3 normal(0.0f, 0.0f, 0.0f);
+            normal[axis] = side;
+            Vec3 tangent(0.0f, 0.0f, 0.0f);
+            tangent[u] = 1.0f;
+            const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
+            for (const auto& [at_u, at_v] : {std::pair{0, 0}, std::pair{1, 0}, std::pair{1, 1}, std::pair{0, 1}}) {
+                Vec3 pos(0.0f, 0.0f, 0.0f);
+                pos[axis] = side < 0.0f ? lo[axis] : hi[axis];
+                pos[u] = at_u == 0 ? lo[u] : hi[u];
+                pos[v] = at_v == 0 ? lo[v] : hi[v];
+                mesh.vertices.push_back(pack_vertex(Float3(pos), Float3(normal), Float3(tangent), Float2{pos[u], pos[v]}));
+            }
+            for (const uint32_t corner : side > 0.0f ? std::array{0u, 1u, 2u, 0u, 2u, 3u} : std::array{0u, 2u, 1u, 0u, 3u, 2u}) {
+                mesh.indices.push_back(base + corner);
+            }
+        }
+    }
+}
+
+// What one level of detail looks like from outside, in square metres.
+struct LodSurface {
+    double area = 0.0;
+    double wrong_normal = 0.0;  // the corner's normal belongs to another face
+    double wrong_picture = 0.0; // the picture is stretched or squeezed to less than half or more than twice its size
+    double up = 0.0;            // faces +Z
+    double down = 0.0;          // faces -Z
+};
+
+LodSurface measure_lod(const MeshData& mesh, const MeshletBuildResult& built, uint32_t lod) {
+    LodSurface out{};
+    const MeshLodInfo& info = built.lods[lod];
+    for (uint32_t i = info.index_offset; i + 2u < info.index_offset + info.index_count; i += 3u) {
+        const PackedVertex* corner[3]{};
+        Vec3 pos[3]{};
+        float uv[3][2]{};
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            corner[k] = &mesh.vertices[built.indices[i + k]];
+            pos[k] = Vec3(corner[k]->pos[0], corner[k]->pos[1], corner[k]->pos[2]);
+            uv[k][0] = f16_to_float(corner[k]->uv[0]);
+            uv[k][1] = f16_to_float(corner[k]->uv[1]);
+        }
+        const Vec3 normal = cross(pos[1] - pos[0], pos[2] - pos[0]);
+        const double twice = static_cast<double>(length(normal));
+        if (twice < 1e-9) {
+            continue;
+        }
+        const double area = twice * 0.5;
+        out.area += area;
+        for (const PackedVertex* c : corner) {
+            if (static_cast<double>(dot(Vec3(decode_oct_snorm16x2(c->normal_oct)), normal)) < 0.5 * twice) {
+                out.wrong_normal += area / 3.0;
+            }
+        }
+        const double uv_twice = std::abs(static_cast<double>((uv[1][0] - uv[0][0]) * (uv[2][1] - uv[0][1]) -
+                                                             (uv[2][0] - uv[0][0]) * (uv[1][1] - uv[0][1])));
+        if (uv_twice < 0.5 * twice || uv_twice > 2.0 * twice) {
+            out.wrong_picture += area;
+        }
+        (normal.z > 0.0f ? out.up : out.down) += static_cast<double>(std::abs(normal.z)) * 0.5;
+    }
+    return out;
+}
+
 } // namespace
+
+STRATUM_TEST(mesh_lods_keep_the_normals_and_pictures_of_hard_edged_models) {
+    const uint64_t live_before = core::MemoryTracker::total_live_bytes();
+    {
+        // A town wall: a long body, a parapet with merlons, buttresses, and a rail on posts.
+        MeshData wall;
+        add_block(wall, Vec3(-0.72f, -0.6f, -4.0f), Vec3(0.72f, 3.3f, 4.0f));
+        add_block(wall, Vec3(0.42f, 3.3f, -4.0f), Vec3(0.8f, 3.66f, 4.0f));
+        for (uint32_t k = 0u; k < 10u; ++k) {
+            const float z = -4.0f + 0.8f * (static_cast<float>(k) + 0.5f);
+            add_block(wall, Vec3(0.42f, 3.66f, z - 0.25f), Vec3(0.8f, 4.1f, z + 0.25f));
+            add_block(wall, Vec3(0.36f, 4.1f, z - 0.28f), Vec3(0.86f, 4.2f, z + 0.28f));
+            add_block(wall, Vec3(-0.82f, 3.2f, z - 0.05f), Vec3(-0.72f, 3.52f, z + 0.05f));
+        }
+        for (const float z : {-2.4f, 2.4f}) {
+            add_block(wall, Vec3(0.6f, -0.6f, z - 0.45f), Vec3(1.1f, 2.4f, z + 0.45f));
+        }
+        compute_mesh_bounds(wall);
+
+        const MeshletBuildResult built = build_mesh_lods_and_meshlets(wall);
+        const LodSurface full = measure_lod(wall, built, 0u);
+        STRATUM_EXPECT_TRUE(full.wrong_normal == 0.0);
+        STRATUM_EXPECT_TRUE(full.wrong_picture == 0.0);
+        STRATUM_EXPECT_TRUE(built.lods[1].index_count < built.lods[0].index_count);
+        STRATUM_EXPECT_TRUE(built.lods[2].index_count <= built.lods[1].index_count);
+        for (uint32_t lod = 1u; lod < kMaxMeshLods; ++lod) {
+            const LodSurface s = measure_lod(wall, built, lod);
+            std::printf("  wall LOD%u: %u triangles, %.1f of %.1f m2, wrong normals %.1f m2, wrong picture %.1f m2\n", lod,
+                        built.lods[lod].index_count / 3u, s.area, full.area, s.wrong_normal, s.wrong_picture);
+            STRATUM_EXPECT_TRUE(s.area > 0.85 * full.area);
+            STRATUM_EXPECT_TRUE(s.wrong_normal < 0.05 * s.area);
+            STRATUM_EXPECT_TRUE(s.wrong_picture < 0.1 * s.area);
+        }
+    }
+    STRATUM_EXPECT_EQ(core::MemoryTracker::total_live_bytes(), live_before);
+}
+
+STRATUM_TEST(mesh_lods_keep_both_sides_of_a_sheet_and_leave_small_meshes_alone) {
+    const uint64_t live_before = core::MemoryTracker::total_live_bytes();
+    {
+        // Cloth is made of two layers in the same place that face opposite ways.
+        constexpr uint32_t kCells = 20u;
+        MeshData sheet;
+        for (const float side : {1.0f, -1.0f}) {
+            const uint32_t base = static_cast<uint32_t>(sheet.vertices.size());
+            for (uint32_t y = 0u; y <= kCells; ++y) {
+                for (uint32_t x = 0u; x <= kCells; ++x) {
+                    const float px = static_cast<float>(x) * 0.1f;
+                    const float py = static_cast<float>(y) * 0.1f;
+                    sheet.vertices.push_back(pack_vertex({px, py, 0.0f}, {0.0f, 0.0f, side}, {1.0f, 0.0f, 0.0f}, {px, py}));
+                }
+            }
+            for (uint32_t y = 0u; y < kCells; ++y) {
+                for (uint32_t x = 0u; x < kCells; ++x) {
+                    const uint32_t a = base + y * (kCells + 1u) + x;
+                    const uint32_t b = a + 1u;
+                    const uint32_t c = a + kCells + 2u;
+                    const uint32_t d = a + kCells + 1u;
+                    for (const uint32_t i : side > 0.0f ? std::array{a, b, c, a, c, d} : std::array{a, c, b, a, d, c}) {
+                        sheet.indices.push_back(i);
+                    }
+                }
+            }
+        }
+        compute_mesh_bounds(sheet);
+        const MeshletBuildResult built = build_mesh_lods_and_meshlets(sheet);
+        STRATUM_EXPECT_TRUE(built.lods[1].index_count < built.lods[0].index_count);
+        for (uint32_t lod = 0u; lod < kMaxMeshLods; ++lod) {
+            const LodSurface s = measure_lod(sheet, built, lod);
+            STRATUM_EXPECT_TRUE(std::abs(s.up - 4.0) < 0.01);
+            STRATUM_EXPECT_TRUE(std::abs(s.down - 4.0) < 0.01);
+            STRATUM_EXPECT_TRUE(s.wrong_normal == 0.0);
+        }
+
+        // A rounded model can lose half of its triangles at every step.
+        const MeshletBuildResult sphere = build_mesh_lods_and_meshlets(make_sphere_mesh(32u, 64u));
+        for (uint32_t lod = 1u; lod < kMaxMeshLods; ++lod) {
+            STRATUM_EXPECT_TRUE(sphere.lods[lod].index_count < sphere.lods[lod - 1u].index_count * 7u / 10u);
+        }
+
+        // A fence of thin boards cannot: its boards would be crushed into slivers, so it stays as it is.
+        MeshData fence;
+        for (uint32_t k = 0u; k < 40u; ++k) {
+            const float x = static_cast<float>(k) * 0.25f;
+            add_block(fence, Vec3(x, 0.0f, 0.0f), Vec3(x + 0.08f, 2.0f, 0.03f));
+        }
+        compute_mesh_bounds(fence);
+        const MeshletBuildResult boards = build_mesh_lods_and_meshlets(fence);
+        const double boards_area = measure_lod(fence, boards, 0u).area;
+        for (uint32_t lod = 1u; lod < kMaxMeshLods; ++lod) {
+            const LodSurface s = measure_lod(fence, boards, lod);
+            STRATUM_EXPECT_TRUE(s.area > 0.85 * boards_area);
+            STRATUM_EXPECT_TRUE(s.wrong_normal < 0.05 * s.area);
+        }
+
+        // One draw holds a whole cube, so leaving triangles out would only cost quality.
+        const MeshletBuildResult cube = build_mesh_lods_and_meshlets(make_cube_mesh());
+        for (const MeshLodInfo& lod : cube.lods) {
+            STRATUM_EXPECT_EQ(lod.index_count, 36u);
+            STRATUM_EXPECT_EQ(lod.meshlet_count, 1u);
+        }
+    }
+    STRATUM_EXPECT_EQ(core::MemoryTracker::total_live_bytes(), live_before);
+}
 
 STRATUM_TEST(vgeo_cpu_monolith_dag_hierarchy_and_monotonic_bounds) {
     const uint64_t live_before = core::MemoryTracker::total_live_bytes();
