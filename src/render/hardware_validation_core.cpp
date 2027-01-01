@@ -11,6 +11,7 @@
 #include "stratum/physics/cloth_sim.hpp"
 #include "stratum/physics/hair_sim.hpp"
 #include "stratum/plugin/plugin_manager.hpp"
+#include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/rhi_device.hpp"
 #include "stratum/rhi/software_rhi_backend.hpp"
 #include "stratum/scene/scene.hpp"
@@ -302,6 +303,23 @@ scene::JsonValue validation_probe_to_json(const ValidationLayerProbeInfo& vp) {
     j.set("gpu_assisted_errors", vp.gpu_assisted_errors);
     j.set("gpu_assisted_detail", vp.gpu_assisted_detail);
     return j;
+}
+
+// Reports written before this part existed do not have it.
+bool parse_upscaler_evidence(const scene::JsonValue& j, rhi::UpscalerEvidence& out, std::string& err) {
+    for (const auto& part : rhi::kUpscalerEvidenceParts) {
+        rhi::CheckResult& r = out.*part.result;
+        const auto* item = j.find(part.name);
+        const auto* state = item ? item->find("state") : nullptr;
+        const auto* detail = item ? item->find("detail") : nullptr;
+        if (!state || !state->is_string() || !rhi::parse_check_state(state->string_val, r.state) || !detail ||
+            !detail->is_string()) {
+            err = "Invalid 'upscaler_evidence." + std::string(part.name) + "'";
+            return false;
+        }
+        r.detail = detail->string_val;
+    }
+    return true;
 }
 
 bool parse_validation_probe(const scene::JsonValue& j, ValidationLayerProbeInfo& out, std::string& err) {
@@ -867,6 +885,9 @@ scene::JsonValue to_json_value(const HardwareRenderValidationReport& report) {
         dj.set("failed_features", d.failed_features);
         dj.set("passed", d.passed);
         dj.set("validation_probe", validation_probe_to_json(d.validation_probe));
+        if (auto evidence = scene::parse_json(rhi::to_json(d.upscaler_evidence, 0))) {
+            dj.set("upscaler_evidence", std::move(*evidence));
+        }
         dj.set("active_hardware_features", string_vec_to_json(d.active_hardware_features));
         dj.set("fallback_hardware_features", string_vec_to_json(d.fallback_hardware_features));
 
@@ -1057,6 +1078,9 @@ Result<HardwareRenderValidationReport> parse_hardware_validation_report_json(std
         }
         const auto* vp_val = dj.find("validation_probe");
         if (!vp_val || !parse_validation_probe(*vp_val, d.validation_probe, err)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, err));
+        }
+        if (const auto* ue = dj.find("upscaler_evidence"); ue && !parse_upscaler_evidence(*ue, d.upscaler_evidence, err)) {
             return std::unexpected(make_error(ErrorCode::ValidationError, err));
         }
         const auto* feats_val = dj.find("features");
@@ -2305,6 +2329,8 @@ Result<HardwareRenderValidationReport> run_software_hardware_validation(
         "software", "Pure-CPU deterministic SoftwareRhiBackend");
     dev.active_hardware_features = sw_hfr.active_feature_names();
     dev.fallback_hardware_features = sw_hfr.fallback_feature_names();
+    dev.upscaler_evidence = sw_hfr.upscaler_evidence;
+    dev.upscaler_evidence.simulated_recovery = check_upscaler_recovery_logic();
 
     for (const std::string& fid : feature_ids) {
         const uint64_t pass_baseline = MemoryTracker::total_live_bytes();
@@ -2682,6 +2708,11 @@ Result<HardwareRenderValidationReport> run_hardware_render_validation(
                 "' (expected all|vulkan|opengl|software)"));
     }
     return run_software_hardware_validation(config);
+}
+
+Result<rhi::UpscalerEvidence> verify_upscaler_on_gpu(const rhi::VkDeviceSelection&) {
+    const rhi::CheckResult no_gpu{rhi::CheckState::Unavailable, "this build has no GPU support"};
+    return rhi::UpscalerEvidence{check_upscaler_recovery_logic(), no_gpu, no_gpu, no_gpu};
 }
 #endif
 

@@ -408,6 +408,7 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_gpu_e2e) {
             "--verify-save-reload",
             "--cook-verify",
             "--mp-scale-check",
+            "--verify-upscaler-hardware",
             "--cache-dir", pso_cache.string(),
             "--dump-png", gpu_png.string(),
             "--json-report", cold_rep.string()
@@ -454,6 +455,18 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_gpu_e2e) {
             STRATUM_EXPECT_TRUE(json_bool(gp, "nav_pre_breach_blocked"));
             STRATUM_EXPECT_TRUE(json_bool(gp, "nav_post_breach_open"));
             STRATUM_EXPECT_TRUE(json_num(gp, "vfx_ribbon_verts") > 0.0);
+
+            const auto* up = r->find("upscaler");
+            const auto* evidence = up ? up->find("evidence") : nullptr;
+            STRATUM_EXPECT_TRUE(evidence && evidence->is_object());
+            if (evidence) {
+                STRATUM_EXPECT_EQ(json_str(evidence->find("simulated_recovery"), "state"), "passed");
+                STRATUM_EXPECT_TRUE(json_str(evidence->find("vendor_initialization"), "state") != "failed");
+                STRATUM_EXPECT_TRUE(json_str(evidence->find("vendor_dispatch"), "state") != "failed");
+                const std::string image = json_str(evidence->find("hardware_fallback_image"), "detail");
+                STRATUM_EXPECT_TRUE(image.find("picture right") != std::string::npos);
+                std::printf("  upscaler fallback: %s\n", image.c_str());
+            }
 
             const auto* ph = r->find("pipeline_hitch");
             STRATUM_EXPECT_TRUE(ph && ph->is_object());

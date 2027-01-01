@@ -640,4 +640,111 @@ void UpscalerRecoveryController::on_fallback_dispatch_success(UpscalerStats& sta
     }
 }
 
+rhi::CheckResult check_upscaler_recovery_logic() {
+    UpscalerRecoveryController ctrl{};
+    ctrl.reset_all(2u);
+    UpscalerStats st{};
+    st.active = true;
+    st.requested_backend = UpscalerBackend::Dlss;
+    st.active_backend = UpscalerBackend::Dlss;
+    const bool first = ctrl.on_active_dispatch_failure(st, UpscalerBackend::Dlss, "dlss",
+                                                       make_error(ErrorCode::VulkanError, "made-up error 1"));
+    ctrl.on_recovery_fallback_dispatched(st);
+    const bool second = ctrl.on_active_dispatch_failure(st, UpscalerBackend::Dlss, "dlss",
+                                                        make_error(ErrorCode::VulkanError, "made-up error 2"));
+    ctrl.on_recovery_fallback_dispatched(st);
+    const bool ok = !first && second && st.circuit_breaker_tripped && st.fallback_active &&
+                    st.active_backend == UpscalerBackend::NativeTsr && st.dispatch_failures == 2ULL &&
+                    st.recovery_fallbacks == 2ULL && st.history_resets == 2ULL;
+    return {ok ? rhi::CheckState::Passed : rhi::CheckState::Failed,
+            std::format("logic only, with made-up errors: failures={}, fallbacks={}, history_resets={}, breaker={}",
+                        st.dispatch_failures, st.recovery_fallbacks, st.history_resets,
+                        st.circuit_breaker_tripped ? "tripped" : "closed")};
+}
+
+void note_vendor_start(UpscalerStats& stats, UpscalerBackend vendor, bool started, bool failed, std::string_view detail) {
+    for (size_t i = 0u; i < kVendorUpscalers.size(); ++i) {
+        if (kVendorUpscalers[i] != vendor) continue;
+        VendorUpscalerActivity& v = stats.vendors[i];
+        v.tried = true;
+        if (started) {
+            ++v.starts;
+        } else {
+            if (failed) ++v.start_failures;
+            // An earlier error must not be replaced by a harmless reason.
+            if (failed || v.start_failures == 0ULL) v.start_detail = detail;
+        }
+    }
+}
+
+void note_vendor_dispatch(UpscalerStats& stats, UpscalerBackend vendor, const Status& result) {
+    for (size_t i = 0u; i < kVendorUpscalers.size(); ++i) {
+        if (kVendorUpscalers[i] != vendor) continue;
+        VendorUpscalerActivity& v = stats.vendors[i];
+        if (result) {
+            ++v.dispatches;
+        } else {
+            ++v.dispatch_failures;
+            v.dispatch_error = result.error().message;
+        }
+    }
+}
+
+rhi::UpscalerEvidence make_upscaler_evidence(const UpscalerStats& s, std::string_view gpu_name) {
+    using rhi::CheckState;
+    static constexpr std::array<std::string_view, kVendorUpscalers.size()> kNames{"DLSS", "FSR", "XeSS"};
+    std::string starts;
+    std::string frames;
+    const auto add = [](std::string& text, const std::string& part) { text += (text.empty() ? "" : "; ") + part; };
+    bool tried = false;
+    bool started = false;
+    bool start_failed = false;
+    bool upscaled = false;
+    bool dispatch_failed = false;
+    for (size_t i = 0u; i < kNames.size(); ++i) {
+        const VendorUpscalerActivity& v = s.vendors[i];
+        if (!v.tried) continue;
+        tried = true;
+        started |= v.starts > 0ULL;
+        start_failed |= v.start_failures > 0ULL;
+        upscaled |= v.dispatches > 0ULL;
+        dispatch_failed |= v.dispatch_failures > 0ULL;
+        if (v.start_failures > 0ULL) {
+            add(starts, std::format("{} failed to start ({} of {} times): {}", kNames[i], v.start_failures,
+                                    v.starts + v.start_failures, v.start_detail));
+        } else if (v.starts > 0ULL) {
+            add(starts, std::format("{} started", kNames[i]));
+        } else {
+            add(starts, std::format("{} is not available: {}", kNames[i], v.start_detail));
+        }
+        if (v.dispatch_failures > 0ULL) {
+            add(frames, std::format("{} failed in {} of {} frames: {}", kNames[i], v.dispatch_failures,
+                                    v.dispatches + v.dispatch_failures, v.dispatch_error));
+        } else if (v.dispatches > 0ULL) {
+            add(frames, std::format("{} upscaled {} frames", kNames[i], v.dispatches));
+        }
+    }
+
+    rhi::UpscalerEvidence e{};
+    if (tried) {
+        e.vendor_initialization = {start_failed ? CheckState::Failed : started ? CheckState::Passed : CheckState::Unavailable,
+                                   std::format("on {}: {}", gpu_name, starts)};
+    } else if (s.vendor_stand_in_used) {
+        e.vendor_initialization = {CheckState::NotRun, "a test stand-in was used instead of a vendor library"};
+    } else {
+        e.vendor_initialization = {CheckState::NotRun, "no vendor upscaler was requested"};
+    }
+    if (dispatch_failed || upscaled) {
+        e.vendor_dispatch = {dispatch_failed ? CheckState::Failed : CheckState::Passed,
+                             std::format("on {}: {}", gpu_name, frames)};
+    } else if (started) {
+        e.vendor_dispatch = {CheckState::NotRun, "no frame has been upscaled yet"};
+    } else {
+        // Without a started library there was nothing to call.
+        e.vendor_dispatch = {tried && !start_failed ? CheckState::Unavailable : CheckState::NotRun,
+                             "no vendor library is running"};
+    }
+    return e;
+}
+
 } // namespace stratum::render

@@ -1011,6 +1011,8 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
     const uint64_t saved_history_resets = stats_.history_resets;
     const uint64_t saved_camera_cut_resets = stats_.camera_cut_reset_count;
     const UpscalerBackend saved_last_failed_backend = stats_.last_failed_backend;
+    auto saved_vendors = std::move(stats_.vendors);
+    const bool saved_stand_in_used = stats_.vendor_stand_in_used;
 
     stats_ = UpscalerStats{};
     if (preserve_lifetime_counters) {
@@ -1019,6 +1021,8 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
         stats_.history_resets = saved_history_resets;
         stats_.camera_cut_reset_count = saved_camera_cut_resets;
         stats_.last_failed_backend = saved_last_failed_backend;
+        stats_.vendors = std::move(saved_vendors);
+        stats_.vendor_stand_in_used = saved_stand_in_used;
     }
     recovery_.reset_for_reconfigure(stats_, desc.circuit_breaker_threshold, preserve_lifetime_counters);
 
@@ -1083,11 +1087,19 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
         return {};
     }
 
+    const auto note_start = [&](const ITemporalUpscaler& u, const Status& st) {
+        stats_.vendor_stand_in_used |= u.is_test_stand_in();
+        if (!u.is_vendor_library()) return;
+        note_vendor_start(stats_, u.backend(), st.has_value() && u.is_initialized(), u.vendor_start_failed(),
+                          st ? u.probe_detail() : std::string_view(st.error().message));
+    };
+
     auto try_dlss = [&]() -> bool {
         probed_dlss = true;
         auto dlss = create_dlss_ngx_upscaler();
         if (!dlss) return false;
         Status st = dlss->init(*ctx_, desc);
+        note_start(*dlss, st);
         stats_.ngx_runtime_detected = dlss->runtime_detected();
         stats_.ngx_sdk_payload_present = dlss->sdk_payload_present();
         stats_.ngx_dlss_supported = dlss->hardware_supported();
@@ -1109,6 +1121,7 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
         auto fsr = create_fsr_dynamic_upscaler();
         if (!fsr) return false;
         Status st = fsr->init(*ctx_, desc);
+        note_start(*fsr, st);
         stats_.fsr_runtime_detected = fsr->runtime_detected();
         stats_.fsr_sdk_payload_present = fsr->sdk_payload_present();
         stats_.fsr_supported = fsr->hardware_supported();
@@ -1130,6 +1143,7 @@ Status UpscalerManager::select_and_init_backend(UpscalerBackend requested,
         auto xess = create_xess_dynamic_upscaler();
         if (!xess) return false;
         Status st = xess->init(*ctx_, desc);
+        note_start(*xess, st);
         stats_.xess_runtime_detected = xess->runtime_detected();
         stats_.xess_sdk_payload_present = xess->sdk_payload_present();
         stats_.xess_supported = xess->hardware_supported();
@@ -1268,6 +1282,8 @@ Status UpscalerManager::reconfigure(UpscalerBackend requested_backend,
         if (auto st = active_->resize(desc); !st) {
             const UpscalerBackend failed_backend = active_->backend();
             const std::string failed_name(active_->name());
+            // It ran until now, so whatever stopped it is a failure.
+            if (active_->is_vendor_library()) note_vendor_start(stats_, failed_backend, false, true, st.error().message);
             active_->shutdown();
             active_.reset();
             using_fallback_ = true;
@@ -1403,6 +1419,7 @@ Status UpscalerManager::record_upscale(VkCommandBuffer cmd, uint32_t slot, const
 
         Status st = active_->record_upscale(cmd, s, active_desc);
         if (st.has_value()) {
+            if (active_->is_vendor_library()) note_vendor_dispatch(stats_, active_->backend(), st);
             recovery_.on_active_dispatch_success(stats_, active_reset, active_->probe_detail());
             fallback_tsr_.force_history_reset();
             return {};
@@ -1412,6 +1429,7 @@ Status UpscalerManager::record_upscale(VkCommandBuffer cmd, uint32_t slot, const
         // if consecutive failures reached threshold, and immediately recover same-frame via NativeTSR!
         const UpscalerBackend failed_backend = active_->backend();
         const std::string failed_name(active_->name());
+        if (active_->is_vendor_library()) note_vendor_dispatch(stats_, failed_backend, st);
         const bool tripped = recovery_.on_active_dispatch_failure(stats_, failed_backend, failed_name, st.error());
         if (tripped) {
             // Latch fallback without calling active_->shutdown() inside active command recording

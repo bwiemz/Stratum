@@ -134,6 +134,8 @@ public:
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] bool hardware_supported() const noexcept { return supported_; }
+    // The last init() or resize() stopped at an error of the vendor's library, not because something it needs is missing.
+    [[nodiscard]] bool start_failed() const noexcept { return start_failed_; }
     [[nodiscard]] std::string_view detail() const noexcept { return detail_; }
     [[nodiscard]] uint64_t evaluate_count() const noexcept { return eval_count_; }
 
@@ -156,6 +158,7 @@ private:
     rhi::ngx::NgxResourceVk res_output_{};
     bool ngx_initialized_ = false;
     bool supported_ = false;
+    bool start_failed_ = false;
     bool initialized_ = false;
     uint64_t eval_count_ = 0ULL;
     std::string detail_;
@@ -181,6 +184,8 @@ public:
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] bool hardware_supported() const noexcept { return supported_; }
+    // The last init() or resize() stopped at an error of the vendor's library, not because something it needs is missing.
+    [[nodiscard]] bool start_failed() const noexcept { return start_failed_; }
     [[nodiscard]] std::string_view detail() const noexcept { return detail_; }
     [[nodiscard]] uint64_t evaluate_count() const noexcept { return eval_count_; }
 
@@ -194,6 +199,7 @@ private:
     rhi::ffx::FfxVkDeviceContext vk_dev_ctx_{};
     bool context_created_ = false;
     bool supported_ = false;
+    bool start_failed_ = false;
     bool initialized_ = false;
     uint64_t eval_count_ = 0ULL;
     std::string detail_;
@@ -219,6 +225,8 @@ public:
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] bool hardware_supported() const noexcept { return supported_; }
+    // The last init() or resize() stopped at an error of the vendor's library, not because something it needs is missing.
+    [[nodiscard]] bool start_failed() const noexcept { return start_failed_; }
     [[nodiscard]] std::string_view detail() const noexcept { return detail_; }
     [[nodiscard]] uint64_t evaluate_count() const noexcept { return eval_count_; }
     [[nodiscard]] rhi::xess::Xess2d optimal_input_resolution() const noexcept { return optimal_input_; }
@@ -230,6 +238,7 @@ private:
     rhi::xess::XessContextHandle* context_ = nullptr;
     rhi::xess::Xess2d optimal_input_{};
     bool supported_ = false;
+    bool start_failed_ = false;
     bool initialized_ = false;
     uint64_t eval_count_ = 0ULL;
     std::string detail_;

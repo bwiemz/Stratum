@@ -312,6 +312,23 @@ STRATUM_TEST(DualGpuMultiBackendValidationAndCrossGpuParityUnderSyncVal) {
                     d.validation_probe.best_practices_active ? "active" : "inactive",
                     d.validation_probe.gpu_assisted_active ? "active" : "inactive",
                     static_cast<unsigned long long>(d.leaked_bytes_after_teardown));
+        const auto& ue = d.upscaler_evidence;
+        std::printf("      upscaler: %s\n", rhi::to_json(ue, 0).c_str());
+        STRATUM_EXPECT_FALSE(ue.any_failed());
+        STRATUM_EXPECT_TRUE(ue.simulated_recovery.state == rhi::CheckState::Passed);
+        if (d.backend == "vulkan") {
+            // Only a real GPU counts as hardware. The stand-in that fails on purpose never counts as a vendor.
+            const bool software_gpu = d.device_name.find("llvmpipe") != std::string::npos;
+            STRATUM_EXPECT_TRUE(ue.hardware_fallback_image.state ==
+                                (software_gpu ? rhi::CheckState::Unavailable : rhi::CheckState::Passed));
+            STRATUM_EXPECT_TRUE(ue.hardware_fallback_image.detail.find("picture right") != std::string::npos);
+            STRATUM_EXPECT_TRUE(ue.vendor_initialization.detail.find("hwval-dlss") == std::string::npos);
+            for (const char* vendor : {"DLSS", "FSR", "XeSS"}) {
+                STRATUM_EXPECT_TRUE(ue.vendor_initialization.detail.find(vendor) != std::string::npos);
+            }
+        } else {
+            STRATUM_EXPECT_TRUE(ue.hardware_fallback_image.state == rhi::CheckState::Unavailable);
+        }
         for (const auto& f : d.features) {
             if (!f.passed) {
                 std::fprintf(stderr, "      [FAIL %s/%s] %s\n",
@@ -389,6 +406,23 @@ STRATUM_TEST(DualGpuMultiBackendValidationAndCrossGpuParityUnderSyncVal) {
     auto rt = parse_hardware_validation_report_json(to_json(rep, 2));
     STRATUM_EXPECT_TRUE(rt.has_value() && *rt == rep);
 
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+// What the flagship game runs for --verify-upscaler-hardware, with a scene of its own.
+STRATUM_TEST(UpscalerCheckOnEachGpuSeesTheRightFallbackPicture) {
+    const auto devices = rhi::enumerate_vulkan_devices();
+    STRATUM_EXPECT_TRUE(devices.has_value() && !devices->empty());
+    for (uint32_t i = 0u; devices && i < devices->size(); ++i) {
+        rhi::VkDeviceSelection gpu{};
+        gpu.gpu_index = static_cast<int32_t>(i);
+        const auto e = verify_upscaler_on_gpu(gpu);
+        STRATUM_EXPECT_TRUE(e.has_value());
+        if (!e) continue;
+        std::printf("    %s\n", e->hardware_fallback_image.detail.c_str());
+        STRATUM_EXPECT_FALSE(e->any_failed());
+        STRATUM_EXPECT_TRUE(e->hardware_fallback_image.detail.find("picture right") != std::string::npos);
+    }
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 

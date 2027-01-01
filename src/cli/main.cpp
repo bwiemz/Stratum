@@ -5036,6 +5036,11 @@ int cmd_validate_render(int argc, char** argv, const std::vector<std::filesystem
                              d.validation_probe.best_practices_detail.c_str(),
                              d.validation_probe.gpu_assisted_active ? "active" : "inactive",
                              d.validation_probe.gpu_assisted_detail.c_str());
+                for (const auto& part : stratum::rhi::kUpscalerEvidenceParts) {
+                    const stratum::rhi::CheckResult& r = d.upscaler_evidence.*part.result;
+                    std::fprintf(stdout, "         upscaler: %-23s %-11s %s\n", std::string(part.name).c_str(),
+                                 std::string(stratum::rhi::to_string(r.state)).c_str(), r.detail.c_str());
+                }
             }
             for (const auto& f : d.features) {
                 if (!f.passed) {
@@ -5893,6 +5898,9 @@ int cmd_info(int argc, char** argv) {
             upj.set("circuit_breaker_tripped", stratum::scene::JsonValue(hw_report.upscaler_telemetry.circuit_breaker_tripped));
             upj.set("last_error_code", stratum::scene::JsonValue(hw_report.upscaler_telemetry.last_error_code));
             upj.set("last_error_message", stratum::scene::JsonValue(hw_report.upscaler_telemetry.last_error_message));
+            if (auto evidence = stratum::scene::parse_json(stratum::rhi::to_json(hw_report.upscaler_evidence, 0))) {
+                upj.set("evidence", std::move(*evidence));
+            }
             stratum::scene::JsonValue uarr = stratum::scene::JsonValue::make_array();
             for (const auto& u : hw_report.upscalers) {
                 stratum::scene::JsonValue uo = stratum::scene::JsonValue::make_object();
