@@ -1372,8 +1372,11 @@ int main(int argc, char** argv) {
                     assets::CookOptions copts{};
                     copts.cache_dir = biome_out;
                     copts.force_recook = true;
-                    if (auto cres = cooker.cook_project(biome_db, copts); cres) {
-                        plugin_import_calls += cres->stats.cooked_count;
+                    // Only this file: the models of the world lie in the same folder and are ready for use
+                    if (const assets::AssetRecord* biome = biome_db.find_by_path(stbiome_path); biome != nullptr) {
+                        if (auto cres = cooker.cook_assets(biome_db, {biome->uuid}, copts); cres) {
+                            plugin_import_calls += cres->stats.cooked_count;
+                        }
                     }
                 }
             }
