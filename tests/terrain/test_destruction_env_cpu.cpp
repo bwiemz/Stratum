@@ -9,6 +9,7 @@
 #include "stratum/physics/physics_world.hpp"
 #include "stratum/runtime/simulation_session.hpp"
 #include "stratum/scene/save_game.hpp"
+#include "stratum/scene/scene.hpp"
 #include "stratum/terrain/foliage.hpp"
 #include "stratum/test/test_harness.hpp"
 #include "stratum/world/destruction.hpp"
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <format>
 #include <limits>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -256,6 +258,42 @@ STRATUM_TEST(structural_support_collapse_and_bounded_debris_pool) {
         STRATUM_EXPECT_EQ(destruction.total_debris_evicted(), 16ULL);
         STRATUM_EXPECT_EQ(world.alive_count(), 2u); // Floor + original (hidden) pillar only
         STRATUM_EXPECT_EQ(physics.stats().body_count, 2u);
+    }
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+// Between loading and breaking, no entity uses the mesh of the pieces, so a streamed world may have thrown it away.
+STRATUM_TEST(debris_keeps_a_mesh_after_unused_assets_are_evicted) {
+    {
+        ecs::World world;
+        physics::PhysicsWorld physics;
+        assets::AssetRegistry assets;
+        DestructionSystem destruction;
+        const Float3 half_ext{0.6f, 2.4f, 0.6f};
+        const ecs::Entity pillar = spawn_floor_and_pillar(
+            world, physics, assets, Float3{0.0f, 2.4f, 0.0f}, half_ext, scene::EntityId{0x17000003ULL, 0x00000010ULL});
+        auto pat = generate_voronoi_fracture_pattern(half_ext, 16u, 5517ULL, true);
+        STRATUM_EXPECT_TRUE(pat.has_value());
+        if (!pat) return;
+        DestructibleDesc desc{};
+        desc.pattern = *pat;
+        desc.debris_mesh_asset_id = assets.register_mesh("proc://own_debris", assets::make_cube_mesh());
+        STRATUM_EXPECT_TRUE(destruction.register_destructible(pillar, desc, world).has_value());
+
+        std::unordered_set<uint64_t> keep_meshes;
+        std::unordered_set<uint64_t> keep_textures;
+        scene::collect_world_asset_refs(world, keep_meshes, keep_textures);
+        (void)assets.evict_unused(keep_meshes, keep_textures);
+        STRATUM_EXPECT_TRUE(assets.get_mesh(desc.debris_mesh_asset_id) == nullptr);
+
+        auto hit = destruction.apply_impact_damage(
+            pillar, Vec3(0.0f, 0.20f, 0.0f), 0.95f, 150.0f, 14.0f, world, physics, &assets);
+        STRATUM_EXPECT_TRUE(hit.has_value() && hit->debris_spawned > 0u);
+        for (const DebrisPieceInfo& piece : destruction.debris_pool()) {
+            const auto* mr = world.get<ecs::MeshRendererComponent>(piece.entity);
+            STRATUM_EXPECT_TRUE(mr != nullptr && assets.get_mesh(mr->mesh_asset_id) != nullptr);
+        }
+        destruction.clear(&world, &physics);
     }
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

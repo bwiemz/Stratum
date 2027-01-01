@@ -215,7 +215,7 @@ struct DestructibleDesc {
     float breach_fraction = 0.25f;
     uint32_t material_tag = 0u;
     uint32_t net_id = 0u;
-    uint64_t debris_mesh_asset_id = 0ULL;
+    uint64_t debris_mesh_asset_id = 0ULL; // the object's own if zero; a plain cube if no longer loaded, see retain_mesh()
     Float4 debris_color{0.78f, 0.44f, 0.20f, 1.0f};
     float debris_metallic = 0.30f;
     float debris_roughness = 0.50f;
