@@ -32,6 +32,7 @@ namespace {
 using NativeSocket = SOCKET;
 constexpr NativeSocket kInvalidNativeSocket = INVALID_SOCKET;
 using SockLen = int;
+constexpr DWORD kSioUdpConnReset = _WSAIOW(IOC_VENDOR, 12); // SIO_UDP_CONNRESET; the header for it depends on the SDK
 
 std::mutex g_wsa_mutex;
 uint32_t g_wsa_refcount = 0;
@@ -262,6 +263,14 @@ Status UdpTransport::bind(const NetAddress& addr) {
         close();
         return std::unexpected(make_error(ErrorCode::NetworkError, "ioctlsocket(FIONBIO) failed: " + err));
     }
+    // By default, a datagram sent to a closed port makes a later recvfrom() on this socket fail. Peers leave at any
+    // time, and a server has to keep reading the others. recv() skips these errors where the option is missing.
+    {
+        BOOL report_reset = FALSE;
+        DWORD returned = 0u;
+        (void)::WSAIoctl(sock, kSioUdpConnReset, &report_reset, static_cast<DWORD>(sizeof(report_reset)),
+                         nullptr, 0u, &returned, nullptr, nullptr);
+    }
     if (domain == AF_INET6) {
         const int v6only = 1;
         (void)::setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY,
@@ -402,20 +411,32 @@ Result<size_t> UdpTransport::recv(NetAddress& out_src, std::span<uint8_t> out_bu
     sockaddr_storage ss{};
     SockLen ss_len = static_cast<SockLen>(sizeof(ss));
 #if defined(_WIN32)
-    const int n = ::recvfrom(
-        to_native_socket(socket_fd_),
-        reinterpret_cast<char*>(out_buf.data()),
-        static_cast<int>(out_buf.size()),
-        0,
-        reinterpret_cast<sockaddr*>(&ss),
-        &ss_len);
-    if (n == SOCKET_ERROR) {
-        const int err = ::WSAGetLastError();
-        if (err == WSAEWOULDBLOCK || err == WSAECONNRESET) {
-            return size_t{0};
+    int n = SOCKET_ERROR;
+    constexpr int kMaxSkippedErrors = 256;
+    for (int i = 0; i < kMaxSkippedErrors && n == SOCKET_ERROR; ++i) {
+        ss_len = static_cast<SockLen>(sizeof(ss));
+        n = ::recvfrom(
+            to_native_socket(socket_fd_),
+            reinterpret_cast<char*>(out_buf.data()),
+            static_cast<int>(out_buf.size()),
+            0,
+            reinterpret_cast<sockaddr*>(&ss),
+            &ss_len);
+        if (n != SOCKET_ERROR) {
+            break;
         }
-        return std::unexpected(make_error(ErrorCode::NetworkError,
-                                          "recvfrom() failed: Winsock error " + std::to_string(err)));
+        const int err = ::WSAGetLastError();
+        if (err == WSAEMSGSIZE) {
+            n = static_cast<int>(out_buf.size()); // the datagram was cut to the buffer size, which POSIX does silently
+        } else if (err == WSAEWOULDBLOCK) {
+            return size_t{0};
+        } else if (err != WSAECONNRESET && err != WSAENETRESET) { // those two are about an earlier send
+            return std::unexpected(make_error(ErrorCode::NetworkError,
+                                              "recvfrom() failed: Winsock error " + std::to_string(err)));
+        }
+    }
+    if (n == SOCKET_ERROR) {
+        return size_t{0};
     }
 #else
     const ssize_t n = ::recvfrom(

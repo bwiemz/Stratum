@@ -53,6 +53,21 @@ struct DiskFileSnapshot {
     std::string bytes;
 };
 
+// POSIX reports a path below a regular file with an error of its own. Windows only says that it does not exist.
+bool is_below_a_file(const std::filesystem::path& path) {
+    for (std::filesystem::path dir = path.parent_path(); !dir.empty(); dir = dir.parent_path()) {
+        std::error_code ec;
+        const auto st = std::filesystem::status(dir, ec);
+        if (std::filesystem::exists(st)) {
+            return !std::filesystem::is_directory(st);
+        }
+        if (dir == dir.parent_path()) {
+            break;
+        }
+    }
+    return false;
+}
+
 DiskFileSnapshot capture_disk_file_snapshot(const std::filesystem::path& path) {
     DiskFileSnapshot snap{};
     std::error_code ec;
@@ -2752,6 +2767,12 @@ Status AuthoringSession::init(const AuthoringSessionConfig& cfg) {
             return std::unexpected(make_error(
                 ErrorCode::IoError,
                 "Failed inspecting scene path '" + scene_path_.string() + "': " + ec.message()));
+        }
+        if (is_enoent && is_below_a_file(scene_path_)) {
+            reset_session_state();
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Scene path '" + scene_path_.string() + "' is below a file that is not a directory"));
         }
         const bool exists = !is_enoent;
         if (exists) {
