@@ -34,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 using namespace stratum;
@@ -740,6 +741,14 @@ struct ScopedEnvVar {
     }
 };
 
+// Frame size of the full game runs. They simulate and check every tick, and on a software GPU the drawing takes most
+// of the time.
+std::pair<uint32_t, uint32_t> game_extent() {
+    const char* sw = std::getenv("STRATUM_SOFTWARE_GPU");
+    const bool software = sw != nullptr && sw[0] == '1';
+    return software ? std::pair{320u, 180u} : std::pair{640u, 360u};
+}
+
 } // namespace
 
 // ============================================================================
@@ -1219,6 +1228,7 @@ STRATUM_TEST(upscaler_gpu_cli_mcp_and_live_games_integration) {
     // 3C. Live Aether Citadel (--p3-all --upscaler auto --upscaler-quality quality --verify-completion)
 #if defined(STRATUM_AETHER_CITADEL_PATH)
     {
+        const auto [game_w, game_h] = game_extent();
         TempDirGuard tmp("aether");
         const std::filesystem::path rep_path = tmp.dir / "aether_upscaler.json";
         std::string combined_out;
@@ -1228,7 +1238,7 @@ STRATUM_TEST(upscaler_gpu_cli_mcp_and_live_games_integration) {
             "--upscaler", "auto",
             "--upscaler-quality", "quality",
             "--upscaler-sharpness", "0.45",
-            "--width", "640", "--height", "360",
+            "--width", std::to_string(game_w), "--height", std::to_string(game_h),
             "--verify-completion",
             "--json-report", rep_path.string()
         }, &combined_out);
@@ -1256,6 +1266,7 @@ STRATUM_TEST(upscaler_gpu_cli_mcp_and_live_games_integration) {
     // 3D. Live Solaris Vanguard (--p3-all --upscaler auto --upscaler-quality quality --verify-completion)
 #if defined(STRATUM_SOLARIS_VANGUARD_PATH)
     {
+        const auto [game_w, game_h] = game_extent();
         TempDirGuard tmp("solaris");
         const std::filesystem::path rep_path = tmp.dir / "solaris_upscaler.json";
         std::string combined_out;
@@ -1265,7 +1276,7 @@ STRATUM_TEST(upscaler_gpu_cli_mcp_and_live_games_integration) {
             "--upscaler", "auto",
             "--upscaler-quality", "quality",
             "--upscaler-sharpness", "0.45",
-            "--width", "640", "--height", "360",
+            "--width", std::to_string(game_w), "--height", std::to_string(game_h),
             "--verify-completion",
             "--json-report", rep_path.string()
         }, &combined_out);
@@ -1945,6 +1956,7 @@ STRATUM_TEST(upscaler_gpu_mcp_editor_and_aether_citadel_fault_recovery) {
     // 5C. Live Aether Citadel Headless GPU Run with Real Fault-Injecting Upscaler Plugin!
 #if defined(STRATUM_AETHER_CITADEL_PATH) && defined(STRATUM_UPSCALER_TEST_PLUGIN_PATH)
     {
+        const auto [game_w, game_h] = game_extent();
         TempDirGuard tmp("aether_fault");
         const std::filesystem::path rep_path = tmp.dir / "aether_fault_recovery.json";
         const std::filesystem::path ppm_path = tmp.dir / "aether_fault_recovery.ppm";
@@ -1958,7 +1970,7 @@ STRATUM_TEST(upscaler_gpu_mcp_editor_and_aether_citadel_fault_recovery) {
             "--upscaler", "plugin",
             "--upscaler-quality", "quality",
             "--upscaler-sharpness", "0.40",
-            "--width", "640", "--height", "360",
+            "--width", std::to_string(game_w), "--height", std::to_string(game_h),
             "--dump-ppm", ppm_path.string(),
             "--verify-completion",
             "--json-report", rep_path.string()
@@ -1973,8 +1985,8 @@ STRATUM_TEST(upscaler_gpu_mcp_editor_and_aether_citadel_fault_recovery) {
         std::vector<uint8_t> ppm_rgb;
         uint32_t pw = 0u, ph = 0u;
         STRATUM_EXPECT_TRUE(read_ppm_rgb24(ppm_path, ppm_rgb, pw, ph));
-        STRATUM_EXPECT_EQ(pw, 640u);
-        STRATUM_EXPECT_EQ(ph, 360u);
+        STRATUM_EXPECT_EQ(pw, game_w);
+        STRATUM_EXPECT_EQ(ph, game_h);
         double ppm_luma = 0.0;
         uint8_t pmin = 255u, pmax = 0u;
         for (size_t i = 0u; i + 2u < ppm_rgb.size(); i += 3u) {

@@ -60,6 +60,18 @@ inline constexpr bool kTsanCompiledIn = false;
 inline constexpr bool kTsanCompiledIn = false;
 #endif
 
+#if defined(__SANITIZE_ADDRESS__)
+inline constexpr bool kAsanCompiledIn = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+inline constexpr bool kAsanCompiledIn = true;
+#else
+inline constexpr bool kAsanCompiledIn = false;
+#endif
+#else
+inline constexpr bool kAsanCompiledIn = false;
+#endif
+
 inline constexpr uint64_t kDefaultMaxRssMiB = kTsanCompiledIn ? 6144ull : 4096ull;
 
 struct TestFailure {
@@ -380,6 +392,13 @@ inline bool expect_near(double a, double b, double eps, const char* expr_a, cons
 } // namespace detail
 
 inline int run_all_tests() {
+#if defined(_MSC_VER) && defined(_DEBUG)
+    // Print failed library assertions. The default is a dialog, which blocks an unattended run until its timeout.
+    for (const int kind : {_CRT_ERROR, _CRT_ASSERT}) {
+        (void)::_CrtSetReportMode(kind, _CRTDBG_MODE_FILE);
+        (void)::_CrtSetReportFile(kind, _CRTDBG_FILE_STDERR);
+    }
+#endif
     // Isolate default pipeline/shader cache writes into a per-process temp directory
     // whenever STRATUM_CACHE_DIR is unset or empty so tests NEVER pollute user home dirs.
     std::filesystem::path isolated_cache_dir;
@@ -392,13 +411,6 @@ inline int run_all_tests() {
             const auto stamp = static_cast<unsigned long long>(
                 std::chrono::steady_clock::now().time_since_epoch().count());
 #if defined(_WIN32)
-#if defined(_MSC_VER) && defined(_DEBUG)
-    // Print failed library assertions. The default is a dialog, which blocks an unattended run until its timeout.
-    for (const int kind : {_CRT_ERROR, _CRT_ASSERT}) {
-        (void)::_CrtSetReportMode(kind, _CRTDBG_MODE_FILE);
-        (void)::_CrtSetReportFile(kind, _CRTDBG_FILE_STDERR);
-    }
-#endif
             const auto pid = static_cast<unsigned long long>(::_getpid());
 #else
             const auto pid = static_cast<unsigned long long>(::getpid());

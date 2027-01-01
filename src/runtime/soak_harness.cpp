@@ -31,6 +31,10 @@
 #include <unordered_set>
 #include <utility>
 
+#if defined(__GLIBC__)
+    #include <malloc.h>
+#endif
+
 namespace stratum::test {
 
 namespace {
@@ -277,6 +281,12 @@ void SoakAnalyzer::record_sample(uint32_t frame,
                                  uint32_t alive_entities,
                                  uint64_t vram_used_bytes,
                                  uint64_t vram_peak_bytes) {
+#if defined(__GLIBC__)
+    // glibc keeps some freed memory, and how much differs from run to run by tens of MiB when scenes and render
+    // targets are recreated. Return it first, so that the sample shows memory in use. A leak is never freed, so it
+    // still counts.
+    (void)::malloc_trim(0u);
+#endif
     const platform::ProcessMemoryStats pm = platform::query_process_memory();
     SoakSample s{};
     s.frame = frame;
