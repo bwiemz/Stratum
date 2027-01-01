@@ -367,6 +367,42 @@ STRATUM_TEST(rng_hash_and_logging) {
     }
 }
 
+STRATUM_TEST(job_system_runs_urgent_work_without_waiting_for_other_jobs) {
+    for (const uint32_t workers : {1u, 4u}) {
+        JobSystem jobs(workers);
+        std::vector<std::atomic<uint32_t>> calls(1000u);
+        jobs.run_with_free_workers(1000u, [&](uint32_t i) { calls[i].fetch_add(1u); });
+        for (const auto& c : calls) STRATUM_EXPECT_EQ(c.load(), 1u);
+        jobs.run_with_free_workers(0u, [&](uint32_t) { calls[0].fetch_add(1u); });
+        STRATUM_EXPECT_EQ(calls[0].load(), 1u);
+
+        // Every worker is stuck in a long job and another one is queued: the caller does the work alone, and leaves the
+        // queued job alone
+        std::atomic<uint32_t> stuck{0u};
+        std::atomic<bool> let_go{false};
+        std::atomic<uint32_t> queued_ran{0u};
+        std::vector<stratum::JobHandle> handles;
+        for (uint32_t w = 0u; w < workers; ++w) {
+            handles.push_back(jobs.dispatch([&] {
+                stuck.fetch_add(1u);
+                while (!let_go.load()) std::this_thread::yield();
+            }));
+        }
+        while (stuck.load() < workers) std::this_thread::yield();
+        handles.push_back(jobs.dispatch([&] { queued_ran.fetch_add(1u); }));
+        {
+            std::vector<uint32_t> squares(64u, 0u);
+            jobs.run_with_free_workers(64u, [&](uint32_t i) { squares[i] = i * i; });
+            for (uint32_t i = 0u; i < 64u; ++i) STRATUM_EXPECT_EQ(squares[i], i * i);
+        }
+        STRATUM_EXPECT_EQ(queued_ran.load(), 0u);
+        let_go.store(true);
+        // The helpers that could not start in time run now, when what they would have worked on is gone
+        for (const auto& h : handles) jobs.wait(h);
+        STRATUM_EXPECT_EQ(queued_ran.load(), 1u);
+    }
+}
+
 STRATUM_TEST(os_abstraction_and_checked_math) {
     namespace fs = std::filesystem;
 
