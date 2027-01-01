@@ -40,12 +40,12 @@ struct ProfilerAllocator {
 
     [[nodiscard]] T* allocate(size_t n) {
         if (n == 0u) return nullptr;
-        return static_cast<T*>(tracked_alloc(n * sizeof(T), alignof(T), MemoryTag::Core));
+        return tracked_container_alloc<T>(n * sizeof(T), alignof(T), MemoryTag::Core);
     }
 
     void deallocate(T* p, size_t n) noexcept {
         if (!p || n == 0u) return;
-        tracked_free(p, n * sizeof(T), MemoryTag::Core);
+        tracked_container_free(p, n * sizeof(T), MemoryTag::Core);
     }
 
     template <typename U>

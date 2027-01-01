@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -74,6 +75,35 @@ public:
 
 [[nodiscard]] void* tracked_alloc(size_t size, size_t align, MemoryTag tag);
 void tracked_free(void* ptr, size_t size, MemoryTag tag) noexcept;
+
+// MSVC debug builds keep a small checking record for every container, even an empty one, and get it from the allocator
+// of that container. It is not engine memory, and counting it would make every long-lived container look like a leak.
+#if defined(_MSC_VER) && defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+template <typename T>
+inline constexpr bool kIsContainerDebugRecord = std::is_same_v<T, std::_Container_proxy>;
+#else
+template <typename T>
+inline constexpr bool kIsContainerDebugRecord = false;
+#endif
+
+// tracked_alloc() and tracked_free() for the allocators of standard containers.
+template <typename T>
+[[nodiscard]] T* tracked_container_alloc(size_t bytes, [[maybe_unused]] size_t align, [[maybe_unused]] MemoryTag tag) {
+    if constexpr (kIsContainerDebugRecord<T>) {
+        return static_cast<T*>(::operator new(bytes));
+    } else {
+        return static_cast<T*>(tracked_alloc(bytes, align, tag));
+    }
+}
+
+template <typename T>
+void tracked_container_free(T* ptr, [[maybe_unused]] size_t bytes, [[maybe_unused]] MemoryTag tag) noexcept {
+    if constexpr (kIsContainerDebugRecord<T>) {
+        ::operator delete(ptr);
+    } else {
+        tracked_free(ptr, bytes, tag);
+    }
+}
 
 [[nodiscard]] constexpr size_t align_up(size_t value, size_t alignment) noexcept {
     const size_t mask = alignment - 1;

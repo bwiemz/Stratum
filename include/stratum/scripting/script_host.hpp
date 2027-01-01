@@ -31,11 +31,11 @@ public:
 
     [[nodiscard]] T* allocate(size_t n) {
         const size_t align = std::max<size_t>(alignof(T), 16);
-        return static_cast<T*>(tracked_alloc(n * sizeof(T), align, MemoryTag::Scripting));
+        return tracked_container_alloc<T>(n * sizeof(T), align, MemoryTag::Scripting);
     }
 
     void deallocate(T* p, size_t n) noexcept {
-        tracked_free(p, n * sizeof(T), MemoryTag::Scripting);
+        tracked_container_free(p, n * sizeof(T), MemoryTag::Scripting);
     }
 
     template <typename U>

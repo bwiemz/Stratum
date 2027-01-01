@@ -25,12 +25,12 @@ struct ParticleAllocator {
 
     [[nodiscard]] T* allocate(size_t n) {
         if (n == 0u) return nullptr;
-        return static_cast<T*>(tracked_alloc(n * sizeof(T), alignof(T), MemoryTag::Particles));
+        return tracked_container_alloc<T>(n * sizeof(T), alignof(T), MemoryTag::Particles);
     }
 
     void deallocate(T* p, size_t n) noexcept {
         if (!p || n == 0u) return;
-        tracked_free(p, n * sizeof(T), MemoryTag::Particles);
+        tracked_container_free(p, n * sizeof(T), MemoryTag::Particles);
     }
 
     template <typename U>
