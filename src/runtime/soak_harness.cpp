@@ -2720,10 +2720,16 @@ void evaluate_gameplay_soak_gates(GameplaySoakReport& report, const GameplaySoak
             " exceeds max_tracked_drift_mib=" + fmt_f64(config.max_tracked_drift_mib, 4));
     }
 
-    const double effective_rss_drift = report.drift.rss_drift_mib - report.drift.rss_driver_step_mib;
+    // Only what the video memory gate below judges may be left out here
+    const double video_memory_in_rss =
+        (report.gpu_enabled && report.gpu_is_software && config.max_vram_drift_mib > 0.0)
+            ? std::max(0.0, report.drift.vram_drift_mib) : 0.0;
+    const double effective_rss_drift =
+        report.drift.rss_drift_mib - report.drift.rss_driver_step_mib - video_memory_in_rss;
     if (config.max_rss_drift_mib > 0.0 && effective_rss_drift > config.max_rss_drift_mib) {
         report.violations.push_back(
             "rss_drift_mib=" + fmt_f64(report.drift.rss_drift_mib, 3) +
+            (video_memory_in_rss > 0.0 ? " (" + fmt_f64(video_memory_in_rss, 3) + " of it video memory)" : std::string()) +
             " exceeds max_rss_drift_mib=" + fmt_f64(config.max_rss_drift_mib, 3));
     }
 
@@ -4022,6 +4028,7 @@ scene::JsonValue gameplay_soak_report_to_json(const GameplaySoakReport& report) 
     root.set("backend", report.backend);
     root.set("gpu_device_name", report.gpu_device_name);
     root.set("gpu_enabled", report.gpu_enabled);
+    root.set("gpu_is_software", report.gpu_is_software);
     root.set("requested_hours", report.requested_hours);
     root.set("simulated_hours", report.simulated_hours);
     root.set("total_ticks", report.total_ticks);
@@ -4164,7 +4171,7 @@ Result<GameplaySoakReport> parse_gameplay_soak_report_json(std::string_view json
     }
 
     static const std::unordered_set<std::string_view> kRootKeys = {
-        "schema_version", "mode", "backend", "gpu_device_name", "gpu_enabled",
+        "schema_version", "mode", "backend", "gpu_device_name", "gpu_enabled", "gpu_is_software",
         "requested_hours", "simulated_hours", "total_ticks", "warmup_ticks",
         "wall_elapsed_sec", "rendered_frames", "save_reload_cycles",
         "stream_cell_loads", "stream_cell_unloads", "asset_evictions",
@@ -4225,6 +4232,8 @@ Result<GameplaySoakReport> parse_gameplay_soak_report_json(std::string_view json
     if (!json_read_str_strict(*parsed, "backend", rep.backend, false, err) ||
         !json_read_str_strict(*parsed, "gpu_device_name", rep.gpu_device_name, true, err) ||
         !json_read_bool_strict(*parsed, "gpu_enabled", rep.gpu_enabled, err) ||
+        (parsed->find("gpu_is_software") != nullptr && // older reports do not have it
+         !json_read_bool_strict(*parsed, "gpu_is_software", rep.gpu_is_software, err)) ||
         !json_read_f64_strict(*parsed, "requested_hours", rep.requested_hours, false, err) ||
         !json_read_f64_strict(*parsed, "simulated_hours", rep.simulated_hours, false, err) ||
         !json_read_u64_strict(*parsed, "total_ticks", rep.total_ticks, err) ||

@@ -5006,6 +5006,8 @@ int main(int argc, char** argv) {
         sr.backend = active_backend_name;
         sr.gpu_device_name = gpu_device_name;
         sr.gpu_enabled = (active_backend_name == "vulkan");
+        sr.gpu_is_software = hw_feature_report.selected_device.has_value() &&
+            rhi::vulkan_device_type_name(hw_feature_report.selected_device->device_type) == "cpu";
         sr.total_ticks = soak_cumulative_ticks;
         sr.simulated_hours = static_cast<double>(soak_cumulative_ticks) /
                              runtime::kGameplaySoakTicksPerHour60Hz;

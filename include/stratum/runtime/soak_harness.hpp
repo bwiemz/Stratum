@@ -147,6 +147,9 @@ struct GameplaySoakReport {
     std::string backend = "cpu";
     std::string gpu_device_name;
     bool gpu_enabled = false;
+    // A Vulkan device that runs on the CPU, such as llvmpipe. Its video memory is ordinary process memory, so the RSS gate
+    // leaves out the growth that the video memory gate already judges.
+    bool gpu_is_software = false;
     double requested_hours = 0.0;
     double simulated_hours = 0.0;
     uint64_t total_ticks = 0ULL;
