@@ -1837,7 +1837,8 @@ void VfxGraphInstance::step(float dt, Vec3 world_gravity, const VfxCollisionQuer
             rcfg.color_end = s.color_over_life.evaluate(1.0f);
             rcfg.blend_mode = s.blend_mode;
             rcfg.soft_fade_dist = effective_soft_fade_dist(rt);
-            if (s.enabled) {
+            // A live spawn rate of zero switches the stage off: the trail fades and gets no new points.
+            if (s.enabled && rt.live_override.spawn_rate_scale.value_or(1.0f) > 0.0f) {
                 rt.ribbon.step(origin_pos_, dt, rcfg);
             } else {
                 rt.ribbon.update_age_only(dt);

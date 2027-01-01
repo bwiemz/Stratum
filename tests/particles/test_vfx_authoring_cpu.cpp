@@ -425,6 +425,47 @@ STRATUM_TEST(vfx_hot_reload_and_safe_fallback) {
     g.clear();
 }
 
+// A live spawn rate of zero switches a stage off. A ribbon has no spawn rate of its own, but it must obey too.
+STRATUM_TEST(vfx_zero_spawn_rate_override_stops_a_ribbon) {
+    particles::VfxGraphInstance g;
+    STRATUM_EXPECT_TRUE(g.init(make_showcase_asset()).has_value());
+    float x = 0.0f;
+    const auto move = [&](int ticks) {
+        for (int t = 0; t < ticks; ++t) {
+            x += 0.1f;
+            g.set_origin(Vec3(x, 1.0f, 0.0f));
+            g.step(1.0f / 60.0f);
+        }
+    };
+    const auto points = [&] { return g.find_stage("slash_ribbon")->ribbon.point_count(); };
+    const auto set_scale = [&](float scale) {
+        particles::VfxStageOverride ov{};
+        ov.spawn_rate_scale = scale;
+        STRATUM_EXPECT_TRUE(g.set_stage_override("slash_ribbon", ov).has_value());
+    };
+
+    move(20);
+    const uint32_t drawn = points();
+    STRATUM_EXPECT_TRUE(drawn >= 2u);
+
+    // Off: no new points while the emitter moves on, and the old ones fade after their lifetime (0.8 s).
+    set_scale(0.0f);
+    move(10);
+    STRATUM_EXPECT_TRUE(points() <= drawn);
+    move(60);
+    STRATUM_EXPECT_EQ(points(), 0u);
+
+    // On again: the trail starts where the emitter is now and does not connect to where it was.
+    set_scale(1.0f);
+    const float restart_x = x;
+    move(10);
+    STRATUM_EXPECT_TRUE(points() >= 2u);
+    for (const particles::RibbonPoint& p : g.find_stage("slash_ribbon")->ribbon.points()) {
+        STRATUM_EXPECT_TRUE(p.position.x >= restart_x);
+    }
+    g.clear();
+}
+
 STRATUM_TEST(vfx_dependency_graph_cook_cli_and_mcp) {
     NvmeTempDir tmp("dep_cli_mcp");
     const fs::path proj = tmp.path / "proj";
