@@ -302,7 +302,8 @@ bool UiInputRouter::process_input(UiTree& tree, const platform::InputSystem& inp
             input.just_key_pressed(platform::scancode::kReturn) ||
             input.just_key_pressed(platform::scancode::kSpace) ||
             input.just_pressed(platform::ActionId::Jump) ||
-            input.just_pressed(platform::ActionId::Fire);
+            // A left click triggers Fire too, but it is for the widget under the pointer and was handled above.
+            (input.just_pressed(platform::ActionId::Fire) && !input.just_mouse_button_pressed(1u));
 
         const bool trig_cancel =
             input.just_key_pressed(platform::scancode::kEscape) ||
