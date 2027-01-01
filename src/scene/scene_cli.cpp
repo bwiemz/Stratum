@@ -3422,7 +3422,7 @@ int run_authoring_cli(int argc, char** argv) {
             "  set <scene.stscene> <entity> <key> <value>\n"
             "  remove <scene.stscene> <entity>\n"
             "  validate <scene.stscene>\n"
-            "  import <input.gltf|glb> [--out <dir>] [--as prefab|scene] [--name <Name>] [--compress none|bc1|bc3|bc5] [--json]\n"
+            "  import <input.gltf|glb> [--out <dir>] [--as prefab|scene|kit] [--name <Name>] [--compress none|bc1|bc3|bc5] [--json]\n"
             "  build <scene.stscene> [--out <dir>] [--deploy] [--target auto|linux|windows|macos|all]\n"
             "  deploy verify <bundle_dir> [--target auto|linux|windows|macos|all] [--smoke-frames N] [--backend auto|vulkan|opengl|software] [--relocate] [--json]\n");
         return 1;
@@ -3438,7 +3438,7 @@ int run_authoring_cli(int argc, char** argv) {
             "  set <scene.stscene> <entity> <key> <value>\n"
             "  remove <scene.stscene> <entity>\n"
             "  validate <scene.stscene>\n"
-            "  import <input.gltf|glb> [--out <dir>] [--as prefab|scene] [--name <Name>] [--compress none|bc1|bc3|bc5] [--json]\n"
+            "  import <input.gltf|glb> [--out <dir>] [--as prefab|scene|kit] [--name <Name>] [--compress none|bc1|bc3|bc5] [--json]\n"
             "  build <scene.stscene> [--out <dir>] [--deploy] [--target auto|linux|windows|macos|all]\n"
             "  deploy verify <bundle_dir> [--target auto|linux|windows|macos|all] [--smoke-frames N] [--backend auto|vulkan|opengl|software] [--relocate] [--json]\n");
         return 0;
@@ -4008,6 +4008,7 @@ int run_authoring_cli(int argc, char** argv) {
         bool json_out = false;
         bool diff_json = false;
         bool dry_run = false;
+        bool as_kit = false;
         std::string parse_err;
 
         // Pre-scan argv so `--json` or `--diff-json` formats flag/argument errors as JSON
@@ -4046,7 +4047,8 @@ int run_authoring_cli(int argc, char** argv) {
                 std::printf(
                     "Usage: stratum import <input.gltf|glb> [options]\n"
                     "  --out <dir>                       Output directory (default: input parent dir)\n"
-                    "  --as <prefab|scene>               Emit .stprefab (default) or standalone .stscene\n"
+                    "  --as <prefab|scene|kit>           Emit .stprefab (default), standalone .stscene, or a kit:\n"
+                    "                                    one .stprefab per top-level object, sharing meshes and textures\n"
                     "  --name <Name>                     Override imported asset/output base name\n"
                     "  --compress <none|bc1|bc3|bc5>     Block-compress cooked .sttex textures\n"
                     "  --max-size <N>                    Optional max texture dimension\n"
@@ -4067,8 +4069,10 @@ int run_authoring_cli(int argc, char** argv) {
                     opts.target = scene::GltfImportTarget::Prefab;
                 } else if (mode == "scene") {
                     opts.target = scene::GltfImportTarget::Scene;
+                } else if (mode == "kit") {
+                    as_kit = true;
                 } else {
-                    parse_err = "Invalid --as value (expected 'prefab' or 'scene'): " + std::string(mode);
+                    parse_err = "Invalid --as value (expected 'prefab', 'scene' or 'kit'): " + std::string(mode);
                     break;
                 }
             } else if (arg == "--name") {
@@ -4126,6 +4130,59 @@ int run_authoring_cli(int argc, char** argv) {
             if (json_out) emit_import_json_error(ErrorCode::InvalidArgument, msg);
             else std::fprintf(stderr, "%.*s\n", static_cast<int>(msg.size()), msg.data());
             return 1;
+        }
+
+        if (as_kit) {
+            if (dry_run || diff_json) {
+                const std::string msg = "--as kit cannot be combined with --dry-run or --diff-json";
+                if (json_out) emit_import_json_error(ErrorCode::InvalidArgument, msg);
+                else std::fprintf(stderr, "%s\n", msg.c_str());
+                return 1;
+            }
+            auto kit = scene::import_gltf_kit(input_path, opts);
+            if (!kit) {
+                if (json_out) emit_import_json_error(kit.error().code, kit.error().message);
+                else std::fprintf(stderr, "import failed: %s\n", kit.error().message.c_str());
+                return 1;
+            }
+            const auto f3 = [](Float3 v) {
+                scene::JsonValue a = scene::JsonValue::make_array();
+                for (const float c : {v.x, v.y, v.z}) a.push_back(scene::JsonValue(static_cast<double>(c)));
+                return a;
+            };
+            scene::JsonValue pieces = scene::JsonValue::make_array();
+            for (const scene::GltfKitPiece& p : kit->pieces) {
+                const Float3 size{p.bounds_max.x - p.bounds_min.x, p.bounds_max.y - p.bounds_min.y,
+                                  p.bounds_max.z - p.bounds_min.z};
+                if (!json_out) {
+                    std::printf("%-24s %6.2f x %6.2f x %6.2f m  %s\n", p.name.c_str(), static_cast<double>(size.x),
+                                static_cast<double>(size.y), static_cast<double>(size.z),
+                                p.prefab_path.generic_string().c_str());
+                    continue;
+                }
+                scene::JsonValue pj = scene::JsonValue::make_object();
+                pj.set("name", p.name);
+                pj.set("prefab", p.prefab_path.generic_string());
+                pj.set("entity_count", static_cast<uint64_t>(p.entity_count));
+                pj.set("size", f3(size));
+                pj.set("bounds_min", f3(p.bounds_min));
+                pj.set("bounds_max", f3(p.bounds_max));
+                pieces.push_back(std::move(pj));
+            }
+            if (json_out) {
+                scene::JsonValue root = scene::JsonValue::make_object();
+                root.set("ok", true);
+                root.set("target", "kit");
+                root.set("asset_name", kit->files.asset_name);
+                root.set("mesh_count", static_cast<uint64_t>(kit->files.mesh_count));
+                root.set("texture_count", static_cast<uint64_t>(kit->files.texture_count));
+                root.set("source_hash", std::format("{:016x}", kit->files.source_hash));
+                root.set("pieces", std::move(pieces));
+                const std::string dumped = scene::dump_json(root, 2);
+                std::fwrite(dumped.data(), 1, dumped.size(), stdout);
+                std::fputc('\n', stdout);
+            }
+            return 0;
         }
 
         if (dry_run) {

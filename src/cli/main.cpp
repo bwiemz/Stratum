@@ -86,7 +86,7 @@ void print_root_usage(FILE* stream, std::string_view argv0) {
         "  set <scene.stscene> <ent> <key> <val>  Modify an entity property\n"
         "  remove <scene.stscene> <entity>        Remove an entity from a .stscene file\n"
         "  validate <scene.stscene>               Validate scene schema and references\n"
-        "  import <file.gltf|glb> [--out <dir>] [--as prefab|scene] [--name <Name>]\n"
+        "  import <file.gltf|glb> [--out <dir>] [--as prefab|scene|kit] [--name <Name>]\n"
         "                         [--compress none|bc1|bc3|bc5] [--preserve-overrides] [--diff-json] [--json]\n"
         "                                         Import glTF/GLB into cooked .stmesh/.sttex + .stprefab/.stscene\n"
         "  export <scene.stscene> --out <file.glb> [--entities a,b] [--no-colliders] [--json]\n"

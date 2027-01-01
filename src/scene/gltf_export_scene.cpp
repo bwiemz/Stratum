@@ -296,11 +296,13 @@ Result<GltfExportResult> export_scene_to_glb(const scene::SceneDocument& input_d
 
     // 2. Deduplicated texture embedding helper
     std::unordered_map<std::string, int32_t> image_cache;
-    auto embed_texture_slot = [&](std::string_view uri, bool srgb, bool is_normal) -> int32_t {
+    // `least_metallic` raises the blue channel of an ORM texture to at least this value.
+    auto embed_texture_slot = [&](std::string_view uri, bool srgb, bool is_normal, float least_metallic = 0.0f) -> int32_t {
         if (!options.embed_textures || uri.empty() || uri.starts_with("vt://")) {
             return -1;
         }
-        const std::string key = std::format("{}|{}|{}", uri, srgb ? 1 : 0, is_normal ? 1 : 0);
+        const auto least_blue = static_cast<uint8_t>(std::lround(std::clamp(least_metallic, 0.0f, 1.0f) * 255.0f));
+        const std::string key = std::format("{}|{}|{}|{}", uri, srgb ? 1 : 0, is_normal ? 1 : 0, least_blue);
         if (auto it = image_cache.find(key); it != image_cache.end()) {
             return it->second;
         }
@@ -308,6 +310,11 @@ Result<GltfExportResult> export_scene_to_glb(const scene::SceneDocument& input_d
         if (!tex_res || tex_res->width == 0u || tex_res->height == 0u || tex_res->rgba8.empty()) {
             image_cache.emplace(key, -1);
             return -1;
+        }
+        if (least_blue > 0u) {
+            for (size_t i = 2; i < tex_res->rgba8.size(); i += 4u) {
+                tex_res->rgba8[i] = std::max(tex_res->rgba8[i], least_blue);
+            }
         }
         auto png_res = encode_png_rgba8(tex_res->rgba8, tex_res->width, tex_res->height);
         if (!png_res) {
@@ -407,7 +414,10 @@ Result<GltfExportResult> export_scene_to_glb(const scene::SceneDocument& input_d
             gm.normal_texture.image_index = embed_texture_slot(sm.normal_tex, false, true);
         }
         if (!sm.orm_tex.empty()) {
-            const int32_t orm_idx = embed_texture_slot(sm.orm_tex, false, false);
+            const int32_t orm_idx = embed_texture_slot(sm.orm_tex, false, false, sm.metallic);
+            // Stratum takes the larger of the material's metallic value and the texture, glTF their product. So the texture
+            // gets the larger value and the factor becomes 1.
+            if (orm_idx >= 0) gm.metallic_factor = 1.0f;
             gm.metallic_roughness_texture.image_index = orm_idx;
             gm.occlusion_texture.image_index = orm_idx;
             gm.occlusion_texture.strength = 1.0f;

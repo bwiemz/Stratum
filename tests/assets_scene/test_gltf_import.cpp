@@ -734,7 +734,7 @@ STRATUM_TEST(glb_full_scene_import_hierarchy_pbr_orm_cameras_lights) {
 
     // Verify Material 0 (MaskedMetal + KHR_materials_emissive_strength + ORM)
     STRATUM_EXPECT_TRUE(prim0->material.has_value());
-    STRATUM_EXPECT_NEAR(prim0->material->metallic, 0.7f, 1e-4f);
+    STRATUM_EXPECT_NEAR(prim0->material->metallic, 0.0f, 1e-4f); // the factor 0.7 is part of the ORM texture
     STRATUM_EXPECT_NEAR(prim0->material->roughness, 0.4f, 1e-4f);
     STRATUM_EXPECT_NEAR(prim0->material->emissive, 1.6f, 1e-4f); // 0.8 * 2.0
     STRATUM_EXPECT_TRUE((prim0->material->flags & stratum::assets::kMaterialFlagAlphaMask) != 0u);
@@ -749,7 +749,7 @@ STRATUM_TEST(glb_full_scene_import_hierarchy_pbr_orm_cameras_lights) {
     STRATUM_EXPECT_TRUE((prim1->material->flags & stratum::assets::kMaterialFlagAlphaBlend) != 0u);
     STRATUM_EXPECT_NEAR(prim1->material->albedo.w, 0.5f, 1e-4f);
 
-    // Inspect cooked ORM .sttex: MUST be linear 8x8 with [R~=192 (AO 128 @ strength 0.5), G=180, B=64, A=255]
+    // Inspect cooked ORM .sttex: MUST be linear 8x8 with [R~=192 (AO 128 @ strength 0.5), G=180, B=64 * 0.7, A=255]
     auto orm_tex = stratum::assets::load_sttex(out_dir / prim0->material->orm_tex);
     STRATUM_EXPECT_TRUE(orm_tex.has_value());
     if (orm_tex) {
@@ -759,7 +759,7 @@ STRATUM_TEST(glb_full_scene_import_hierarchy_pbr_orm_cameras_lights) {
         STRATUM_EXPECT_EQ(orm_tex->format, stratum::assets::TextureFormat::RGBA8);
         STRATUM_EXPECT_TRUE(std::abs(static_cast<int>(orm_tex->rgba8[0]) - 192) <= 1);
         STRATUM_EXPECT_EQ(orm_tex->rgba8[1], 180u);
-        STRATUM_EXPECT_EQ(orm_tex->rgba8[2], 64u);
+        STRATUM_EXPECT_EQ(orm_tex->rgba8[2], 45u);
         STRATUM_EXPECT_EQ(orm_tex->rgba8[3], 255u);
     }
 
@@ -926,6 +926,196 @@ STRATUM_TEST(gltf_external_bin_prefab_compression_skin_and_reimport_stability) {
         STRATUM_EXPECT_NEAR(resolved->expanded_doc.entities[0].material->roughness, 0.72f, 1e-4f);
     }
 
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+// glTF multiplies a metallic texture by the material's factor; the engine's shaders take the larger of the two. Blender
+// writes the factor 1 next to every texture, so without a conversion each textured import would become solid metal.
+STRATUM_TEST(metallic_texture_means_the_same_in_glb_and_engine) {
+    TempDir tmp("gltf_metal");
+    {
+        namespace sc = stratum::scene;
+        const std::vector<uint8_t> grey(4u * 4u * 3u, uint8_t{100u});
+        STRATUM_EXPECT_TRUE(stratum::assets::save_png_rgb24(tmp.path / "orm.png", grey, 4u, 4u).has_value());
+        sc::SceneDocument doc{};
+        doc.name = "Metal";
+        const std::array<std::pair<const char*, float>, 2> materials = {{{"FromTexture", 0.0f}, {"MostlyMetal", 0.9f}}};
+        for (const auto& [name, metallic] : materials) {
+            sc::SceneEntity e{};
+            e.id = sc::EntityId::from_path("Metal", name);
+            e.name = name;
+            e.mesh = "proc://cube";
+            sc::SceneMaterial m{};
+            m.metallic = metallic;
+            m.orm_tex = "orm.png";
+            e.material = m;
+            doc.entities.push_back(e);
+        }
+        STRATUM_EXPECT_TRUE(sc::save_stscene(tmp.path / "metal.stscene", doc).has_value());
+        sc::GltfExportOptions eopts{};
+        eopts.base_dir = tmp.path;
+        const fs::path glb = tmp.path / "metal.glb";
+        STRATUM_EXPECT_TRUE(sc::export_scene_to_glb(tmp.path / "metal.stscene", glb, eopts).has_value());
+
+        // Other programs multiply, so the factor must let the texture through
+        auto parsed = stratum::assets::load_gltf_scene(glb);
+        STRATUM_EXPECT_TRUE(parsed.has_value());
+        if (!parsed) return;
+        STRATUM_EXPECT_EQ(parsed->materials.size(), 2u);
+        for (const auto& m : parsed->materials) STRATUM_EXPECT_NEAR(m.metallic_factor, 1.0f, 1e-6f);
+
+        sc::GltfImportOptions opts{};
+        opts.out_dir = tmp.path / "back";
+        auto back = sc::import_gltf_asset(glb, opts);
+        STRATUM_EXPECT_TRUE(back.has_value());
+        if (!back) return;
+        auto prefab = sc::load_stprefab(back->output_path);
+        STRATUM_EXPECT_TRUE(prefab.has_value());
+        if (!prefab) return;
+        uint32_t checked = 0u;
+        for (const sc::SceneEntity& e : prefab->entities) {
+            if (!e.material) continue;
+            auto orm = stratum::assets::load_sttex(opts.out_dir / e.material->orm_tex);
+            STRATUM_EXPECT_TRUE(orm.has_value());
+            if (!orm) return;
+            // What the shader sees is unchanged: max(0, 100/255) and max(0.9, 100/255)
+            const float seen = std::max(e.material->metallic, static_cast<float>(orm->rgba8[2]) / 255.0f);
+            STRATUM_EXPECT_NEAR(seen, e.name.starts_with("MostlyMetal") ? 0.9f : 100.0f / 255.0f, 3e-3f);
+            STRATUM_EXPECT_EQ(orm->rgba8[1], 100u);
+            ++checked;
+        }
+        STRATUM_EXPECT_EQ(checked, 2u);
+    }
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(glb_kit_import_writes_one_prefab_per_object) {
+    TempDir tmp("gltf_kit");
+    {
+        namespace sc = stratum::scene;
+        const std::vector<uint8_t> pixels(4u * 4u * 3u, uint8_t{180u});
+        STRATUM_EXPECT_TRUE(stratum::assets::save_png_rgb24(tmp.path / "stone.png", pixels, 4u, 4u).has_value());
+
+        // A house with a door, turned and off to one side, and a wall, all of the same stone in different colours
+        const auto box = [](std::string name, std::string parent, stratum::Float3 pos, stratum::Float3 scale) {
+            sc::SceneEntity e{};
+            e.id = sc::EntityId::from_path("KitTest", name);
+            e.name = std::move(name);
+            e.parent = std::move(parent);
+            e.pos = pos;
+            e.scale = scale;
+            e.mesh = "proc://cube";
+            sc::SceneMaterial m{};
+            m.albedo_tex = "stone.png";
+            m.orm_tex = "stone.png";
+            m.albedo.x = pos.x < 0.0f ? 0.5f : 1.0f;
+            e.material = m;
+            return e;
+        };
+        sc::SceneDocument doc{};
+        doc.name = "TownKit";
+        doc.entities.push_back(box("House", "", {30.0f, 3.0f, -12.0f}, {8.0f, 6.0f, 5.0f}));
+        doc.entities.back().rot = {0.0f, 90.0f, 0.0f};
+        doc.entities.push_back(box("Door", "House", {0.0f, -0.3f, 0.55f}, {0.2f, 0.4f, 0.1f}));
+        doc.entities.push_back(box("Wall", "", {-20.0f, 2.0f, 0.0f}, {1.5f, 4.0f, 8.0f}));
+        const fs::path glb = tmp.path / "town.glb";
+        sc::GltfExportOptions eopts{};
+        eopts.base_dir = tmp.path;
+        STRATUM_EXPECT_TRUE(sc::save_stscene(tmp.path / "town.stscene", doc).has_value());
+        auto exported = sc::export_scene_to_glb(tmp.path / "town.stscene", glb, eopts);
+        STRATUM_EXPECT_TRUE(exported.has_value());
+        if (!exported) return;
+
+        sc::GltfImportOptions opts{};
+        opts.out_dir = tmp.path / "kit";
+        opts.asset_name = "Town";
+        auto kit = sc::import_gltf_kit(glb, opts);
+        STRATUM_EXPECT_TRUE(kit.has_value());
+        if (!kit) {
+            std::fprintf(stderr, "kit: %s\n", kit.error().message.c_str());
+            return;
+        }
+        STRATUM_EXPECT_EQ(kit->pieces.size(), 2u);
+        if (kit->pieces.size() != 2u) return;
+        STRATUM_EXPECT_FALSE(fs::exists(opts.out_dir / "Town.stprefab"));
+
+        std::unordered_map<std::string, std::string> first_files;
+        std::vector<std::string> stone;
+        std::vector<std::string> orm;
+        std::vector<float> reds;
+        for (const sc::GltfKitPiece& piece : kit->pieces) {
+            const bool house = piece.name == "House";
+            STRATUM_EXPECT_TRUE(house || piece.name == "Wall");
+            STRATUM_EXPECT_TRUE(piece.prefab_path == opts.out_dir / (piece.name + ".stprefab"));
+            // One piece cannot be imported again on its own, so its settings do not name the file with the whole kit
+            auto meta = stratum::assets::load_asset_meta(stratum::assets::meta_path_for(piece.prefab_path));
+            STRATUM_EXPECT_TRUE(meta.has_value() && meta->import_source_path.empty());
+            // Measured as the piece stands at its own origin: the house is turned, so its width and depth change places,
+            // and its door sticks out by half a metre on the side that now looks along +X.
+            const stratum::Float3 lo = house ? stratum::Float3{-2.5f, -3.0f, -4.0f} : stratum::Float3{-0.75f, -2.0f, -4.0f};
+            const stratum::Float3 hi = house ? stratum::Float3{3.0f, 3.0f, 4.0f} : stratum::Float3{0.75f, 2.0f, 4.0f};
+            STRATUM_EXPECT_NEAR(piece.bounds_min.x, lo.x, 1e-3f);
+            STRATUM_EXPECT_NEAR(piece.bounds_min.y, lo.y, 1e-3f);
+            STRATUM_EXPECT_NEAR(piece.bounds_min.z, lo.z, 1e-3f);
+            STRATUM_EXPECT_NEAR(piece.bounds_max.x, hi.x, 1e-3f);
+            STRATUM_EXPECT_NEAR(piece.bounds_max.y, hi.y, 1e-3f);
+            STRATUM_EXPECT_NEAR(piece.bounds_max.z, hi.z, 1e-3f);
+
+            auto prefab = sc::load_stprefab(piece.prefab_path);
+            STRATUM_EXPECT_TRUE(prefab.has_value());
+            if (!prefab) return;
+            STRATUM_EXPECT_EQ(prefab->entities.size(), house ? 2u : 1u);
+            for (const sc::SceneEntity& e : prefab->entities) {
+                if (e.parent.empty()) { // its place in the kit file is not part of the prefab
+                    STRATUM_EXPECT_NEAR(e.pos.x, 0.0f, 1e-6f);
+                    STRATUM_EXPECT_NEAR(e.pos.y, 0.0f, 1e-6f);
+                    STRATUM_EXPECT_NEAR(e.pos.z, 0.0f, 1e-6f);
+                }
+                STRATUM_EXPECT_TRUE(fs::is_regular_file(opts.out_dir / e.mesh));
+                STRATUM_EXPECT_TRUE(e.material.has_value());
+                if (e.material) {
+                    stone.push_back(e.material->albedo_tex);
+                    orm.push_back(e.material->orm_tex);
+                    reds.push_back(e.material->albedo.x);
+                }
+            }
+            std::ifstream in(piece.prefab_path, std::ios::binary);
+            first_files[piece.name] = std::string(std::istreambuf_iterator<char>(in), {});
+        }
+        STRATUM_EXPECT_EQ(stone.size(), 3u);
+        STRATUM_EXPECT_TRUE(!stone.empty() && !stone[0].empty());
+        STRATUM_EXPECT_TRUE(std::all_of(stone.begin(), stone.end(), [&](const std::string& s) { return s == stone[0]; }));
+        // The colours stay apart, the packed roughness texture is written once
+        STRATUM_EXPECT_EQ(std::count(reds.begin(), reds.end(), 0.5f), 1);
+        STRATUM_EXPECT_TRUE(!orm.empty() && !orm[0].empty());
+        STRATUM_EXPECT_TRUE(std::all_of(orm.begin(), orm.end(), [&](const std::string& s) { return s == orm[0]; }));
+
+        // Importing the same file again changes nothing, ids included
+        auto again = sc::import_gltf_kit(glb, opts);
+        STRATUM_EXPECT_TRUE(again.has_value());
+        if (!again) return;
+        for (const sc::GltfKitPiece& piece : again->pieces) {
+            std::ifstream in(piece.prefab_path, std::ios::binary);
+            STRATUM_EXPECT_TRUE(first_files[piece.name] == std::string(std::istreambuf_iterator<char>(in), {}));
+        }
+
+        // What a kit import cannot do is refused instead of ignored
+        sc::GltfImportOptions merge = opts;
+        merge.preserve_authored_overrides = true;
+        STRATUM_EXPECT_FALSE(sc::import_gltf_kit(glb, merge).has_value());
+        std::vector<std::string> args = {"stratum", "import", glb.string(), "--out", (tmp.path / "cli").string(),
+                                         "--as", "kit", "--name", "Town"};
+        const auto run = [](std::vector<std::string> a) {
+            std::vector<char*> argv;
+            for (std::string& s : a) argv.push_back(s.data());
+            return stratum::cli::run_authoring_cli(static_cast<int>(argv.size()), argv.data());
+        };
+        STRATUM_EXPECT_EQ(run(args), 0);
+        STRATUM_EXPECT_TRUE(fs::is_regular_file(tmp.path / "cli" / "House.stprefab"));
+        STRATUM_EXPECT_TRUE(fs::is_regular_file(tmp.path / "cli" / "Wall.stprefab"));
+        args.push_back("--dry-run");
+        STRATUM_EXPECT_TRUE(run(args) != 0);
+    }
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 

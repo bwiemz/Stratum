@@ -216,10 +216,13 @@ struct GltfSceneDocument {
 // Packs glTF occlusionTexture (R) + metallicRoughnessTexture (G=roughness, B=metallic) into one
 // linear RGBA8 Stratum ORM texture: [R=AO, G=Roughness, B=Metallic, A=255].
 // Resamples cleanly via bilinear filtering when occlusion and metallicRoughness have different sizes.
+// glTF multiplies the metallic texture by its factor, while Stratum's shaders take the larger of MaterialComponent::metallic
+// and ORM.B. So the factor goes into B here, and a material with a metallic texture must keep its own metallic value at 0.
 [[nodiscard]] Result<TextureData> pack_orm_texture(
     const TextureData* occlusion_tex,
     float occlusion_strength,
-    const TextureData* metallic_roughness_tex);
+    const TextureData* metallic_roughness_tex,
+    float metallic_factor = 1.0f);
 
 // Exact inverse of Quat::from_euler_xyz (intrinsic ZYX / extrinsic XYZ), returning degrees.
 [[nodiscard]] Float3 quat_to_euler_xyz_deg(Quat q) noexcept;
