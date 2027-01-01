@@ -262,6 +262,20 @@ struct FoliageBendInteract {
     Vec3 world_pos,
     std::span<const FoliageBendInteract> stamps) noexcept;
 
+// The ground area that the stamps can bend. Plants outside it can skip the two functions around it, which look at every
+// stamp; of the tens of thousands of plants in a world almost all are outside.
+struct FoliageBendArea {
+    float min_x = 1.0f;
+    float max_x = -1.0f; // Empty: contains nothing
+    float min_z = 1.0f;
+    float max_z = -1.0f;
+
+    [[nodiscard]] constexpr bool contains(Float3 pos) const noexcept {
+        return pos.x >= min_x && pos.x <= max_x && pos.z >= min_z && pos.z <= max_z;
+    }
+};
+[[nodiscard]] FoliageBendArea foliage_bend_area(std::span<const FoliageBendInteract> stamps) noexcept;
+
 // Applies deterministic interactive bend tilt + subtle trampling compression to `inst` in place
 // (keeping root position strictly pinned). Returns true if any non-zero bend was applied.
 [[nodiscard]] bool apply_foliage_bend_to_instance(

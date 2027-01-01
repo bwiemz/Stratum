@@ -930,6 +930,7 @@ Status FoliageRenderer::prepare_frame(
         const std::span<const terrain::FoliageBendInteract> active_bends =
             camera_relative ? std::span<const terrain::FoliageBendInteract>(frame_bends)
                             : std::span<const terrain::FoliageBendInteract>(bend_stamps_);
+        const terrain::FoliageBendArea bend_area = terrain::foliage_bend_area(active_bends);
 
         world.each<ecs::FoliageComponent>([&](ecs::Entity e, const ecs::FoliageComponent& fc) {
             if (!fc.visible) return;
@@ -1016,7 +1017,7 @@ Status FoliageRenderer::prepare_frame(
                             local_to_world(Vec3(inst.position), world_origin_m) + entity_world_delta;
                         safe_inst.position = world_to_local(inst_world, cam_world_m).to_float3();
                     }
-                    const bool was_bent = !active_bends.empty() &&
+                    const bool was_bent = bend_area.contains(safe_inst.position) &&
                         terrain::apply_foliage_bend_to_instance(safe_inst, active_bends);
 
                     GpuFoliageInstance gi{};

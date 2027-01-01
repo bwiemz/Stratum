@@ -1138,6 +1138,32 @@ void merge_foliage_deltas(FoliageBrushDelta& base, const FoliageBrushDelta& next
     }
 }
 
+namespace {
+
+bool can_bend(const FoliageBendInteract& st) noexcept {
+    return std::isfinite(st.pos.x) && std::isfinite(st.pos.y) && std::isfinite(st.pos.z) &&
+           std::isfinite(st.radius) && st.radius > 1e-4f &&
+           std::isfinite(st.strength) && st.strength > 1e-5f;
+}
+
+} // namespace
+
+FoliageBendArea foliage_bend_area(std::span<const FoliageBendInteract> stamps) noexcept {
+    FoliageBendArea area{};
+    bool empty = true;
+    for (const FoliageBendInteract& st : stamps) {
+        if (!can_bend(st)) continue;
+        // A little wider than the radius, so that rounding far from the origin never leaves out a plant at the edge
+        const float reach = st.radius * 1.001f + 1e-5f * std::max(std::abs(st.pos.x), std::abs(st.pos.z));
+        area.min_x = empty ? st.pos.x - reach : std::min(area.min_x, st.pos.x - reach);
+        area.max_x = empty ? st.pos.x + reach : std::max(area.max_x, st.pos.x + reach);
+        area.min_z = empty ? st.pos.z - reach : std::min(area.min_z, st.pos.z - reach);
+        area.max_z = empty ? st.pos.z + reach : std::max(area.max_z, st.pos.z + reach);
+        empty = false;
+    }
+    return area;
+}
+
 Vec3 evaluate_foliage_bend_vector(Vec3 world_pos,
                                   std::span<const FoliageBendInteract> stamps) noexcept {
     if (!is_finite_vec3(world_pos) || stamps.empty()) {
@@ -1146,9 +1172,7 @@ Vec3 evaluate_foliage_bend_vector(Vec3 world_pos,
     float accum_x = 0.0f;
     float accum_z = 0.0f;
     for (const FoliageBendInteract& st : stamps) {
-        if (!std::isfinite(st.pos.x) || !std::isfinite(st.pos.y) || !std::isfinite(st.pos.z) ||
-            !std::isfinite(st.radius) || st.radius <= 1e-4f ||
-            !std::isfinite(st.strength) || st.strength <= 1e-5f) {
+        if (!can_bend(st)) {
             continue;
         }
         const float dx = world_pos.x - st.pos.x;
