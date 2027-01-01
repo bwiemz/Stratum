@@ -3347,6 +3347,7 @@ Result<SceneDocument> load_stscene(const std::filesystem::path& path) {
     }
     std::ostringstream oss;
     oss << ifs.rdbuf();
+    ifs.close(); // on Windows, nobody can replace the file while it is open
     auto doc = parse_stscene(oss.str());
     if (!doc) {
         return std::unexpected(doc.error());
