@@ -1,5 +1,6 @@
 #include "stratum/assets/asset_cooker.hpp"
 #include "stratum/assets/dependency_graph.hpp"
+#include "stratum/assets/mesh.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
@@ -18,8 +19,10 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <map>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -64,6 +67,116 @@ struct CellPairHash {
         return static_cast<size_t>(h);
     }
 };
+
+// The outline of a town piece on the ground, and how far a point is from it. Own geometry on purpose: the generator
+// must not be checked with its own helpers.
+struct PieceOutline {
+    Float2 center{};
+    Float2 along_x{}; // direction of the piece's own x axis on the ground
+    Float2 along_z{}; // and of its own z axis
+    float half_x = 0.0f;
+    float half_z = 0.0f;
+
+    explicit PieceOutline(const SettlementSlot& s) {
+        const Quat q = Quat::from_axis_angle(Vec3::unit_y(), s.yaw_rad);
+        const Vec3 x = q.rotate(Vec3(1.0f, 0.0f, 0.0f));
+        const Vec3 z = q.rotate(Vec3(0.0f, 0.0f, 1.0f));
+        center = Float2{s.position.x, s.position.z};
+        along_x = Float2{x.x, x.z};
+        along_z = Float2{z.x, z.z};
+        half_x = s.size.x * 0.5f;
+        half_z = s.size.z * 0.5f;
+    }
+    [[nodiscard]] float distance_to(Float2 p) const {
+        const float dx = p.x - center.x;
+        const float dz = p.y - center.y;
+        const float u = std::max(0.0f, std::abs(dx * along_x.x + dz * along_x.y) - half_x);
+        const float v = std::max(0.0f, std::abs(dx * along_z.x + dz * along_z.y) - half_z);
+        return std::hypot(u, v);
+    }
+};
+
+// Calls fn(point, road) every quarter of a metre along every road.
+template <typename Fn>
+void walk_roads(const PcgEnvironmentResult& env, Fn&& fn) {
+    for (const CarvedSplineResult& road : env.carved_splines) {
+        if (road.kind != SplineKind::Road) continue;
+        for (size_t i = 0u; i + 1u < road.sampled_points.size(); ++i) {
+            const Float3 a = road.sampled_points[i];
+            const Float3 b = road.sampled_points[i + 1u];
+            const int steps = std::max(1, static_cast<int>(std::ceil(std::hypot(b.x - a.x, b.z - a.z) / 0.25f)));
+            for (int k = 0; k < steps; ++k) {
+                const float u = static_cast<float>(k) / static_cast<float>(steps);
+                fn(Float2{a.x + (b.x - a.x) * u, a.z + (b.z - a.z) * u}, road);
+            }
+        }
+    }
+}
+
+// Checks one town's wall: every piece follows the ring, nothing solid stands on a road, each road has a gate, and the
+// wall is closed everywhere else. Returns the number of gates.
+uint32_t check_town_wall(const PcgEnvironmentResult& env, const SettlementResult& town) {
+    std::vector<PieceOutline> ring; // walls and towers
+    std::vector<PieceOutline> gates;
+    float ring_radius = 0.0f;
+    uint32_t askew = 0u;
+    for (const SettlementSlot& s : town.slots) {
+        const bool gate = s.kind == SettlementSlotKind::Gate;
+        if (!gate && s.kind != SettlementSlotKind::WallSegment && s.kind != SettlementSlotKind::Watchtower) continue;
+        const PieceOutline o(s);
+        const float rx = o.center.x - town.center_xz.x;
+        const float rz = o.center.y - town.center_xz.y;
+        const float r = std::hypot(rx, rz);
+        // A piece's long side (its z axis) runs along the ring, so it is at a right angle to the line from the centre.
+        if (std::abs(rx * o.along_z.x + rz * o.along_z.y) > 0.01f * r) ++askew;
+        ring_radius = std::max(ring_radius, r);
+        (gate ? gates : ring).push_back(o);
+    }
+    STRATUM_EXPECT_EQ(askew, 0u);
+    STRATUM_EXPECT_TRUE(ring_radius > 0.0f);
+
+    uint32_t blocked_road_points = 0u;
+    for (const SettlementSlot& s : town.slots) {
+        if (s.kind != SettlementSlotKind::TownHall && s.kind != SettlementSlotKind::House &&
+            s.kind != SettlementSlotKind::WallSegment && s.kind != SettlementSlotKind::Watchtower) {
+            continue;
+        }
+        const PieceOutline o(s);
+        walk_roads(env, [&](Float2 p, const CarvedSplineResult& road) {
+            if (o.distance_to(p) < road.half_width_m) ++blocked_road_points;
+        });
+    }
+    STRATUM_EXPECT_EQ(blocked_road_points, 0u);
+
+    // Where a road passes the ring there must be a gate above it
+    uint32_t crossings_without_gate = 0u;
+    walk_roads(env, [&](Float2 p, const CarvedSplineResult&) {
+        const float r = std::hypot(p.x - town.center_xz.x, p.y - town.center_xz.y);
+        if (std::abs(r - ring_radius) > 0.2f) return;
+        if (std::none_of(gates.begin(), gates.end(), [&](const PieceOutline& g) { return g.distance_to(p) < 1.0f; })) {
+            ++crossings_without_gate;
+        }
+    });
+    STRATUM_EXPECT_EQ(crossings_without_gate, 0u);
+
+    // And everywhere else the wall has no hole a person could walk through
+    uint32_t holes = 0u;
+    const int steps = std::max(8, static_cast<int>(2.0f * kPi * ring_radius / 0.25f));
+    for (int i = 0; i < steps; ++i) {
+        const float a = 2.0f * kPi * static_cast<float>(i) / static_cast<float>(steps);
+        // The pieces are straight, so between its ends a piece lies a little inside the ring.
+        bool covered = false;
+        for (float inward = 0.0f; inward <= ring_radius * 0.1f + 0.5f && !covered; inward += 0.25f) {
+            const Float2 p{town.center_xz.x + std::cos(a) * (ring_radius - inward),
+                           town.center_xz.y + std::sin(a) * (ring_radius - inward)};
+            const auto hit = [&](const PieceOutline& o) { return o.distance_to(p) < 0.15f; };
+            covered = std::any_of(ring.begin(), ring.end(), hit) || std::any_of(gates.begin(), gates.end(), hit);
+        }
+        if (!covered) ++holes;
+    }
+    STRATUM_EXPECT_EQ(holes, 0u);
+    return static_cast<uint32_t>(gates.size());
+}
 
 STRATUM_TEST(pcg_determinism_and_seed_sensitivity) {
     {
@@ -234,6 +347,402 @@ STRATUM_TEST(pcg_settlement_flatness_and_zero_exclusion_overlap) {
         }
         STRATUM_EXPECT_EQ(height_mismatch, 0u);
         STRATUM_EXPECT_EQ(excl_overlap, 0u);
+    }
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(pcg_town_walls_follow_the_ring_and_open_for_roads) {
+    {
+        for (const uint64_t seed : {42015ULL, 7ULL}) {
+            auto env = generate_pcg_environment(make_pcg_preset_4x4km(seed));
+            STRATUM_EXPECT_TRUE(env.has_value());
+            if (!env) return;
+            STRATUM_EXPECT_EQ(env->settlements.size(), 2u);
+            // Two roads meet in Riverwatch: one goes through, one starts there. One road goes through MesaOutpost.
+            STRATUM_EXPECT_EQ(check_town_wall(*env, env->settlements[0]), 3u);
+            STRATUM_EXPECT_EQ(check_town_wall(*env, env->settlements[1]), 2u);
+        }
+
+        // A town without roads has a closed wall and no gate, at any size and number of pieces
+        PcgEnvironmentSpec lonely = make_pcg_preset_demo(555ULL);
+        lonely.splines.clear();
+        lonely.scatter_rules.clear();
+        lonely.settlements.resize(1u);
+        lonely.settlements[0].center_xz = Float2{0.0f, 0.0f};
+        for (const uint32_t pieces : {3u, 8u, 64u}) {
+            lonely.settlements[0].wall_segment_count = pieces;
+            auto env = generate_pcg_environment(lonely);
+            STRATUM_EXPECT_TRUE(env.has_value());
+            if (!env) return;
+            STRATUM_EXPECT_EQ(check_town_wall(*env, env->settlements[0]), 0u);
+        }
+
+        // No wall was asked for
+        lonely.settlements[0].wall_segment_count = 0u;
+        auto open = generate_pcg_environment(lonely);
+        STRATUM_EXPECT_TRUE(open.has_value());
+        if (!open) return;
+        for (const SettlementSlot& s : open->settlements[0].slots) {
+            STRATUM_EXPECT_TRUE(s.kind != SettlementSlotKind::WallSegment && s.kind != SettlementSlotKind::Gate &&
+                                s.kind != SettlementSlotKind::Watchtower);
+        }
+    }
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+// Writes a prefab with a mesh, a texture and a nested prefab into `dir`, each naming the next by relative path.
+void write_test_kit(const fs::path& dir) {
+    std::error_code ec;
+    fs::create_directories(dir / "kit" / "assets", ec);
+    STRATUM_EXPECT_TRUE(assets::save_stmesh(dir / "kit" / "assets" / "house.stmesh", assets::make_cube_mesh()).has_value());
+    STRATUM_EXPECT_TRUE(assets::save_stmesh(dir / "kit" / "assets" / "tree.stmesh", assets::make_cube_mesh()).has_value());
+    assets::TextureData tex{};
+    tex.width = 4u;
+    tex.height = 4u;
+    tex.rgba8.assign(4u * 4u * 4u, uint8_t{200u});
+    STRATUM_EXPECT_TRUE(assets::save_sttex(dir / "kit" / "assets" / "house.sttex", tex).has_value());
+    std::ofstream(dir / "kit" / "assets" / "house.sttex.stmeta") << "{}";
+    std::ofstream(dir / "kit" / "sign.stprefab") << "prefab \"Sign\" {\n  version: 2\n  entity \"Board\" {\n"
+        "    pos: [0, 1, 0], rot: [0, 0, 0], scale: [1, 1, 1]\n    mesh: \"assets/house.stmesh\"\n  }\n}\n";
+    std::ofstream(dir / "kit" / "house.stprefab") << "prefab \"House\" {\n  version: 2\n  entity \"Body\" {\n"
+        "    pos: [0, 3, 0], rot: [0, 0, 0], scale: [8, 6, 5]\n    mesh: \"assets/house.stmesh\"\n"
+        "    material: { albedo: [1, 1, 1], roughness: 0.8, metallic: 0, emissive: 0, albedo_tex: \"assets/house.sttex\" }\n  }\n"
+        "  prefab_instance \"HouseSign\" { prefab: \"sign.stprefab\", parent: \"Body\" }\n}\n";
+    std::ofstream(dir / "kit" / "wall.stprefab") << "prefab \"Wall\" {\n  version: 2\n  entity \"Body\" {\n"
+        "    pos: [0, 2, 0], rot: [0, 0, 0], scale: [1.5, 4, 8]\n    mesh: \"assets/house.stmesh\"\n  }\n}\n";
+}
+
+STRATUM_TEST(pcg_town_kit_replaces_boxes_with_models) {
+    TempDirGuard tmp("pcg_kit");
+    {
+        write_test_kit(tmp.path);
+        PcgEnvironmentSpec spec = make_pcg_preset_demo(555ULL);
+        const SettlementSpec plain = spec.settlements[0];
+        spec.settlements[0].kit = {
+            {SettlementSlotKind::House, "kit/house.stprefab", Float3{8.0f, 6.0f, 5.0f}},
+            {SettlementSlotKind::WallSegment, "kit/wall.stprefab", Float3{1.5f, 4.0f, 8.0f}},
+        };
+        STRATUM_EXPECT_TRUE(!spec.scatter_rules.empty());
+        spec.scatter_rules[0].mesh_uri = "kit/assets/tree.stmesh";
+        spec.scatter_rules[0].albedo_tex_uri = "kit/assets/house.sttex";
+
+        // The world file keeps the kit, and a town without one is written as before
+        auto parsed = parse_stpcg_json(serialize_stpcg_json(spec));
+        STRATUM_EXPECT_TRUE(parsed.has_value() && *parsed == spec);
+        PcgEnvironmentSpec no_kit = spec;
+        no_kit.settlements[0].kit.clear();
+        STRATUM_EXPECT_TRUE(serialize_stpcg_json(no_kit).find("\"kit\"") == std::string::npos);
+
+        // Kinds with a model use it, the others keep their boxes
+        auto env = generate_pcg_environment(spec);
+        STRATUM_EXPECT_TRUE(env.has_value());
+        if (!env) return;
+        const SettlementResult& town = env->settlements[0];
+        uint32_t houses = 0u;
+        uint32_t walls = 0u;
+        for (const SettlementSlot& s : town.slots) {
+            const bool has_model = s.kind == SettlementSlotKind::House || s.kind == SettlementSlotKind::WallSegment;
+            STRATUM_EXPECT_EQ(!s.prefab_uri.empty(), has_model);
+            if (!has_model) continue;
+            const Float3 grow{s.size.x / s.prefab_size.x, s.size.y / s.prefab_size.y, s.size.z / s.prefab_size.z};
+            STRATUM_EXPECT_NEAR(s.position.y - s.size.y * 0.5f, town.plateau_elevation_m, 1e-3f);
+            STRATUM_EXPECT_NEAR(grow.x, grow.y, 1e-4f);
+            if (s.kind == SettlementSlotKind::House) { // a house is not squeezed
+                ++houses;
+                STRATUM_EXPECT_NEAR(grow.x, grow.z, 1e-4f);
+                STRATUM_EXPECT_TRUE(grow.x > 0.9f && grow.x < 1.1f);
+            } else { // a wall keeps its thickness and height, and its length within reason
+                ++walls;
+                STRATUM_EXPECT_NEAR(grow.x, 1.0f, 1e-4f);
+                STRATUM_EXPECT_TRUE(grow.z > 0.6f && grow.z < 1.5f);
+            }
+        }
+        STRATUM_EXPECT_TRUE(houses > 3u); // its plaza has no room for the first stall, which must not stop the others
+        STRATUM_EXPECT_TRUE(walls > plain.wall_segment_count); // 8 m pieces instead of the coarse boxes
+        STRATUM_EXPECT_EQ(check_town_wall(*env, town), 2u);
+
+        // Every model of a kind gets its turn, although every fourth building is a stall, and a lantern faces the plaza
+        PcgEnvironmentSpec varied = spec;
+        varied.settlements[0].radius_m = 60.0f;
+        varied.settlements[0].plaza_radius_m = 16.0f;
+        varied.settlements[0].building_count = 16u;
+        varied.settlements[0].kit = {
+            {SettlementSlotKind::House, "kit/house.stprefab", Float3{8.0f, 6.0f, 5.0f}},
+            {SettlementSlotKind::House, "kit/wall.stprefab", Float3{8.0f, 6.0f, 5.0f}},
+            {SettlementSlotKind::MarketStall, "kit/house.stprefab", Float3{3.5f, 2.8f, 3.0f}},
+            {SettlementSlotKind::MarketStall, "kit/wall.stprefab", Float3{3.5f, 2.8f, 3.0f}},
+            {SettlementSlotKind::Lantern, "kit/sign.stprefab", Float3{0.5f, 3.6f, 0.5f}},
+        };
+        auto env_varied = generate_pcg_environment(varied);
+        STRATUM_EXPECT_TRUE(env_varied.has_value());
+        if (!env_varied) return;
+        std::map<std::pair<SettlementSlotKind, std::string>, uint32_t> used;
+        const SettlementSpec& vs = varied.settlements[0];
+        for (const SettlementSlot& s : env_varied->settlements[0].slots) {
+            ++used[{s.kind, s.prefab_uri}];
+            if (s.kind != SettlementSlotKind::Lantern) continue;
+            const Vec3 to_plaza = normalize(Vec3(vs.center_xz.x - s.position.x, 0.0f, vs.center_xz.y - s.position.z));
+            STRATUM_EXPECT_NEAR(std::sin(s.yaw_rad), to_plaza.x, 1e-3f); // where the model's +Z ends up
+            STRATUM_EXPECT_NEAR(std::cos(s.yaw_rad), to_plaza.z, 1e-3f);
+        }
+        for (const SettlementSlotKind kind : {SettlementSlotKind::House, SettlementSlotKind::MarketStall}) {
+            const uint32_t first = used[{kind, "kit/house.stprefab"}];
+            const uint32_t second = used[{kind, "kit/wall.stprefab"}];
+            STRATUM_EXPECT_TRUE(second > 0u && first >= second && first - second <= 1u);
+        }
+
+        // A different kit is a different world
+        PcgEnvironmentSpec other = spec;
+        other.settlements[0].kit[0].prefab = "kit/sign.stprefab";
+        auto env_other = generate_pcg_environment(other);
+        STRATUM_EXPECT_TRUE(env_other.has_value());
+        if (!env_other) return;
+        STRATUM_EXPECT_TRUE(env->hashes.combined_sha256 != env_other->hashes.combined_sha256);
+
+        // The baked world has every file it needs, so it still works after its source is gone
+        const fs::path world_dir = tmp.path / "baked";
+        PcgBakeOptions options{};
+        options.asset_dir = tmp.path;
+        auto bake = bake_pcg_streaming_cells(*env, world_dir, options);
+        STRATUM_EXPECT_TRUE(bake.has_value());
+        if (!bake) {
+            std::fprintf(stderr, "bake: %s\n", bake.error().message.c_str());
+            return;
+        }
+        STRATUM_EXPECT_EQ(bake->copied_asset_files, 6u); // three prefabs, two meshes, one texture
+        STRATUM_EXPECT_TRUE(fs::is_regular_file(world_dir / "kit" / "assets" / "house.sttex.stmeta"));
+        const fs::path moved = tmp.path / "moved";
+        std::error_code ec;
+        fs::rename(world_dir, moved, ec);
+        STRATUM_EXPECT_TRUE(!ec);
+        fs::remove_all(tmp.path / "kit", ec);
+
+        uint32_t instances = 0u;
+        uint32_t bodies = 0u;
+        uint32_t signs = 0u;
+        uint32_t trees = 0u;
+        for (const scene::WorldCellDesc& cell : bake->partition_manifest.cells) {
+            auto doc = scene::load_stscene(moved / cell.scene_path);
+            STRATUM_EXPECT_TRUE(doc.has_value());
+            if (!doc) return;
+            STRATUM_EXPECT_EQ(cell.entity_count, static_cast<uint32_t>(doc->entities.size() + doc->prefab_instances.size()));
+            instances += static_cast<uint32_t>(doc->prefab_instances.size());
+            auto expanded = scene::resolve_scene_prefabs(*doc, moved / "cells");
+            STRATUM_EXPECT_TRUE(expanded.has_value());
+            if (!expanded) {
+                std::fprintf(stderr, "resolve: %s\n", expanded.error().message.c_str());
+                return;
+            }
+            for (const scene::SceneEntity& e : expanded->expanded_doc.entities) {
+                if (e.mesh.find("house.stmesh") == std::string::npos) continue;
+                STRATUM_EXPECT_TRUE(fs::is_regular_file(moved / "cells" / e.mesh));
+                if (e.name.find("HouseSign") != std::string::npos) { // the nested prefab
+                    ++signs;
+                    continue;
+                }
+                ++bodies;
+                if (e.material && !e.material->albedo_tex.empty()) {
+                    STRATUM_EXPECT_TRUE(fs::is_regular_file(moved / "cells" / e.material->albedo_tex));
+                }
+            }
+            for (const scene::SceneEntity& e : doc->entities) {
+                if (!e.foliage) continue;
+                auto tile = terrain::FoliageData::load_stfoliage(moved / "cells" / e.foliage->foliage_uri);
+                STRATUM_EXPECT_TRUE(tile.has_value());
+                if (!tile || tile->layers().empty()) return;
+                const terrain::FoliageLayerDesc& desc = tile->layers()[0].desc;
+                STRATUM_EXPECT_TRUE(fs::is_regular_file(moved / "cells" / desc.mesh_uri));
+                STRATUM_EXPECT_TRUE(fs::is_regular_file(moved / "cells" / desc.albedo_tex_uri));
+                trees += static_cast<uint32_t>(tile->layers()[0].instances.size());
+            }
+        }
+        STRATUM_EXPECT_EQ(instances, houses + walls);
+        STRATUM_EXPECT_EQ(bodies, houses + walls);
+        STRATUM_EXPECT_EQ(signs, houses);
+        STRATUM_EXPECT_TRUE(trees > 0u);
+
+        // Packing and cooking find the kit through the world file
+        STRATUM_EXPECT_TRUE(save_stpcg(moved / "world.stpcg", spec).has_value());
+        auto refs = assets::extract_asset_file_references(moved / "world.stpcg");
+        STRATUM_EXPECT_TRUE(refs.has_value());
+        if (!refs) return;
+        std::vector<std::string> named;
+        for (const assets::AssetDependencyEdge& r : *refs) named.push_back(r.raw_uri);
+        std::sort(named.begin(), named.end());
+        STRATUM_EXPECT_TRUE(named == (std::vector<std::string>{"kit/assets/house.sttex", "kit/assets/tree.stmesh",
+                                                                "kit/house.stprefab", "kit/wall.stprefab"}));
+
+        // A missing model stops the bake and is named
+        auto missing = bake_pcg_streaming_cells(*env, tmp.path / "missing", options);
+        STRATUM_EXPECT_TRUE(!missing.has_value() && missing.error().message.find("kit/house.stprefab") != std::string::npos);
+
+        // Mistakes in a kit are refused
+        const auto refused = [&](auto&& change) {
+            PcgEnvironmentSpec bad = spec;
+            change(bad.settlements[0].kit[0]);
+            return !validate_pcg_spec(bad).has_value();
+        };
+        STRATUM_EXPECT_TRUE(refused([](SettlementKitPiece& p) { p.prefab = "../house.stprefab"; }));
+        STRATUM_EXPECT_TRUE(refused([](SettlementKitPiece& p) { p.prefab = "/kit/house.stprefab"; }));
+        STRATUM_EXPECT_TRUE(refused([](SettlementKitPiece& p) { p.prefab = "kit/house.glb"; }));
+        STRATUM_EXPECT_TRUE(refused([](SettlementKitPiece& p) { p.prefab.clear(); }));
+        STRATUM_EXPECT_TRUE(refused([](SettlementKitPiece& p) { p.size.y = 0.0f; }));
+        STRATUM_EXPECT_TRUE(refused([](SettlementKitPiece& p) { p.size.x = std::nanf(""); }));
+        STRATUM_EXPECT_TRUE(refused([](SettlementKitPiece& p) { p.kind = SettlementSlotKind::NpcSpawn; }));
+        PcgEnvironmentSpec outside = spec;
+        outside.scatter_rules[0].mesh_uri = "../tree.stmesh";
+        STRATUM_EXPECT_FALSE(validate_pcg_spec(outside).has_value());
+        const auto parses = [](std::string_view kit) {
+            return parse_stpcg_json(std::format("{{\"schema_version\": 1, \"settlements\": [{{\"name\": \"T\", \"kit\": {}}}]}}",
+                                                kit)).has_value();
+        };
+        STRATUM_EXPECT_TRUE(parses(R"([{"kind": "house", "prefab": "a.stprefab", "size": [1, 2, 3]}])"));
+        STRATUM_EXPECT_FALSE(parses(R"([{"kind": "castle", "prefab": "a.stprefab", "size": [1, 2, 3]}])"));
+        STRATUM_EXPECT_FALSE(parses(R"([{"kind": "house", "prefab": "a.stprefab", "size": [1, 2]}])"));
+        STRATUM_EXPECT_FALSE(parses(R"([{"kind": "house", "prefab": "a.stprefab"}])"));
+        STRATUM_EXPECT_FALSE(parses(R"([{"kind": "house", "prefab": "a.stprefab", "size": [1, 2, 3], "colour": "red"}])"));
+        STRATUM_EXPECT_FALSE(parses(R"({"kind": "house"})"));
+    }
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(pcg_distant_cells_keep_the_shape_of_the_land) {
+    TempDirGuard tmp("pcg_distant");
+    {
+        PcgEnvironmentSpec spec = make_pcg_preset_demo(77ULL);
+        spec.scatter_rules.clear();
+        auto env = generate_pcg_environment(spec);
+        STRATUM_EXPECT_TRUE(env.has_value());
+        if (!env) return;
+        auto bake = bake_pcg_streaming_cells(*env, tmp.path / "baked");
+        STRATUM_EXPECT_TRUE(bake.has_value());
+        if (!bake) return;
+        const float cell_size = spec.world_size_m / static_cast<float>(spec.partition.cells_x);
+        for (const scene::WorldCellDesc& cell : bake->partition_manifest.cells) {
+            STRATUM_EXPECT_TRUE(cell.hlod.enabled && !cell.hlod.mesh_uri.starts_with("proc://"));
+            auto mesh = assets::load_stmesh(tmp.path / "baked" / cell.hlod.mesh_uri);
+            STRATUM_EXPECT_TRUE(mesh.has_value());
+            if (!mesh) return;
+            STRATUM_EXPECT_NEAR(mesh->aabb_max.x - mesh->aabb_min.x, cell_size, 0.01f); // no gap to the next cell
+            STRATUM_EXPECT_NEAR(mesh->aabb_max.z - mesh->aabb_min.z, cell_size, 0.01f);
+            const auto place = [&](uint32_t vertex) {
+                const auto& p = mesh->vertices[vertex].pos;
+                return Vec3(cell.hlod.center) + Vec3(p[0], p[1], p[2]) * Vec3(cell.hlod.scale);
+            };
+            float land_area = 0.0f;
+            uint32_t not_on_land = 0u;
+            uint32_t facing_down = 0u;
+            for (size_t i = 0u; i + 2u < mesh->indices.size(); i += 3u) {
+                const Vec3 a = place(mesh->indices[i]);
+                const Vec3 b = place(mesh->indices[i + 1u]);
+                const Vec3 c = place(mesh->indices[i + 2u]);
+                const Vec3 normal = cross(b - a, c - a);
+                const Vec3 middle = (a + b + c) * (1.0f / 3.0f) - Vec3(cell.hlod.center);
+                if (std::abs(normal.y) < 1e-3f * length(normal)) { // the edge that hangs down shows its outer side
+                    facing_down += normal.x * middle.x + normal.z * middle.z < 0.0f ? 1u : 0u;
+                    continue;
+                }
+                facing_down += normal.y < 0.0f ? 1u : 0u;
+                land_area += normal.y * 0.5f;
+                for (const Vec3& p : {a, b, c}) {
+                    not_on_land += std::abs(p.y - env->terrain->sample_height(p.x, p.z)) > 0.05f ? 1u : 0u;
+                }
+            }
+            STRATUM_EXPECT_NEAR(land_area, cell_size * cell_size, cell_size);
+            STRATUM_EXPECT_EQ(not_on_land, 0u);
+            STRATUM_EXPECT_EQ(facing_down, 0u);
+        }
+    }
+    STRATUM_EXPECT_EQ(core::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(pcg_ground_pictures_reach_every_cell) {
+    TempDirGuard tmp("pcg_ground");
+    {
+        write_test_kit(tmp.path);
+        PcgEnvironmentSpec plain = make_pcg_preset_demo(555ULL);
+        plain.scatter_rules.clear();
+        STRATUM_EXPECT_TRUE(serialize_stpcg_json(plain).find("\"ground\"") == std::string::npos);
+        PcgEnvironmentSpec spec = plain;
+        spec.ground = {
+            {GroundKind::Grass, "kit/assets/house.sttex", 4.0f, Float3{0.9f, 1.0f, 0.8f}, 0.95f},
+            {GroundKind::Rock, "kit/assets/house.sttex", 7.0f, Float3{1.0f, 1.0f, 1.0f}, 0.8f},
+        };
+        auto parsed = parse_stpcg_json(serialize_stpcg_json(spec));
+        STRATUM_EXPECT_TRUE(parsed.has_value() && *parsed == spec);
+
+        auto env_plain = generate_pcg_environment(plain);
+        auto env = generate_pcg_environment(spec);
+        STRATUM_EXPECT_TRUE(env_plain.has_value() && env.has_value());
+        if (!env_plain || !env) return;
+        STRATUM_EXPECT_TRUE(env->hashes.combined_sha256 == env_plain->hashes.combined_sha256); // the land is the same
+        PcgBakeOptions options{};
+        options.asset_dir = tmp.path;
+        auto bake_plain = bake_pcg_streaming_cells(*env_plain, tmp.path / "plain", options);
+        auto bake = bake_pcg_streaming_cells(*env, tmp.path / "baked", options);
+        STRATUM_EXPECT_TRUE(bake_plain.has_value() && bake.has_value());
+        if (!bake_plain || !bake) return;
+        STRATUM_EXPECT_EQ(bake->copied_asset_files, 1u);
+
+        const auto& cells = bake->partition_manifest.cells;
+        const auto& plain_cells = bake_plain->partition_manifest.cells;
+        STRATUM_EXPECT_EQ(cells.size(), plain_cells.size());
+        if (cells.size() != plain_cells.size()) return;
+        const float cell_size = spec.world_size_m / static_cast<float>(spec.partition.cells_x);
+        for (size_t i = 0u; i < cells.size(); ++i) {
+            // Far away the land keeps its average colour and does not take the tint of the picture
+            STRATUM_EXPECT_TRUE(cells[i].hlod.albedo == plain_cells[i].hlod.albedo);
+            auto doc = scene::load_stscene(tmp.path / "baked" / cells[i].scene_path);
+            auto plain_doc = scene::load_stscene(tmp.path / "plain" / plain_cells[i].scene_path);
+            STRATUM_EXPECT_TRUE(doc.has_value() && plain_doc.has_value());
+            if (!doc || !plain_doc || doc->entities.empty() || plain_doc->entities.empty()) return;
+            STRATUM_EXPECT_TRUE(doc->entities[0].terrain.has_value() && plain_doc->entities[0].terrain.has_value());
+            if (!doc->entities[0].terrain || !plain_doc->entities[0].terrain) return;
+            const scene::SceneTerrain& land = *doc->entities[0].terrain;
+            const scene::SceneTerrain& before = *plain_doc->entities[0].terrain;
+            for (const size_t li : {0u, 2u}) {
+                STRATUM_EXPECT_TRUE(fs::is_regular_file(tmp.path / "baked" / "cells" / land.layer_albedo_uri[li]));
+                STRATUM_EXPECT_TRUE(before.layer_albedo_uri[li].empty());
+                STRATUM_EXPECT_NEAR(land.layer_tiling[li], std::round(land.layer_tiling[li]), 1e-4f); // no seam between cells
+            }
+            STRATUM_EXPECT_NEAR(land.layer_tiling[0], cell_size / 4.0f, 0.5f);
+            STRATUM_EXPECT_NEAR(land.layer_tiling[2], cell_size / 7.0f, 0.5f);
+            STRATUM_EXPECT_NEAR(land.layer_albedo[0].z, 0.8f, 1e-5f);
+            STRATUM_EXPECT_NEAR(land.layer_roughness[0], 0.95f, 1e-5f);
+            for (const size_t li : {1u, 3u}) { // kinds without a picture stay as they were
+                STRATUM_EXPECT_TRUE(land.layer_albedo_uri[li].empty());
+                STRATUM_EXPECT_TRUE(land.layer_albedo[li] == before.layer_albedo[li]);
+                STRATUM_EXPECT_TRUE(land.layer_tiling[li] == before.layer_tiling[li]);
+            }
+        }
+
+        STRATUM_EXPECT_TRUE(save_stpcg(tmp.path / "world.stpcg", spec).has_value());
+        auto refs = assets::extract_asset_file_references(tmp.path / "world.stpcg");
+        STRATUM_EXPECT_TRUE(refs.has_value() && !refs->empty() && refs->front().raw_uri == "kit/assets/house.sttex");
+
+        const auto refused = [&](auto&& change) {
+            PcgEnvironmentSpec bad = spec;
+            change(bad.ground[0]);
+            return !validate_pcg_spec(bad).has_value();
+        };
+        STRATUM_EXPECT_TRUE(refused([](GroundTextureSpec& g) { g.albedo_tex_uri = "../grass.sttex"; }));
+        STRATUM_EXPECT_TRUE(refused([](GroundTextureSpec& g) { g.albedo_tex_uri.clear(); }));
+        STRATUM_EXPECT_TRUE(refused([](GroundTextureSpec& g) { g.albedo_tex_uri = "proc://cube"; }));
+        STRATUM_EXPECT_TRUE(refused([](GroundTextureSpec& g) { g.tile_m = 0.0f; }));
+        STRATUM_EXPECT_TRUE(refused([](GroundTextureSpec& g) { g.tile_m = std::nanf(""); }));
+        STRATUM_EXPECT_TRUE(refused([](GroundTextureSpec& g) { g.tint.y = 1.5f; }));
+        STRATUM_EXPECT_TRUE(refused([](GroundTextureSpec& g) { g.roughness = -0.1f; }));
+        STRATUM_EXPECT_TRUE(refused([](GroundTextureSpec& g) { g.kind = GroundKind::Rock; })); // rock twice
+        const auto parses = [](std::string_view ground) {
+            return parse_stpcg_json(std::format("{{\"schema_version\": 1, \"ground\": {}}}", ground)).has_value();
+        };
+        STRATUM_EXPECT_TRUE(parses(R"([{"kind": "snow", "albedo_tex_uri": "a.sttex"}])"));
+        STRATUM_EXPECT_FALSE(parses(R"([{"kind": "lava", "albedo_tex_uri": "a.sttex"}])"));
+        STRATUM_EXPECT_FALSE(parses(R"([{"albedo_tex_uri": "a.sttex"}])"));
+        STRATUM_EXPECT_FALSE(parses(R"([{"kind": "snow"}])"));
+        STRATUM_EXPECT_FALSE(parses(R"([{"kind": "snow", "albedo_tex_uri": "a.sttex", "tint": [1, 1]}])"));
+        STRATUM_EXPECT_FALSE(parses(R"([{"kind": "snow", "albedo_tex_uri": "a.sttex", "size": 3}])"));
+        STRATUM_EXPECT_FALSE(parses(R"({"kind": "snow"})"));
     }
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }

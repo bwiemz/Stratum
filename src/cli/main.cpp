@@ -7815,7 +7815,9 @@ int cmd_pcg_generate(int argc, char** argv) {
                 const stratum::world::PcgEnvironmentResult& env = *gen_res;
                 std::optional<stratum::world::PcgBakeResult> bake_opt;
                 if (bake_cells) {
-                    auto bres = stratum::world::bake_pcg_streaming_cells(env, out_dir);
+                    stratum::world::PcgBakeOptions bake_options{};
+                    bake_options.asset_dir = spec_path.parent_path();
+                    auto bres = stratum::world::bake_pcg_streaming_cells(env, out_dir, bake_options);
                     if (!bres) {
                         err_code_out = "io_error";
                         err_msg_out = bres.error().message;

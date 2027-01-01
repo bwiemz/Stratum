@@ -1791,6 +1791,39 @@ Result<std::vector<AssetDependencyEdge>> extract_asset_file_references(
         if (const SpanJson* sj = j->find("scene"); sj && sj->kind == SpanJson::Kind::Object) {
             scan_stscene_or_prefab_json(*sj, {}, edges);
         }
+    } else if (ext == ".stpcg") {
+        StrictJsonParser parser(content, true);
+        auto j = parser.parse();
+        if (!j) {
+            return std::unexpected(make_error(
+                ErrorCode::ParseError,
+                "Failed parsing .stpcg world '" + file_path.string() + "': " + j.error().message));
+        }
+        const auto each = [](const SpanJson* arr, auto&& fn) {
+            if (!arr || arr->kind != SpanJson::Kind::Array) return;
+            for (size_t i = 0u; i < arr->aval.size(); ++i) {
+                if (arr->aval[i].kind == SpanJson::Kind::Object) fn(i, arr->aval[i]);
+            }
+        };
+        each(j->find("settlements"), [&](size_t si, const SpanJson& town) {
+            each(town.find("kit"), [&](size_t ki, const SpanJson& piece) {
+                if (const SpanJson* prefab = piece.find("prefab")) {
+                    push_json_edge_if_external(edges, std::format("settlements[{}].kit[{}].prefab", si, ki), *prefab);
+                }
+            });
+        });
+        each(j->find("ground"), [&](size_t gi, const SpanJson& ground) {
+            if (const SpanJson* uri = ground.find("albedo_tex_uri")) {
+                push_json_edge_if_external(edges, std::format("ground[{}].albedo_tex_uri", gi), *uri);
+            }
+        });
+        each(j->find("scatter_rules"), [&](size_t ri, const SpanJson& rule) {
+            for (const std::string_view field : {"mesh_uri", "albedo_tex_uri"}) {
+                if (const SpanJson* uri = rule.find(field)) {
+                    push_json_edge_if_external(edges, std::format("scatter_rules[{}].{}", ri, field), *uri);
+                }
+            }
+        });
     } else if (type == AssetType::Vfx || ext == ".stvfx") {
         StrictJsonParser parser(content, true);
         auto j = parser.parse();
