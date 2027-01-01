@@ -830,13 +830,25 @@ Result<std::vector<uint8_t>> decode_bc_mip(std::span<const uint8_t> bc_bytes,
 
 Result<TextureData> compress_texture_mipchain(const TextureData& src,
                                               const TextureImportSettings& settings) {
+    const TextureFormat target_fmt = compression_to_texture_format(settings.compression);
+    // Already as asked for, like the textures of an imported model: compressing them again would only lose quality
+    const uint32_t wanted_mips = settings.generate_mipmaps ? compute_mip_levels(src.width, src.height) : 1u;
+    if (src.is_block_compressed() && src.format == target_fmt && !settings.flip_y &&
+        (settings.max_size == 0u || std::max(src.width, src.height) <= settings.max_size) &&
+        src.mip_levels == wanted_mips && src.mips.size() == wanted_mips &&
+        src.compressed_data.size() == compute_mipchain_byte_size(src.width, src.height, wanted_mips, target_fmt)) {
+        TextureData same = src;
+        same.rgba8.clear();
+        same.srgb = target_fmt != TextureFormat::BC5 && !settings.is_normal_map && settings.srgb;
+        return same;
+    }
+
     auto pre_res = preprocess_texture(src, settings);
     if (!pre_res) {
         return std::unexpected(pre_res.error());
     }
     TextureData base = std::move(*pre_res);
 
-    const TextureFormat target_fmt = compression_to_texture_format(settings.compression);
     if (target_fmt == TextureFormat::RGBA8) {
         return base;
     }
