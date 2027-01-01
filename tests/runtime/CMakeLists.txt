@@ -84,7 +84,24 @@ if(TARGET stratum_cli)
     add_dependencies(test_soak_stability_cpu stratum_cli)
 endif()
 
+stratum_count_cpp_heap(test_soak_stability_cpu)
+
 add_test(NAME test_soak_stability_cpu COMMAND test_soak_stability_cpu)
+
+add_executable(test_real_time_pacer
+    test_real_time_pacer.cpp
+)
+
+target_compile_features(test_real_time_pacer PRIVATE cxx_std_23)
+
+target_link_libraries(test_real_time_pacer
+    PRIVATE
+        stratum_runtime_cpu
+)
+
+stratum_count_cpp_heap(test_real_time_pacer)
+
+add_test(NAME test_real_time_pacer COMMAND test_real_time_pacer)
 
 add_executable(test_streaming_stress_cpu
     test_streaming_stress_cpu.cpp
@@ -183,6 +200,8 @@ if(NOT STRATUM_NO_VULKAN)
         )
         add_dependencies(test_soak_stability_gpu stratum_cli)
     endif()
+
+    stratum_count_cpp_heap(test_soak_stability_gpu)
 
     add_test(NAME test_soak_stability_gpu COMMAND test_soak_stability_gpu)
 endif()

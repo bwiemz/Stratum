@@ -106,6 +106,7 @@ jobs:
           ctest --test-dir build-cpu -N | grep -q "test_plugin"
           ctest --test-dir build-cpu -N | grep -q "test_soak_stability"
           ctest --test-dir build-cpu -N | grep -q "test_soak_stability_cpu"
+          ctest --test-dir build-cpu -N | grep -q "test_real_time_pacer"
           ctest --test-dir build-cpu -N | grep -q "test_streaming_stress_cpu"
           ctest --test-dir build-cpu -N | grep -q "test_shader_cross_validation"
           ctest --test-dir build-cpu -N | grep -q "test_backend_maturity_cpu"
@@ -213,6 +214,7 @@ jobs:
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_plugin"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_stability"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_soak_stability_cpu"
+          ctest --preset "${{ matrix.preset }}" -N | grep -q "test_real_time_pacer"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_streaming_stress_cpu"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_shader_cross_validation"
           ctest --preset "${{ matrix.preset }}" -N | grep -q "test_backend_maturity_cpu"
@@ -731,6 +733,7 @@ jobs:
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_plugin" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_crash_reporter" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_soak_stability" || exit /b 1
+          ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_real_time_pacer" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_soak_stability_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_streaming_stress_cpu" || exit /b 1
           ctest --preset ${{ matrix.preset }} -N | findstr /C:"test_shader_cross_validation" || exit /b 1

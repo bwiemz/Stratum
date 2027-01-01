@@ -2,6 +2,7 @@ add_library(stratum_runtime_cpu STATIC
     fixed_step_clock.cpp
     gameplay_debugger.cpp
     input_buffer.cpp
+    real_time_pacer.cpp
     replay.cpp
     sequence_player.cpp
     simulation_save.cpp
