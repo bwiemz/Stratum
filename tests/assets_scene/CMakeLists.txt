@@ -272,6 +272,9 @@ target_compile_definitions(test_flagship_vertical_slice_cpu
 )
 
 add_test(NAME test_flagship_vertical_slice_cpu COMMAND test_flagship_vertical_slice_cpu)
+# It installs the SDK, builds the game and plays it ten times. Some CI machines run unoptimized world generation three
+# times slower than others and need over 180 s for the scripted part alone, so the usual limit of 240 s is too close.
+set_tests_properties(test_flagship_vertical_slice_cpu PROPERTIES TIMEOUT 480)
 
 add_executable(test_frontiers_player_mode
     test_frontiers_player_mode.cpp
