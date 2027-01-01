@@ -8,6 +8,7 @@
 #include "stratum/assets/mesh.hpp"
 #include "stratum/assets/texture.hpp"
 #include "stratum/audio/audio_system.hpp"
+#include "stratum/core/cpp_heap.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/ecs/components.hpp"
@@ -85,6 +86,24 @@ std::string format_double(double v, int prec = 2) {
     char buf[64]{};
     std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
     return std::string(buf);
+}
+
+// The part of the driver's growth that goes on during the whole run. A driver that recompiles shaders grows in one or two
+// jumps and then stays flat, in our recordings by over 100 MiB; objects the engine forgets to destroy pile up all the
+// time. Takes process and C++ heap memory in MiB, oldest first.
+double lasting_driver_growth_mib(std::span<const std::pair<double, double>> rss_and_heap) noexcept {
+    if (rss_and_heap.size() < 3u) return 0.0;
+    const size_t middle = rss_and_heap.size() / 2u;
+    double heap_peak = 0.0; // Memory the engine gave back can stay in the process; that is not the driver's
+    std::array<double, 3> driver{};
+    for (size_t i = 0u; i < rss_and_heap.size(); ++i) {
+        heap_peak = std::max(heap_peak, rss_and_heap[i].second);
+        const double rest = rss_and_heap[i].first - heap_peak;
+        if (i == 0u) driver[0] = rest;
+        if (i == middle) driver[1] = rest;
+        if (i + 1u == rss_and_heap.size()) driver[2] = rest;
+    }
+    return 2.0 * std::max(0.0, std::min(driver[1] - driver[0], driver[2] - driver[1]));
 }
 
 } // namespace
@@ -292,6 +311,7 @@ void SoakAnalyzer::record_sample(uint32_t frame,
     s.frame = frame;
     s.rss_bytes = pm.rss_bytes;
     s.peak_rss_bytes = pm.peak_rss_bytes;
+    s.cpp_heap_bytes = core::query_cpp_heap_bytes().value_or(0ULL);
     s.tracked_live_bytes = MemoryTracker::total_live_bytes();
     s.tracked_peak_bytes = MemoryTracker::total_peak_bytes();
     s.vram_used_bytes = vram_used_bytes;
@@ -498,7 +518,44 @@ SoakReport SoakAnalyzer::finalize(uint64_t leaked_bytes_after_teardown) const {
 
     double gated_rss_growth_mb = rep.rss_growth_mb;
     double gated_rss_slope_kb_per_1k = rep.rss_slope_kb_per_1k_frames;
-    if (raw_rss_exceeded && config_.check_vram && post.size() >= 8u && rep.violations.empty()) {
+    double gated_slope_std_error = rep.rss_slope_std_error_kb_per_1k;
+    std::string gated_name = "rss";
+
+    // With the engine's own heap measured there is nothing to estimate: it gets the limits, the driver gets its own.
+    // Mesa's drivers allocate through the same C++ allocator. For its hardware drivers that share is small and counts as
+    // the engine's. Its software GPU keeps its compiled shaders there, 20 times what the engine holds, so the count
+    // cannot tell them apart.
+    rep.cpp_heap_measured = config_.check_vram && !config_.gpu_is_software && post.size() >= 2u &&
+        std::ranges::all_of(post, [](const SoakSample* s) { return s->cpp_heap_bytes > 0ULL; });
+    if (rep.cpp_heap_measured) {
+        std::vector<std::pair<double, double>> heap_pts;
+        heap_pts.reserve(post.size());
+        std::vector<std::pair<double, double>> rss_and_heap;
+        rss_and_heap.reserve(post.size());
+        for (const SoakSample* s : post) {
+            heap_pts.emplace_back(static_cast<double>(s->frame), static_cast<double>(s->cpp_heap_bytes));
+            rss_and_heap.emplace_back(static_cast<double>(s->rss_bytes) / kBytesPerMiB,
+                                      static_cast<double>(s->cpp_heap_bytes) / kBytesPerMiB);
+        }
+        rep.cpp_heap_growth_mb = (heap_pts.back().second - heap_pts.front().second) / kBytesPerMiB;
+        rep.cpp_heap_slope_kb_per_1k_frames = compute_ols_slope_kb_per_1k_frames(heap_pts, &gated_slope_std_error);
+        rep.driver_rss_growth_mb = rep.rss_growth_mb - std::max(0.0, rep.cpp_heap_growth_mb);
+        rep.driver_rss_lasting_growth_mb = lasting_driver_growth_mib(rss_and_heap);
+        gated_rss_growth_mb = rep.cpp_heap_growth_mb;
+        gated_rss_slope_kb_per_1k = rep.cpp_heap_slope_kb_per_1k_frames;
+        gated_name = "cpp_heap";
+        if (config_.max_rss_growth_mb > 0.0 && config_.max_driver_rss_growth_mb > 0.0 &&
+            rep.driver_rss_growth_mb > config_.max_driver_rss_growth_mb) {
+            rep.violations.push_back(
+                "driver_rss_growth_mb=" + format_double(rep.driver_rss_growth_mb, 3) +
+                " exceeds max_driver_rss_growth_mb=" + format_double(config_.max_driver_rss_growth_mb, 3));
+        } else if (config_.max_rss_growth_mb > 0.0 && rep.driver_rss_lasting_growth_mb > config_.max_rss_growth_mb) {
+            rep.violations.push_back(
+                "driver_rss_lasting_growth_mb=" + format_double(rep.driver_rss_lasting_growth_mb, 3) +
+                " (memory outside the C++ heap grew in both halves) exceeds max_rss_growth_mb=" +
+                format_double(config_.max_rss_growth_mb, 3));
+        }
+    } else if (raw_rss_exceeded && config_.check_vram && post.size() >= 8u && rep.violations.empty()) {
         constexpr double kMinDriverStepBytes = 4.0 * kBytesPerMiB;
         constexpr double kMaxDriverStepBytes = 88.0 * kBytesPerMiB;
         constexpr double kMaxSecondaryStepBytes = 16.0 * kBytesPerMiB;
@@ -646,20 +703,28 @@ SoakReport SoakAnalyzer::finalize(uint64_t leaked_bytes_after_teardown) const {
 
     if (config_.max_rss_growth_mb > 0.0 && gated_rss_growth_mb > config_.max_rss_growth_mb) {
         rep.violations.push_back(
-            "rss_growth_mb=" + format_double(rep.rss_growth_mb, 3) +
+            gated_name + "_growth_mb=" +
+            format_double(rep.cpp_heap_measured ? rep.cpp_heap_growth_mb : rep.rss_growth_mb, 3) +
             " exceeds max_rss_growth_mb=" + format_double(config_.max_rss_growth_mb, 3));
     }
     // The OS moves RSS by 1 to 2 MiB between samples. Over a short run that noise alone fits a slope far above
     // the limit, so the slope must exceed it with 95% confidence. The allowance never exceeds what such noise can
     // cause: a leak that arrives in steps also scatters around the line and must not excuse itself. Long runs have
     // a negligible allowance; growth and tracked memory are always judged exactly.
-    const double rss_slope_error =
-        std::min(rep.rss_slope_std_error_kb_per_1k, rss_noise_slope_error_kb_per_1k(post));
+    // A handful of samples cannot show how far RSS scatters: two runs without a leak grew by 3 to 4 MiB along a nearly
+    // straight line. With three to seven samples the known RSS noise is used instead, so such a short run finds only
+    // large leaks. Two samples get no allowance. The counted heap is exact and always keeps its own, smaller one.
+    constexpr size_t kMinSamplesForScatter = 8u;
+    const double rss_noise_error = rss_noise_slope_error_kb_per_1k(post);
+    const double rss_slope_error = !rep.cpp_heap_measured && post.size() < kMinSamplesForScatter
+        ? rss_noise_error : std::min(gated_slope_std_error, rss_noise_error);
     const double rss_slope_lower_bound =
         gated_rss_slope_kb_per_1k - slope_confidence_factor(post.size()) * rss_slope_error;
     if (config_.max_rss_slope_kb_per_1k > 0.0 && rss_slope_lower_bound > config_.max_rss_slope_kb_per_1k) {
         rep.violations.push_back(
-            "rss_slope_kb_per_1k_frames=" + format_double(rep.rss_slope_kb_per_1k_frames, 2) +
+            gated_name + "_slope_kb_per_1k_frames=" +
+            format_double(rep.cpp_heap_measured ? rep.cpp_heap_slope_kb_per_1k_frames
+                                                : rep.rss_slope_kb_per_1k_frames, 2) +
             " exceeds max_rss_slope_kb_per_1k=" + format_double(config_.max_rss_slope_kb_per_1k, 2));
     }
 
@@ -1455,6 +1520,12 @@ scene::JsonValue soak_report_to_json(const SoakReport& report) {
     root.set("rss_driver_step_mb", report.rss_driver_step_mb);
     root.set("rss_steady_growth_mb", report.rss_steady_growth_mb);
     root.set("rss_steady_slope_kb_per_1k_frames", report.rss_steady_slope_kb_per_1k_frames);
+    if (report.cpp_heap_measured) {
+        root.set("cpp_heap_growth_mb", report.cpp_heap_growth_mb);
+        root.set("cpp_heap_slope_kb_per_1k_frames", report.cpp_heap_slope_kb_per_1k_frames);
+        root.set("driver_rss_growth_mb", report.driver_rss_growth_mb);
+        root.set("driver_rss_lasting_growth_mb", report.driver_rss_lasting_growth_mb);
+    }
 
     root.set("warmup_tracked_kb", report.warmup_tracked_kb);
     root.set("final_tracked_kb", report.final_tracked_kb);
@@ -2577,6 +2648,9 @@ SoakDriftMetrics compute_gameplay_soak_drift(
     const size_t n = post.size();
     const size_t win = (n >= 8u) ? 3u : ((n >= 4u) ? 2u : 1u);
 
+    d.cpp_heap_measured = std::ranges::all_of(post, [](const SoakSamplePoint* s) { return s->cpp_heap_mib > 0.0; });
+    double early_heap_sum = 0.0;
+    double late_heap_sum = 0.0;
     double early_rss_sum = 0.0;
     double late_rss_sum = 0.0;
     double early_trk_sum = 0.0;
@@ -2597,6 +2671,8 @@ SoakDriftMetrics compute_gameplay_soak_drift(
         const SoakSamplePoint* ls = post[n - win + i];
         early_rss_sum += es->rss_mib;
         late_rss_sum += ls->rss_mib;
+        early_heap_sum += es->cpp_heap_mib;
+        late_heap_sum += ls->cpp_heap_mib;
         early_trk_sum += static_cast<double>(es->tracked_live_bytes) / kMiB;
         late_trk_sum += static_cast<double>(ls->tracked_live_bytes) / kMiB;
         early_vram_sum += es->vram_used_mib;
@@ -2611,6 +2687,15 @@ SoakDriftMetrics compute_gameplay_soak_drift(
     d.early_rss_mib = early_rss_sum * inv_win;
     d.late_rss_mib = late_rss_sum * inv_win;
     d.rss_drift_mib = d.late_rss_mib - d.early_rss_mib;
+    if (d.cpp_heap_measured) {
+        d.early_cpp_heap_mib = early_heap_sum * inv_win;
+        d.late_cpp_heap_mib = late_heap_sum * inv_win;
+        d.cpp_heap_drift_mib = d.late_cpp_heap_mib - d.early_cpp_heap_mib;
+        std::vector<std::pair<double, double>> rss_and_heap;
+        rss_and_heap.reserve(n);
+        for (const SoakSamplePoint* s : post) rss_and_heap.emplace_back(s->rss_mib, s->cpp_heap_mib);
+        d.driver_rss_lasting_growth_mib = test::lasting_driver_growth_mib(rss_and_heap);
+    }
 
     d.early_tracked_mib = early_trk_sum * inv_win;
     d.late_tracked_mib = late_trk_sum * inv_win;
@@ -2640,7 +2725,8 @@ SoakDriftMetrics compute_gameplay_soak_drift(
 
     // For live GPU runs only, transparently identify a one-time localized Vulkan driver
     // shader-PGO working-set jump (4..88 MiB, >= 75% of total positive rise) when all
-    // engine-tracked CPU memory, VRAM, and teardown leaks are clean.
+    // engine-tracked CPU memory, VRAM, and teardown leaks are clean. The gates do not use it
+    // for a hardware GPU when the engine's own heap was counted.
     if (gpu_enabled && max_rss_drift_mib > 0.0 && d.rss_drift_mib > max_rss_drift_mib &&
         n >= 8u && leaked_bytes_after_teardown == 0ULL &&
         d.tracked_drift_mib <= 1.0 && d.vram_drift_mib <= 16.0) {
@@ -2674,6 +2760,13 @@ SoakDriftMetrics compute_gameplay_soak_drift(
 }
 
 void evaluate_gameplay_soak_gates(GameplaySoakReport& report, const GameplaySoakConfig& config) {
+    if (!report.runtime_error.empty()) {
+        report.violations.push_back(
+            "runtime_error after " + std::to_string(report.total_ticks) + " ticks: " + report.runtime_error);
+    } else if (!report.completed && !report.aborted_catastrophic_rss) {
+        report.violations.push_back("incomplete_run: ended after " + std::to_string(report.total_ticks) + " ticks");
+    }
+
     if (report.aborted_catastrophic_rss) {
         report.violations.push_back(
             "catastrophic_rss_abort: RSS exceeded limit " +
@@ -2726,7 +2819,28 @@ void evaluate_gameplay_soak_gates(GameplaySoakReport& report, const GameplaySoak
             ? std::max(0.0, report.drift.vram_drift_mib) : 0.0;
     const double effective_rss_drift =
         report.drift.rss_drift_mib - report.drift.rss_driver_step_mib - video_memory_in_rss;
-    if (config.max_rss_drift_mib > 0.0 && effective_rss_drift > config.max_rss_drift_mib) {
+    // A hardware driver allocates in this process. With the engine's own heap measured, each side gets its own limit.
+    const bool driver_memory_separate = report.gpu_enabled && !report.gpu_is_software && report.drift.cpp_heap_measured;
+    if (driver_memory_separate) {
+        const double driver_drift = report.drift.rss_drift_mib - std::max(0.0, report.drift.cpp_heap_drift_mib);
+        if (config.max_rss_drift_mib > 0.0 && report.drift.cpp_heap_drift_mib > config.max_rss_drift_mib) {
+            report.violations.push_back(
+                "cpp_heap_drift_mib=" + fmt_f64(report.drift.cpp_heap_drift_mib, 3) +
+                " exceeds max_rss_drift_mib=" + fmt_f64(config.max_rss_drift_mib, 3));
+        }
+        if (config.max_rss_drift_mib > 0.0 && config.max_driver_rss_drift_mib > 0.0 &&
+            driver_drift > config.max_driver_rss_drift_mib) {
+            report.violations.push_back(
+                "driver_rss_drift_mib=" + fmt_f64(driver_drift, 3) +
+                " exceeds max_driver_rss_drift_mib=" + fmt_f64(config.max_driver_rss_drift_mib, 3));
+        } else if (config.max_rss_drift_mib > 0.0 &&
+                   report.drift.driver_rss_lasting_growth_mib > config.max_rss_drift_mib) {
+            report.violations.push_back(
+                "driver_rss_lasting_growth_mib=" + fmt_f64(report.drift.driver_rss_lasting_growth_mib, 3) +
+                " (memory outside the C++ heap grew in both halves) exceeds max_rss_drift_mib=" +
+                fmt_f64(config.max_rss_drift_mib, 3));
+        }
+    } else if (config.max_rss_drift_mib > 0.0 && effective_rss_drift > config.max_rss_drift_mib) {
         report.violations.push_back(
             "rss_drift_mib=" + fmt_f64(report.drift.rss_drift_mib, 3) +
             (video_memory_in_rss > 0.0 ? " (" + fmt_f64(video_memory_in_rss, 3) + " of it video memory)" : std::string()) +
@@ -2753,7 +2867,11 @@ void evaluate_gameplay_soak_gates(GameplaySoakReport& report, const GameplaySoak
     const bool p99_rise_exceeds_noise =
         config.max_p99_ratio < 1.0 ||
         report.drift.late_p99_tick_ms > report.drift.early_p99_tick_ms + p99_noise_allowance_ms(report.samples);
-    if (config.max_p99_ratio > 0.0 &&
+    // In a real-time run the GPU and CPU lower their clocks between frames, which changes short frame times several
+    // times over. A slowdown matters there once it uses up half of the frame's time.
+    const bool p99_matters = !report.real_time.enabled || report.real_time.target_hz <= 0.0 ||
+        report.drift.late_p99_tick_ms > 500.0 / report.real_time.target_hz;
+    if (config.max_p99_ratio > 0.0 && p99_matters &&
         (report.drift.early_p99_tick_ms > 0.0 || report.drift.late_p99_tick_ms > 1e-6) &&
         report.drift.p99_degradation_ratio > config.max_p99_ratio && p99_rise_exceeds_noise) {
         report.violations.push_back(
@@ -2763,7 +2881,121 @@ void evaluate_gameplay_soak_gates(GameplaySoakReport& report, const GameplaySoak
             "ms) exceeds max_p99_ratio=" + fmt_f64(config.max_p99_ratio, 3));
     }
 
+    if (const SoakRealTimeMetrics& rt = report.real_time; rt.enabled) {
+        if (rt.frames.frames == 0ULL) {
+            report.violations.push_back("real_time_frames=0 (no frame was measured after the warm-up)");
+        }
+        if (config.max_late_frame_pct > 0.0 && rt.late_frame_pct > config.max_late_frame_pct) {
+            report.violations.push_back(
+                "late_frame_pct=" + fmt_f64(rt.late_frame_pct, 3) + " (" + std::to_string(rt.frames.late_frames) +
+                " of " + std::to_string(rt.frames.frames) + ") exceeds max_late_frame_pct=" +
+                fmt_f64(config.max_late_frame_pct, 3));
+        }
+        if (config.max_longest_frame_ms > 0.0 && rt.frames.longest_frame_ms > config.max_longest_frame_ms) {
+            report.violations.push_back(
+                "longest_frame_ms=" + fmt_f64(rt.frames.longest_frame_ms, 2) +
+                " exceeds max_longest_frame_ms=" + fmt_f64(config.max_longest_frame_ms, 2));
+        }
+        if (config.max_late_frame_pct > 0.0 && rt.slow_gpu_frame_pct > config.max_late_frame_pct) {
+            report.violations.push_back(
+                "slow_gpu_frame_pct=" + fmt_f64(rt.slow_gpu_frame_pct, 3) + " (" +
+                std::to_string(rt.frames.slow_gpu_frames) + " of " + std::to_string(rt.frames.gpu_frames) +
+                ") exceeds max_late_frame_pct=" + fmt_f64(config.max_late_frame_pct, 3));
+        }
+        if (config.max_longest_frame_ms > 0.0 && rt.frames.longest_gpu_frame_ms > config.max_longest_frame_ms) {
+            report.violations.push_back(
+                "longest_gpu_frame_ms=" + fmt_f64(rt.frames.longest_gpu_frame_ms, 2) +
+                " exceeds max_longest_frame_ms=" + fmt_f64(config.max_longest_frame_ms, 2));
+        }
+        if (config.max_lost_time_pct > 0.0 && rt.lost_time_pct > config.max_lost_time_pct) {
+            report.violations.push_back(
+                "lost_time_pct=" + fmt_f64(rt.lost_time_pct, 3) +
+                " exceeds max_lost_time_pct=" + fmt_f64(config.max_lost_time_pct, 3));
+        }
+        if (config.max_rss_growth_mib_per_hour > 0.0 && rt.rss_growth_judged &&
+            rt.rss_growth_mib_per_hour > config.max_rss_growth_mib_per_hour) {
+            report.violations.push_back(
+                "rss_growth_mib_per_hour=" + fmt_f64(rt.rss_growth_mib_per_hour, 3) +
+                " in the second half exceeds max_rss_growth_mib_per_hour=" +
+                fmt_f64(config.max_rss_growth_mib_per_hour, 3));
+        }
+        if (config.max_rss_growth_mib_per_hour > 0.0 && rt.rss_growth_judged &&
+            rt.cpp_heap_growth_mib_per_hour > config.max_rss_growth_mib_per_hour) {
+            report.violations.push_back(
+                "cpp_heap_growth_mib_per_hour=" + fmt_f64(rt.cpp_heap_growth_mib_per_hour, 3) +
+                " in the second half exceeds max_rss_growth_mib_per_hour=" +
+                fmt_f64(config.max_rss_growth_mib_per_hour, 3));
+        }
+    }
+
     report.passed = report.violations.empty();
+}
+
+uint32_t real_time_ticks_per_frame(uint32_t render_every_n_ticks) noexcept {
+    return render_every_n_ticks >= 1u && render_every_n_ticks <= 6u ? render_every_n_ticks : 1u;
+}
+
+SoakRealTimeMetrics compute_soak_real_time_metrics(
+    const RealTimeStats& frames,
+    double target_hz,
+    std::span<const SoakSamplePoint> samples,
+    uint64_t warmup_ticks,
+    uint32_t ticks_per_frame) {
+    SoakRealTimeMetrics m{};
+    m.enabled = true;
+    m.target_hz = target_hz;
+    m.frames = frames;
+    if (frames.frames > 0ULL) {
+        m.late_frame_pct = 100.0 * static_cast<double>(frames.late_frames) / static_cast<double>(frames.frames);
+    }
+    if (frames.gpu_frames > 0ULL) {
+        m.slow_gpu_frame_pct =
+            100.0 * static_cast<double>(frames.slow_gpu_frames) / static_cast<double>(frames.gpu_frames);
+    }
+    if (frames.elapsed_sec > 0.0) {
+        m.lost_time_pct = 100.0 * (frames.lost_ms / 1000.0) / frames.elapsed_sec;
+    }
+    if (samples.empty() || target_hz <= 0.0 || samples.back().sim_ticks <= warmup_ticks) {
+        return m;
+    }
+
+    // Warm-up effects such as the driver's shader recompiles end early, so memory that still grows in the second half
+    // will keep growing. Shorter spans would turn ordinary noise of 1 to 2 MiB into a large hourly rate.
+    const double tick_hz = target_hz * static_cast<double>(ticks_per_frame);
+    constexpr double kMinSpanSec = 600.0;
+    constexpr size_t kMinSamples = 10u;
+    const uint64_t half = warmup_ticks + (samples.back().sim_ticks - warmup_ticks) / 2ULL;
+    std::vector<const SoakSamplePoint*> late;
+    for (const SoakSamplePoint& s : samples) {
+        if (s.sim_ticks >= half) {
+            late.push_back(&s);
+        }
+    }
+    if (late.size() < kMinSamples ||
+        static_cast<double>(late.back()->sim_ticks - late.front()->sim_ticks) / tick_hz < kMinSpanSec) {
+        return m;
+    }
+    // One step, such as a driver that recompiles shaders, fits a steep line as well. Only growth that shows in both
+    // parts of this span goes on.
+    const uint64_t middle = late.front()->sim_ticks + (late.back()->sim_ticks - late.front()->sim_ticks) / 2ULL;
+    const auto lasting_growth = [&](double SoakSamplePoint::* mib) {
+        std::vector<std::pair<double, double>> first; // Seconds and bytes
+        std::vector<std::pair<double, double>> second;
+        for (const SoakSamplePoint* s : late) {
+            const std::pair<double, double> pt{static_cast<double>(s->sim_ticks) / tick_hz, s->*mib * kMiB};
+            if (s->sim_ticks <= middle) first.push_back(pt);
+            if (s->sim_ticks >= middle) second.push_back(pt);
+        }
+        constexpr double kToMibPerHour = 3.6 / 1024.0; // From KiB per 1000 s
+        return kToMibPerHour * std::min(test::compute_ols_slope_kb_per_1k_frames(first),
+                                        test::compute_ols_slope_kb_per_1k_frames(second));
+    };
+    m.rss_growth_judged = true;
+    m.rss_growth_mib_per_hour = lasting_growth(&SoakSamplePoint::rss_mib);
+    if (std::ranges::all_of(late, [](const SoakSamplePoint* s) { return s->cpp_heap_mib > 0.0; })) {
+        m.cpp_heap_growth_mib_per_hour = lasting_growth(&SoakSamplePoint::cpp_heap_mib);
+    }
+    return m;
 }
 
 namespace detail {
@@ -3064,6 +3296,12 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
         : config.simulated_hours;
     report.total_ticks = total_ticks;
     report.warmup_ticks = effective_warmup;
+    report.gpu_is_software = adapters.gpu_is_software;
+    report.completed = false;
+
+    const uint32_t ticks_per_frame = real_time_ticks_per_frame(config.render_every_n_ticks);
+    const double frame_hz = 1.0 / (static_cast<double>(config.fixed_dt) * static_cast<double>(ticks_per_frame));
+    RealTimePacer pacer(RealTimePacerConfig{.period_ms = 1000.0 / frame_hz});
 
     const auto wall_t0 = std::chrono::steady_clock::now();
 
@@ -3595,6 +3833,14 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
         sp.sim_hours = static_cast<double>(completed_ticks) / kGameplaySoakTicksPerHour60Hz;
         sp.tracked_live_bytes = MemoryTracker::total_live_bytes();
         sp.rss_mib = static_cast<double>(pm.rss_bytes) / kMiB;
+        sp.cpp_heap_mib = static_cast<double>(core::query_cpp_heap_bytes().value_or(0ULL)) / kMiB;
+        if (config.real_time) {
+            const RealTimeWindow w = pacer.take_window();
+            sp.late_frames = w.late_frames;
+            sp.longest_frame_ms = w.longest_frame_ms;
+            sp.avg_gpu_ms = w.avg_gpu_ms;
+            sp.max_gpu_ms = w.max_gpu_ms;
+        }
         sp.ecs_live_entities = sim.world().alive_count();
         sp.ecs_slot_capacity = sim.world().slot_capacity();
         sp.ecs_archetype_count = static_cast<uint32_t>(sim.world().archetype_count());
@@ -3637,6 +3883,44 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
         report.samples.push_back(sp);
     };
 
+    // Counters the report carries besides the samples; also needed for the progress report
+    auto collect_totals = [&](uint64_t completed_ticks) {
+        report.total_ticks = completed_ticks;
+        report.simulated_hours = static_cast<double>(completed_ticks) / kGameplaySoakTicksPerHour60Hz;
+        report.trigger_callbacks_fired = trigger_callbacks_fired;
+        if (sim.world_streamer() && sim.world_streamer()->is_initialized()) {
+            const WorldStreamerStats ws_now = sim.world_streamer()->stats();
+            report.stream_cell_loads = ws_now.total_cells_committed;
+            report.stream_cell_unloads = ws_now.total_cells_unloaded;
+        }
+        report.drift.max_ecs_generation = static_cast<uint64_t>(sim.world().max_generation());
+        report.drift.physics_generation_wraps = sim.physics().generation_wrap_count();
+        report.drift.total_ecs_recycled = sim.world().recycled_count();
+        if (config.real_time) {
+            report.real_time = compute_soak_real_time_metrics(
+                pacer.stats(), frame_hz, report.samples, report.warmup_ticks, ticks_per_frame);
+        }
+        report.wall_elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_t0).count();
+    };
+
+    auto write_progress = [&](uint64_t completed_ticks) -> Status {
+        if (config.progress_report_path.empty()) {
+            return {};
+        }
+        collect_totals(completed_ticks);
+        GameplaySoakReport so_far = report;
+        so_far.warmup_ticks = std::min(so_far.warmup_ticks, completed_ticks);
+        so_far.drift = compute_gameplay_soak_drift(
+            so_far.samples, so_far.warmup_ticks, 0ULL, so_far.gpu_enabled, config.max_rss_drift_mib);
+        so_far.drift.max_ecs_generation = report.drift.max_ecs_generation;
+        so_far.drift.physics_generation_wraps = report.drift.physics_generation_wraps;
+        so_far.drift.total_ecs_recycled = std::max(so_far.drift.total_ecs_recycled, report.drift.total_ecs_recycled);
+        so_far.vvl_error_count = so_far.samples.back().vvl_error_count;
+        so_far.vvl_sync_error_count = so_far.samples.back().vvl_sync_error_count;
+        evaluate_gameplay_soak_gates(so_far, config);
+        return write_gameplay_soak_report_json(config.progress_report_path, so_far);
+    };
+
     const uint64_t hard_rss_limit_bytes =
         (config.catastrophic_rss_limit_mib > 0ULL)
             ? (config.catastrophic_rss_limit_mib * 1024ULL * 1024ULL)
@@ -3648,9 +3932,9 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
     bool verify_next_tick_progression = false;
 
     const uint64_t bounded_ticks = std::min<uint64_t>(total_ticks, config.max_absolute_iterations);
-    for (uint64_t tick = 0ULL; tick < bounded_ticks; ++tick) {
-        const auto tick_t0 = std::chrono::steady_clock::now();
 
+    // One tick of the whole game. An error ends the run, but the report keeps what was measured until then.
+    auto run_tick = [&](uint64_t tick) -> Status {
         // 1. Continuous player figure-8 traversal + CharacterController movement
         const float t_sec = static_cast<float>(tick) * config.fixed_dt;
         const float target_x = world_center + roam_radius * std::sin(t_sec * 0.38f);
@@ -3763,14 +4047,12 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
 
         // 7. Advance canonical SimulationSession fixed tick (ECS + Physics + AI + Particles + Audio + Transforms)
         if (auto sres = sim.step_exact_ticks(1u); !sres) {
-            despawn_churn_items();
             return std::unexpected(sres.error());
         }
         sim.input().begin_frame();
 
         if (verify_next_tick_progression) {
             if (sim.clock().fixed_tick() != prev_tick_for_verify + 1ULL) {
-                despawn_churn_items();
                 return std::unexpected(make_error(
                     ErrorCode::ValidationError,
                     "Post-DET2-reload tick progression mismatch: expected " +
@@ -3787,13 +4069,11 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
         if (should_render) {
             if (adapters.render_tick) {
                 if (auto rst = adapters.render_tick(sim, tick); !rst) {
-                    despawn_churn_items();
                     return std::unexpected(rst.error());
                 }
                 ++report.rendered_frames;
             } else if (hooks.on_render_tick) {
                 if (auto rst = hooks.on_render_tick(sim, tick); !rst) {
-                    despawn_churn_items();
                     return std::unexpected(rst.error());
                 }
                 ++report.rendered_frames;
@@ -3803,7 +4083,6 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
         // 9. Optional user/test post-tick hook (e.g. negative fault injection)
         if (hooks.on_after_tick) {
             if (auto hst = hooks.on_after_tick(sim, tick); !hst) {
-                despawn_churn_items();
                 return std::unexpected(hst.error());
             }
         }
@@ -3812,7 +4091,6 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
         if (config.asset_churn_interval_ticks > 0u &&
             (tick == 3ULL || (tick > 0ULL && (tick % config.asset_churn_interval_ticks) == 0ULL))) {
             if (auto ast = run_asset_churn_cycle(); !ast) {
-                despawn_churn_items();
                 return std::unexpected(ast.error());
             }
         }
@@ -3821,7 +4099,6 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
         if (config.enable_scene_undo_redo && config.scene_undo_redo_interval_ticks > 0u &&
             (tick == 4ULL || (tick > 0ULL && (tick % config.scene_undo_redo_interval_ticks) == 0ULL))) {
             if (auto ust = run_scene_undo_redo_cycle(++undo_cycle_seq); !ust) {
-                despawn_churn_items();
                 return std::unexpected(ust.error());
             }
         }
@@ -3831,7 +4108,6 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
             ++next_save_idx;
             prev_tick_for_verify = sim.clock().fixed_tick();
             if (auto dst = run_det2_save_reload_checkpoint(); !dst) {
-                despawn_churn_items();
                 return std::unexpected(dst.error());
             }
             verify_next_tick_progression = true;
@@ -3840,6 +4116,23 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
         // 13. Periodic finite-value (NaN/Inf) world audit
         if ((tick % 600ULL) == 0ULL || tick + 1ULL == bounded_ticks) {
             report.nan_count += test::audit_world_finite(sim.world(), &sim.physics());
+        }
+        return {};
+    };
+
+    uint64_t ticks_done = 0ULL;
+    if (config.real_time) {
+        pacer.begin();
+    }
+    for (uint64_t tick = 0ULL; tick < bounded_ticks; ++tick) {
+        if (hooks.stop_requested && hooks.stop_requested()) {
+            break;
+        }
+        const uint64_t rendered_before = report.rendered_frames;
+        const auto tick_t0 = std::chrono::steady_clock::now();
+        if (auto st = run_tick(tick); !st) {
+            report.runtime_error = st.error().message.empty() ? std::string("unknown error") : st.error().message;
+            break;
         }
 
         const auto tick_t1 = std::chrono::steady_clock::now();
@@ -3853,6 +4146,14 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
         }
 
         const uint64_t completed = tick + 1ULL;
+        ticks_done = completed;
+
+        if (config.real_time) {
+            if (adapters.last_gpu_frame_ms && report.rendered_frames > rendered_before) {
+                pacer.add_gpu_frame(adapters.last_gpu_frame_ms());
+            }
+            pacer.begin_excluded(); // Checks and samples below are not part of the game
+        }
 
         // 14. Catastrophic RSS abort guard (linux-host-memory-safety.md)
         if (hard_rss_limit_bytes > 0ULL &&
@@ -3861,7 +4162,6 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
             if (pm_chk.rss_bytes > hard_rss_limit_bytes) {
                 report.aborted_catastrophic_rss = true;
                 capture_sample(completed);
-                report.total_ticks = completed;
                 break;
             }
         }
@@ -3873,23 +4173,29 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
         const bool at_end = (completed == bounded_ticks);
         if (at_warmup_end || at_sample_step || at_end) {
             capture_sample(completed);
+            if (auto wst = write_progress(completed); !wst) {
+                report.runtime_error = wst.error().message;
+                break;
+            }
+        }
+        if (config.real_time) {
+            pacer.end_excluded();
+            if ((completed % ticks_per_frame) == 0ULL || at_end) {
+                pacer.end_frame();
+            }
+            if (at_warmup_end) {
+                pacer.reset_stats(); // Loading and first-time shader compiles are not steady play
+            }
         }
     }
 
     despawn_churn_items();
     undo_history.clear();
+    report.completed = ticks_done == total_ticks && report.runtime_error.empty();
+    report.warmup_ticks = std::min(report.warmup_ticks, ticks_done);
 
     // Capture cumulative subsystem stats prior to caller teardown
-    report.simulated_hours = static_cast<double>(report.total_ticks) / kGameplaySoakTicksPerHour60Hz;
-    report.trigger_callbacks_fired = trigger_callbacks_fired;
-    if (sim.world_streamer() && sim.world_streamer()->is_initialized()) {
-        const WorldStreamerStats ws_final = sim.world_streamer()->stats();
-        report.stream_cell_loads = ws_final.total_cells_committed;
-        report.stream_cell_unloads = ws_final.total_cells_unloaded;
-    }
-    report.drift.max_ecs_generation = static_cast<uint64_t>(sim.world().max_generation());
-    report.drift.physics_generation_wraps = sim.physics().generation_wrap_count();
-    report.drift.total_ecs_recycled = sim.world().recycled_count();
+    collect_totals(ticks_done);
 
     if (adapters.detach_partition) {
         adapters.detach_partition();
@@ -3897,8 +4203,6 @@ Result<GameplaySoakReport> execute_gameplay_soak_loop(
         sim.detach_world_partition();
     }
 
-    const auto wall_t1 = std::chrono::steady_clock::now();
-    report.wall_elapsed_sec = std::chrono::duration<double>(wall_t1 - wall_t0).count();
     return report;
 }
 
@@ -4053,6 +4357,33 @@ scene::JsonValue gameplay_soak_report_to_json(const GameplaySoakReport& report) 
     root.set("vvl_sync_error_count", report.vvl_sync_error_count);
     root.set("aborted_catastrophic_rss", report.aborted_catastrophic_rss);
     root.set("live_bytes", report.drift.leaked_bytes_after_teardown);
+    root.set("completed", report.completed);
+    root.set("runtime_error", report.runtime_error);
+
+    if (const SoakRealTimeMetrics& rt = report.real_time; rt.enabled) {
+        scene::JsonValue r = scene::JsonValue::make_object();
+        r.set("target_hz", rt.target_hz);
+        r.set("frames", rt.frames.frames);
+        r.set("late_frames", rt.frames.late_frames);
+        r.set("late_frame_pct", rt.late_frame_pct);
+        r.set("schedule_restarts", rt.frames.schedule_restarts);
+        r.set("lost_ms", rt.frames.lost_ms);
+        r.set("lost_time_pct", rt.lost_time_pct);
+        r.set("longest_frame_ms", rt.frames.longest_frame_ms);
+        r.set("p50_frame_ms", rt.frames.p50_frame_ms);
+        r.set("p95_frame_ms", rt.frames.p95_frame_ms);
+        r.set("p99_frame_ms", rt.frames.p99_frame_ms);
+        r.set("elapsed_sec", rt.frames.elapsed_sec);
+        r.set("excluded_ms", rt.frames.excluded_ms);
+        r.set("gpu_frames", rt.frames.gpu_frames);
+        r.set("slow_gpu_frames", rt.frames.slow_gpu_frames);
+        r.set("slow_gpu_frame_pct", rt.slow_gpu_frame_pct);
+        r.set("longest_gpu_frame_ms", rt.frames.longest_gpu_frame_ms);
+        r.set("rss_growth_judged", rt.rss_growth_judged);
+        r.set("rss_growth_mib_per_hour", rt.rss_growth_mib_per_hour);
+        r.set("cpp_heap_growth_mib_per_hour", rt.cpp_heap_growth_mib_per_hour);
+        root.set("real_time", std::move(r));
+    }
 
     scene::JsonValue drift = scene::JsonValue::make_object();
     drift.set("early_rss_mib", report.drift.early_rss_mib);
@@ -4060,6 +4391,12 @@ scene::JsonValue gameplay_soak_report_to_json(const GameplaySoakReport& report) 
     drift.set("rss_drift_mib", report.drift.rss_drift_mib);
     drift.set("rss_driver_step_mib", report.drift.rss_driver_step_mib);
     drift.set("peak_rss_mib", report.drift.peak_rss_mib);
+    if (report.drift.cpp_heap_measured) {
+        drift.set("early_cpp_heap_mib", report.drift.early_cpp_heap_mib);
+        drift.set("late_cpp_heap_mib", report.drift.late_cpp_heap_mib);
+        drift.set("cpp_heap_drift_mib", report.drift.cpp_heap_drift_mib);
+        drift.set("driver_rss_lasting_growth_mib", report.drift.driver_rss_lasting_growth_mib);
+    }
 
     drift.set("early_tracked_mib", report.drift.early_tracked_mib);
     drift.set("late_tracked_mib", report.drift.late_tracked_mib);
@@ -4100,6 +4437,15 @@ scene::JsonValue gameplay_soak_report_to_json(const GameplaySoakReport& report) 
         so.set("sim_hours", sp.sim_hours);
         so.set("tracked_live_bytes", sp.tracked_live_bytes);
         so.set("rss_mib", sp.rss_mib);
+        if (sp.cpp_heap_mib > 0.0) {
+            so.set("cpp_heap_mib", sp.cpp_heap_mib);
+        }
+        if (report.real_time.enabled) {
+            so.set("late_frames", sp.late_frames);
+            so.set("longest_frame_ms", sp.longest_frame_ms);
+            so.set("avg_gpu_ms", sp.avg_gpu_ms);
+            so.set("max_gpu_ms", sp.max_gpu_ms);
+        }
         so.set("vram_used_mib", sp.vram_used_mib);
         so.set("vram_fragmentation_pct", sp.vram_fragmentation_pct);
         so.set("gpu_slab_count", static_cast<uint64_t>(sp.gpu_slab_count));
@@ -4142,19 +4488,30 @@ Status write_gameplay_soak_report_json(const std::filesystem::path& path,
     if (path.has_parent_path()) {
         std::filesystem::create_directories(path.parent_path(), ec);
     }
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-        return std::unexpected(make_error(
-            ErrorCode::IoError,
-            "Failed to open gameplay soak JSON report file for writing: " + path.string()));
+    // Written next to the target and renamed, so a run that dies while writing leaves the previous report intact
+    std::filesystem::path tmp = path;
+    tmp += ".tmp";
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Failed to open gameplay soak JSON report file for writing: " + tmp.string()));
+        }
+        const std::string payload = format_gameplay_soak_report_json(report, 2) + "\n";
+        ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            return std::unexpected(make_error(
+                ErrorCode::IoError,
+                "Failed writing gameplay soak JSON report file: " + tmp.string()));
+        }
     }
-    const std::string payload = format_gameplay_soak_report_json(report, 2) + "\n";
-    ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-    ofs.flush();
-    if (!ofs.good()) {
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
         return std::unexpected(make_error(
             ErrorCode::IoError,
-            "Failed writing gameplay soak JSON report file: " + path.string()));
+            "Failed to replace gameplay soak JSON report file " + path.string() + ": " + ec.message()));
     }
     return {};
 }
@@ -4179,10 +4536,18 @@ Result<GameplaySoakReport> parse_gameplay_soak_report_json(std::string_view json
         "motion_matching_searches", "ik_solves", "undo_redo_cycles",
         "audio_voices_spawned", "particle_bursts", "nan_count",
         "vvl_error_count", "vvl_sync_error_count", "aborted_catastrophic_rss",
-        "live_bytes", "drift", "samples", "passed", "violations"
+        "live_bytes", "drift", "samples", "passed", "violations",
+        "completed", "runtime_error", "real_time"
+    };
+    static const std::unordered_set<std::string_view> kRealTimeKeys = {
+        "target_hz", "frames", "late_frames", "late_frame_pct", "schedule_restarts", "lost_ms", "lost_time_pct",
+        "longest_frame_ms", "p50_frame_ms", "p95_frame_ms", "p99_frame_ms", "elapsed_sec", "excluded_ms",
+        "rss_growth_judged", "rss_growth_mib_per_hour", "cpp_heap_growth_mib_per_hour", "gpu_frames", "slow_gpu_frames", "slow_gpu_frame_pct",
+        "longest_gpu_frame_ms"
     };
     static const std::unordered_set<std::string_view> kDriftKeys = {
         "early_rss_mib", "late_rss_mib", "rss_drift_mib", "rss_driver_step_mib", "peak_rss_mib",
+        "early_cpp_heap_mib", "late_cpp_heap_mib", "cpp_heap_drift_mib", "driver_rss_lasting_growth_mib",
         "early_tracked_mib", "late_tracked_mib", "tracked_drift_mib", "peak_tracked_mib",
         "early_vram_mib", "late_vram_mib", "vram_drift_mib", "peak_vram_mib",
         "peak_vram_fragmentation_pct",
@@ -4202,7 +4567,8 @@ Result<GameplaySoakReport> parse_gameplay_soak_report_json(std::string_view json
         "ecs_live_entities", "ecs_slot_capacity", "ecs_archetype_count",
         "ecs_recycled_count", "asset_resident_bytes",
         "p50_tick_ms", "p99_tick_ms",
-        "save_reload_cycles", "stream_cell_loads", "stream_cell_unloads"
+        "save_reload_cycles", "stream_cell_loads", "stream_cell_unloads",
+        "cpp_heap_mib", "late_frames", "longest_frame_ms", "avg_gpu_ms", "max_gpu_ms"
     };
 
     std::string err;
@@ -4260,6 +4626,48 @@ Result<GameplaySoakReport> parse_gameplay_soak_report_json(std::string_view json
         return std::unexpected(make_error(ErrorCode::ValidationError, err));
     }
 
+    // Older reports have none of these
+    if ((parsed->find("completed") != nullptr && !json_read_bool_strict(*parsed, "completed", rep.completed, err)) ||
+        (parsed->find("runtime_error") != nullptr &&
+         !json_read_str_strict(*parsed, "runtime_error", rep.runtime_error, true, err))) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, err));
+    }
+    if (const scene::JsonValue* rt_v = parsed->find("real_time"); rt_v != nullptr) {
+        if (!rt_v->is_object()) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "'real_time' must be an object"));
+        }
+        SoakRealTimeMetrics& rt = rep.real_time;
+        rt.enabled = true;
+        if (!json_check_allowed_keys(*rt_v, kRealTimeKeys, "real_time", err) ||
+            !json_read_f64_strict(*rt_v, "target_hz", rt.target_hz, false, err) ||
+            !json_read_u64_strict(*rt_v, "frames", rt.frames.frames, err) ||
+            !json_read_u64_strict(*rt_v, "late_frames", rt.frames.late_frames, err) ||
+            !json_read_f64_strict(*rt_v, "late_frame_pct", rt.late_frame_pct, false, err) ||
+            !json_read_u64_strict(*rt_v, "schedule_restarts", rt.frames.schedule_restarts, err) ||
+            !json_read_f64_strict(*rt_v, "lost_ms", rt.frames.lost_ms, false, err) ||
+            !json_read_f64_strict(*rt_v, "lost_time_pct", rt.lost_time_pct, false, err) ||
+            !json_read_f64_strict(*rt_v, "longest_frame_ms", rt.frames.longest_frame_ms, false, err) ||
+            !json_read_f64_strict(*rt_v, "p50_frame_ms", rt.frames.p50_frame_ms, false, err) ||
+            !json_read_f64_strict(*rt_v, "p95_frame_ms", rt.frames.p95_frame_ms, false, err) ||
+            !json_read_f64_strict(*rt_v, "p99_frame_ms", rt.frames.p99_frame_ms, false, err) ||
+            !json_read_f64_strict(*rt_v, "elapsed_sec", rt.frames.elapsed_sec, false, err) ||
+            !json_read_f64_strict(*rt_v, "excluded_ms", rt.frames.excluded_ms, false, err) ||
+            !json_read_u64_strict(*rt_v, "gpu_frames", rt.frames.gpu_frames, err) ||
+            !json_read_u64_strict(*rt_v, "slow_gpu_frames", rt.frames.slow_gpu_frames, err) ||
+            !json_read_f64_strict(*rt_v, "slow_gpu_frame_pct", rt.slow_gpu_frame_pct, false, err) ||
+            !json_read_f64_strict(*rt_v, "longest_gpu_frame_ms", rt.frames.longest_gpu_frame_ms, false, err) ||
+            !json_read_bool_strict(*rt_v, "rss_growth_judged", rt.rss_growth_judged, err) ||
+            !json_read_f64_strict(*rt_v, "rss_growth_mib_per_hour", rt.rss_growth_mib_per_hour, true, err) ||
+            !json_read_f64_strict(*rt_v, "cpp_heap_growth_mib_per_hour", rt.cpp_heap_growth_mib_per_hour, true, err)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, err));
+        }
+        if (rt.frames.late_frames > rt.frames.frames || rt.frames.frames > rep.total_ticks ||
+            rt.frames.slow_gpu_frames > rt.frames.gpu_frames) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError, "Inconsistent 'real_time' frame counts"));
+        }
+    }
+
     const scene::JsonValue* drift_v = parsed->find("drift");
     if (!drift_v || !drift_v->is_object()) {
         return std::unexpected(make_error(ErrorCode::ValidationError, "Missing required 'drift' object"));
@@ -4299,6 +4707,17 @@ Result<GameplaySoakReport> parse_gameplay_soak_report_json(std::string_view json
         !json_read_u64_strict(*drift_v, "physics_generation_wraps", rep.drift.physics_generation_wraps, err) ||
         !json_read_u64_strict(*drift_v, "leaked_bytes_after_teardown", rep.drift.leaked_bytes_after_teardown, err)) {
         return std::unexpected(make_error(ErrorCode::ValidationError, err));
+    }
+
+    if (drift_v->find("early_cpp_heap_mib") != nullptr) {
+        rep.drift.cpp_heap_measured = true;
+        if (!json_read_f64_strict(*drift_v, "early_cpp_heap_mib", rep.drift.early_cpp_heap_mib, false, err) ||
+            !json_read_f64_strict(*drift_v, "late_cpp_heap_mib", rep.drift.late_cpp_heap_mib, false, err) ||
+            !json_read_f64_strict(*drift_v, "cpp_heap_drift_mib", rep.drift.cpp_heap_drift_mib, true, err) ||
+            !json_read_f64_strict(*drift_v, "driver_rss_lasting_growth_mib", rep.drift.driver_rss_lasting_growth_mib,
+                                  false, err)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, err));
+        }
     }
 
     if (rep.warmup_ticks > rep.total_ticks) {
@@ -4367,6 +4786,15 @@ Result<GameplaySoakReport> parse_gameplay_soak_report_json(std::string_view json
             !json_read_u64_strict(sv, "save_reload_cycles", sp.save_reload_cycles, err) ||
             !json_read_u64_strict(sv, "stream_cell_loads", sp.stream_cell_loads, err) ||
             !json_read_u64_strict(sv, "stream_cell_unloads", sp.stream_cell_unloads, err)) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, err));
+        }
+        if ((sv.find("cpp_heap_mib") != nullptr &&
+             !json_read_f64_strict(sv, "cpp_heap_mib", sp.cpp_heap_mib, false, err)) ||
+            (rep.real_time.enabled &&
+             (!json_read_u64_strict(sv, "late_frames", sp.late_frames, err) ||
+              !json_read_f64_strict(sv, "longest_frame_ms", sp.longest_frame_ms, false, err) ||
+              !json_read_f64_strict(sv, "avg_gpu_ms", sp.avg_gpu_ms, false, err) ||
+              !json_read_f64_strict(sv, "max_gpu_ms", sp.max_gpu_ms, false, err)))) {
             return std::unexpected(make_error(ErrorCode::ValidationError, err));
         }
         if (sp.sim_ticks > rep.total_ticks) {

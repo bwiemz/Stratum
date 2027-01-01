@@ -87,6 +87,7 @@ add_custom_command(
 stratum_stage_plugin(solaris_vanguard solaris_vanguard_plugin)
 stratum_stage_runtime_shaders(solaris_vanguard)
 stratum_generate_launchers(solaris_vanguard)
+stratum_count_cpp_heap(solaris_vanguard) # for the stability tests
 
 # 5. Optional scene validation target powered by relocated Stratum::cli
 if(TARGET Stratum::cli)

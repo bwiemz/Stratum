@@ -29,6 +29,7 @@ add_executable(aether_citadel
 )
 target_link_libraries(aether_citadel PRIVATE Stratum::Engine)
 target_compile_features(aether_citadel PRIVATE cxx_std_23)
+stratum_count_cpp_heap(aether_citadel) # for the stability tests
 target_compile_definitions(aether_citadel
     PRIVATE
         AETHER_CITADEL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

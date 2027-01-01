@@ -260,6 +260,11 @@ STRATUM_TEST(rank8_gpu_soak_600_frames_aether_citadel_full_p3_churn) {
 
         auto init_st = rt.init(rcfg);
         STRATUM_EXPECT_TRUE(init_st.has_value());
+        if (init_st) {
+            scfg.gpu_is_software =
+                rt.renderer().context().device_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+            analyzer.begin(scfg);
+        }
         if (!init_st) {
             std::fprintf(stderr, "GPU soak init failed: %s\n", init_st.error().message.c_str());
             return;

@@ -17,9 +17,11 @@ struct GameplaySoakSessionAdapters {
     std::function<Result<scene::SaveRestoreResult>(const scene::SaveGameData&)> apply_save;
     std::function<Status(SimulationSession& sim, uint64_t tick)> render_tick;
     std::function<GpuSoakTelemetry()> query_gpu_telemetry;
+    std::function<double()> last_gpu_frame_ms; // GPU time of the last finished frame, 0 if unknown
     std::function<void(const assets::AssetRegistry&)> on_assets_evicted;
     std::string effective_backend;
     bool gpu_enabled = false;
+    bool gpu_is_software = false;
 };
 
 struct GameplaySoakWorkspace {

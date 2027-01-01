@@ -10,15 +10,20 @@
 #include "stratum/scene/scene_transaction.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -237,6 +242,39 @@ stratum::runtime::GameplaySoakReport make_synthetic_passing_report() {
         rep.samples, rep.warmup_ticks, 0ULL, false, 32.0);
     rep.passed = true;
     return rep;
+}
+
+// Samples of an hour-long real-time run, one per minute after a minute of warm-up
+std::vector<stratum::runtime::SoakSamplePoint> make_hour_of_samples(const std::function<double(double)>& rss_mib_at_minute) {
+    std::vector<stratum::runtime::SoakSamplePoint> out;
+    for (uint64_t m = 1ULL; m <= 61ULL; ++m) {
+        stratum::runtime::SoakSamplePoint sp{};
+        sp.sim_ticks = m * 3600ULL;
+        sp.rss_mib = rss_mib_at_minute(static_cast<double>(m - 1ULL));
+        sp.tracked_live_bytes = 1024ULL * 1024ULL;
+        out.push_back(sp);
+    }
+    return out;
+}
+
+bool has_violation(const stratum::runtime::GameplaySoakReport& rep, std::string_view text) {
+    return std::ranges::any_of(rep.violations, [&](const std::string& v) { return v.find(text) != std::string::npos; });
+}
+
+stratum::runtime::GameplaySoakConfig small_soak_config(const fs::path& dir, uint64_t ticks) {
+    stratum::runtime::GameplaySoakConfig cfg{};
+    cfg.override_total_ticks = ticks;
+    cfg.warmup_ticks = 30ULL;
+    cfg.sample_interval_ticks = 30ULL;
+    cfg.save_reload_cycles = 1u;
+    cfg.work_dir = dir;
+    cfg.max_rss_drift_mib = 0.0;
+    cfg.max_p99_ratio = 0.0;
+    // A shared test machine can hold up any frame, so the time limits are tested with exact numbers instead
+    cfg.max_late_frame_pct = 0.0;
+    cfg.max_longest_frame_ms = 0.0;
+    cfg.max_lost_time_pct = 0.0;
+    return cfg;
 }
 
 } // namespace
@@ -1030,6 +1068,278 @@ STRATUM_TEST(gameplay_soak_residency_and_reconcile_edge_cases_cpu) {
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
+
+STRATUM_TEST(gameplay_soak_real_time_keeps_wall_clock_time) {
+    NvmeTestDir tmp("realtime");
+    auto cfg = small_soak_config(tmp.path, 150ULL);
+    cfg.real_time = true;
+    cfg.progress_report_path = tmp.path / "progress.json";
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = stratum::runtime::run_gameplay_soak(cfg);
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    STRATUM_EXPECT_TRUE(res.has_value());
+    if (!res) return;
+    STRATUM_EXPECT_TRUE(sec >= 2.49); // 150 ticks at 60 per second
+    STRATUM_EXPECT_TRUE(res->passed);
+    STRATUM_EXPECT_TRUE(res->completed);
+    STRATUM_EXPECT_TRUE(res->real_time.enabled);
+    STRATUM_EXPECT_NEAR(res->real_time.target_hz, 60.0, 1e-3);
+    STRATUM_EXPECT_EQ(res->real_time.frames.frames, 120ULL); // without the warm-up
+    STRATUM_EXPECT_TRUE(res->real_time.frames.elapsed_sec >= 1.95);
+    STRATUM_EXPECT_FALSE(res->real_time.rss_growth_judged);  // too short
+
+    auto back = stratum::runtime::parse_gameplay_soak_report_json(
+        stratum::runtime::format_gameplay_soak_report_json(*res));
+    STRATUM_EXPECT_TRUE(back.has_value());
+    if (back) {
+        STRATUM_EXPECT_EQ(back->real_time.frames.frames, 120ULL);
+        STRATUM_EXPECT_EQ(back->samples.size(), res->samples.size());
+        STRATUM_EXPECT_TRUE(back->completed);
+    }
+
+    // Rendering every 2nd tick is a game at 30 FPS: the same 60 ticks per second, half as many deadlines
+    auto half_cfg = small_soak_config(tmp.path, 90ULL);
+    half_cfg.real_time = true;
+    half_cfg.render_every_n_ticks = 2u;
+    const auto h0 = std::chrono::steady_clock::now();
+    auto half = stratum::runtime::run_gameplay_soak(half_cfg);
+    const double half_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - h0).count();
+    STRATUM_EXPECT_TRUE(half.has_value());
+    if (half) {
+        STRATUM_EXPECT_TRUE(half_sec >= 1.49);
+        STRATUM_EXPECT_NEAR(half->real_time.target_hz, 30.0, 1e-3);
+        STRATUM_EXPECT_EQ(half->real_time.frames.frames, (half->total_ticks - half->warmup_ticks) / 2ULL);
+    }
+    STRATUM_EXPECT_EQ(stratum::runtime::real_time_ticks_per_frame(0u), 1u);
+    STRATUM_EXPECT_EQ(stratum::runtime::real_time_ticks_per_frame(6u), 6u);
+    STRATUM_EXPECT_EQ(stratum::runtime::real_time_ticks_per_frame(60u), 1u);
+
+    // The progress report of an unfinished run is readable and never counts as passed
+    auto progress = stratum::runtime::parse_gameplay_soak_report_json(read_text_file(cfg.progress_report_path));
+    STRATUM_EXPECT_TRUE(progress.has_value());
+    if (progress) {
+        STRATUM_EXPECT_FALSE(progress->completed);
+        STRATUM_EXPECT_FALSE(progress->passed);
+        STRATUM_EXPECT_TRUE(has_violation(*progress, "incomplete_run"));
+        STRATUM_EXPECT_TRUE(progress->samples.size() >= 2u);
+    }
+    STRATUM_EXPECT_FALSE(fs::exists(tmp.path / "progress.json.tmp"));
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(gameplay_soak_keeps_its_report_when_the_run_breaks_off) {
+    NvmeTestDir tmp("broken");
+    const auto cfg = small_soak_config(tmp.path, 300ULL);
+
+    stratum::runtime::GameplaySoakHooks failing{};
+    failing.on_after_tick = [](stratum::runtime::SimulationSession&, uint64_t tick) -> stratum::Status {
+        if (tick == 200ULL) {
+            return std::unexpected(stratum::make_error(stratum::ErrorCode::VulkanError, "device lost (injected)"));
+        }
+        return {};
+    };
+    auto res = stratum::runtime::run_gameplay_soak(cfg, std::move(failing));
+    STRATUM_EXPECT_TRUE(res.has_value());
+    if (res) {
+        STRATUM_EXPECT_FALSE(res->passed);
+        STRATUM_EXPECT_FALSE(res->completed);
+        STRATUM_EXPECT_EQ(res->total_ticks, 200ULL);
+        STRATUM_EXPECT_TRUE(res->samples.size() >= 5u);
+        STRATUM_EXPECT_TRUE(has_violation(*res, "runtime_error after 200 ticks: device lost (injected)"));
+        auto back = stratum::runtime::parse_gameplay_soak_report_json(
+            stratum::runtime::format_gameplay_soak_report_json(*res));
+        STRATUM_EXPECT_TRUE(back.has_value() && back->runtime_error == "device lost (injected)");
+    }
+
+    uint64_t asked = 0ULL;
+    stratum::runtime::GameplaySoakHooks stopping{};
+    stopping.stop_requested = [&asked] { return ++asked > 150ULL; };
+    auto stopped = stratum::runtime::run_gameplay_soak(cfg, std::move(stopping));
+    STRATUM_EXPECT_TRUE(stopped.has_value());
+    if (stopped) {
+        STRATUM_EXPECT_FALSE(stopped->passed);
+        STRATUM_EXPECT_EQ(stopped->total_ticks, 150ULL);
+        STRATUM_EXPECT_TRUE(has_violation(*stopped, "incomplete_run: ended after 150 ticks"));
+    }
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(gameplay_soak_real_time_gates) {
+    using stratum::runtime::compute_soak_real_time_metrics;
+    stratum::runtime::GameplaySoakConfig cfg{};
+    cfg.max_p99_ratio = 0.0;
+    const auto judge = [&cfg](const stratum::runtime::RealTimeStats& frames,
+                              std::vector<stratum::runtime::SoakSamplePoint> samples) {
+        stratum::runtime::GameplaySoakReport rep{};
+        rep.total_ticks = samples.back().sim_ticks;
+        rep.warmup_ticks = 3600ULL;
+        rep.samples = std::move(samples);
+        rep.drift = stratum::runtime::compute_gameplay_soak_drift(rep.samples, rep.warmup_ticks, 0ULL, false, 32.0);
+        rep.real_time = compute_soak_real_time_metrics(frames, 60.0, rep.samples, rep.warmup_ticks);
+        stratum::runtime::evaluate_gameplay_soak_gates(rep, cfg);
+        return rep;
+    };
+    stratum::runtime::RealTimeStats good{};
+    good.frames = 216000ULL;
+    good.late_frames = 100ULL;
+    good.longest_frame_ms = 40.0;
+    good.elapsed_sec = 3600.0;
+    const auto flat = [](double) { return 300.0; };
+    STRATUM_EXPECT_TRUE(judge(good, make_hour_of_samples(flat)).passed);
+
+    auto late = good;
+    late.late_frames = 4320ULL; // 2 %
+    STRATUM_EXPECT_TRUE(has_violation(judge(late, make_hour_of_samples(flat)), "late_frame_pct=2.000"));
+    auto freeze = good;
+    freeze.longest_frame_ms = 900.0;
+    STRATUM_EXPECT_TRUE(has_violation(judge(freeze, make_hour_of_samples(flat)), "longest_frame_ms=900.00"));
+    auto behind = good;
+    behind.lost_ms = 36000.0; // 1 %
+    STRATUM_EXPECT_TRUE(has_violation(judge(behind, make_hour_of_samples(flat)), "lost_time_pct=1.000"));
+    STRATUM_EXPECT_TRUE(has_violation(judge({}, make_hour_of_samples(flat)), "real_time_frames=0"));
+    auto slow_gpu = good;
+    slow_gpu.gpu_frames = 1000ULL;
+    slow_gpu.slow_gpu_frames = 9ULL;
+    slow_gpu.longest_gpu_frame_ms = 40.0;
+    STRATUM_EXPECT_TRUE(judge(slow_gpu, make_hour_of_samples(flat)).passed);
+    slow_gpu.slow_gpu_frames = 20ULL;
+    slow_gpu.longest_gpu_frame_ms = 400.0;
+    const auto slow_rep = judge(slow_gpu, make_hour_of_samples(flat));
+    STRATUM_EXPECT_TRUE(has_violation(slow_rep, "slow_gpu_frame_pct=2.000 (20 of 1000)"));
+    STRATUM_EXPECT_TRUE(has_violation(slow_rep, "longest_gpu_frame_ms=400.00"));
+
+    // 24 MiB per hour stays below the 32 MiB drift limit, but never ends
+    const auto leak = judge(good, make_hour_of_samples([](double m) { return 300.0 + 0.4 * m; }));
+    STRATUM_EXPECT_TRUE(leak.real_time.rss_growth_judged);
+    STRATUM_EXPECT_NEAR(leak.real_time.rss_growth_mib_per_hour, 24.0, 1e-6);
+    STRATUM_EXPECT_EQ(leak.violations.size(), 1u);
+    STRATUM_EXPECT_TRUE(has_violation(leak, "rss_growth_mib_per_hour=24.000"));
+
+    // A single early step is over by the second half
+    const auto step = judge(good, make_hour_of_samples([](double m) { return m < 3.0 ? 300.0 : 325.0; }));
+    STRATUM_EXPECT_NEAR(step.real_time.rss_growth_mib_per_hour, 0.0, 1e-6);
+    STRATUM_EXPECT_TRUE(step.passed);
+
+    // So is one in the middle of the second half, such as a driver that recompiles its shaders late
+    for (const double when : {33.0, 40.0, 45.0, 46.0, 58.0}) {
+        const auto jump = judge(good, make_hour_of_samples([when](double m) { return m < when ? 300.0 : 324.0; }));
+        STRATUM_EXPECT_TRUE(jump.real_time.rss_growth_judged);
+        STRATUM_EXPECT_TRUE(jump.real_time.rss_growth_mib_per_hour < 1.0);
+        STRATUM_EXPECT_TRUE(jump.passed);
+    }
+    // Steps that keep coming are a leak
+    const auto stairs = judge(good, make_hour_of_samples([](double m) { return 290.0 + 2.0 * std::floor(m / 5.0); }));
+    STRATUM_EXPECT_TRUE(has_violation(stairs, "rss_growth_mib_per_hour="));
+
+    // The engine's heap shows a leak even while the driver gives memory back
+    auto hidden = make_hour_of_samples(flat);
+    for (size_t i = 0u; i < hidden.size(); ++i) hidden[i].cpp_heap_mib = 50.0 + 0.4 * static_cast<double>(i);
+    const auto heap_leak = judge(good, hidden);
+    STRATUM_EXPECT_TRUE(heap_leak.real_time.cpp_heap_growth_mib_per_hour > 20.0);
+    STRATUM_EXPECT_TRUE(has_violation(heap_leak, "cpp_heap_growth_mib_per_hour="));
+
+    // Frame times may change while the machine saves power, as long as they stay well inside the frame
+    cfg.max_p99_ratio = 2.5;
+    auto slower = make_hour_of_samples(flat);
+    for (size_t i = 0u; i < slower.size(); ++i) slower[i].p99_tick_ms = i < 30u ? 0.5 : 5.0;
+    STRATUM_EXPECT_TRUE(judge(good, slower).passed);
+    for (size_t i = 30u; i < slower.size(); ++i) slower[i].p99_tick_ms = 12.0;
+    STRATUM_EXPECT_TRUE(has_violation(judge(good, slower), "p99_degradation_ratio"));
+}
+
+STRATUM_TEST(gameplay_soak_judges_engine_and_driver_memory_separately) {
+    const auto judge = [](double rss_growth, double heap_growth, bool software_gpu, bool measured, bool steady = false) {
+        stratum::runtime::GameplaySoakReport rep{};
+        rep.gpu_enabled = true;
+        rep.gpu_is_software = software_gpu;
+        rep.total_ticks = 1000ULL;
+        for (uint64_t i = 0ULL; i <= 10ULL; ++i) {
+            const double steps = i < 3ULL ? 0.0 : (i < 4ULL ? 0.5 : 1.0); // Two, both in the first half
+            const double f = steady ? static_cast<double>(i) / 10.0 : steps;
+            stratum::runtime::SoakSamplePoint sp{};
+            sp.sim_ticks = i * 100ULL;
+            sp.rss_mib = 300.0 + rss_growth * f;
+            sp.cpp_heap_mib = measured ? 50.0 + heap_growth * f : 0.0;
+            rep.samples.push_back(sp);
+        }
+        stratum::runtime::GameplaySoakConfig cfg{};
+        rep.drift = stratum::runtime::compute_gameplay_soak_drift(rep.samples, 0ULL, 0ULL, true, cfg.max_rss_drift_mib);
+        stratum::runtime::evaluate_gameplay_soak_gates(rep, cfg);
+        return rep;
+    };
+    STRATUM_EXPECT_TRUE(judge(120.0, 0.1, false, true).passed);                                   // all driver
+    STRATUM_EXPECT_TRUE(has_violation(judge(60.0, 40.0, false, true), "cpp_heap_drift_mib=40.000")); // a leak
+    STRATUM_EXPECT_TRUE(has_violation(judge(250.0, 0.0, false, true), "driver_rss_drift_mib=250.000"));
+    // Outside the C++ heap, growth that goes on is a leak as well, such as Vulkan objects that are never destroyed
+    const auto objects = judge(80.0, 0.0, false, true, true);
+    STRATUM_EXPECT_TRUE(has_violation(objects, "driver_rss_lasting_growth_mib=80.000"));
+    STRATUM_EXPECT_TRUE(judge(25.0, 0.0, false, true, true).passed);
+    STRATUM_EXPECT_NEAR(judge(120.0, 0.1, false, true).drift.driver_rss_lasting_growth_mib, 0.0, 1e-9);
+    STRATUM_EXPECT_TRUE(has_violation(judge(120.0, 0.1, true, true), "rss_drift_mib=120.000"));   // no driver process memory
+    // Software Vulkan allocates through the same C++ allocator, so a count does not replace the allowance for one step
+    for (const bool counted : {false, true}) {
+        stratum::runtime::GameplaySoakReport rep{};
+        rep.gpu_enabled = true;
+        rep.gpu_is_software = true;
+        rep.total_ticks = 1000ULL;
+        for (uint64_t i = 0ULL; i <= 10ULL; ++i) {
+            stratum::runtime::SoakSamplePoint sp{};
+            sp.sim_ticks = i * 100ULL;
+            sp.rss_mib = i < 5ULL ? 300.0 : 340.0;
+            sp.cpp_heap_mib = !counted ? 0.0 : (i < 5ULL ? 50.0 : 90.0);
+            rep.samples.push_back(sp);
+        }
+        stratum::runtime::GameplaySoakConfig cfg{};
+        rep.drift = stratum::runtime::compute_gameplay_soak_drift(rep.samples, 0ULL, 0ULL, true, cfg.max_rss_drift_mib);
+        stratum::runtime::evaluate_gameplay_soak_gates(rep, cfg);
+        STRATUM_EXPECT_NEAR(rep.drift.rss_driver_step_mib, 40.0, 1e-9);
+        STRATUM_EXPECT_TRUE(rep.passed);
+    }
+    STRATUM_EXPECT_TRUE(has_violation(judge(120.0, 0.0, false, false), "rss_drift_mib=120.000")); // not measured
+    STRATUM_EXPECT_NEAR(judge(120.0, 5.0, false, true).drift.cpp_heap_drift_mib, 5.0, 1e-9);
+}
+
+#if !defined(_WIN32) && defined(STRATUM_CLI_BIN)
+STRATUM_TEST(soak_command_real_time_report_survives_an_interrupt) {
+    NvmeTestDir tmp("sigint");
+    const fs::path report = tmp.path / "report.json";
+    const std::vector<std::string> args{STRATUM_CLI_BIN, "soak", "--gameplay-soak", "--real-time", "--backend", "cpu",
+                                        "--minutes", "10", "--warmup-ticks", "30", "--sample-interval-ticks", "30",
+                                        "--work-dir", tmp.path.string(), "--output-report", report.string()};
+    const pid_t pid = ::fork();
+    STRATUM_EXPECT_TRUE(pid >= 0);
+    if (pid < 0) return;
+    if (pid == 0) {
+        if (::freopen("/dev/null", "w", stdout) == nullptr || ::freopen("/dev/null", "w", stderr) == nullptr) {
+            ::_exit(126);
+        }
+        std::vector<char*> argv;
+        for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        ::execv(argv[0], argv.data());
+        ::_exit(127);
+    }
+    // The first progress report appears at the end of the warm-up
+    for (int i = 0; i < 600 && !fs::exists(report); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    STRATUM_EXPECT_TRUE(fs::exists(report));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    STRATUM_EXPECT_EQ(::kill(pid, SIGINT), 0);
+    int status = 0;
+    STRATUM_EXPECT_EQ(::waitpid(pid, &status, 0), pid);
+    STRATUM_EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 1); // ended in order, but not passed
+
+    auto rep = stratum::runtime::parse_gameplay_soak_report_json(read_text_file(report));
+    STRATUM_EXPECT_TRUE(rep.has_value());
+    if (rep) {
+        STRATUM_EXPECT_FALSE(rep->completed);
+        STRATUM_EXPECT_TRUE(rep->total_ticks > 30ULL && rep->total_ticks < 36000ULL);
+        STRATUM_EXPECT_TRUE(rep->real_time.frames.frames > 0ULL);
+        STRATUM_EXPECT_EQ(rep->drift.leaked_bytes_after_teardown, 0ULL);
+        STRATUM_EXPECT_TRUE(has_violation(*rep, "incomplete_run"));
+    }
+}
+#endif
 
 int main() {
     return stratum::run_all_tests();

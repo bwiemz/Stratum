@@ -1,6 +1,7 @@
 #include "stratum/ai/ai_system.hpp"
 #include "stratum/assets/asset_cooker.hpp"
 #include "stratum/audio/audio_system.hpp"
+#include "stratum/core/cpp_heap.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
@@ -2409,6 +2410,8 @@ int main(int argc, char** argv) {
                                    runtime::kGameplaySoakTicksPerHour60Hz;
                     sp.tracked_live_bytes = MemoryTracker::total_live_bytes();
                     sp.rss_mib = static_cast<double>(pm_cyc.rss_bytes) / (1024.0 * 1024.0);
+                    sp.cpp_heap_mib =
+                        static_cast<double>(stratum::core::query_cpp_heap_bytes().value_or(0ULL)) / (1024.0 * 1024.0);
                     sp.ecs_live_entities = rt.world().alive_count();
                     sp.ecs_slot_capacity = rt.world().slot_capacity();
                     sp.ecs_archetype_count = static_cast<uint32_t>(rt.world().archetype_count());

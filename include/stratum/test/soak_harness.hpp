@@ -42,6 +42,7 @@ struct SoakSample {
     uint32_t frame = 0u;
     uint64_t rss_bytes = 0ULL;
     uint64_t peak_rss_bytes = 0ULL;
+    uint64_t cpp_heap_bytes = 0ULL; // 0 = this program does not count it
     uint64_t tracked_live_bytes = 0ULL;
     uint64_t tracked_peak_bytes = 0ULL;
     uint64_t vram_used_bytes = 0ULL;
@@ -99,6 +100,10 @@ struct SoakConfig {
     // Stability & memory thresholds (<= 0 disables an individual check)
     double max_rss_growth_mb = 32.0;
     double max_rss_slope_kb_per_1k = 4096.0;
+    // In GPU runs of a program that counts its C++ heap, the two RSS limits judge that heap. The rest of the growth
+    // belongs to the driver, which can take over 100 MiB when it recompiles shaders, and has this limit. Growth there
+    // that goes on through both halves of the run is a leak too and has to stay within max_rss_growth_mb.
+    double max_driver_rss_growth_mb = 192.0;
     double max_tracked_growth_kb = 256.0;
     double max_tracked_slope_kb_per_1k = 128.0;
     double max_tag_growth_kb = 256.0;
@@ -106,6 +111,7 @@ struct SoakConfig {
     double max_vram_slope_kb_per_1k = 4096.0;
     double max_p99_frame_ms = 0.0;
     bool check_vram = false;
+    bool gpu_is_software = false; // The Vulkan driver runs on the CPU and allocates in the engine's heap
     bool require_zero_teardown_leaks = true;
 
     bool enable_cloth_hair_churn = true;
@@ -132,6 +138,12 @@ struct SoakReport {
     double rss_driver_step_mb = 0.0;
     double rss_steady_growth_mb = 0.0;
     double rss_steady_slope_kb_per_1k_frames = 0.0;
+
+    bool cpp_heap_measured = false; // Then the values below replace the driver step estimate above
+    double cpp_heap_growth_mb = 0.0;
+    double cpp_heap_slope_kb_per_1k_frames = 0.0;
+    double driver_rss_growth_mb = 0.0;
+    double driver_rss_lasting_growth_mb = 0.0; // Twice the smaller growth of the run's two halves
 
     double warmup_tracked_kb = 0.0;
     double final_tracked_kb = 0.0;
