@@ -1050,6 +1050,9 @@ int main(int argc, char** argv) {
         mcfg.worker_threads = 2u;
         mcfg.profile = opts.net_profile;
         mcfg.enable_churn = true;
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || !defined(NDEBUG)
+        mcfg.max_tick_p99_ms = 150.0;
+#endif
         auto mres = network::run_net_scale_load(mcfg);
         if (!mres || !mres->passed) {
             mp_scale_ok = false;
