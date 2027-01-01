@@ -24,6 +24,8 @@ else()
     set(STRATUM_SHADER_DIR "")
 endif()
 set_property(GLOBAL PROPERTY STRATUM_SDK_SHADER_DIR "${Stratum_SHADER_DIR}")
+# Resolved here because a dependency's package file, such as SDL3's, can change PACKAGE_PREFIX_DIR further down
+set_property(GLOBAL PROPERTY STRATUM_SDK_SOURCE_DIR "@PACKAGE_STRATUM_CONFIG_SOURCEDIR@")
 
 set(_stratum_exe_suffix "${CMAKE_EXECUTABLE_SUFFIX}")
 if(WIN32 AND NOT _stratum_exe_suffix)
@@ -126,6 +128,15 @@ if(NOT COMMAND stratum_stage_runtime_shaders)
                 COMMENT "Staging Windows runtime DLLs for ${target}"
             )
         endif()
+    endfunction()
+endif()
+
+# Counts the memory that a game's C++ code holds (stratum/core/cpp_heap.hpp), so that a stability test can tell it from
+# the GPU driver's memory. Replaces the game's operator new on Linux; does nothing elsewhere and in sanitizer builds.
+if(NOT COMMAND stratum_count_cpp_heap)
+    function(stratum_count_cpp_heap target)
+        get_property(_stratum_source_dir GLOBAL PROPERTY STRATUM_SDK_SOURCE_DIR)
+        target_sources(${target} PRIVATE "${_stratum_source_dir}/cpp_heap_counter.cpp")
     endfunction()
 endif()
 
