@@ -100,7 +100,7 @@ namespace {
 
 std::string canonical_lock_key(const std::filesystem::path& path) {
     std::error_code ec;
-    const std::filesystem::path norm = std::filesystem::weakly_canonical(path, ec);
+    const std::filesystem::path norm = core::os_weakly_canonical(path, ec);
     if (!ec && !norm.empty()) {
         return norm.generic_string();
     }

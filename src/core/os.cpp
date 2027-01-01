@@ -64,6 +64,28 @@
 
 namespace stratum::core {
 
+std::filesystem::path os_weakly_canonical(const std::filesystem::path& path, std::error_code& ec) {
+    constexpr int kMaxTries = 32;
+    for (int i = 0; i < kMaxTries; ++i) {
+        std::filesystem::path resolved = std::filesystem::weakly_canonical(path, ec);
+        // libstdc++ can also return an empty path without an error.
+        bool vanished = ec == std::errc::no_such_file_or_directory || (!ec && resolved.empty() && !path.empty());
+#if defined(_WIN32)
+        // Opening a file whose deletion is pending is denied. NTFS names a file that is deleted while it is open as an
+        // entry of its deleted-files folder, and the call then succeeds with that path.
+        vanished = vanished || ec == std::errc::permission_denied ||
+                   resolved.native().find(L"\\$Extend\\$Deleted\\") != std::wstring::npos;
+#endif
+        if (!vanished) {
+            return resolved;
+        }
+    }
+    if (!ec) {
+        ec = std::make_error_code(std::errc::no_such_file_or_directory);
+    }
+    return {};
+}
+
 #if defined(_WIN32)
 
 namespace {
