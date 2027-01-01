@@ -26,6 +26,29 @@ template <typename T>
 #endif
 }
 
+// Only the type's own name, such as "stratum::ecs::TransformComponent". The text around it differs between compilers.
+template <typename T>
+[[nodiscard]] constexpr std::string_view plain_type_name() noexcept {
+    std::string_view s = type_name<T>();
+#if defined(__clang__) || defined(__GNUC__)
+    // GCC: "... [with T = X; std::string_view = ...]", Clang: "... [T = X]"
+    s.remove_prefix(s.find("T = ") + 4u);
+    s = s.substr(0u, s.rfind(']'));
+    return s.substr(0u, s.find("; std::string_view = "));
+#elif defined(_MSC_VER)
+    // "... type_name<struct X>(void) noexcept"
+    s.remove_prefix(s.find("type_name<") + 10u);
+    s = s.substr(0u, s.rfind(">(void)"));
+    for (const std::string_view kind : {std::string_view("struct "), std::string_view("class "), std::string_view("enum "),
+                                        std::string_view("union ")}) {
+        if (s.starts_with(kind)) return s.substr(kind.size());
+    }
+    return s;
+#else
+    return s;
+#endif
+}
+
 template <typename T>
 void construct_default_impl(void* dst) {
     std::construct_at(static_cast<T*>(dst));
@@ -65,7 +88,7 @@ void destruct_impl(void* ptr, uint32_t count) {
 template <typename T>
 [[nodiscard]] constexpr ComponentId component_id() noexcept {
     using CleanT = std::remove_cvref_t<T>;
-    const uint64_t h = stratum::fnv1a_64(detail::type_name<CleanT>());
+    const uint64_t h = stratum::fnv1a_64(detail::plain_type_name<CleanT>());
     const uint32_t folded = static_cast<uint32_t>((h >> 32) ^ (h & 0xFFFFFFFFULL));
     return folded == 0 ? 1u : folded;
 }
