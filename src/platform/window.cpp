@@ -38,6 +38,7 @@ PlatformWindow::PlatformWindow(PlatformWindow&& other) noexcept
       sdl_gamepad_acquired_(std::exchange(other.sdl_gamepad_acquired_, false)),
       should_close_(std::exchange(other.should_close_, false)),
       resized_(std::exchange(other.resized_, false)),
+      mouse_captured_(std::exchange(other.mouse_captured_, false)),
       open_gamepads_(std::move(other.open_gamepads_)) {}
 
 PlatformWindow& PlatformWindow::operator=(PlatformWindow&& other) noexcept {
@@ -56,6 +57,7 @@ PlatformWindow& PlatformWindow::operator=(PlatformWindow&& other) noexcept {
         sdl_gamepad_acquired_ = std::exchange(other.sdl_gamepad_acquired_, false);
         should_close_ = std::exchange(other.should_close_, false);
         resized_ = std::exchange(other.resized_, false);
+        mouse_captured_ = std::exchange(other.mouse_captured_, false);
         open_gamepads_ = std::move(other.open_gamepads_);
     }
     return *this;
@@ -177,6 +179,7 @@ Status PlatformWindow::init(const WindowDesc& desc) {
 }
 
 void PlatformWindow::shutdown() noexcept {
+    mouse_captured_ = false;
 #ifndef STRATUM_NO_SDL3
     for (void* gp : open_gamepads_) {
         if (gp) {
@@ -395,6 +398,17 @@ void PlatformWindow::set_text_input_enabled(bool enabled) noexcept {
         SDL_StartTextInput(win);
     } else {
         SDL_StopTextInput(win);
+    }
+#endif
+}
+
+void PlatformWindow::set_mouse_captured(bool captured) noexcept {
+    if (headless_ || !initialized_ || !window_ || captured == mouse_captured_) {
+        return;
+    }
+#ifndef STRATUM_NO_SDL3
+    if (SDL_SetWindowRelativeMouseMode(static_cast<SDL_Window*>(window_), captured)) {
+        mouse_captured_ = captured;
     }
 #endif
 }

@@ -311,6 +311,13 @@ STRATUM_TEST(platform_headless_window_and_input_system) {
     uint64_t surf = 0;
     STRATUM_EXPECT_FALSE(win.create_vulkan_surface(nullptr, &surf));
 
+    // There is no cursor to capture without a window, and the state must not claim otherwise.
+    win.set_mouse_captured(true);
+    STRATUM_EXPECT_FALSE(win.is_mouse_captured());
+    PlatformWindow never_opened;
+    never_opened.set_mouse_captured(true);
+    STRATUM_EXPECT_FALSE(never_opened.is_mouse_captured());
+
     InputSystem input;
 
     // Frame 1: press Jump and MoveRight
