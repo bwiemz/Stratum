@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "da9c15f2-0dd8-430e-8f7c-919b51e3f875",
+  "source_path": "RoadLantern.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "0f3dc377f0deb305",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Nature_m3_p0.stmesh",
+    "assets/textures/Nature_albedo_img3.sttex"
+  ]
+}

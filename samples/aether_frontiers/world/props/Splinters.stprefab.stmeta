@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "c06c68e8-db48-4702-9cba-e50f17566905",
+  "source_path": "Splinters.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "6eee5e9ce609b563",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Props_m4_p0.stmesh",
+    "assets/textures/Props_albedo_img0.sttex"
+  ]
+}

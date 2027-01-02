@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -388,6 +389,12 @@ STRATUM_TEST(reflection_thread_safe_concurrent_reads_and_dynamic_plugin_lifecycl
                 reader_ops.fetch_add(1ULL, std::memory_order_relaxed);
             }
         });
+    }
+
+    // 60 rounds can be over before the system has started a single reader, so wait until one is at work
+    const auto reader_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (reader_ops.load(std::memory_order_acquire) == 0ULL && std::chrono::steady_clock::now() < reader_deadline) {
+        std::this_thread::yield();
     }
 
     // Writer thread repeatedly registers & unregisters a dynamic plugin component

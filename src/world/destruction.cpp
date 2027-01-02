@@ -969,7 +969,9 @@ void DestructionSystem::evict_oldest_debris(ecs::World& world,
 
 uint64_t DestructionSystem::resolve_debris_mesh_id(const DestructibleRecord& rec,
                                                    assets::AssetRegistry* assets) const {
-    if (rec.desc.debris_mesh_asset_id != 0ULL) {
+    // No entity uses the mesh of the pieces before something breaks, so a streamed world may have evicted it meanwhile.
+    if (rec.desc.debris_mesh_asset_id != 0ULL &&
+        (assets == nullptr || assets->get_mesh(rec.desc.debris_mesh_asset_id) != nullptr)) {
         return rec.desc.debris_mesh_asset_id;
     }
     if (assets != nullptr) {

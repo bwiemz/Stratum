@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "66b1e8c3-3076-43be-a30d-4b5ea9112f49",
+  "source_path": "Pine.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "b7abd96e7eb8df0a",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Nature_m2_p0.stmesh",
+    "assets/textures/Nature_albedo_img2.sttex"
+  ]
+}

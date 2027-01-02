@@ -5,6 +5,7 @@
 #include "stratum/assets/texture.hpp"
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/hash.hpp"
+#include "stratum/core/job_system.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/profiler.hpp"
@@ -5763,6 +5764,12 @@ Status Renderer::sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t mi
 
     // Build meshlets for any mesh lacking them whenever enable_meshlets is active
     if (config_.enable_meshlets) {
+        struct NewMesh {
+            uint32_t gpu_id = 0u;
+            const assets::MeshData* mesh = nullptr;
+            assets::MeshletBuildResult built;
+        };
+        std::vector<NewMesh> new_meshes;
         for (uint64_t id : ids) {
             auto it = asset_to_gpu_mesh_.find(id);
             if (it == asset_to_gpu_mesh_.end()) continue;
@@ -5772,8 +5779,24 @@ Status Renderer::sync_mesh_pool(const assets::AssetRegistry& assets, uint32_t mi
             }
             const assets::MeshData* md = assets.get_mesh(id);
             if (!md || md->vertices.empty() || md->indices.empty()) continue;
+            new_meshes.push_back({.gpu_id = gpu_id, .mesh = md, .built = {}});
+        }
 
-            const assets::MeshletBuildResult mb = assets::build_mesh_lods_and_meshlets(*md);
+        // A town brings dozens of meshes in one frame. Each result depends only on its own mesh, and they are appended
+        // in the same order as before, so the number of threads makes no difference.
+        const auto build = [&new_meshes](uint32_t i) {
+            new_meshes[i].built = assets::build_mesh_lods_and_meshlets(*new_meshes[i].mesh);
+        };
+        const uint32_t new_count = static_cast<uint32_t>(new_meshes.size());
+        if (job_system_ != nullptr) {
+            job_system_->run_with_free_workers(new_count, build);
+        } else {
+            for (uint32_t i = 0u; i < new_count; ++i) build(i);
+        }
+
+        for (const NewMesh& fresh : new_meshes) {
+            const uint32_t gpu_id = fresh.gpu_id;
+            const assets::MeshletBuildResult& mb = fresh.built;
             const uint32_t ml_idx_base = static_cast<uint32_t>(cpu_indices_.size());
             const uint32_t ml_desc_base = static_cast<uint32_t>(cpu_meshlets_.size());
             const int32_t vtx_off = cpu_mesh_descs_[gpu_id].vertex_offset;
@@ -12366,6 +12389,7 @@ void Renderer::clear_custom_materials() noexcept {
 }
 
 void Renderer::shutdown() noexcept {
+    job_system_ = nullptr; // its owner may destroy it next
     // Join all background prewarm worker threads & destroy any unconsumed worker payloads
     // FIRST while VkDevice / VkPipelineLayout / VkPipelineCache are still alive!
     prewarm_queue_.shutdown();

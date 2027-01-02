@@ -653,8 +653,13 @@ SoakReport SoakAnalyzer::finalize(uint64_t leaked_bytes_after_teardown) const {
     // the limit, so the slope must exceed it with 95% confidence. The allowance never exceeds what such noise can
     // cause: a leak that arrives in steps also scatters around the line and must not excuse itself. Long runs have
     // a negligible allowance; growth and tracked memory are always judged exactly.
-    const double rss_slope_error =
-        std::min(rep.rss_slope_std_error_kb_per_1k, rss_noise_slope_error_kb_per_1k(post));
+    // A handful of samples cannot show how far RSS scatters: two runs without a leak grew by 3 to 4 MiB along a nearly
+    // straight line. With three to seven samples the known RSS noise is used instead, so such a short run finds only
+    // large leaks. Two samples get no allowance.
+    constexpr size_t kMinSamplesForScatter = 8u;
+    const double rss_noise_error = rss_noise_slope_error_kb_per_1k(post);
+    const double rss_slope_error = post.size() < kMinSamplesForScatter
+        ? rss_noise_error : std::min(rep.rss_slope_std_error_kb_per_1k, rss_noise_error);
     const double rss_slope_lower_bound =
         gated_rss_slope_kb_per_1k - slope_confidence_factor(post.size()) * rss_slope_error;
     if (config_.max_rss_slope_kb_per_1k > 0.0 && rss_slope_lower_bound > config_.max_rss_slope_kb_per_1k) {

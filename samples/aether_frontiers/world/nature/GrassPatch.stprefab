@@ -1,0 +1,9 @@
+prefab "GrassPatch" {
+  version: 2
+  entity "GrassPatch" {
+    id: "60f8d0c4-382c-4ee2-a077-6372694d9806"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Nature_m1_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 0.8, metallic: 0, emissive: 0, flags: 32773, albedo_tex: "assets/textures/Nature_albedo_img1.sttex", alpha_mode: mask }
+  }
+}

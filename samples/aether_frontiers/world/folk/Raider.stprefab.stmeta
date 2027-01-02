@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "1896d253-3e4e-4b21-910e-75b5871ddf53",
+  "source_path": "Raider.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "3372ce9e2a382a5e",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Folk_m3_p0.stmesh",
+    "assets/textures/Folk_albedo_img0.sttex"
+  ]
+}

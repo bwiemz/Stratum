@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "25f2d36a-dbc9-43fd-ad5a-40fc820592a3",
+  "source_path": "assets/textures/Town_normal_img15.sttex",
+  "asset_type": "texture",
+  "content_hash": "1f795a7226b2d8b8",
+  "settings_hash": "b4be364e4ccfc22a",
+  "import_settings": {
+    "srgb": false,
+    "generate_mipmaps": true,
+    "flip_y": false,
+    "is_normal_map": true,
+    "compression": "bc5",
+    "max_size": 0
+  },
+  "dependencies": []
+}

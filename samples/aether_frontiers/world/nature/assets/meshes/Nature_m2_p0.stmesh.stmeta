@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "e6794fdc-ca42-45bc-9674-c5b3ed2eef3f",
+  "source_path": "assets/meshes/Nature_m2_p0.stmesh",
+  "asset_type": "mesh",
+  "content_hash": "f8057328a050e795",
+  "settings_hash": "dd0cd8f3fcb176ff",
+  "import_settings": {
+    "generate_meshlets": true,
+    "generate_lods": true,
+    "recompute_normals": false,
+    "mesh_scale": 1
+  },
+  "dependencies": []
+}

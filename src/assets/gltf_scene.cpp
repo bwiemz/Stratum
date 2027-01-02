@@ -1886,7 +1886,8 @@ Result<TextureData> decode_gltf_image(const GltfImage& image, bool srgb) {
 
 Result<TextureData> pack_orm_texture(const TextureData* occlusion_tex,
                                      float occlusion_strength,
-                                     const TextureData* metallic_roughness_tex) {
+                                     const TextureData* metallic_roughness_tex,
+                                     float metallic_factor) {
     if (!occlusion_tex && !metallic_roughness_tex) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument,
                                           "pack_orm_texture requires at least one input texture"));
@@ -1907,6 +1908,7 @@ Result<TextureData> pack_orm_texture(const TextureData* occlusion_tex,
     const uint32_t out_h = std::max(occlusion_tex ? occlusion_tex->height : 0u,
                                     metallic_roughness_tex ? metallic_roughness_tex->height : 0u);
     const float occ_str = std::clamp(occlusion_strength, 0.0f, 1.0f);
+    const float metal = std::clamp(metallic_factor, 0.0f, 1.0f);
 
     TextureData orm{};
     orm.width = out_w;
@@ -1951,6 +1953,8 @@ Result<TextureData> pack_orm_texture(const TextureData* occlusion_tex,
                     b_out = static_cast<uint8_t>(std::lround(std::clamp(mr[2], 0.0f, 1.0f) * 255.0f));
                 }
             }
+
+            b_out = static_cast<uint8_t>(std::lround(static_cast<float>(b_out) * metal));
 
             orm.rgba8[idx + 0u] = r_out;
             orm.rgba8[idx + 1u] = g_out;

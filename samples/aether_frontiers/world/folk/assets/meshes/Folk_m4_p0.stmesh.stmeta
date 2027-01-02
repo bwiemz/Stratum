@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "246de90a-7855-4680-b20b-3b15f7a8a86b",
+  "source_path": "assets/meshes/Folk_m4_p0.stmesh",
+  "asset_type": "mesh",
+  "content_hash": "882759cbdd30a91d",
+  "settings_hash": "dd0cd8f3fcb176ff",
+  "import_settings": {
+    "generate_meshlets": true,
+    "generate_lods": true,
+    "recompute_normals": false,
+    "mesh_scale": 1
+  },
+  "dependencies": []
+}

@@ -1,0 +1,35 @@
+prefab "Watchtower" {
+  version: 2
+  entity "Watchtower" {
+    id: "51074364-343b-4f56-a2bf-97154e311b43"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+  }
+  entity "Watchtower_prim0" {
+    id: "04d73e5d-8f9d-4322-8a99-52ce577f6db8"
+    parent: "Watchtower"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m10_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img14.sttex", normal_tex: "assets/textures/Town_normal_img12.sttex", orm_tex: "assets/textures/Town_orm_mat5.sttex" }
+  }
+  entity "Watchtower_prim1" {
+    id: "e3b4e5db-41ee-4884-b0e5-c84e123cfdcf"
+    parent: "Watchtower"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m10_p1.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img17.sttex", normal_tex: "assets/textures/Town_normal_img15.sttex", orm_tex: "assets/textures/Town_orm_mat6.sttex" }
+  }
+  entity "Watchtower_prim2" {
+    id: "5f424810-75a4-4d48-ba1a-206e7d0a7a84"
+    parent: "Watchtower"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m10_p2.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img20.sttex", normal_tex: "assets/textures/Town_normal_img18.sttex", orm_tex: "assets/textures/Town_orm_mat8.sttex" }
+  }
+  entity "Watchtower_prim3" {
+    id: "94e754dc-2038-4844-8ca3-b6d9852bf276"
+    parent: "Watchtower"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m10_p3.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img8.sttex", normal_tex: "assets/textures/Town_normal_img6.sttex", orm_tex: "assets/textures/Town_orm_mat2.sttex" }
+  }
+}

@@ -1,0 +1,3 @@
+# The scripts import each other, whatever folder ruff is started in.
+line-length = 125
+src = ["."]

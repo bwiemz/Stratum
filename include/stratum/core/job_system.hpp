@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -72,6 +73,34 @@ public:
     }
 
     void wait(const JobHandle& handle);
+
+    // Runs fn(0) to fn(count - 1) on the calling thread and on workers that are free, and returns when all are done. For
+    // work that a frame has to finish: wait() would also make the caller run, and queue behind, unrelated jobs such as
+    // file loads, while here busy workers only cost the speed-up. fn must be safe to call from several threads at once.
+    template <typename Fn>
+    void run_with_free_workers(uint32_t count, const Fn& fn) {
+        struct Progress {
+            std::atomic<uint32_t> next{0u};
+            std::atomic<uint32_t> done{0u};
+        };
+        // Helpers that only start after this call has returned find nothing left and touch nothing but `progress`
+        const auto progress = std::make_shared<Progress>();
+        const auto take_part = [progress, count, call = &fn]() noexcept {
+            for (uint32_t i = progress->next.fetch_add(1u, std::memory_order_relaxed); i < count;
+                 i = progress->next.fetch_add(1u, std::memory_order_relaxed)) {
+                (*call)(i);
+                progress->done.fetch_add(1u, std::memory_order_release);
+            }
+        };
+        const uint32_t helpers = count > 0u ? std::min(count - 1u, worker_count()) : 0u;
+        for (uint32_t i = 0u; i < helpers; ++i) {
+            (void)dispatch(take_part);
+        }
+        take_part();
+        while (progress->done.load(std::memory_order_acquire) < count) {
+            std::this_thread::yield();
+        }
+    }
 
     // Weak liveness token invalidated at the start of ~JobSystem() so async queues
     // caching a JobSystem* never dereference a destroyed executor.

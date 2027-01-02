@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "270d16d9-842c-4dbf-abdf-4e23c5058302",
+  "source_path": "assets/textures/Town_albedo_img14.sttex",
+  "asset_type": "texture",
+  "content_hash": "0f3e6eacfa55d811",
+  "settings_hash": "bb1b5b0dbbe9b99f",
+  "import_settings": {
+    "srgb": true,
+    "generate_mipmaps": true,
+    "flip_y": false,
+    "is_normal_map": false,
+    "compression": "bc1",
+    "max_size": 0
+  },
+  "dependencies": []
+}

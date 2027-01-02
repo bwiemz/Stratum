@@ -51,6 +51,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <numbers>
@@ -185,6 +186,20 @@ struct CompletionCheck {
     bool passed = false;
     std::string detail;
 };
+
+// The pieces of art/folk_kit.py, in the order in which cook_kit.sh numbers them
+enum class FolkModel : uint32_t { Captain, Farmer, Guard, Raider, Townswoman };
+
+// The pieces of art/props_kit.py, in the same way
+enum class PropModel : uint32_t { Barricade, Crystal, Obelisk, Plinth, Splinters };
+
+std::string prop_mesh(PropModel prop) {
+    return std::format("props/assets/meshes/Props_m{}_p0.stmesh", static_cast<uint32_t>(prop));
+}
+constexpr const char* kPropPicture = "props/assets/textures/Props_albedo_img0.sttex";
+
+// Half the size of the barricade in Mesa Outpost: of its model and of the block that breaks
+constexpr Vec3 kBarricadeHalf(3.5f, 1.4f, 0.7f);
 
 struct NpcActor {
     std::string name;
@@ -1099,7 +1114,9 @@ int main(int argc, char** argv) {
 
                 std::error_code ec;
                 fs::create_directories(world_dir, ec);
-                auto bres = world::bake_pcg_streaming_cells(pcg_env, world_dir);
+                world::PcgBakeOptions bake_options{};
+                bake_options.asset_dir = stpcg_path.parent_path(); // the town models lie next to the world file
+                auto bres = world::bake_pcg_streaming_cells(pcg_env, world_dir, bake_options);
                 if (!bres) {
                     runtime_error_msg = "PCG cell bake failed: " + bres.error().message;
                 } else {
@@ -1125,8 +1142,8 @@ int main(int argc, char** argv) {
                                               std::string entity_name,
                                               Float3 pos,
                                               Float3 scale,
-                                              Float4 albedo,
-                                              float emissive) -> bool {
+                                              std::string mesh,
+                                              const scene::SceneMaterial& material) -> bool {
                     world::AcquireLeaseRequest lreq{};
                     lreq.scope = world::LeaseScope::CellLayer;
                     lreq.cell_id = cell_id;
@@ -1149,13 +1166,8 @@ int main(int argc, char** argv) {
                     ent.id = scene::EntityId{0xAF200001ULL + collab_layers_committed, 1ULL};
                     ent.pos = pos;
                     ent.scale = scale;
-                    ent.mesh = "proc://cylinder";
-                    scene::SceneMaterial smat{};
-                    smat.albedo = albedo;
-                    smat.metallic = 0.35f;
-                    smat.roughness = 0.22f;
-                    smat.emissive = emissive;
-                    ent.material = smat;
+                    ent.mesh = std::move(mesh);
+                    ent.material = material;
                     ldoc.entities.push_back(std::move(ent));
 
                     world::CommitLayerRequest creq{};
@@ -1180,20 +1192,42 @@ int main(int argc, char** argv) {
                     return true;
                 };
 
+                // A tall lantern at the edge of the plaza, where the road from the gate arrives. The bake has already put its
+                // model next to the cells, because the same lanterns stand along the roads.
+                scene::SceneMaterial lantern{};
+                lantern.albedo = Float4{1.0f, 1.0f, 1.0f, 1.0f};
+                lantern.roughness = 0.6f;
+                lantern.albedo_tex = "../nature/assets/textures/Nature_albedo_img3.sttex";
                 (void)commit_collab_prop(
                     "cell_1_1", "gameplay_props", "level_designer_a",
                     "RiverwatchBannerBeacon",
-                    Float3{-680.0f, rw_y + 2.2f, -420.0f},
-                    Float3{0.8f, 4.4f, 0.8f},
-                    Float4{0.18f, 0.84f, 1.0f, 1.0f}, 2.4f);
+                    Float3{-680.0f + 12.6f, rw_y, -420.0f + 4.0f},
+                    Float3{1.35f, 1.35f, 1.35f},
+                    "../nature/assets/meshes/Nature_m3_p0.stmesh", lantern);
 
                 if (runtime_error_msg.empty()) {
+                    // The bake copies only what the .stpcg names, so this model has to be put next to the cells here
+                    for (const std::string& file : {prop_mesh(PropModel::Obelisk), std::string(kPropPicture)}) {
+                        for (const char* sidecar : {"", ".stmeta"}) {
+                            std::error_code ec;
+                            fs::create_directories((world_dir / file).parent_path(), ec);
+                            fs::copy_file(stpcg_path.parent_path() / (file + sidecar), world_dir / (file + sidecar),
+                                          fs::copy_options::overwrite_existing, ec);
+                            if (ec) {
+                                runtime_error_msg = "Copying " + file + sidecar + " into the world failed: " + ec.message();
+                            }
+                        }
+                    }
+                    scene::SceneMaterial obelisk{};
+                    obelisk.albedo = Float4{1.0f, 1.0f, 1.0f, 1.0f};
+                    obelisk.roughness = 0.85f;
+                    obelisk.albedo_tex = std::string("../") + kPropPicture;
                     (void)commit_collab_prop(
                         "cell_2_2", "combat_encounters", "combat_designer_b",
                         "MesaOutpostShrineObelisk",
-                        Float3{720.0f, mo_y + 2.6f, 480.0f},
-                        Float3{1.1f, 5.2f, 1.1f},
-                        Float4{1.0f, 0.72f, 0.22f, 1.0f}, 3.2f);
+                        Float3{720.0f - 13.5f, mo_y, 480.0f},
+                        Float3{1.0f, 1.0f, 1.0f},
+                        "../" + prop_mesh(PropModel::Obelisk), obelisk);
                 }
                 world::release_all_inproc_lease_handles(world_dir);
             }
@@ -1275,6 +1309,7 @@ int main(int argc, char** argv) {
         ecs::Entity companion_ent = ecs::Entity::null();
         ecs::Entity captain_ent = ecs::Entity::null();
         ecs::Entity barricade_ent = ecs::Entity::null();
+        uint64_t splinters_mesh_id = 0ULL;
         ecs::Entity shrine_ent = ecs::Entity::null();
         ecs::Entity water_ent = ecs::Entity::null();
         ecs::Entity vfx_ent = ecs::Entity::null();
@@ -1287,12 +1322,12 @@ int main(int argc, char** argv) {
         animation::ContextualInteractionPlan active_warp_plan{};
         uint64_t hero_skin_asset_id = 0ULL;
         uint64_t agile_skin_asset_id = 0ULL;
-        uint64_t cube_mesh_id = 0ULL;
 
         const WorldCoord3 rw_center_w(
             static_cast<double>(pcg_env.settlements[0].center_xz.x),
             static_cast<double>(pcg_env.settlements[0].plateau_elevation_m),
             static_cast<double>(pcg_env.settlements[0].center_xz.y));
+        const WorldCoord3 hero_start_w = rw_center_w + WorldCoord3(5.0, 0.0, -5.0); // on the plaza, beside its well
         const WorldCoord3 mo_center_w(
             static_cast<double>(pcg_env.settlements[1].center_xz.x),
             static_cast<double>(pcg_env.settlements[1].plateau_elevation_m),
@@ -1312,7 +1347,7 @@ int main(int argc, char** argv) {
                 pcg_env.terrain->sample_height(static_cast<float>(wx), static_cast<float>(wz)));
         };
 
-        WorldCoord3 hero_world_pos = rw_center_w;
+        WorldCoord3 hero_world_pos = hero_start_w;
         Quat hero_rot = Quat::identity();
         WorldCoord3 captain_world_pos = mo_center_w + WorldCoord3(-12.0, 0.0, -8.0);
         Quat captain_rot = Quat::from_axis_angle(Vec3(0.0f, 1.0f, 0.0f), radians(180.0f));
@@ -1339,8 +1374,11 @@ int main(int argc, char** argv) {
                     assets::CookOptions copts{};
                     copts.cache_dir = biome_out;
                     copts.force_recook = true;
-                    if (auto cres = cooker.cook_project(biome_db, copts); cres) {
-                        plugin_import_calls += cres->stats.cooked_count;
+                    // Only this file: the models of the world lie in the same folder and are ready for use
+                    if (const assets::AssetRecord* biome = biome_db.find_by_path(stbiome_path); biome != nullptr) {
+                        if (auto cres = cooker.cook_assets(biome_db, {biome->uuid}, copts); cres) {
+                            plugin_import_calls += cres->stats.cooked_count;
+                        }
                     }
                 }
             }
@@ -1390,7 +1428,9 @@ int main(int argc, char** argv) {
                                            float met, float rough, float emis,
                                            std::string mat_graph = {},
                                            std::string script_uri = {},
-                                           std::optional<scene::SceneAiAgent> ai_desc = std::nullopt) {
+                                           std::optional<scene::SceneAiAgent> ai_desc = std::nullopt,
+                                           std::optional<FolkModel> folk = std::nullopt,
+                                           float yaw_deg = 0.0f) {
                     scene::SceneEntity e{};
                     e.id = scene::EntityId{hi, lo};
                     e.name = std::move(name);
@@ -1403,6 +1443,23 @@ int main(int argc, char** argv) {
                     sm.metallic = met;
                     sm.roughness = rough;
                     sm.emissive = emis;
+                    const std::string figure = folk ? std::format("world/folk/assets/meshes/Folk_m{}_p0.stmesh",
+                                                                  static_cast<uint32_t>(*folk)) : std::string{};
+                    if (folk && fs::is_regular_file(asset_root / figure)) { // otherwise the capsule stays
+                        e.mesh = figure;
+                        e.rot = Float3{0.0f, yaw_deg, 0.0f};
+                        if (*folk == FolkModel::Captain) { // the only figure with its origin at the soles
+                            e.pos.y = static_cast<float>(wpos.y);
+                        } else { // some are slim and some are stout
+                            const float girth = 0.95f + 0.02f * static_cast<float>(lo % 7u);
+                            e.scale = Float3{girth, 1.0f, girth};
+                        }
+                        sm.albedo = Float4{1.0f, 1.0f, 1.0f, 1.0f};
+                        sm.metallic = 0.0f;
+                        sm.roughness = 0.85f;
+                        sm.emissive = 0.0f;
+                        sm.albedo_tex = "world/folk/assets/textures/Folk_albedo_img0.sttex";
+                    }
                     e.material = sm;
                     if (!script_uri.empty()) {
                         e.script = scene::SceneScript{.uri = std::move(script_uri), .kind = "vm", .enabled = true};
@@ -1417,15 +1474,15 @@ int main(int argc, char** argv) {
                 const std::string scr_rel = fs::is_regular_file(stscript_path) ? "scripts/frontier_rules.stscript" : "";
                 const std::string bt_rel = fs::is_regular_file(stbt_path) ? "ai/raider_squad.stbt" : "";
 
-                add_char_entity("HeroVanguard", 0xAF200010ULL, 10ULL, rw_center_w,
+                add_char_entity("HeroVanguard", 0xAF200010ULL, 10ULL, hero_start_w,
                                 Float3{1.0f, 1.0f, 1.0f}, Float4{0.16f, 0.72f, 0.96f, 1.0f},
                                 0.42f, 0.22f, 0.8f, mat_rel);
-                add_char_entity("AgileCompanion", 0xAF200011ULL, 11ULL, rw_center_w + WorldCoord3(2.2, 0.0, -1.6),
+                add_char_entity("AgileCompanion", 0xAF200011ULL, 11ULL, hero_start_w + WorldCoord3(2.2, 0.0, -1.6),
                                 Float3{0.85f, 0.85f, 0.85f}, Float4{0.24f, 0.86f, 0.44f, 1.0f},
                                 0.15f, 0.45f, 0.0f);
                 add_char_entity("RaiderCaptain", 0xAF200012ULL, 12ULL, captain_world_pos,
                                 Float3{1.15f, 1.15f, 1.15f}, Float4{0.92f, 0.22f, 0.16f, 1.0f},
-                                0.55f, 0.30f, 0.45f);
+                                0.55f, 0.30f, 0.45f, {}, {}, std::nullopt, FolkModel::Captain);
 
                 // MesaOutpost Shrine Pedestal
                 {
@@ -1434,8 +1491,8 @@ int main(int argc, char** argv) {
                     sh.id = scene::EntityId{0xAF200013ULL, 13ULL};
                     sh.name = "MesaAetherShrine";
                     sh.pos = Float3{static_cast<float>(sh_w.x), static_cast<float>(sh_w.y) + 1.4f, static_cast<float>(sh_w.z)};
-                    sh.scale = Float3{1.4f, 2.8f, 1.4f};
-                    sh.mesh = "proc://sphere";
+                    sh.scale = Float3{1.0f, 1.0f, 1.0f};
+                    sh.mesh = "world/" + prop_mesh(PropModel::Crystal);
                     sh.material_graph_uri = mat_rel;
                     scene::SceneMaterial sm{};
                     sm.albedo = Float4{0.20f, 0.90f, 1.0f, 1.0f};
@@ -1447,6 +1504,17 @@ int main(int argc, char** argv) {
                         sh.script = scene::SceneScript{.uri = scr_rel, .kind = "vm", .enabled = true};
                     }
                     doc.entities.push_back(std::move(sh));
+
+                    scene::SceneEntity steps{};
+                    steps.id = scene::EntityId{0xAF200017ULL, 17ULL};
+                    steps.name = "MesaShrinePlinth";
+                    steps.pos = sh_w.to_float3_lossy();
+                    steps.mesh = "world/" + prop_mesh(PropModel::Plinth);
+                    scene::SceneMaterial stone{};
+                    stone.roughness = 0.85f;
+                    stone.albedo_tex = std::string("world/") + kPropPicture;
+                    steps.material = stone;
+                    doc.entities.push_back(std::move(steps));
                 }
 
                 // AetherRiver Water Basin
@@ -1470,8 +1538,8 @@ int main(int argc, char** argv) {
                     scene::SceneEntity vx{};
                     vx.id = scene::EntityId{0xAF200015ULL, 15ULL};
                     vx.name = "FrontiersCombatVfx";
-                    vx.pos = Float3{static_cast<float>(rw_center_w.x), static_cast<float>(rw_center_w.y) + 1.2f,
-                                    static_cast<float>(rw_center_w.z) + 0.5f};
+                    vx.pos = Float3{static_cast<float>(hero_start_w.x), static_cast<float>(hero_start_w.y) + 1.2f,
+                                    static_cast<float>(hero_start_w.z) + 0.5f};
                     scene::SceneParticleEmitter pem{};
                     pem.vfx_uri = fs::is_regular_file(stvfx_path) ? "vfx/frontiers_combat_vfx.stvfx" : "";
                     pem.looping = true;
@@ -1482,17 +1550,15 @@ int main(int argc, char** argv) {
 
                 // MesaBarricade destructible wall
                 {
-                    const WorldCoord3 bar_w = mo_center_w + WorldCoord3(-18.0, 1.4, -12.0);
+                    const WorldCoord3 bar_w = mo_center_w + WorldCoord3(-18.0, static_cast<double>(kBarricadeHalf.y), -12.0);
                     scene::SceneEntity br{};
                     br.id = scene::EntityId{0xAF300001ULL, 100ULL};
                     br.name = "MesaBarricade";
                     br.pos = bar_w.to_float3_lossy();
-                    br.scale = Float3{7.0f, 2.8f, 1.4f};
-                    br.mesh = "proc://cube";
+                    br.mesh = "world/" + prop_mesh(PropModel::Barricade);
                     scene::SceneMaterial sm{};
-                    sm.albedo = Float4{0.62f, 0.36f, 0.22f, 1.0f};
-                    sm.metallic = 0.15f;
-                    sm.roughness = 0.72f;
+                    sm.roughness = 0.85f;
+                    sm.albedo_tex = std::string("world/") + kPropPicture;
                     br.material = sm;
                     doc.entities.push_back(std::move(br));
                 }
@@ -1532,9 +1598,16 @@ int main(int argc, char** argv) {
                         aia.enabled = true;
                         ai_opt = aia;
                     }
+                    // Most look towards the middle of their town, but not all in exactly the same direction
+                    const FolkModel folk = (role_id == 3u) ? FolkModel::Raider
+                        : (role_id == 2u)                  ? FolkModel::Guard
+                        : (role_id == 1u)                  ? FolkModel::Townswoman
+                                                           : FolkModel::Farmer;
+                    const float yaw = degrees(std::atan2(-std::cos(angle), -std::sin(angle))) +
+                                      static_cast<float>(static_cast<int32_t>((idx * 37u) % 120u) - 60);
                     add_char_entity(a.name, 0xAF400000ULL + idx, 1000ULL + idx, a.home_world,
                                     Float3{0.85f, 0.95f, 0.85f}, npc_col, 0.20f, 0.58f, 0.0f,
-                                    {}, {}, ai_opt);
+                                    {}, {}, ai_opt, folk, yaw);
                     npcs.push_back(std::move(a));
                 }
 
@@ -1628,7 +1701,7 @@ int main(int argc, char** argv) {
 
         auto arm_barricade_and_nav = [&](bool initial_setup) -> bool {
             const Vec3 mo_local = world_to_local(mo_center_w, rt.world_origin());
-            const Vec3 bar_local = mo_local + Vec3(-18.0f, 2.4f, -12.0f);
+            const Vec3 bar_local = mo_local + Vec3(-18.0f, kBarricadeHalf.y, -12.0f);
 
             if (initial_setup) {
                 nav::NavGeometryInput geom{};
@@ -1652,6 +1725,14 @@ int main(int argc, char** argv) {
                 rt.set_crowd_manager(&crowd);
             }
 
+            if (splinters_mesh_id == 0ULL) {
+                if (auto mesh = rt.assets().load_mesh("world/" + prop_mesh(PropModel::Splinters), asset_root)) {
+                    splinters_mesh_id = *mesh;
+                    rt.assets().retain_mesh(splinters_mesh_id); // nothing shows it before the barricade breaks
+                } else if (auto cube = rt.assets().load_mesh("proc://cube")) {
+                    splinters_mesh_id = *cube;
+                }
+            }
             if (barricade_nav_handle != nav::kInvalidNavObstacle) {
                 (void)nav_obstacles.remove_obstacle(navmesh, barricade_nav_handle, true);
                 barricade_nav_handle = nav::kInvalidNavObstacle;
@@ -1685,7 +1766,7 @@ int main(int argc, char** argv) {
                 barricade_nav_handle = *hres;
             }
 
-            auto pat = world::generate_voronoi_fracture_pattern(Float3{1.6f, 2.4f, 0.8f}, 16u, 202617ULL, true);
+            auto pat = world::generate_voronoi_fracture_pattern(Float3(kBarricadeHalf), 24u, 202617ULL, true);
             if (!pat) {
                 runtime_error_msg = "Voronoi fracture pattern failed: " + pat.error().message;
                 return false;
@@ -1698,8 +1779,10 @@ int main(int argc, char** argv) {
             ddesc.breach_fraction = 0.25f;
             ddesc.material_tag = 1u;
             ddesc.net_id = 701u;
-            ddesc.debris_mesh_asset_id = cube_mesh_id;
-            ddesc.debris_color = Float4{0.68f, 0.40f, 0.22f, 1.0f};
+            ddesc.debris_mesh_asset_id = splinters_mesh_id;
+            ddesc.debris_color = Float4{0.34f, 0.22f, 0.13f, 1.0f}; // the wood of the trunks
+            ddesc.debris_metallic = 0.0f;
+            ddesc.debris_roughness = 0.85f;
             ddesc.nav_obstacle_handle = barricade_nav_handle;
             ddesc.nav_obstacle_bounds = obs_box;
             ddesc.pattern = std::move(*pat);
@@ -1713,7 +1796,6 @@ int main(int argc, char** argv) {
         };
 
         if (runtime_error_msg.empty()) {
-            cube_mesh_id = rt.assets().register_mesh("proc://frontiers_cube", assets::make_cube_mesh());
             resolve_scene_handles();
             active_npc_count = static_cast<uint32_t>(npcs.size());
 
@@ -1945,7 +2027,7 @@ int main(int argc, char** argv) {
         // Per-Tick Deterministic Action RPG Vertical Slice Logic (100% fixed-step -> bit-exact 30/60/120 FPS!)
         // Waypoints spanning 4x4 km (> 2.2 km traversal across all 5 biomes & 2 towns!)
         const std::array<WorldCoord3, 6> route_wps{
-            rw_center_w,                                    // Riverwatch (-680, -420)
+            hero_start_w,                                   // Riverwatch (-680, -420)
             WorldCoord3(-420.0, sample_ground_y(-420.0, -250.0), -250.0), // TemperateForest edge
             river_cross_w,                                  // AetherRiver crossing (-120, -80)
             WorldCoord3(320.0, sample_ground_y(320.0, 160.0), 160.0),     // CoastalWetland / Valley
@@ -2110,15 +2192,20 @@ int main(int argc, char** argv) {
                 if (ib.is_pressed(platform::ActionId::Fire)) {
                     if (barricade_ent.is_valid() && er.world().is_alive(barricade_ent)) {
                         const auto* btf = er.world().get<ecs::TransformComponent>(barricade_ent);
-                        const Vec3 hit_pos = btf ? (Vec3(btf->position) - Vec3(0.0f, 1.9f, 0.0f)) : hero_local;
-                        if (auto dres = er.apply_destruction_impact(
-                                barricade_ent, hit_pos, 2.2f, 190.0f, 18.0f); dres) {
-                            barricade_chunks_fractured += dres->chunks_fractured_direct;
-                            barricade_chunks_collapsed += dres->chunks_collapsed_unsupported;
-                            debris_spawned_total += dres->debris_spawned;
-                            barricade_destroyed = dres->navmesh_breached_now || (dres->chunks_fractured_direct >= 3u);
-                            barricade_breached = barricade_breached || barricade_destroyed;
+                        const Vec3 hit_pos = btf ? (Vec3(btf->position) - Vec3(0.0f, kBarricadeHalf.y - 0.5f, 0.0f)) : hero_local; // half a metre up
+                        // Three blasts along the foot, on the attackers' side: one would leave the ends standing to hold up the rest
+                        for (const float along : {-0.7f, 0.0f, 0.7f}) {
+                            const Vec3 blast_pos = hit_pos + Vec3(along * kBarricadeHalf.x, 0.0f, -kBarricadeHalf.z);
+                            if (auto dres = er.apply_destruction_impact(
+                                    barricade_ent, blast_pos, 1.1f, 190.0f, 170.0f); dres) {
+                                barricade_chunks_fractured += dres->chunks_fractured_direct;
+                                barricade_chunks_collapsed += dres->chunks_collapsed_unsupported;
+                                debris_spawned_total += dres->debris_spawned;
+                                barricade_destroyed = barricade_destroyed || dres->navmesh_breached_now ||
+                                                      (dres->chunks_fractured_direct >= 3u);
+                            }
                         }
+                        barricade_breached = barricade_breached || barricade_destroyed;
                         (void)er.environment_interaction().stamp_foliage_bend(
                             hit_pos.to_float3(), Float3{0.0f, 0.0f, 1.0f}, 6.0f, 1.0f, 1.6f);
                         ++foliage_bends_stamped;
@@ -2324,6 +2411,10 @@ int main(int argc, char** argv) {
                     if (const auto* ca = crowd.get_agent(a.crowd_handle)) {
                         if (auto* ntf = er.world().get<ecs::TransformComponent>(a.entity)) {
                             ntf->position = (ca->position + Vec3(0.0f, 0.9f, 0.0f)).to_float3();
+                            if (ca->velocity.x * ca->velocity.x + ca->velocity.z * ca->velocity.z > 0.04f) { // walks forwards
+                                ntf->rotation = Quat::from_axis_angle(Vec3(0.0f, 1.0f, 0.0f),
+                                                                      std::atan2(ca->velocity.x, ca->velocity.z));
+                            }
                         }
                     }
                 }
@@ -2476,7 +2567,7 @@ int main(int argc, char** argv) {
                     if (ctick >= kDefaultSimTicks) {
                         ++soak_cycles_completed;
                         cycle_tick_offset = static_cast<uint32_t>(cur_tick);
-                        hero_world_pos = rw_center_w;
+                        hero_world_pos = hero_start_w;
                         captain_world_pos = mo_center_w + WorldCoord3(-12.0, 0.0, -8.0);
                         ledge_vault_done = false;
                         river_crossed = false;

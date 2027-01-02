@@ -1,0 +1,9 @@
+prefab "RoadLantern" {
+  version: 2
+  entity "RoadLantern" {
+    id: "ca75011d-085c-4eff-95e3-81ef68f75d5f"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Nature_m3_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 0.6, metallic: 0, emissive: 0, flags: 4, albedo_tex: "assets/textures/Nature_albedo_img3.sttex" }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "00158b69-5e98-48cb-9c5d-9dae5ff8b122",
+  "source_path": "Snow.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "ea45c36c38385390",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Ground_m3_p0.stmesh",
+    "assets/textures/Ground_albedo_img3.sttex"
+  ]
+}

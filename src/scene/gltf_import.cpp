@@ -1,6 +1,7 @@
 #include "stratum/scene/gltf_import.hpp"
 
 #include "stratum/assets/asset_database.hpp"
+#include "stratum/assets/mesh.hpp"
 #include "stratum/assets/texture_compress.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/scene/prefab.hpp"
@@ -869,8 +870,20 @@ Result<PreparedImport> run_gltf_import_pipeline(
         }
         if (gm.occlusion_texture.valid() || gm.metallic_roughness_texture.valid()) {
             const std::string orm_file = std::format("{}_orm_mat{}.sttex", safe_name, mi);
-            if (dry_run) {
+            // Materials that differ only in colour share one packed texture, named after the first of them
+            const std::string orm_key = std::format("orm_{}_{}_{}_{}",
+                gm.occlusion_texture.valid() ? static_cast<int64_t>(gm.occlusion_texture.image_index) : int64_t{-1},
+                gm.occlusion_texture.valid() ? gm.occlusion_texture.strength : 1.0f,
+                gm.metallic_roughness_texture.valid() ? static_cast<int64_t>(gm.metallic_roughness_texture.image_index)
+                                                      : int64_t{-1},
+                gm.metallic_roughness_texture.valid() ? gm.metallic_factor : 1.0f);
+            // The factor is part of the packed texture, see pack_orm_texture
+            if (gm.metallic_roughness_texture.valid()) sm.metallic = 0.0f;
+            if (const auto known = single_tex_uri_cache.find(orm_key); known != single_tex_uri_cache.end()) {
+                sm.orm_tex = known->second;
+            } else if (dry_run) {
                 sm.orm_tex = "assets/textures/" + orm_file;
+                single_tex_uri_cache.emplace(orm_key, sm.orm_tex);
                 ++result.texture_count;
             } else {
                 const assets::TextureData* occ_ptr = nullptr;
@@ -885,13 +898,14 @@ Result<PreparedImport> run_gltf_import_pipeline(
                     if (!dec) return std::unexpected(dec.error());
                     mr_ptr = *dec;
                 }
-                auto orm_res = assets::pack_orm_texture(occ_ptr, gm.occlusion_texture.strength, mr_ptr);
+                auto orm_res = assets::pack_orm_texture(occ_ptr, gm.occlusion_texture.strength, mr_ptr, gm.metallic_factor);
                 if (!orm_res) {
                     return std::unexpected(orm_res.error());
                 }
                 auto uri = save_cooked_texture(*orm_res, orm_file, false, false);
                 if (!uri) return std::unexpected(uri.error());
                 sm.orm_tex = std::move(*uri);
+                single_tex_uri_cache.emplace(orm_key, sm.orm_tex);
             }
         }
 
@@ -1745,10 +1759,12 @@ Result<PreparedImport> run_gltf_import_pipeline(
     return prep;
 }
 
+// With `remember_source` the document can be imported again from its source with one click.
 Status sync_output_metadata(const std::filesystem::path& input_path,
                             const std::filesystem::path& out_dir,
                             const GltfImportOptions& options,
-                            PreparedImport& prep) {
+                            PreparedImport& prep,
+                            bool remember_source = true) {
     if (!options.write_meta) {
         return {};
     }
@@ -1782,7 +1798,9 @@ Status sync_output_metadata(const std::filesystem::path& input_path,
         const std::filesystem::path canon_in = std::filesystem::weakly_canonical(input_path, ec);
         const std::filesystem::path abs_in = !ec ? canon_in : input_path.lexically_normal();
         const std::filesystem::path canon_out = std::filesystem::weakly_canonical(out_dir, ec);
-        if (!ec) {
+        if (!remember_source) {
+            updated_meta.import_source_path.clear();
+        } else if (!ec) {
             const std::filesystem::path rel_in = abs_in.lexically_relative(canon_out);
             if (!rel_in.empty() && *rel_in.begin() != "..") {
                 updated_meta.import_source_path = rel_in.generic_string();
@@ -1792,7 +1810,7 @@ Status sync_output_metadata(const std::filesystem::path& input_path,
         } else {
             updated_meta.import_source_path = abs_in.generic_string();
         }
-        updated_meta.import_source_hash = prep.result.source_hash;
+        updated_meta.import_source_hash = remember_source ? prep.result.source_hash : 0u;
         if (auto mst = assets::save_asset_meta(out_rec->meta_path, updated_meta); !mst) {
             return mst;
         }
@@ -1908,6 +1926,113 @@ Result<GltfImportResult> import_gltf_asset(const std::filesystem::path& input_pa
     }
 
     return std::move(prep->result);
+}
+
+Result<GltfKitImportResult> import_gltf_kit(const std::filesystem::path& input_path,
+                                            const GltfImportOptions& options) {
+    if (options.preserve_authored_overrides || !options.target_document_path.empty()) {
+        return std::unexpected(make_error(
+            ErrorCode::InvalidArgument, "A kit import writes several prefabs; it cannot merge into an existing document"));
+    }
+    GltfImportOptions eff = options;
+    eff.target = GltfImportTarget::Prefab;
+    auto prep = run_gltf_import_pipeline(input_path, eff, nullptr, /*dry_run=*/false);
+    if (!prep) {
+        return std::unexpected(prep.error());
+    }
+    const std::filesystem::path out_dir = prep->result.output_path.has_parent_path()
+        ? prep->result.output_path.parent_path()
+        : std::filesystem::path(".");
+
+    // Sort the entities by the top-level object they belong to
+    const std::vector<SceneEntity>& all = prep->prefab_doc.entities;
+    std::unordered_map<std::string, size_t> by_name;
+    for (size_t i = 0; i < all.size(); ++i) by_name.emplace(all[i].name, i);
+    std::vector<size_t> roots;
+    std::unordered_map<size_t, PrefabDocument> docs;
+    for (size_t i = 0; i < all.size(); ++i) {
+        size_t root = i;
+        for (size_t steps = 0; !all[root].parent.empty() && steps < all.size(); ++steps) {
+            const auto up = by_name.find(all[root].parent);
+            if (up == by_name.end()) break;
+            root = up->second;
+        }
+        PrefabDocument& doc = docs[root];
+        if (doc.entities.empty()) {
+            doc.schema_version = kCurrentSceneSchemaVersion;
+            doc.name = sanitize_identifier(all[root].name, "Piece");
+            roots.push_back(root);
+        }
+        doc.entities.push_back(all[i]);
+        if (i == root) {
+            doc.entities.back().pos = Float3{0.0f, 0.0f, 0.0f};
+        }
+    }
+    if (roots.empty()) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "The kit has no objects: " + input_path.string()));
+    }
+
+    GltfKitImportResult kit{};
+    std::unordered_map<std::string, AABB> mesh_bounds;
+    std::unordered_set<std::string> file_names;
+    for (const size_t root : roots) {
+        PrefabDocument& doc = docs[root];
+        // Two names that differ only in case would be one file on Windows and macOS.
+        if (!file_names.insert(to_lower_ascii(doc.name)).second) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError, "Two pieces of the kit have the same name: " + doc.name));
+        }
+        if (auto vst = validate_prefab(doc); !vst) {
+            return std::unexpected(vst.error());
+        }
+
+        GltfKitPiece piece{};
+        piece.name = doc.name;
+        piece.prefab_path = out_dir / (doc.name + ".stprefab");
+        piece.entity_count = static_cast<uint32_t>(doc.entities.size());
+        std::unordered_map<std::string, size_t> in_piece;
+        for (size_t i = 0; i < doc.entities.size(); ++i) in_piece.emplace(doc.entities[i].name, i);
+        bool any = false;
+        for (const SceneEntity& e : doc.entities) {
+            if (e.mesh.empty() || e.mesh.starts_with("proc://")) continue;
+            auto known = mesh_bounds.find(e.mesh);
+            if (known == mesh_bounds.end()) {
+                auto mesh = assets::load_stmesh(out_dir / e.mesh);
+                if (!mesh) return std::unexpected(mesh.error());
+                known = mesh_bounds.emplace(e.mesh, AABB{Vec3(mesh->aabb_min), Vec3(mesh->aabb_max)}).first;
+            }
+            const Mat4 to_piece = compute_existing_entity_world_matrix(e.name, doc.entities, in_piece);
+            const AABB& b = known->second;
+            for (uint32_t corner = 0; corner < 8u; ++corner) {
+                const Vec3 p = to_piece.transform_point(Vec3((corner & 1u) ? b.max.x : b.min.x,
+                                                             (corner & 2u) ? b.max.y : b.min.y,
+                                                             (corner & 4u) ? b.max.z : b.min.z));
+                if (!any) {
+                    piece.bounds_min = piece.bounds_max = Float3{p.x, p.y, p.z};
+                    any = true;
+                }
+                piece.bounds_min = Float3{std::min(piece.bounds_min.x, p.x), std::min(piece.bounds_min.y, p.y),
+                                          std::min(piece.bounds_min.z, p.z)};
+                piece.bounds_max = Float3{std::max(piece.bounds_max.x, p.x), std::max(piece.bounds_max.y, p.y),
+                                          std::max(piece.bounds_max.z, p.z)};
+            }
+        }
+        kit.pieces.push_back(std::move(piece));
+    }
+
+    // Everything is valid: write the prefabs. They do not remember the source file, because importing that again for one
+    // piece would bring in the whole kit.
+    for (size_t i = 0; i < roots.size(); ++i) {
+        if (auto wst = atomic_write_text(kit.pieces[i].prefab_path, format_stprefab(docs[roots[i]])); !wst) {
+            return std::unexpected(wst.error());
+        }
+        prep->result.output_path = kit.pieces[i].prefab_path;
+        if (auto mst = sync_output_metadata(input_path, out_dir, options, *prep, /*remember_source=*/false); !mst) {
+            return std::unexpected(mst.error());
+        }
+    }
+    kit.files = std::move(prep->result);
+    return kit;
 }
 
 Result<GltfImportResult> import_gltf_scene(const std::filesystem::path& input_path,

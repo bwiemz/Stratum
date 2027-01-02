@@ -32,6 +32,7 @@ inline constexpr uint32_t kMaxPcgThermalIterations = 512u;
 inline constexpr uint32_t kMaxPcgSplines = 64u;
 inline constexpr uint32_t kMaxPcgSplineControlPoints = 256u;
 inline constexpr uint32_t kMaxPcgSettlements = 32u;
+inline constexpr uint32_t kMaxPcgKitPieces = 64u; // per settlement
 inline constexpr uint32_t kMaxPcgScatterRules = 64u;
 inline constexpr uint32_t kMaxPcgTotalScatterInstances = 250000u;
 inline constexpr uint32_t kMaxPcgGridCellsPerAxis = 32u;
@@ -60,6 +61,7 @@ enum class SettlementSlotKind : uint8_t {
     Lantern = 5,
     NpcSpawn = 6,
     PlazaCenter = 7,
+    Gate = 8, // spans the road between two watchtowers; nothing stands on the road itself
 };
 
 enum class ScatterCategory : uint8_t {
@@ -92,6 +94,13 @@ inline constexpr uint8_t kStrictExclusionMask =
 [[nodiscard]] std::string_view spline_kind_to_string(SplineKind k) noexcept;
 [[nodiscard]] bool parse_spline_kind(std::string_view s, SplineKind& out) noexcept;
 [[nodiscard]] std::string_view settlement_slot_kind_to_string(SettlementSlotKind k) noexcept;
+[[nodiscard]] bool parse_settlement_slot_kind(std::string_view s, SettlementSlotKind& out) noexcept;
+
+// The four kinds of ground the generator paints, in the order of the terrain's layers.
+enum class GroundKind : uint8_t { Grass = 0, Dirt = 1, Rock = 2, Snow = 3 };
+
+[[nodiscard]] std::string_view ground_kind_to_string(GroundKind k) noexcept;
+[[nodiscard]] bool parse_ground_kind(std::string_view s, GroundKind& out) noexcept;
 [[nodiscard]] std::string_view scatter_category_to_string(ScatterCategory c) noexcept;
 [[nodiscard]] bool parse_scatter_category(std::string_view s, ScatterCategory& out) noexcept;
 
@@ -144,6 +153,17 @@ struct SplineCarveSpec {
     bool operator==(const SplineCarveSpec&) const = default;
 };
 
+// A model that stands in for the plain boxes of one kind of town piece.
+struct SettlementKitPiece {
+    SettlementSlotKind kind = SettlementSlotKind::House; // everything except NpcSpawn
+    // `.stprefab`, relative to the `.stpcg` file. Its origin is the middle of its base, its front looks along +Z and the
+    // long side of a wall or gate runs along Z.
+    std::string prefab;
+    Float3 size{1.0f, 1.0f, 1.0f}; // of the model as it was made, in metres
+
+    bool operator==(const SettlementKitPiece&) const = default;
+};
+
 struct SettlementSpec {
     std::string name;
     Float2 center_xz{0.0f, 0.0f};
@@ -159,6 +179,8 @@ struct SettlementSpec {
     uint32_t lantern_count = 10u;
     uint32_t npc_spawn_count = 8u;
     uint32_t seed_offset = 0u;
+    // Models for the town. Several pieces of one kind take turns; a kind without one keeps its plain box.
+    std::vector<SettlementKitPiece> kit;
 
     bool operator==(const SettlementSpec&) const = default;
 };
@@ -166,7 +188,8 @@ struct SettlementSpec {
 struct ScatterRuleSpec {
     std::string name;
     ScatterCategory category = ScatterCategory::Tree;
-    std::string mesh_uri = "proc://pine_tree";
+    std::string mesh_uri = "proc://pine_tree"; // or a mesh file relative to the `.stpcg` file
+    std::string albedo_tex_uri;                // optional, also relative to the `.stpcg` file
     Float4 albedo{0.18f, 0.38f, 0.14f, 1.0f};
     float roughness = 0.80f;
     float metallic = 0.0f;
@@ -194,6 +217,17 @@ struct ScatterRuleSpec {
     bool operator==(const ScatterRuleSpec&) const = default;
 };
 
+// A picture for one kind of ground. A kind without one keeps its plain colour.
+struct GroundTextureSpec {
+    GroundKind kind = GroundKind::Grass;
+    std::string albedo_tex_uri;           // a texture file relative to the `.stpcg` file
+    float tile_m = 5.0f;                  // the metres one tile of the picture covers
+    Float3 tint{1.0f, 1.0f, 1.0f};
+    float roughness = 0.9f;
+
+    bool operator==(const GroundTextureSpec&) const = default;
+};
+
 struct PartitionBakeSpec {
     uint32_t cells_x = 4u;
     uint32_t cells_z = 4u;
@@ -219,6 +253,7 @@ struct PcgEnvironmentSpec {
     std::vector<SplineCarveSpec> splines;
     std::vector<SettlementSpec> settlements;
     std::vector<ScatterRuleSpec> scatter_rules;
+    std::vector<GroundTextureSpec> ground; // at most one per kind
     PartitionBakeSpec partition{};
 
     bool operator==(const PcgEnvironmentSpec&) const = default;
@@ -252,6 +287,8 @@ struct SettlementSlot {
     float yaw_rad = 0.0f;
     Float3 size{4.0f, 4.0f, 4.0f};
     std::string mesh_uri = "proc://cube";
+    std::string prefab_uri;                // from the settlement's kit; if set it replaces mesh_uri and the colours
+    Float3 prefab_size{1.0f, 1.0f, 1.0f};  // the kit piece's own size; the instance is scaled by size / prefab_size
     Float4 albedo{0.68f, 0.62f, 0.54f, 1.0f};
     float roughness = 0.78f;
     float metallic = 0.05f;
@@ -338,6 +375,9 @@ struct PcgBakeOptions {
     std::string cells_subdir = "cells";
     std::string tiles_subdir = "tiles";
     bool write_spec_copy = true;
+    // Where the kit prefabs and scatter meshes of the spec are, usually the folder of the `.stpcg` file. The files they
+    // need are copied into the baked world under the same relative paths, so the world can be moved on its own.
+    std::filesystem::path asset_dir{};
 };
 
 struct PcgBakeResult {
@@ -350,6 +390,7 @@ struct PcgBakeResult {
     uint32_t baked_cell_count = 0u;
     uint32_t total_baked_entities = 0u;
     uint32_t total_baked_foliage_instances = 0u;
+    uint32_t copied_asset_files = 0u;
 };
 
 // Built-in deterministic presets ("4x4km" multi-biome world with 2 towns, "demo" close-up showcase).
@@ -376,13 +417,15 @@ struct PcgBakeResult {
 
 // Populates an in-memory ECS World + AssetRegistry directly from a generated PCG environment
 // (terrain + foliage + settlement buildings + directional sun + atmosphere + camera) for live rendering.
+// `asset_dir` is the folder that kit prefabs and scatter meshes are relative to.
 [[nodiscard]] Status populate_pcg_world_for_render(
     const PcgEnvironmentResult& env,
     ecs::World& world,
     assets::AssetRegistry& assets,
     Float3 camera_pos,
     Float3 camera_look_at,
-    float camera_far_z = 2500.0f);
+    float camera_far_z = 2500.0f,
+    const std::filesystem::path& asset_dir = {});
 
 // Serializes rich deterministic metrics summary JSON (shared by CLI `stratum pcg-generate --json` and `.stworld`).
 [[nodiscard]] scene::JsonValue pcg_result_to_summary_json(

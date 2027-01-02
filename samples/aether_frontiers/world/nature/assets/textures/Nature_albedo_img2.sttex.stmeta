@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "b6e5d783-5d42-4a2b-9b95-228d3fbce16a",
+  "source_path": "assets/textures/Nature_albedo_img2.sttex",
+  "asset_type": "texture",
+  "content_hash": "b322d03579cdb4fc",
+  "settings_hash": "d99d956e1ad3fe95",
+  "import_settings": {
+    "srgb": true,
+    "generate_mipmaps": true,
+    "flip_y": false,
+    "is_normal_map": false,
+    "compression": "bc3",
+    "max_size": 0
+  },
+  "dependencies": []
+}

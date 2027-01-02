@@ -1,0 +1,9 @@
+prefab "Snow" {
+  version: 2
+  entity "Snow" {
+    id: "cadc7126-51a7-47f8-945d-d6a0699ac70a"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Ground_m3_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 0.6, metallic: 0, emissive: 0, flags: 4, albedo_tex: "assets/textures/Ground_albedo_img3.sttex" }
+  }
+}

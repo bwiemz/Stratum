@@ -1416,6 +1416,7 @@ Result<render::FrameStats> EngineRuntime::step_frame_impl(float raw_dt, std::opt
                     renderer_.set_alt_ui_overlay(nullptr);
                 }
 
+                renderer_.set_job_system(sim_.job_system());
                 renderer_.set_foliage_bend_stamps(sim_.environment_interaction().foliage_bends());
                 auto rres = renderer_.render_world(sim_.world(), sim_.assets());
                 renderer_.set_alt_ui_overlay(nullptr);
@@ -1589,6 +1590,7 @@ Status EngineRuntime::ensure_sw_rendered() {
         } else {
             renderer_.set_alt_ui_overlay(nullptr);
         }
+        renderer_.set_job_system(sim_.job_system());
         renderer_.set_foliage_bend_stamps(sim_.environment_interaction().foliage_bends());
         auto rres = renderer_.render_world(sim_.world(), sim_.assets());
         renderer_.set_alt_ui_overlay(nullptr);

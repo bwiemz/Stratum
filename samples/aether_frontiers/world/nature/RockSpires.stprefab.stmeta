@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "b39fd0c4-5129-49a9-b374-fe6478386b9c",
+  "source_path": "RockSpires.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "2aef7110cf5f9cd1",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Nature_m4_p0.stmesh",
+    "assets/textures/Nature_albedo_img0.sttex"
+  ]
+}

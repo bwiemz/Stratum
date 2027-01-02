@@ -1,0 +1,17 @@
+{
+  "meta_version": 1,
+  "uuid": "b6e5ad0e-a3c5-42d5-9c4b-a66298db49db",
+  "source_path": "assets/textures/Town_orm_mat0.sttex",
+  "asset_type": "texture",
+  "content_hash": "fa3896aaa22052f0",
+  "settings_hash": "4f0c24d7b2dde84c",
+  "import_settings": {
+    "srgb": false,
+    "generate_mipmaps": true,
+    "flip_y": false,
+    "is_normal_map": false,
+    "compression": "bc1",
+    "max_size": 0
+  },
+  "dependencies": []
+}

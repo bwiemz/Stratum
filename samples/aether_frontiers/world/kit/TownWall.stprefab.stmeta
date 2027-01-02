@@ -1,0 +1,25 @@
+{
+  "meta_version": 1,
+  "uuid": "1f6d74b5-79e9-41c4-8921-034d5abbe724",
+  "source_path": "TownWall.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "6a2254bea7ebd3b4",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Town_m9_p0.stmesh",
+    "assets/meshes/Town_m9_p1.stmesh",
+    "assets/meshes/Town_m9_p2.stmesh",
+    "assets/textures/Town_albedo_img14.sttex",
+    "assets/textures/Town_albedo_img17.sttex",
+    "assets/textures/Town_albedo_img8.sttex",
+    "assets/textures/Town_normal_img12.sttex",
+    "assets/textures/Town_normal_img15.sttex",
+    "assets/textures/Town_normal_img6.sttex",
+    "assets/textures/Town_orm_mat2.sttex",
+    "assets/textures/Town_orm_mat5.sttex",
+    "assets/textures/Town_orm_mat6.sttex"
+  ]
+}

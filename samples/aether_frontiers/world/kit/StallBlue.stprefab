@@ -1,0 +1,63 @@
+prefab "StallBlue" {
+  version: 2
+  entity "StallBlue" {
+    id: "e1096139-84ec-4fea-adb6-3e9c2f256759"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+  }
+  entity "StallBlue_prim0" {
+    id: "89cdf5eb-7109-4318-a3b5-f8fd84d68926"
+    parent: "StallBlue"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m4_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img8.sttex", normal_tex: "assets/textures/Town_normal_img6.sttex", orm_tex: "assets/textures/Town_orm_mat2.sttex" }
+  }
+  entity "StallBlue_prim1" {
+    id: "96a169e2-0686-4c33-828c-4e055ab01f6a"
+    parent: "StallBlue"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m4_p1.stmesh"
+    material: { albedo: [0.035, 0.09, 0.28], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img26.sttex", normal_tex: "assets/textures/Town_normal_img24.sttex", orm_tex: "assets/textures/Town_orm_mat12.sttex" }
+  }
+  entity "StallBlue_prim2" {
+    id: "58a7cab6-b035-4fb0-a472-f456bb7e9031"
+    parent: "StallBlue"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m4_p2.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img26.sttex", normal_tex: "assets/textures/Town_normal_img24.sttex", orm_tex: "assets/textures/Town_orm_mat12.sttex" }
+  }
+  entity "StallBlue_prim3" {
+    id: "9cd8371c-bef3-4c11-b852-015161dc3cb9"
+    parent: "StallBlue"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m4_p3.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img11.sttex", normal_tex: "assets/textures/Town_normal_img9.sttex", orm_tex: "assets/textures/Town_orm_mat4.sttex" }
+  }
+  entity "StallBlue_prim4" {
+    id: "6158682d-484e-437b-957f-1323c8ef5e1c"
+    parent: "StallBlue"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m4_p4.stmesh"
+    material: { albedo: [0.045, 0.045, 0.05], roughness: 0.55, metallic: 0.9, emissive: 0 }
+  }
+  entity "StallBlue_prim5" {
+    id: "e8370440-b0d7-41c8-92ec-e5d3ec7a96c4"
+    parent: "StallBlue"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m4_p5.stmesh"
+    material: { albedo: [0.5, 0.27, 0.1], roughness: 0.8, metallic: 0, emissive: 0 }
+  }
+  entity "StallBlue_prim6" {
+    id: "f7e65859-d000-4e10-a279-34ca2889993b"
+    parent: "StallBlue"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m4_p6.stmesh"
+    material: { albedo: [0.2, 0.33, 0.09], roughness: 0.7, metallic: 0, emissive: 0 }
+  }
+  entity "StallBlue_prim7" {
+    id: "7174ef4e-91e8-4bb0-af6b-916f9a699430"
+    parent: "StallBlue"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m4_p7.stmesh"
+    material: { albedo: [0.36, 0.05, 0.03], roughness: 0.4, metallic: 0, emissive: 0 }
+  }
+}

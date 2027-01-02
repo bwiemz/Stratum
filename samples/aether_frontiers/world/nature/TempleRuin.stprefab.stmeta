@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "76758852-6750-477c-87cf-ca3d38cf4fd7",
+  "source_path": "TempleRuin.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "5d3bd7bbd930c118",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Nature_m5_p0.stmesh",
+    "assets/textures/Nature_albedo_img4.sttex"
+  ]
+}

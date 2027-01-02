@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "b1fef8e6-077e-4879-86e3-ba77b58bd79e",
+  "source_path": "assets/meshes/Props_m2_p0.stmesh",
+  "asset_type": "mesh",
+  "content_hash": "6ffa60e8c974041e",
+  "settings_hash": "dd0cd8f3fcb176ff",
+  "import_settings": {
+    "generate_meshlets": true,
+    "generate_lods": true,
+    "recompute_normals": false,
+    "mesh_scale": 1
+  },
+  "dependencies": []
+}

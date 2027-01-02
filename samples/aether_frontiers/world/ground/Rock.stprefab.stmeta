@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "934131d2-8596-44c7-be59-0ca27b4b2da6",
+  "source_path": "Rock.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "d2b951e731fa7f55",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Ground_m2_p0.stmesh",
+    "assets/textures/Ground_albedo_img2.sttex"
+  ]
+}

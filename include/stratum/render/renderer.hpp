@@ -43,6 +43,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace stratum {
+class JobSystem;
+}
+
 namespace stratum::render {
 
 struct alignas(16) GpuInstanceData {
@@ -458,6 +462,8 @@ public:
     void set_plugin_manager(const plugin::PluginManager* plugin_mgr) noexcept {
         plugin_mgr_ = plugin_mgr;
     }
+    // Lets render_world() prepare newly streamed meshes on several threads. Must live until the next call; may be null.
+    void set_job_system(JobSystem* jobs) noexcept { job_system_ = jobs; }
     [[nodiscard]] const UpscalerStats& upscaler_stats() const noexcept {
         return upscaler_manager_.stats();
     }
@@ -1224,6 +1230,7 @@ private:
     ClothHairStepParams cloth_hair_step_params_{};
     bool has_explicit_cloth_hair_step_ = false;
     const plugin::PluginManager* plugin_mgr_ = nullptr;
+    JobSystem* job_system_ = nullptr;
     uint32_t render_width_ = 1280u;
     uint32_t render_height_ = 720u;
     float upscale_mip_lod_bias_ = 0.0f;

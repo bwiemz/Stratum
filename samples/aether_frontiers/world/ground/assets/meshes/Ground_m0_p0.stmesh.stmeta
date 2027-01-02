@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "cd4a6ac5-0e98-46a4-b7f9-b20a1ad5a297",
+  "source_path": "assets/meshes/Ground_m0_p0.stmesh",
+  "asset_type": "mesh",
+  "content_hash": "f28b6fb1bfa78a25",
+  "settings_hash": "dd0cd8f3fcb176ff",
+  "import_settings": {
+    "generate_meshlets": true,
+    "generate_lods": true,
+    "recompute_normals": false,
+    "mesh_scale": 1
+  },
+  "dependencies": []
+}

@@ -447,6 +447,48 @@ STRATUM_TEST(rank23_hostile_nan_inf_bounds_guards_and_stfoliage_roundtrip) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(foliage_bend_area_never_leaves_out_a_plant_that_bends) {
+    using stratum::Vec3;
+    using stratum::terrain::FoliageBendInteract;
+    const auto stamp = [](float x, float z, float radius, float strength = 1.0f) {
+        FoliageBendInteract s{};
+        s.pos = {x, 0.0f, z};
+        s.radius = radius;
+        s.strength = strength;
+        return s;
+    };
+    STRATUM_EXPECT_FALSE(stratum::terrain::foliage_bend_area({}).contains({0.0f, 0.0f, 0.0f}));
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<FoliageBendInteract> useless{stamp(nan, 0.0f, 2.0f), stamp(0.0f, 0.0f, 0.0f), stamp(0.0f, 0.0f, 2.0f, 0.0f)};
+    STRATUM_EXPECT_FALSE(stratum::terrain::foliage_bend_area(useless).contains({0.0f, 0.0f, 0.0f}));
+
+    uint32_t state = 12345u;
+    const auto random01 = [&state] {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<float>(state >> 8u) / 16777216.0f;
+    };
+    uint64_t bent = 0u;
+    uint64_t skipped = 0u;
+    uint64_t wrong = 0u;
+    for (const float origin : {0.0f, 150.0f, -3000.0f, 50000.0f}) {
+        const std::vector<FoliageBendInteract> stamps{
+            stamp(origin, origin, 1.5f), stamp(origin + 3.0f, origin - 1.0f, 2.3f), stamp(nan, origin, 50.0f)};
+        const auto area = stratum::terrain::foliage_bend_area(stamps);
+        for (int i = 0; i < 50000; ++i) {
+            const Vec3 p(origin + 12.0f * (random01() - 0.5f), 0.2f, origin + 12.0f * (random01() - 0.5f));
+            const Vec3 bend = stratum::terrain::evaluate_foliage_bend_vector(p, stamps);
+            const bool bends = bend.x != 0.0f || bend.y != 0.0f || bend.z != 0.0f;
+            const bool inside = area.contains(p.to_float3());
+            bent += bends ? 1u : 0u;
+            skipped += inside ? 0u : 1u;
+            wrong += bends && !inside ? 1u : 0u;
+        }
+    }
+    STRATUM_EXPECT_EQ(wrong, 0ULL);
+    STRATUM_EXPECT_TRUE(bent > 10000ULL);
+    STRATUM_EXPECT_TRUE(skipped > 100000ULL);
+}
+
 STRATUM_TEST(rank23_foliage_brush_command_undo_redo_and_merge) {
     {
         const terrain::TerrainData td = make_test_hill_terrain();

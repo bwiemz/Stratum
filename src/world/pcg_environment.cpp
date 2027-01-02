@@ -1,6 +1,7 @@
 #include "stratum/world/pcg_environment.hpp"
 
 #include "stratum/assets/dependency_graph.hpp"
+#include "stratum/assets/mesh.hpp"
 #include "stratum/core/charconv.hpp"
 #include "stratum/core/hash.hpp"
 #include "stratum/core/os.hpp"
@@ -95,6 +96,16 @@ struct PcgRng {
     if (!is_safe_pcg_identifier(s)) return false;
     if (s.front() == ' ' || s.back() == ' ' || s.back() == '.') return false;
     return true;
+}
+
+// Files of a world: relative to its `.stpcg` file, unless they name something that is not a file there.
+[[nodiscard]] bool is_pcg_file_uri(std::string_view uri) noexcept {
+    return uri.find("://") == std::string_view::npos;
+}
+
+[[nodiscard]] bool is_safe_pcg_asset_uri(std::string_view uri) noexcept {
+    return is_pcg_file_uri(uri) ? scene::is_safe_partition_relative_path(uri)
+                                : (uri.starts_with("proc://") || uri.starts_with("asset://") || uri.starts_with("tex://"));
 }
 
 [[nodiscard]] inline float smoothstep5(float t) noexcept {
@@ -307,6 +318,46 @@ struct PcgRng {
         const float d = dist_point_to_segment_xz(
             p, Float2{pts[i].x, pts[i].z}, Float2{pts[i + 1u].x, pts[i + 1u].z}, seg_t);
         if (d < best) best = d;
+    }
+    return best;
+}
+
+// Distance on the ground between a polyline and a rectangle that is turned by yaw_rad about +Y; 0 if they touch.
+[[nodiscard]] float min_dist_rect_to_polyline_xz(Float2 center, float yaw_rad, Float2 half,
+                                                 const std::vector<Float3>& pts) noexcept {
+    const float c = std::cos(yaw_rad);
+    const float s = std::sin(yaw_rad);
+    const auto to_local = [&](const Float3& p) noexcept {
+        const float dx = p.x - center.x;
+        const float dz = p.z - center.y;
+        return Float2{dx * c - dz * s, dx * s + dz * c};
+    };
+    const auto point_to_rect = [&](Float2 p) noexcept {
+        return std::hypot(std::max(0.0f, std::abs(p.x) - half.x), std::max(0.0f, std::abs(p.y) - half.y));
+    };
+    // Cuts the part of the segment that lies between the two sides of one axis; false if nothing is left.
+    const auto clip = [](float from, float dir, float h, float& t0, float& t1) noexcept {
+        if (std::abs(dir) < 1e-9f) return std::abs(from) <= h;
+        const float u = (-h - from) / dir;
+        const float v = (h - from) / dir;
+        t0 = std::max(t0, std::min(u, v));
+        t1 = std::min(t1, std::max(u, v));
+        return t0 <= t1;
+    };
+    float best = 1e30f;
+    for (size_t i = 0u; i < pts.size(); ++i) {
+        const Float2 a = to_local(pts[i]);
+        best = std::min(best, point_to_rect(a));
+        if (i + 1u >= pts.size()) break;
+        const Float2 b = to_local(pts[i + 1u]);
+        float t0 = 0.0f;
+        float t1 = 1.0f;
+        if (clip(a.x, b.x - a.x, half.x, t0, t1) && clip(a.y, b.y - a.y, half.y, t0, t1)) return 0.0f;
+        for (const Float2 corner : {Float2{-half.x, -half.y}, Float2{half.x, -half.y},
+                                    Float2{-half.x, half.y}, Float2{half.x, half.y}}) {
+            float seg_t = 0.0f;
+            best = std::min(best, dist_point_to_segment_xz(corner, a, b, seg_t));
+        }
     }
     return best;
 }
@@ -788,6 +839,15 @@ private:
     return read_f32_strict(v.array_val[1], field, out.y);
 }
 
+[[nodiscard]] Status read_f3_strict(const scene::JsonValue& v, std::string_view field, Float3& out) {
+    if (!v.is_array() || v.array_val.size() != 3u) {
+        return std::unexpected(make_error(ErrorCode::ParseError, std::string(field) + " must be a [x, y, z] array"));
+    }
+    if (auto st = read_f32_strict(v.array_val[0], field, out.x); !st) return st;
+    if (auto st = read_f32_strict(v.array_val[1], field, out.y); !st) return st;
+    return read_f32_strict(v.array_val[2], field, out.z);
+}
+
 [[nodiscard]] Status read_f4_strict(const scene::JsonValue& v, std::string_view field, Float4& out) {
     if (!v.is_array() || v.array_val.size() != 4u) {
         return std::unexpected(make_error(ErrorCode::ParseError, std::format("Expected [r,g,b,a] array for '{}'", field)));
@@ -802,6 +862,14 @@ private:
     scene::JsonValue a = scene::JsonValue::make_array();
     a.push_back(static_cast<double>(v.x));
     a.push_back(static_cast<double>(v.y));
+    return a;
+}
+
+[[nodiscard]] scene::JsonValue f3_json(Float3 v) {
+    scene::JsonValue a = scene::JsonValue::make_array();
+    a.push_back(static_cast<double>(v.x));
+    a.push_back(static_cast<double>(v.y));
+    a.push_back(static_cast<double>(v.z));
     return a;
 }
 
@@ -1557,6 +1625,15 @@ SettlementResult carve_and_layout_settlement(const SettlementSpec& s,
         return false;
     };
 
+    // Like overlaps_road, for the real outline of a piece instead of a circle around its centre
+    auto outline_on_road = [&](float wx, float wz, float yaw_rad, float size_x, float size_z) noexcept -> bool {
+        return std::any_of(splines.begin(), splines.end(), [&](const CarvedSplineResult& csr) {
+            return csr.kind == SplineKind::Road &&
+                   min_dist_rect_to_polyline_xz(Float2{wx, wz}, yaw_rad, Float2{size_x * 0.5f, size_z * 0.5f},
+                                                csr.sampled_points) <= csr.half_width_m + 0.25f;
+        });
+    };
+
     auto overlaps_occupied = [&](float wx, float wz, float r) noexcept -> bool {
         for (const Footprint& fp : occupied) {
             if (std::hypot(wx - fp.x, wz - fp.z) < (fp.r + r + 1.5f)) {
@@ -1579,6 +1656,28 @@ SettlementResult carve_and_layout_settlement(const SettlementSpec& s,
         }
     };
 
+    // The model for the n-th piece of a kind, if the town has a kit with one. Several take turns.
+    auto kit_piece = [&](SettlementSlotKind kind, uint32_t n) noexcept -> const SettlementKitPiece* {
+        const auto is_kind = [kind](const SettlementKitPiece& p) noexcept { return p.kind == kind; };
+        const auto total = static_cast<uint32_t>(std::count_if(s.kit.begin(), s.kit.end(), is_kind));
+        if (total == 0u) return nullptr;
+        uint32_t skip = n % total;
+        for (const SettlementKitPiece& p : s.kit) {
+            if (is_kind(p) && skip-- == 0u) return &p;
+        }
+        return nullptr;
+    };
+    // Gives a slot a model of the given size, standing on the town's ground.
+    auto use_piece = [&](SettlementSlot& slot, const SettlementKitPiece& piece, Float3 size) {
+        slot.prefab_uri = piece.prefab;
+        slot.prefab_size = piece.size;
+        slot.size = size;
+        slot.position.y = plat_h + size.y * 0.5f;
+    };
+    const auto scaled = [](Float3 size, float by) noexcept { return Float3{size.x * by, size.y * by, size.z * by}; };
+    // Small towns get smaller models, like they get smaller boxes.
+    const float town_scale = std::clamp(s.radius_m / 30.0f, 0.35f, 1.0f);
+
     // 1. Plaza Center monument/well
     {
         SettlementSlot plaza{};
@@ -1589,8 +1688,12 @@ SettlementResult carve_and_layout_settlement(const SettlementSpec& s,
         plaza.mesh_uri = "proc://cylinder";
         plaza.albedo = Float4{0.62f, 0.60f, 0.56f, 1.0f};
         plaza.roughness = 0.72f;
+        if (const SettlementKitPiece* piece = kit_piece(SettlementSlotKind::PlazaCenter, 0u)) {
+            use_piece(plaza, *piece, scaled(piece->size, town_scale));
+        }
+        occupied.push_back(Footprint{s.center_xz.x, s.center_xz.y,
+                                     std::max(3.2f, 0.55f * std::hypot(plaza.size.x, plaza.size.z))});
         res.slots.push_back(std::move(plaza));
-        occupied.push_back(Footprint{s.center_xz.x, s.center_xz.y, 3.2f});
     }
 
     // 2. Town Hall overlooking the plaza (UB-safe clamping for all valid radius_m >= 5m)
@@ -1601,8 +1704,8 @@ SettlementResult carve_and_layout_settlement(const SettlementSpec& s,
         const float hall_r = std::clamp(hall_r_pref, hall_r_min, hall_r_max);
         const float hx = s.center_xz.x;
         const float hz = s.center_xz.y - hall_r;
-        const float hall_scale = std::clamp(s.radius_m / 30.0f, 0.35f, 1.0f);
-        const Float3 hall_sz{12.0f * hall_scale, 8.5f * hall_scale, 9.0f * hall_scale};
+        const SettlementKitPiece* piece = kit_piece(SettlementSlotKind::TownHall, 0u);
+        const Float3 hall_sz = scaled(piece ? piece->size : Float3{12.0f, 8.5f, 9.0f}, town_scale);
         SettlementSlot hall{};
         hall.name = s.name + "_TownHall";
         hall.kind = SettlementSlotKind::TownHall;
@@ -1612,9 +1715,11 @@ SettlementResult carve_and_layout_settlement(const SettlementSpec& s,
         hall.mesh_uri = "proc://cube";
         hall.albedo = Float4{0.72f, 0.66f, 0.56f, 1.0f};
         hall.roughness = 0.74f;
+        if (piece) use_piece(hall, *piece, hall_sz);
         res.slots.push_back(std::move(hall));
-        occupied.push_back(Footprint{hx, hz, 8.0f * hall_scale});
-        stamp_building_mask(hx, hz, 8.5f * hall_scale);
+        const float hall_reach = std::max(8.0f * town_scale, 0.55f * std::hypot(hall_sz.x, hall_sz.z));
+        occupied.push_back(Footprint{hx, hz, hall_reach});
+        stamp_building_mask(hx, hz, hall_reach + 0.5f * town_scale);
     }
 
     // 3. Houses & Market Stalls arranged around concentric rings outside the ring road
@@ -1624,8 +1729,16 @@ SettlementResult carve_and_layout_settlement(const SettlementSpec& s,
     const float outer_ring = std::max(inner_ring, r_hi);
     const float bldg_scale = std::clamp(s.radius_m / 24.0f, 0.40f, 1.0f);
     uint32_t placed_buildings = 0u;
-    for (uint32_t attempt = 0u; attempt < s.building_count * 12u && placed_buildings < s.building_count; ++attempt) {
-        const bool is_stall = (placed_buildings % 4u == 3u);
+    uint32_t placed_stalls = 0u;
+    bool stalls_fit = true;
+    for (uint32_t attempt = 0u; placed_buildings < s.building_count; ++attempt) {
+        if (attempt >= s.building_count * 12u) {
+            // Out of attempts. If a stall without a place on the plaza used them up, go on with houses only.
+            if (!stalls_fit || placed_buildings % 4u != 3u) break;
+            stalls_fit = false;
+            attempt = 0u;
+        }
+        const bool is_stall = stalls_fit && (placed_buildings % 4u == 3u);
         const float ring_t = (attempt < s.building_count * 6u) ? 0.15f : 0.75f;
         const float raw_rad = is_stall
             ? (s.plaza_radius_m * 0.68f)
@@ -1634,56 +1747,169 @@ SettlementResult carve_and_layout_settlement(const SettlementSpec& s,
         const float ang = (static_cast<float>(attempt) * 2.3999632f) + rng.next_range(-0.12f, 0.12f);
         const float bx = s.center_xz.x + std::cos(ang) * rad;
         const float bz = s.center_xz.y + std::sin(ang) * rad;
-        const float bw = (is_stall ? rng.next_range(3.0f, 4.2f) : rng.next_range(5.5f, 8.5f)) * bldg_scale;
-        const float bh = (is_stall ? rng.next_range(2.6f, 3.2f) : rng.next_range(4.2f, 7.2f)) * bldg_scale;
-        const float bd = (is_stall ? rng.next_range(2.6f, 3.4f) : rng.next_range(5.0f, 7.5f)) * bldg_scale;
+        float bw = (is_stall ? rng.next_range(3.0f, 4.2f) : rng.next_range(5.5f, 8.5f)) * bldg_scale;
+        float bh = (is_stall ? rng.next_range(2.6f, 3.2f) : rng.next_range(4.2f, 7.2f)) * bldg_scale;
+        float bd = (is_stall ? rng.next_range(2.6f, 3.4f) : rng.next_range(5.0f, 7.5f)) * bldg_scale;
+        const SettlementSlotKind kind = is_stall ? SettlementSlotKind::MarketStall : SettlementSlotKind::House;
+        const SettlementKitPiece* piece = kit_piece(kind, is_stall ? placed_stalls : placed_buildings - placed_stalls);
+        if (piece) { // a model keeps its proportions, and its doors a size people fit through
+            const float smallest = is_stall ? 3.0f : 5.5f;
+            const float largest = is_stall ? 4.2f : 8.5f;
+            const float vary = 0.94f + 0.12f * (bw / bldg_scale - smallest) / (largest - smallest);
+            const Float3 size = scaled(piece->size, bldg_scale * vary);
+            bw = size.x;
+            bh = size.y;
+            bd = size.z;
+        }
         const float fp_r = 0.55f * std::hypot(bw, bd);
 
         if (overlaps_occupied(bx, bz, fp_r)) continue;
-        if (!is_stall && overlaps_road(bx, bz, fp_r * 0.6f)) continue;
+        const float yaw = std::atan2(s.center_xz.x - bx, s.center_xz.y - bz); // the front faces the plaza
+        if (!is_stall && outline_on_road(bx, bz, yaw, bw, bd)) continue;
 
         SettlementSlot slot{};
         slot.name = std::format("{}_{}_{}", s.name, is_stall ? "Market" : "House", placed_buildings);
-        slot.kind = is_stall ? SettlementSlotKind::MarketStall : SettlementSlotKind::House;
+        slot.kind = kind;
         slot.position = Float3{bx, plat_h + bh * 0.5f, bz};
-        slot.yaw_rad = std::atan2(s.center_xz.x - bx, s.center_xz.y - bz);
+        slot.yaw_rad = yaw;
         slot.size = Float3{bw, bh, bd};
         slot.mesh_uri = "proc://cube";
         slot.albedo = is_stall
             ? Float4{0.68f, 0.34f, 0.22f, 1.0f}
             : Float4{rng.next_range(0.56f, 0.74f), rng.next_range(0.48f, 0.64f), rng.next_range(0.38f, 0.52f), 1.0f};
         slot.roughness = 0.80f;
+        if (piece) use_piece(slot, *piece, Float3{bw, bh, bd});
         res.slots.push_back(std::move(slot));
         occupied.push_back(Footprint{bx, bz, fp_r});
         stamp_building_mask(bx, bz, fp_r + 1.5f);
         ++placed_buildings;
+        if (is_stall) ++placed_stalls;
     }
 
-    // 4. Perimeter Walls + Watchtowers (leaving clean gateways where road splines cross!)
+    // 4. Town wall: a closed ring of straight pieces that opens only where a road passes. Each opening gets a tower on
+    // either side and a gate that spans the road. Towers also stand at the quarters of the ring.
     if (s.wall_segment_count > 0u) {
         const float wall_r_hi = std::max(2.0f, s.radius_m - std::min(4.5f, s.radius_m * 0.15f));
         const float wall_r = std::min(std::max(s.plaza_radius_m + 1.0f, wall_r_hi), s.radius_m - 0.5f);
-        const float seg_arc = (kTwoPi * wall_r) / static_cast<float>(s.wall_segment_count);
-        for (uint32_t wi = 0u; wi < s.wall_segment_count; ++wi) {
-            const float ang = (kTwoPi * static_cast<float>(wi)) / static_cast<float>(s.wall_segment_count);
-            const float wx = s.center_xz.x + std::cos(ang) * wall_r;
-            const float wz = s.center_xz.y + std::sin(ang) * wall_r;
-            if (overlaps_road(wx, wz, 4.0f)) {
-                continue; // Open gateway for road entry!
-            }
-            const bool is_tower = (s.wall_segment_count >= 4u) && (wi % std::max(1u, s.wall_segment_count / 4u) == 0u);
+        // A wall model keeps about its own length and sets the number of pieces. With fewer than eight the straight walls
+        // would cut off parts of the town.
+        const SettlementKitPiece* wall_model = kit_piece(SettlementSlotKind::WallSegment, 0u);
+        const SettlementKitPiece* tower_model = kit_piece(SettlementSlotKind::Watchtower, 0u);
+        const uint32_t ring_pieces = std::clamp(
+            wall_model ? static_cast<uint32_t>(std::lround(kTwoPi * wall_r / (wall_model->size.z * town_scale)))
+                       : s.wall_segment_count,
+            8u, 256u);
+        const float piece_arc = kTwoPi / static_cast<float>(ring_pieces);
+        const float tower_w = tower_model ? std::max(tower_model->size.x, tower_model->size.z) * town_scale
+                                          : std::min(4.2f, std::max(1.0f, 0.6f * piece_arc * wall_r));
+        const float tower_h = std::max(6.5f, 9.0f * tower_w / 4.2f);
+        constexpr float kWallHeight = 4.2f;
+        constexpr float kGateHeight = 2.2f;
+
+        uint32_t towers = 0u;
+        uint32_t walls = 0u;
+        uint32_t gates = 0u;
+        // Places a piece whose long side follows the ring at angle `ang`, `radius` away from the centre.
+        auto add_ring_piece = [&](SettlementSlotKind kind, std::string_view label, uint32_t& count, float ang,
+                                  float radius, float center_y, Float3 size, Float4 albedo) {
             SettlementSlot ws{};
-            ws.name = std::format("{}_{}_{}", s.name, is_tower ? "Watchtower" : "Wall", wi);
-            ws.kind = is_tower ? SettlementSlotKind::Watchtower : SettlementSlotKind::WallSegment;
-            const float wh = is_tower ? 9.0f : 4.2f;
-            ws.position = Float3{wx, plat_h + wh * 0.5f, wz};
-            ws.yaw_rad = ang;
-            ws.size = is_tower ? Float3{4.2f, wh, 4.2f} : Float3{1.8f, wh, std::max(3.0f, seg_arc * 0.84f)};
+            ws.name = std::format("{}_{}_{}", s.name, label, count);
+            ws.kind = kind;
+            ws.position = Float3{s.center_xz.x + std::cos(ang) * radius, center_y,
+                                 s.center_xz.y + std::sin(ang) * radius};
+            ws.yaw_rad = -ang; // turning about +Y by -ang lays the piece's x axis along the line from the centre
+            ws.size = size;
             ws.mesh_uri = "proc://cube";
-            ws.albedo = is_tower ? Float4{0.48f, 0.49f, 0.52f, 1.0f} : Float4{0.54f, 0.52f, 0.48f, 1.0f};
+            ws.albedo = albedo;
             ws.roughness = 0.82f;
+            if (const SettlementKitPiece* piece = kit_piece(kind, count)) {
+                // Only the length of a wall or gate is fitted to its place.
+                Float3 own = scaled(piece->size, town_scale);
+                if (kind != SettlementSlotKind::Watchtower) own.z = size.z;
+                use_piece(ws, *piece, own);
+            }
+            stamp_building_mask(ws.position.x, ws.position.z, 0.5f * std::max(size.x, size.z) + 1.5f);
             res.slots.push_back(std::move(ws));
-            stamp_building_mask(wx, wz, is_tower ? 3.5f : 2.5f);
+            ++count;
+        };
+        auto add_tower = [&](float ang) {
+            add_ring_piece(SettlementSlotKind::Watchtower, "Watchtower", towers, ang, wall_r, plat_h + tower_h * 0.5f,
+                           Float3{tower_w, tower_h, tower_w}, Float4{0.48f, 0.49f, 0.52f, 1.0f});
+        };
+        // Fills the arc from a0 to a1 with equal wall pieces.
+        auto add_walls = [&](float a0, float a1, bool whole_ring) {
+            const uint32_t n = std::max(1u, static_cast<uint32_t>(std::ceil((a1 - a0) / piece_arc - 0.25f)));
+            const float step = (a1 - a0) / static_cast<float>(n);
+            const uint32_t tower_every = std::max(2u, ring_pieces / 4u);
+            for (uint32_t k = 0u; k < n; ++k) {
+                const float from = a0 + step * static_cast<float>(k);
+                if (k % tower_every == 0u && (k > 0u || whole_ring)) add_tower(from);
+                // The extra length closes the wedge between two pieces on the outside of the ring.
+                const SettlementKitPiece* piece = kit_piece(SettlementSlotKind::WallSegment, walls);
+                const float thickness = piece ? piece->size.x * town_scale : 1.8f;
+                const float length = 2.0f * wall_r * std::sin(step * 0.5f) + thickness * std::tan(step * 0.5f);
+                add_ring_piece(SettlementSlotKind::WallSegment, "Wall", walls, from + step * 0.5f,
+                               wall_r * std::cos(step * 0.5f), plat_h + kWallHeight * 0.5f,
+                               Float3{thickness, kWallHeight, length}, Float4{0.54f, 0.52f, 0.48f, 1.0f});
+            }
+        };
+
+        // Find the stretches of the ring where a road is in the way, about every half metre.
+        const int32_t probes = std::max(64, static_cast<int32_t>(std::ceil(kTwoPi * wall_r / 0.5f)));
+        const float probe_arc = kTwoPi / static_cast<float>(probes);
+        const auto at = [&](int32_t i) noexcept { return static_cast<size_t>((i % probes + probes) % probes); };
+        std::vector<uint8_t> road_here(static_cast<size_t>(probes), 0u);
+        for (int32_t i = 0; i < probes; ++i) {
+            const float ang = probe_arc * static_cast<float>(i);
+            for (const float across : {-0.5f, 0.0f, 0.5f}) {
+                const float r = wall_r + across * (tower_w + 0.5f);
+                if (overlaps_road(s.center_xz.x + std::cos(ang) * r, s.center_xz.y + std::sin(ang) * r, 0.75f)) {
+                    road_here[at(i)] = 1u;
+                }
+            }
+        }
+        // A free stretch too short for its two towers becomes part of the opening.
+        const int32_t shortest = static_cast<int32_t>(std::ceil(2.5f * tower_w / (probe_arc * wall_r)));
+        const int32_t first_road = static_cast<int32_t>(
+            std::find(road_here.begin(), road_here.end(), uint8_t{1u}) - road_here.begin());
+        for (int32_t i = first_road; i < first_road + probes && first_road < probes;) {
+            int32_t end = i;
+            while (end < first_road + probes && road_here[at(end)] == 0u) ++end;
+            if (end > i && end - i < shortest) {
+                for (int32_t k = i; k < end; ++k) road_here[at(k)] = 1u;
+            }
+            i = std::max(end, i + 1);
+        }
+
+        if (first_road == probes) {
+            add_walls(0.0f, kTwoPi, true);
+        } else {
+            const float tower_arc = 0.5f * tower_w / wall_r;
+            // Walk once around, starting at a probe with a road whose predecessor is free (or anywhere if none is).
+            int32_t start = first_road;
+            while (start > first_road - probes && road_here[at(start - 1)] != 0u) --start;
+            for (int32_t i = start; i < start + probes;) {
+                int32_t road_end = i;
+                while (road_end < start + probes && road_here[at(road_end)] != 0u) ++road_end;
+                if (road_end - i >= probes) break; // the road covers the whole ring: no wall at all
+                int32_t free_end = road_end;
+                while (free_end < start + probes && road_here[at(free_end)] == 0u) ++free_end;
+
+                const float gate_from = probe_arc * static_cast<float>(i - 1) - tower_arc;
+                const float gate_to = probe_arc * static_cast<float>(road_end) + tower_arc;
+                const float next_gate = probe_arc * static_cast<float>(free_end - 1) - tower_arc;
+                const float half_opening = 0.5f * (gate_to - gate_from);
+                const float span = 2.0f * wall_r * std::sin(std::min(half_opening, 0.5f * kPi));
+                add_tower(gate_from);
+                add_tower(gate_to);
+                if (half_opening < 0.5f * kPi && span <= 60.0f) { // otherwise a road runs along the wall
+                    add_ring_piece(SettlementSlotKind::Gate, "Gate", gates, 0.5f * (gate_from + gate_to),
+                                   wall_r * std::cos(half_opening), plat_h + tower_h - kGateHeight * 0.5f,
+                                   Float3{0.7f * tower_w, kGateHeight, span}, Float4{0.46f, 0.36f, 0.26f, 1.0f});
+                }
+                add_walls(gate_to, next_gate, false);
+                i = free_end;
+            }
         }
     }
 
@@ -1706,6 +1932,10 @@ SettlementResult carve_and_layout_settlement(const SettlementSpec& s,
             lan.roughness = 0.35f;
             lan.emissive = 2.4f;
             lan.emissive_color = Float3{1.0f, 0.78f, 0.35f};
+            if (const SettlementKitPiece* piece = kit_piece(SettlementSlotKind::Lantern, li)) {
+                use_piece(lan, *piece, scaled(piece->size, town_scale));
+                lan.yaw_rad = std::atan2(s.center_xz.x - lx, s.center_xz.y - lz); // its arm reaches over the plaza
+            }
             res.slots.push_back(std::move(lan));
         }
     }
@@ -1786,6 +2016,7 @@ void run_poisson_scatter(PcgEnvironmentResult& env) {
         terrain::FoliageLayerDesc ldesc{};
         ldesc.name = rule.name;
         ldesc.mesh_uri = rule.mesh_uri;
+        ldesc.albedo_tex_uri = rule.albedo_tex_uri;
         ldesc.albedo = rule.albedo;
         ldesc.roughness = rule.roughness;
         ldesc.metallic = rule.metallic;
@@ -2088,6 +2319,7 @@ PcgContentHashes compute_pcg_content_hashes(const PcgEnvironmentResult& env) {
             mix_f32(h_sett, &sha, sl.size.x);
             mix_f32(h_sett, &sha, sl.size.y);
             mix_f32(h_sett, &sha, sl.size.z);
+            mix_str(h_sett, &sha, sl.prefab_uri);
         }
     }
     out.settlements_fnv1a = h_sett;
@@ -2130,6 +2362,22 @@ PcgContentHashes compute_pcg_content_hashes(const PcgEnvironmentResult& env) {
     l[1] = terrain::TerrainLayerDesc{"DirtMesa",    Float3{0.58f, 0.43f, 0.27f}, 0.90f, 0.00f, 16.0f, "", 0u};
     l[2] = terrain::TerrainLayerDesc{"AlpineRock",  Float3{0.39f, 0.40f, 0.44f}, 0.78f, 0.04f, 14.0f, "", 0u};
     l[3] = terrain::TerrainLayerDesc{"AlpineSnow",  Float3{0.89f, 0.92f, 0.96f}, 0.56f, 0.00f, 14.0f, "", 0u};
+    return l;
+}
+
+// The layers with the pictures of `ground` on a piece of land `size_m` wide. A whole number of tiles fits on it, so that
+// neighbouring cells of a baked world meet without a seam.
+[[nodiscard]] std::array<terrain::TerrainLayerDesc, 4> make_pcg_terrain_layers(
+    const std::vector<GroundTextureSpec>& ground, float size_m) {
+    std::array<terrain::TerrainLayerDesc, 4> l = make_pcg_terrain_layers();
+    for (const GroundTextureSpec& g : ground) {
+        terrain::TerrainLayerDesc& layer = l[static_cast<size_t>(g.kind)];
+        layer.albedo = g.tint;
+        layer.roughness = g.roughness;
+        layer.metallic = 0.0f;
+        layer.tiling = std::max(1.0f, std::round(size_m / g.tile_m));
+        layer.albedo_tex = g.albedo_tex_uri;
+    }
     return l;
 }
 
@@ -2183,8 +2431,43 @@ std::string_view settlement_slot_kind_to_string(SettlementSlotKind k) noexcept {
         case SettlementSlotKind::Lantern:     return "lantern";
         case SettlementSlotKind::NpcSpawn:    return "npc_spawn";
         case SettlementSlotKind::PlazaCenter: return "plaza_center";
+        case SettlementSlotKind::Gate:        return "gate";
     }
     return "house";
+}
+
+bool parse_settlement_slot_kind(std::string_view s, SettlementSlotKind& out) noexcept {
+    for (const SettlementSlotKind k : {SettlementSlotKind::TownHall, SettlementSlotKind::House,
+                                       SettlementSlotKind::MarketStall, SettlementSlotKind::Watchtower,
+                                       SettlementSlotKind::WallSegment, SettlementSlotKind::Lantern,
+                                       SettlementSlotKind::NpcSpawn, SettlementSlotKind::PlazaCenter,
+                                       SettlementSlotKind::Gate}) {
+        if (settlement_slot_kind_to_string(k) == s) {
+            out = k;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string_view ground_kind_to_string(GroundKind k) noexcept {
+    switch (k) {
+        case GroundKind::Grass: return "grass";
+        case GroundKind::Dirt:  return "dirt";
+        case GroundKind::Rock:  return "rock";
+        case GroundKind::Snow:  return "snow";
+    }
+    return "unknown";
+}
+
+bool parse_ground_kind(std::string_view s, GroundKind& out) noexcept {
+    for (const GroundKind k : {GroundKind::Grass, GroundKind::Dirt, GroundKind::Rock, GroundKind::Snow}) {
+        if (ground_kind_to_string(k) == s) {
+            out = k;
+            return true;
+        }
+    }
+    return false;
 }
 
 std::string_view scatter_category_to_string(ScatterCategory c) noexcept {
@@ -2866,6 +3149,21 @@ Status validate_pcg_spec(const PcgEnvironmentSpec& spec) {
             s.lantern_count > 64u || s.npc_spawn_count > 64u) {
             return std::unexpected(make_error(ErrorCode::ValidationError, "Invalid .stpcg settlement: " + s.name));
         }
+        if (s.kit.size() > kMaxPcgKitPieces) {
+            return std::unexpected(make_error(ErrorCode::ValidationError, "Too many kit pieces in settlement: " + s.name));
+        }
+        for (const SettlementKitPiece& piece : s.kit) {
+            const auto side_ok = [](float v) noexcept { return is_finite_f(v) && v >= 0.05f && v <= 200.0f; };
+            if (piece.kind == SettlementSlotKind::NpcSpawn ||
+                !scene::is_safe_partition_relative_path(piece.prefab) || !piece.prefab.ends_with(".stprefab") ||
+                !side_ok(piece.size.x) || !side_ok(piece.size.y) || !side_ok(piece.size.z)) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("Invalid kit piece '{}' ({}) in settlement '{}': a kit piece needs a .stprefab path relative "
+                                "to the .stpcg file and a size between 0.05 and 200 m", piece.prefab,
+                                settlement_slot_kind_to_string(piece.kind), s.name)));
+            }
+        }
         if (!settlement_names.insert(s.name).second) {
             return std::unexpected(make_error(ErrorCode::ValidationError, "Duplicate .stpcg settlement name: " + s.name));
         }
@@ -2886,7 +3184,8 @@ Status validate_pcg_spec(const PcgEnvironmentSpec& spec) {
     }
     uint64_t sum_max_instances = 0ULL;
     for (const ScatterRuleSpec& r : spec.scatter_rules) {
-        if (!is_safe_pcg_identifier(r.name) || r.mesh_uri.empty() ||
+        if (!is_safe_pcg_identifier(r.name) || !is_safe_pcg_asset_uri(r.mesh_uri) ||
+            (!r.albedo_tex_uri.empty() && !is_safe_pcg_asset_uri(r.albedo_tex_uri)) ||
             !is_finite_f4(r.albedo) ||
             !is_finite_f(r.roughness) || r.roughness < 0.0f || r.roughness > 1.0f ||
             !is_finite_f(r.metallic) || r.metallic < 0.0f || r.metallic > 1.0f ||
@@ -2908,6 +3207,28 @@ Status validate_pcg_spec(const PcgEnvironmentSpec& spec) {
         sum_max_instances += r.max_instances;
         if (sum_max_instances > kMaxPcgTotalScatterInstances) {
             return std::unexpected(make_error(ErrorCode::ValidationError, "Combined scatter max_instances exceeds global cap"));
+        }
+    }
+
+    // Ground pictures
+    for (size_t gi = 0u; gi < spec.ground.size(); ++gi) {
+        const GroundTextureSpec& g = spec.ground[gi];
+        const auto tint_ok = [](float v) noexcept { return is_finite_f(v) && v >= 0.0f && v <= 1.0f; };
+        if (static_cast<size_t>(g.kind) >= 4u || !is_safe_pcg_asset_uri(g.albedo_tex_uri) ||
+            !is_pcg_file_uri(g.albedo_tex_uri) || !is_finite_f(g.tile_m) || g.tile_m < 0.25f || g.tile_m > 1000.0f ||
+            !tint_ok(g.tint.x) || !tint_ok(g.tint.y) || !tint_ok(g.tint.z) || !tint_ok(g.roughness)) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                std::format("Invalid ground picture '{}' ({}): it needs a texture path relative to the .stpcg file, tile_m "
+                            "between 0.25 and 1000, and tint and roughness between 0 and 1", g.albedo_tex_uri,
+                            ground_kind_to_string(g.kind))));
+        }
+        for (size_t gj = 0u; gj < gi; ++gj) {
+            if (spec.ground[gj].kind == g.kind) {
+                return std::unexpected(make_error(
+                    ErrorCode::ValidationError,
+                    std::format("Two ground pictures for '{}'", ground_kind_to_string(g.kind))));
+            }
         }
     }
 
@@ -2935,7 +3256,7 @@ Result<PcgEnvironmentSpec> parse_stpcg_json(std::string_view json_text) {
 
     if (auto st = reject_unknown_keys(root, "root", {
             "schema_version", "name", "seed", "world_size_m", "resolution", "height_scale_m",
-            "macro", "erosion", "splines", "settlements", "scatter_rules", "partition"}); !st) {
+            "macro", "erosion", "splines", "settlements", "scatter_rules", "ground", "partition"}); !st) {
         return std::unexpected(st.error());
     }
 
@@ -3052,10 +3373,43 @@ Result<PcgEnvironmentSpec> parse_stpcg_json(std::string_view json_text) {
                     "name", "center_xz", "radius_m", "blend_margin_m", "exclusion_margin_m",
                     "plaza_radius_m", "ring_road_width_m", "use_explicit_elevation",
                     "target_elevation_m", "building_count", "wall_segment_count",
-                    "lantern_count", "npc_spawn_count", "seed_offset"}); !st) {
+                    "lantern_count", "npc_spawn_count", "seed_offset", "kit"}); !st) {
                 return std::unexpected(st.error());
             }
             SettlementSpec s{};
+            if (const auto* kit = sj.find("kit")) {
+                if (!kit->is_array()) {
+                    return std::unexpected(make_error(ErrorCode::ParseError, "'settlement.kit' must be a JSON array"));
+                }
+                for (const scene::JsonValue& pj : kit->array_val) {
+                    if (auto st = reject_unknown_keys(pj, "settlement.kit[]", {"kind", "prefab", "size"}); !st) {
+                        return std::unexpected(st.error());
+                    }
+                    SettlementKitPiece piece{};
+                    std::string kind;
+                    const auto* kj = pj.find("kind");
+                    const auto* fj = pj.find("prefab");
+                    const auto* zj = pj.find("size");
+                    if (!kj || !fj || !zj || !zj->is_array() || zj->array_val.size() != 3u) {
+                        return std::unexpected(make_error(
+                            ErrorCode::ParseError, "'settlement.kit[]' needs a kind, a prefab and a size of three numbers"));
+                    }
+                    if (auto st = read_str_strict(*kj, "settlement.kit[].kind", kind); !st) return std::unexpected(st.error());
+                    if (!parse_settlement_slot_kind(kind, piece.kind)) {
+                        return std::unexpected(make_error(ErrorCode::ParseError, "Unknown settlement.kit[].kind: " + kind));
+                    }
+                    if (auto st = read_str_strict(*fj, "settlement.kit[].prefab", piece.prefab); !st) {
+                        return std::unexpected(st.error());
+                    }
+                    const std::array<float*, 3u> sides{&piece.size.x, &piece.size.y, &piece.size.z};
+                    for (size_t i = 0u; i < sides.size(); ++i) {
+                        if (auto st = read_f32_strict(zj->array_val[i], "settlement.kit[].size", *sides[i]); !st) {
+                            return std::unexpected(st.error());
+                        }
+                    }
+                    s.kit.push_back(std::move(piece));
+                }
+            }
             if (const auto* f = sj.find("name"))                   { if (auto st = read_str_strict(*f, "settlement.name", s.name); !st) return std::unexpected(st.error()); }
             if (const auto* f = sj.find("center_xz"))              { if (auto st = read_f2_strict(*f, "settlement.center_xz", s.center_xz); !st) return std::unexpected(st.error()); }
             if (const auto* f = sj.find("radius_m"))               { if (auto st = read_f32_strict(*f, "settlement.radius_m", s.radius_m); !st) return std::unexpected(st.error()); }
@@ -3074,12 +3428,36 @@ Result<PcgEnvironmentSpec> parse_stpcg_json(std::string_view json_text) {
         }
     }
 
+    if (const auto* gv = root.find("ground")) {
+        if (!gv->is_array()) return std::unexpected(make_error(ErrorCode::ParseError, "'ground' must be a JSON array"));
+        if (gv->array_val.size() > 4u) return std::unexpected(make_error(ErrorCode::ValidationError, "Too many entries in 'ground'"));
+        for (const scene::JsonValue& gj : gv->array_val) {
+            if (auto st = reject_unknown_keys(gj, "ground[]", {"kind", "albedo_tex_uri", "tile_m", "tint", "roughness"}); !st) {
+                return std::unexpected(st.error());
+            }
+            GroundTextureSpec g{};
+            std::string kind;
+            const auto* kf = gj.find("kind");
+            if (!kf) return std::unexpected(make_error(ErrorCode::ParseError, "An entry of 'ground' has no 'kind'"));
+            if (auto st = read_str_strict(*kf, "ground.kind", kind); !st) return std::unexpected(st.error());
+            if (!parse_ground_kind(kind, g.kind)) {
+                return std::unexpected(make_error(ErrorCode::ValidationError,
+                                                  "Invalid ground.kind '" + kind + "' (grass, dirt, rock or snow)"));
+            }
+            if (const auto* f = gj.find("albedo_tex_uri")) { if (auto st = read_str_strict(*f, "ground.albedo_tex_uri", g.albedo_tex_uri); !st) return std::unexpected(st.error()); }
+            if (const auto* f = gj.find("tile_m"))         { if (auto st = read_f32_strict(*f, "ground.tile_m", g.tile_m); !st) return std::unexpected(st.error()); }
+            if (const auto* f = gj.find("tint"))           { if (auto st = read_f3_strict(*f, "ground.tint", g.tint); !st) return std::unexpected(st.error()); }
+            if (const auto* f = gj.find("roughness"))      { if (auto st = read_f32_strict(*f, "ground.roughness", g.roughness); !st) return std::unexpected(st.error()); }
+            spec.ground.push_back(std::move(g));
+        }
+    }
+
     if (const auto* srv = root.find("scatter_rules")) {
         if (!srv->is_array()) return std::unexpected(make_error(ErrorCode::ParseError, "'scatter_rules' must be a JSON array"));
         if (srv->array_val.size() > kMaxPcgScatterRules) return std::unexpected(make_error(ErrorCode::ValidationError, "Too many scatter_rules"));
         for (const scene::JsonValue& rj : srv->array_val) {
             if (auto st = reject_unknown_keys(rj, "scatter_rules[]", {
-                    "name", "category", "mesh_uri", "albedo", "roughness", "metallic",
+                    "name", "category", "mesh_uri", "albedo_tex_uri", "albedo", "roughness", "metallic",
                     "allowed_biomes", "min_height_m", "max_height_m", "min_slope_deg", "max_slope_deg",
                     "min_spacing_m", "density", "density_noise_freq", "density_noise_threshold",
                     "min_scale", "max_scale", "align_to_normal", "wind_strength", "wind_frequency",
@@ -3097,6 +3475,7 @@ Result<PcgEnvironmentSpec> parse_stpcg_json(std::string_view json_text) {
                 }
             }
             if (const auto* f = rj.find("mesh_uri"))  { if (auto st = read_str_strict(*f, "scatter.mesh_uri", r.mesh_uri); !st) return std::unexpected(st.error()); }
+            if (const auto* f = rj.find("albedo_tex_uri")) { if (auto st = read_str_strict(*f, "scatter.albedo_tex_uri", r.albedo_tex_uri); !st) return std::unexpected(st.error()); }
             if (const auto* f = rj.find("albedo"))    { if (auto st = read_f4_strict(*f, "scatter.albedo", r.albedo); !st) return std::unexpected(st.error()); }
             if (const auto* f = rj.find("roughness")) { if (auto st = read_f32_strict(*f, "scatter.roughness", r.roughness); !st) return std::unexpected(st.error()); }
             if (const auto* f = rj.find("metallic"))  { if (auto st = read_f32_strict(*f, "scatter.metallic", r.metallic); !st) return std::unexpected(st.error()); }
@@ -3255,6 +3634,21 @@ std::string serialize_stpcg_json(const PcgEnvironmentSpec& spec, int indent) {
         sj.set("lantern_count", static_cast<uint64_t>(s.lantern_count));
         sj.set("npc_spawn_count", static_cast<uint64_t>(s.npc_spawn_count));
         sj.set("seed_offset", static_cast<uint64_t>(s.seed_offset));
+        if (!s.kit.empty()) {
+            scene::JsonValue kit = scene::JsonValue::make_array();
+            for (const SettlementKitPiece& piece : s.kit) {
+                scene::JsonValue pj = scene::JsonValue::make_object();
+                pj.set("kind", std::string(settlement_slot_kind_to_string(piece.kind)));
+                pj.set("prefab", piece.prefab);
+                scene::JsonValue size = scene::JsonValue::make_array();
+                for (const float side : {piece.size.x, piece.size.y, piece.size.z}) {
+                    size.push_back(scene::JsonValue(static_cast<double>(side)));
+                }
+                pj.set("size", std::move(size));
+                kit.push_back(std::move(pj));
+            }
+            sj.set("kit", std::move(kit));
+        }
         starr.push_back(std::move(sj));
     }
     root.set("settlements", std::move(starr));
@@ -3265,6 +3659,7 @@ std::string serialize_stpcg_json(const PcgEnvironmentSpec& spec, int indent) {
         rj.set("name", r.name);
         rj.set("category", std::string(scatter_category_to_string(r.category)));
         rj.set("mesh_uri", r.mesh_uri);
+        if (!r.albedo_tex_uri.empty()) rj.set("albedo_tex_uri", r.albedo_tex_uri);
         rj.set("albedo", f4_json(r.albedo));
         rj.set("roughness", static_cast<double>(r.roughness));
         rj.set("metallic", static_cast<double>(r.metallic));
@@ -3293,6 +3688,20 @@ std::string serialize_stpcg_json(const PcgEnvironmentSpec& spec, int indent) {
         rarr.push_back(std::move(rj));
     }
     root.set("scatter_rules", std::move(rarr));
+
+    if (!spec.ground.empty()) {
+        scene::JsonValue garr = scene::JsonValue::make_array();
+        for (const GroundTextureSpec& g : spec.ground) {
+            scene::JsonValue gj = scene::JsonValue::make_object();
+            gj.set("kind", std::string(ground_kind_to_string(g.kind)));
+            gj.set("albedo_tex_uri", g.albedo_tex_uri);
+            gj.set("tile_m", static_cast<double>(g.tile_m));
+            gj.set("tint", f3_json(g.tint));
+            gj.set("roughness", static_cast<double>(g.roughness));
+            garr.push_back(std::move(gj));
+        }
+        root.set("ground", std::move(garr));
+    }
 
     scene::JsonValue pj = scene::JsonValue::make_object();
     pj.set("cells_x", static_cast<uint64_t>(spec.partition.cells_x));
@@ -3330,7 +3739,7 @@ Result<PcgEnvironmentResult> generate_pcg_environment(const PcgEnvironmentSpec& 
                                            0.0f, spec.height_scale_m); !st) {
         return std::unexpected(st.error());
     }
-    env.terrain->layers() = make_pcg_terrain_layers();
+    env.terrain->layers() = make_pcg_terrain_layers(spec.ground, spec.world_size_m);
 
     const uint32_t res = spec.resolution;
     const size_t total_verts = static_cast<size_t>(res) * res;
@@ -3415,6 +3824,120 @@ Result<PcgEnvironmentResult> generate_pcg_environment(const PcgEnvironmentSpec& 
 // Stage 5: World Partition Streaming Cell Bake
 // ============================================================================
 
+namespace {
+
+// The model of a town piece in its place. `to_asset_dir` leads from the scene's folder to the world's.
+[[nodiscard]] scene::ScenePrefabInstance kit_instance(const std::string& world_name, const SettlementSlot& slot,
+                                                      std::string_view to_asset_dir) {
+    scene::ScenePrefabInstance pi{};
+    pi.instance_id = scene::EntityId::from_path(world_name, slot.name);
+    pi.name = slot.name;
+    pi.prefab_uri = std::string(to_asset_dir) + slot.prefab_uri;
+    pi.pos = Float3{slot.position.x, slot.position.y - slot.size.y * 0.5f, slot.position.z};
+    pi.rot = Float3{0.0f, degrees(slot.yaw_rad), 0.0f};
+    pi.scale = Float3{slot.size.x / slot.prefab_size.x, slot.size.y / slot.prefab_size.y,
+                      slot.size.z / slot.prefab_size.z};
+    return pi;
+}
+
+// Copies a file of a world, and every file it refers to, from one folder to another under the same relative path.
+// `done` holds the paths that are already there.
+[[nodiscard]] Status copy_with_references(const std::filesystem::path& from, const std::filesystem::path& to,
+                                          const std::string& rel, std::unordered_set<std::string>& done) {
+    if (!done.insert(rel).second) return {};
+    if (!scene::is_safe_partition_relative_path(rel)) {
+        return std::unexpected(make_error(ErrorCode::ValidationError, "World asset is outside its folder: " + rel));
+    }
+    std::error_code ec;
+    const std::filesystem::path src = from / rel;
+    const std::filesystem::path dst = to / rel;
+    if (!std::filesystem::is_regular_file(src, ec)) {
+        return std::unexpected(make_error(ErrorCode::IoError, "World asset not found: " + src.generic_string()));
+    }
+    if (!std::filesystem::equivalent(src, dst, ec)) {
+        std::filesystem::create_directories(dst.parent_path(), ec);
+        for (const std::string_view sidecar : {"", ".stmeta"}) { // a .stmeta says how its file is to be read
+            std::filesystem::path s = src;
+            std::filesystem::path d = dst;
+            s += sidecar;
+            d += sidecar;
+            if (!sidecar.empty() && !std::filesystem::is_regular_file(s, ec)) continue;
+            std::filesystem::copy_file(s, d, std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) {
+                return std::unexpected(make_error(
+                    ErrorCode::IoError, std::format("Failed to copy world asset {}: {}", rel, ec.message())));
+            }
+        }
+    }
+    auto refs = assets::extract_asset_file_references(src);
+    if (!refs) return std::unexpected(refs.error());
+    for (const assets::AssetDependencyEdge& ref : *refs) {
+        if (ref.raw_uri.starts_with("asset://")) {
+            return std::unexpected(make_error(
+                ErrorCode::ValidationError,
+                std::format("{} names {}; the files of a world must refer to each other by relative path", rel, ref.raw_uri)));
+        }
+        if (ref.raw_uri.empty() || !is_pcg_file_uri(ref.raw_uri)) continue;
+        const std::filesystem::path next = (std::filesystem::path(rel).parent_path() / ref.raw_uri).lexically_normal();
+        if (auto st = copy_with_references(from, to, next.generic_string(), done); !st) return st;
+    }
+    return {};
+}
+
+// The land of one cell as a coarse mesh around the middle of the cell, which the streamer shows while the cell itself is
+// too far away to be loaded. Its edges hang down a little, because the cells next to it can be drawn in full detail.
+assets::MeshData make_distant_land(const terrain::TerrainData& land, float x0, float z0, float cell_size_m) {
+    constexpr uint32_t kQuads = 32u;
+    constexpr uint32_t kRow = kQuads + 1u;
+    const float step = cell_size_m / static_cast<float>(kQuads);
+    const float half = cell_size_m * 0.5f;
+    assets::MeshData mesh;
+    mesh.vertices.reserve(size_t{kRow} * kRow + size_t{8u} * kRow);
+    mesh.indices.reserve(size_t{6u} * kQuads * (kQuads + 4u));
+
+    const auto add_vertex = [&](uint32_t ix, uint32_t iz, float drop) {
+        const float lx = static_cast<float>(ix) * step;
+        const float lz = static_cast<float>(iz) * step;
+        const float wx = x0 + lx;
+        const float wz = z0 + lz;
+        // The slope between the neighbouring vertices: the finest slope would make single vertices flash
+        const Vec3 normal = normalize(Vec3(land.sample_height(wx - step, wz) - land.sample_height(wx + step, wz), 2.0f * step,
+                                           land.sample_height(wx, wz - step) - land.sample_height(wx, wz + step)));
+        const Vec3 tangent = normalize(Vec3(normal.y, -normal.x, 0.0f));
+        mesh.vertices.push_back(assets::pack_vertex(
+            Float3{lx - half, land.sample_height(wx, wz) - drop, lz - half}, Float3(normal), Float3(tangent),
+            Float2{lx / cell_size_m, lz / cell_size_m}));
+        return static_cast<uint32_t>(mesh.vertices.size() - 1u);
+    };
+    const auto add_quad = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+        mesh.indices.insert(mesh.indices.end(), {a, b, c, a, c, d});
+    };
+
+    for (uint32_t iz = 0u; iz < kRow; ++iz) {
+        for (uint32_t ix = 0u; ix < kRow; ++ix) {
+            (void)add_vertex(ix, iz, 0.0f);
+        }
+    }
+    for (uint32_t iz = 0u; iz < kQuads; ++iz) {
+        for (uint32_t ix = 0u; ix < kQuads; ++ix) {
+            const uint32_t a = iz * kRow + ix;
+            add_quad(a, a + kRow, a + kRow + 1u, a + 1u);
+        }
+    }
+    for (uint32_t k = 0u; k < kQuads; ++k) { // walking round the cell with the land on the left
+        for (const auto& [ax, az, bx, bz] : {std::array{k, kQuads, k + 1u, kQuads}, std::array{kQuads, k + 1u, kQuads, k},
+                                             std::array{k + 1u, 0u, k, 0u}, std::array{0u, k, 0u, k + 1u}}) {
+            const uint32_t low_a = add_vertex(ax, az, step);
+            const uint32_t low_b = add_vertex(bx, bz, step);
+            add_quad(az * kRow + ax, low_a, low_b, bz * kRow + bx);
+        }
+    }
+    assets::compute_mesh_bounds(mesh);
+    return mesh;
+}
+
+} // namespace
+
 Result<PcgBakeResult> bake_pcg_streaming_cells(const PcgEnvironmentResult& env,
                                                const std::filesystem::path& out_dir,
                                                const PcgBakeOptions& options) {
@@ -3458,6 +3981,32 @@ Result<PcgBakeResult> bake_pcg_streaming_cells(const PcgEnvironmentResult& env,
     bake.partition_manifest_path = out_dir / options.partition_manifest_filename;
     bake.base_scene_path = out_dir / options.base_scene_filename;
     bake.spec_path = out_dir / options.spec_filename;
+
+    // Bring along the models the towns and the scattered things use
+    {
+        std::unordered_set<std::string> copied;
+        for (const SettlementSpec& s : spec.settlements) {
+            for (const SettlementKitPiece& piece : s.kit) {
+                if (auto st = copy_with_references(options.asset_dir, out_dir, piece.prefab, copied); !st) {
+                    return std::unexpected(st.error());
+                }
+            }
+        }
+        for (const ScatterRuleSpec& r : spec.scatter_rules) {
+            for (const std::string& uri : {r.mesh_uri, r.albedo_tex_uri}) {
+                if (uri.empty() || !is_pcg_file_uri(uri)) continue;
+                if (auto st = copy_with_references(options.asset_dir, out_dir, uri, copied); !st) {
+                    return std::unexpected(st.error());
+                }
+            }
+        }
+        for (const GroundTextureSpec& g : spec.ground) {
+            if (auto st = copy_with_references(options.asset_dir, out_dir, g.albedo_tex_uri, copied); !st) {
+                return std::unexpected(st.error());
+            }
+        }
+        bake.copied_asset_files = static_cast<uint32_t>(copied.size());
+    }
 
     // Determine tile grid resolution (exact vertex slice when divisible AND >= kMinPcgGridResolution, else clean resample)
     const uint32_t global_res = env.terrain->width();
@@ -3569,7 +4118,7 @@ Result<PcgBakeResult> bake_pcg_streaming_cells(const PcgEnvironmentResult& env,
             if (auto st = tile_td.create_flat(tile_res, tile_res, cell_size_m, cell_size_m, 0.0f, spec.height_scale_m); !st) {
                 return std::unexpected(st.error());
             }
-            tile_td.layers() = env.terrain->layers();
+            tile_td.layers() = make_pcg_terrain_layers(); // the pictures are in the cell's scene, next to their paths
 
             double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
             const uint32_t slice_step = exact_slice ? (tile_res - 1u) : 0u;
@@ -3613,7 +4162,11 @@ Result<PcgBakeResult> bake_pcg_streaming_cells(const PcgEnvironmentResult& env,
             if (!c_scat.empty() && env.foliage) {
                 terrain::FoliageData tile_fd;
                 for (const auto& src_layer : env.foliage->layers()) {
-                    (void)tile_fd.add_layer(src_layer.desc);
+                    terrain::FoliageLayerDesc desc = src_layer.desc;
+                    for (std::string* uri : {&desc.mesh_uri, &desc.albedo_tex_uri}) { // as seen from the cell's folder
+                        if (!uri->empty() && is_pcg_file_uri(*uri)) uri->insert(0u, "../");
+                    }
+                    (void)tile_fd.add_layer(desc);
                 }
                 for (const PcgScatterInstance* pi : c_scat) {
                     if (pi->rule_index >= tile_fd.layers().size()) continue;
@@ -3653,11 +4206,13 @@ Result<PcgBakeResult> bake_pcg_streaming_cells(const PcgEnvironmentResult& env,
                 tr.world_size_x = cell_size_m;
                 tr.world_size_z = cell_size_m;
                 tr.height_scale = spec.height_scale_m;
+                const auto look = make_pcg_terrain_layers(spec.ground, cell_size_m);
                 for (uint32_t li = 0u; li < 4u; ++li) {
-                    tr.layer_albedo[li] = tile_td.layers()[li].albedo;
-                    tr.layer_roughness[li] = tile_td.layers()[li].roughness;
-                    tr.layer_metallic[li] = tile_td.layers()[li].metallic;
-                    tr.layer_tiling[li] = tile_td.layers()[li].tiling;
+                    tr.layer_albedo[li] = look[li].albedo;
+                    tr.layer_roughness[li] = look[li].roughness;
+                    tr.layer_metallic[li] = look[li].metallic;
+                    tr.layer_tiling[li] = look[li].tiling;
+                    if (!look[li].albedo_tex.empty()) tr.layer_albedo_uri[li] = "../" + look[li].albedo_tex;
                 }
                 tr.lod_max_depth = 3u;
                 tr.leaf_grid_cells = 16u;
@@ -3686,6 +4241,10 @@ Result<PcgBakeResult> bake_pcg_streaming_cells(const PcgEnvironmentResult& env,
             }
 
             for (const SettlementSlot* sl : cell_slots[cidx]) {
+                if (!sl->prefab_uri.empty()) {
+                    cell_doc.prefab_instances.push_back(kit_instance(spec.name, *sl, "../"));
+                    continue;
+                }
                 scene::SceneEntity se{};
                 se.name = sl->name;
                 se.id = scene::EntityId::from_path(spec.name, sl->name);
@@ -3709,19 +4268,22 @@ Result<PcgBakeResult> bake_pcg_streaming_cells(const PcgEnvironmentResult& env,
             }
 
             const double inv_n = 1.0 / static_cast<double>(std::max<size_t>(1u, static_cast<size_t>(tile_res) * tile_res));
-            const float avg_y = 0.5f * (tile_td.min_height() + tile_td.max_height());
-            const float span_y = std::max(2.0f, tile_td.max_height() - tile_td.min_height());
-
             scene::WorldCellDesc wcd{};
             wcd.coord = scene::GridCoord{static_cast<int32_t>(cx), static_cast<int32_t>(cz)};
             wcd.scene_path = cell_rel;
             wcd.world_bounds = AABB{Vec3(x0, tile_td.min_height(), z0), Vec3(x1, tile_td.max_height() + 12.0f, z1)};
-            wcd.entity_count = static_cast<uint32_t>(cell_doc.entities.size());
+            wcd.entity_count = static_cast<uint32_t>(cell_doc.entities.size() + cell_doc.prefab_instances.size());
             wcd.always_loaded = false;
             wcd.hlod.enabled = pb.generate_hlod;
-            wcd.hlod.mesh_uri = "proc://cube";
-            wcd.hlod.center = Float3{center_x, avg_y, center_z};
-            wcd.hlod.scale = Float3{cell_size_m * 0.96f, span_y * 0.35f, cell_size_m * 0.96f};
+            if (pb.generate_hlod) {
+                const std::string far_name = std::format("distant_{}_{}.stmesh", cx, cz);
+                if (auto st = assets::save_stmesh(tiles_dir / far_name, make_distant_land(*env.terrain, x0, z0, cell_size_m)); !st) {
+                    return std::unexpected(st.error());
+                }
+                wcd.hlod.mesh_uri = options.tiles_subdir + "/" + far_name;
+            }
+            wcd.hlod.center = Float3{center_x, 0.0f, center_z};
+            wcd.hlod.scale = Float3{1.0f, 1.0f, 1.0f};
             wcd.hlod.albedo = Float4{
                 static_cast<float>(sum_r * inv_n),
                 static_cast<float>(sum_g * inv_n),
@@ -3778,7 +4340,8 @@ Status populate_pcg_world_for_render(const PcgEnvironmentResult& env,
                                      assets::AssetRegistry& assets,
                                      Float3 camera_pos,
                                      Float3 camera_look_at,
-                                     float camera_far_z) {
+                                     float camera_far_z,
+                                     const std::filesystem::path& asset_dir) {
     if (!env.terrain || !env.terrain->is_valid()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid PCG environment for rendering"));
     }
@@ -3866,6 +4429,12 @@ Status populate_pcg_world_for_render(const PcgEnvironmentResult& env,
             tc.layer_roughness[i] = env.terrain->layers()[i].roughness;
             tc.layer_metallic[i] = env.terrain->layers()[i].metallic;
             tc.layer_tiling[i] = env.terrain->layers()[i].tiling;
+            if (const std::string& picture = env.terrain->layers()[i].albedo_tex; !picture.empty()) {
+                auto tid = assets.load_texture(picture, asset_dir, true);
+                if (!tid) return std::unexpected(tid.error());
+                tc.layer_albedo_uri[i] = picture;
+                tc.layer_albedo_tex_id[i] = *tid;
+            }
         }
         tc.lod_max_depth = 4u;
         tc.leaf_grid_cells = 16u;
@@ -3881,9 +4450,14 @@ Status populate_pcg_world_for_render(const PcgEnvironmentResult& env,
             auto fd = env.foliage->clone();
             for (auto& layer : fd->layers()) {
                 if (!layer.desc.mesh_uri.empty()) {
-                    auto mid = assets.load_mesh(layer.desc.mesh_uri);
+                    auto mid = assets.load_mesh(layer.desc.mesh_uri, asset_dir);
                     if (!mid) return std::unexpected(mid.error());
                     layer.desc.mesh_asset_id = *mid;
+                }
+                if (!layer.desc.albedo_tex_uri.empty()) {
+                    auto tid = assets.load_texture(layer.desc.albedo_tex_uri, asset_dir, true);
+                    if (!tid) return std::unexpected(tid.error());
+                    layer.desc.albedo_tex_id = *tid;
                 }
             }
             ecs::FoliageComponent fc{};
@@ -3898,8 +4472,13 @@ Status populate_pcg_world_for_render(const PcgEnvironmentResult& env,
     }
 
     // Settlement building / wall / watchtower / lantern / NPC anchor entities
+    scene::SceneDocument models{}; // town pieces that have a model
     for (const SettlementResult& sr : env.settlements) {
         for (const SettlementSlot& sl : sr.slots) {
+            if (!sl.prefab_uri.empty()) {
+                models.prefab_instances.push_back(kit_instance(env.spec.name, sl, ""));
+                continue;
+            }
             auto mid = assets.load_mesh(sl.mesh_uri);
             if (!mid) return std::unexpected(mid.error());
             const ecs::Entity e = world.create_entity();
@@ -3930,6 +4509,12 @@ Status populate_pcg_world_for_render(const PcgEnvironmentResult& env,
             mc.emissive_color = sl.emissive_color;
             world.add_component(e, mc);
         }
+    }
+    if (!models.prefab_instances.empty()) {
+        auto placed = scene::instantiate_scene(models, world, assets, asset_dir);
+        if (!placed) return std::unexpected(placed.error());
+        // This world has its own sky and fog; the ones of the helper scene must not compete with them.
+        if (placed->environment != ecs::Entity::null()) world.destroy_entity(placed->environment);
     }
 
     ecs::propagate_transforms(world);

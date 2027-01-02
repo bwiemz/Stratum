@@ -2279,6 +2279,47 @@ STRATUM_TEST(rank3_bc1_bc3_bc5_compression_sttex_v2_and_incremental_cook) {
             STRATUM_EXPECT_TRUE(psnr_xy > 35.0);
         }
 
+        // Cooking a texture that is stored as it should be changes nothing: a second compression would only lose quality
+        {
+            TextureData rough = src; // noise, because every compression changes it visibly
+            for (size_t i = 0; i < rough.rgba8.size(); ++i) {
+                rough.rgba8[i] = static_cast<uint8_t>((i * 2654435761u) >> 21u);
+            }
+            for (const TextureCompression c : {TextureCompression::BC1, TextureCompression::BC3, TextureCompression::BC5}) {
+                TextureImportSettings s{};
+                s.srgb = true;
+                s.compression = c;
+                s.is_normal_map = c == TextureCompression::BC5;
+                const auto once = compress_texture_mipchain(rough, s);
+                STRATUM_EXPECT_TRUE(once.has_value());
+                const auto twice = compress_texture_mipchain(*once, s);
+                STRATUM_EXPECT_TRUE(twice.has_value());
+                STRATUM_EXPECT_TRUE(twice->compressed_data == once->compressed_data);
+                STRATUM_EXPECT_EQ(twice->mips.size(), 7u);
+                STRATUM_EXPECT_EQ(twice->srgb, c != TextureCompression::BC5);
+
+                // Settings that ask for something else still apply
+                s.max_size = 32u;
+                const auto smaller = compress_texture_mipchain(*once, s);
+                STRATUM_EXPECT_TRUE(smaller.has_value());
+                STRATUM_EXPECT_EQ(smaller->width, 32u);
+                s.max_size = 0u;
+                s.flip_y = true;
+                const auto flipped = compress_texture_mipchain(*once, s);
+                STRATUM_EXPECT_TRUE(flipped.has_value() && flipped->compressed_data != once->compressed_data);
+                s.flip_y = false;
+                s.generate_mipmaps = false;
+                const auto single = compress_texture_mipchain(*once, s);
+                STRATUM_EXPECT_TRUE(single.has_value());
+                STRATUM_EXPECT_EQ(single->mips.size(), 1u);
+                s.generate_mipmaps = true;
+                s.compression = c == TextureCompression::BC1 ? TextureCompression::BC3 : TextureCompression::BC1;
+                const auto other = compress_texture_mipchain(*once, s);
+                STRATUM_EXPECT_TRUE(other.has_value());
+                STRATUM_EXPECT_EQ(other->format, compression_to_texture_format(s.compression));
+            }
+        }
+
         // .sttex v1 backward compatibility
         {
             const fs::path v1_path = tmp.path / "legacy_v1.sttex";

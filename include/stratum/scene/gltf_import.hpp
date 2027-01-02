@@ -89,6 +89,20 @@ struct GltfImportResult {
     GltfReimportDiff diff{};
 };
 
+// One top-level object of a kit file, written as a prefab of its own.
+struct GltfKitPiece {
+    std::string name;
+    std::filesystem::path prefab_path;
+    uint32_t entity_count = 0;
+    Float3 bounds_min{0.0f, 0.0f, 0.0f}; // around the piece's origin, in metres
+    Float3 bounds_max{0.0f, 0.0f, 0.0f};
+};
+
+struct GltfKitImportResult {
+    GltfImportResult files{}; // the meshes and textures all pieces share, and the totals
+    std::vector<GltfKitPiece> pieces;
+};
+
 struct GltfSceneMergeResult {
     GltfImportResult import_result{};
     SceneDocument merged_doc{};
@@ -127,6 +141,14 @@ struct GltfSceneMergeResult {
 // Re-running import preserves .stmeta UUIDs, persistent EntityIds, and (when preserve_authored_overrides=true)
 // all Stratum-authored components & overrides via 3-way merge.
 [[nodiscard]] Result<GltfImportResult> import_gltf_asset(
+    const std::filesystem::path& input_path,
+    const GltfImportOptions& options = {});
+
+// Imports a file that holds many separate pieces, such as the walls and houses of a town, and writes one .stprefab per
+// top-level object, named after it. The pieces share their .stmesh and .sttex files, which are named after the kit.
+// Where a piece stands in the file does not matter: its own origin becomes the prefab's. Cameras and lights are left out.
+// Importing again gives every entity the same id as before; authored changes to the prefabs are not merged.
+[[nodiscard]] Result<GltfKitImportResult> import_gltf_kit(
     const std::filesystem::path& input_path,
     const GltfImportOptions& options = {});
 

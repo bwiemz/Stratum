@@ -1,0 +1,9 @@
+prefab "Splinters" {
+  version: 2
+  entity "Splinters" {
+    id: "ffbe3eef-96e3-4408-92fe-10d30774155e"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Props_m4_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 0.85, metallic: 0, emissive: 0, flags: 4, albedo_tex: "assets/textures/Props_albedo_img0.sttex" }
+  }
+}

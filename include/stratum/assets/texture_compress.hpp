@@ -48,7 +48,8 @@ namespace stratum::assets {
                                                          TextureFormat fmt,
                                                          bool reconstruct_normal_z = false);
 
-// Full pipeline: preprocess -> optional mipchain -> optional BC1/BC3/BC5 compression -> TextureData
+// Full pipeline: preprocess -> optional mipchain -> optional BC1/BC3/BC5 compression -> TextureData. A block-compressed
+// texture that already has the format, size and mips the settings ask for keeps its blocks; only its sRGB flag is set.
 [[nodiscard]] Result<TextureData> compress_texture_mipchain(const TextureData& src,
                                                             const TextureImportSettings& settings);
 

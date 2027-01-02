@@ -1,0 +1,15 @@
+{
+  "meta_version": 1,
+  "uuid": "22b70417-4c95-43db-82db-0ae87f1de286",
+  "source_path": "Crystal.stprefab",
+  "asset_type": "prefab",
+  "content_hash": "20c9018ffcf45240",
+  "settings_hash": "af63c54c8601c577",
+  "import_settings": {
+    "raw": true
+  },
+  "dependencies": [
+    "assets/meshes/Props_m1_p0.stmesh",
+    "assets/textures/Props_albedo_img0.sttex"
+  ]
+}

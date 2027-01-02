@@ -1,0 +1,63 @@
+prefab "PlazaWell" {
+  version: 2
+  entity "PlazaWell" {
+    id: "2f02282f-4d2a-455a-a173-80ebc6155808"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+  }
+  entity "PlazaWell_prim0" {
+    id: "09e9392b-7a38-41a8-bc01-b31cd72c687e"
+    parent: "PlazaWell"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m3_p0.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img23.sttex", normal_tex: "assets/textures/Town_normal_img21.sttex", orm_tex: "assets/textures/Town_orm_mat10.sttex" }
+  }
+  entity "PlazaWell_prim1" {
+    id: "4cb171a2-3ec8-423e-a71a-fd7d5a916340"
+    parent: "PlazaWell"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m3_p1.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img17.sttex", normal_tex: "assets/textures/Town_normal_img15.sttex", orm_tex: "assets/textures/Town_orm_mat6.sttex" }
+  }
+  entity "PlazaWell_prim2" {
+    id: "3a7c835c-e168-49a7-9264-f0fa6a7d2340"
+    parent: "PlazaWell"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m3_p2.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img14.sttex", normal_tex: "assets/textures/Town_normal_img12.sttex", orm_tex: "assets/textures/Town_orm_mat5.sttex" }
+  }
+  entity "PlazaWell_prim3" {
+    id: "ac843c74-125a-4372-a44c-dd65cf63f677"
+    parent: "PlazaWell"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m3_p3.stmesh"
+    material: { albedo: [0.03, 0.045, 0.055], roughness: 0.12, metallic: 0, emissive: 0 }
+  }
+  entity "PlazaWell_prim4" {
+    id: "5dcbe3e8-ce51-49db-8084-fafa89ce835b"
+    parent: "PlazaWell"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m3_p4.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img8.sttex", normal_tex: "assets/textures/Town_normal_img6.sttex", orm_tex: "assets/textures/Town_orm_mat2.sttex" }
+  }
+  entity "PlazaWell_prim5" {
+    id: "3822c23e-f608-4f22-b0af-28b672778ed9"
+    parent: "PlazaWell"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m3_p5.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img11.sttex", normal_tex: "assets/textures/Town_normal_img9.sttex", orm_tex: "assets/textures/Town_orm_mat4.sttex" }
+  }
+  entity "PlazaWell_prim6" {
+    id: "15722d09-a5a8-42f6-ab2d-1b13cc0eb513"
+    parent: "PlazaWell"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m3_p6.stmesh"
+    material: { albedo: [1, 1, 1], roughness: 1, metallic: 0, emissive: 0, albedo_tex: "assets/textures/Town_albedo_img2.sttex", normal_tex: "assets/textures/Town_normal_img0.sttex", orm_tex: "assets/textures/Town_orm_mat0.sttex" }
+  }
+  entity "PlazaWell_prim7" {
+    id: "c3e6583c-8a2e-4f1d-bb2c-26cb867e6266"
+    parent: "PlazaWell"
+    pos: [0, 0, 0], rot: [0, 0, 0], scale: [1, 1, 1]
+    mesh: "assets/meshes/Town_m3_p7.stmesh"
+    material: { albedo: [0.045, 0.045, 0.05], roughness: 0.55, metallic: 0.9, emissive: 0 }
+  }
+}
