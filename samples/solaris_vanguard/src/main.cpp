@@ -2694,15 +2694,14 @@ int main(int argc, char** argv) {
         scfg.enable_churn = true;
         scfg.profile = opts.net_profile;
         scfg.seed = 0x501A2111ULL;
-#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || !defined(NDEBUG)
-        scfg.max_tick_p99_ms = 150.0;
-#else
-        scfg.max_tick_p99_ms = 25.0;
-#endif
+        scfg.max_tick_p99_ms = network::default_scale_load_tick_limit_ms();
         scfg.max_bw_kbps = 64.0;
         scfg.min_aoi_cull_ratio = 0.50;
-        if (auto sres = network::run_net_scale_load(scfg); sres.has_value()) {
-            mp_scale_report = std::move(*sres);
+        auto sres = network::run_net_scale_load(scfg);
+        mp_scale_report = sres ? std::move(*sres)
+                               : network::make_net_scale_load_error_report(scfg, sres.error().message);
+        if (!mp_scale_report->passed) {
+            std::fprintf(stderr, "Multiplayer load check: %s\n", mp_scale_report->failure_reason.c_str());
         }
     }
 
@@ -2849,7 +2848,8 @@ int main(int argc, char** argv) {
                " dropped=" + std::to_string(mp_dropped_ticks) +
                " lag_hits=" + std::to_string(mp_final_stats.lag_comp_hits) +
                " loss=" + std::to_string(mp_impair_telem.dropped_loss) +
-               " reorder=" + std::to_string(mp_impair_telem.reordered))
+               " reorder=" + std::to_string(mp_impair_telem.reordered) +
+               (mp_scale_report && !mp_scale_report->passed ? " load: " + mp_scale_report->failure_reason : ""))
             : "skipped"
     });
     checks.push_back(CompletionCheck{

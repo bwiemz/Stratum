@@ -1,5 +1,6 @@
 #include "stratum/network/scale_load_harness.hpp"
 
+#include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/network/dedicated_server.hpp"
 #include "stratum/network/lag_compensation.hpp"
@@ -16,6 +17,8 @@
 #include <limits>
 #include <memory>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -23,6 +26,9 @@
 namespace stratum::network {
 
 namespace {
+
+// Starts the failure reason of a run that could not be started or completed.
+constexpr std::string_view kHarnessErrorPrefix = "harness_error: ";
 
 double compute_percentile_ms(std::vector<double>& samples, double q) noexcept {
     if (samples.empty()) {
@@ -139,13 +145,15 @@ public:
                 ErrorCode::InvalidArgument, "Trailing unexpected characters after JSON object"));
         }
 
-        static constexpr std::array<std::string_view, 32> kRequiredKeys = {
+        static constexpr std::array<std::string_view, 37> kRequiredKeys = {
             "schema_version",
             "passed",
+            "outcome",
             "transport",
             "profile",
             "configured_clients",
             "configured_entities",
+            "configured_ticks",
             "ticks_executed",
             "churn_enabled",
             "peak_clients",
@@ -155,6 +163,9 @@ public:
             "server_tick_p50_ms",
             "server_tick_p95_ms",
             "server_tick_p99_ms",
+            "server_tick_max_ms",
+            "slowest_tick",
+            "ticks_over_budget",
             "max_tick_p99_ms",
             "aoi_cull_ratio",
             "delta_compression_ratio",
@@ -381,6 +392,18 @@ private:
             rep.passed = *v;
             return {};
         }
+        if (key == "outcome") {
+            auto v = parse_string();
+            if (!v) return std::unexpected(v.error());
+            for (const auto o : {NetScaleLoadOutcome::Passed, NetScaleLoadOutcome::TooSlow, NetScaleLoadOutcome::Failed,
+                                 NetScaleLoadOutcome::HarnessError}) {
+                if (*v == to_string(o)) {
+                    rep.outcome = o;
+                    return {};
+                }
+            }
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid outcome string"));
+        }
         if (key == "status") {
             auto v = parse_string();
             if (!v) return std::unexpected(v.error());
@@ -413,6 +436,12 @@ private:
             auto v = parse_u32();
             if (!v) return std::unexpected(v.error());
             rep.configured_entities = *v;
+            return {};
+        }
+        if (key == "configured_ticks") {
+            auto v = parse_u32();
+            if (!v) return std::unexpected(v.error());
+            rep.configured_ticks = *v;
             return {};
         }
         if (key == "ticks_executed") {
@@ -467,6 +496,24 @@ private:
             auto v = parse_f64();
             if (!v) return std::unexpected(v.error());
             rep.server_tick_p99_ms = *v;
+            return {};
+        }
+        if (key == "server_tick_max_ms") {
+            auto v = parse_f64();
+            if (!v) return std::unexpected(v.error());
+            rep.server_tick_max_ms = *v;
+            return {};
+        }
+        if (key == "slowest_tick") {
+            auto v = parse_u32();
+            if (!v) return std::unexpected(v.error());
+            rep.slowest_tick = *v;
+            return {};
+        }
+        if (key == "ticks_over_budget") {
+            auto v = parse_u32();
+            if (!v) return std::unexpected(v.error());
+            rep.ticks_over_budget = *v;
             return {};
         }
         if (key == "max_tick_p99_ms") {
@@ -595,8 +642,22 @@ private:
         if (!parse_impairment_preset(rep.profile, parsed_preset)) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Invalid profile field"));
         }
-        if (rep.configured_clients == 0u || rep.ticks_executed == 0u) {
-            return std::unexpected(make_error(ErrorCode::InvalidArgument, "configured_clients and ticks_executed must be > 0"));
+        if (rep.passed != (rep.outcome == NetScaleLoadOutcome::Passed)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Inconsistent outcome vs passed field"));
+        }
+        if (rep.configured_clients == 0u || rep.configured_ticks == 0u) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "configured_clients and configured_ticks must be > 0"));
+        }
+        if (rep.ticks_executed > rep.configured_ticks ||
+            (rep.ticks_executed < rep.configured_ticks && !rep.failure_reason.starts_with(kHarnessErrorPrefix))) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Inconsistent ticks_executed vs configured_ticks"));
+        }
+        if (rep.outcome != NetScaleLoadOutcome::Passed && rep.failure_reason.empty()) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Report claims a failure without a failure_reason"));
+        }
+        if (rep.ticks_over_budget > rep.ticks_executed || rep.slowest_tick > rep.ticks_executed ||
+            (rep.slowest_tick == 0u) != (rep.ticks_executed == 0u)) {
+            return std::unexpected(make_error(ErrorCode::InvalidArgument, "Inconsistent slowest_tick or ticks_over_budget"));
         }
         if (rep.max_tick_p99_ms <= 0.0 || rep.max_bw_kbps <= 0.0) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "max_tick_p99_ms and max_bw_kbps must be > 0"));
@@ -615,7 +676,8 @@ private:
         }
         if (rep.server_tick_p50_ms < 0.0 ||
             rep.server_tick_p95_ms + 1e-9 < rep.server_tick_p50_ms ||
-            rep.server_tick_p99_ms + 1e-9 < rep.server_tick_p95_ms) {
+            rep.server_tick_p99_ms + 1e-9 < rep.server_tick_p95_ms ||
+            rep.server_tick_max_ms + 1e-9 < rep.server_tick_p99_ms) {
             return std::unexpected(make_error(ErrorCode::InvalidArgument, "Non-monotonic server tick percentiles"));
         }
         if (rep.aoi_cull_ratio < 0.0 || rep.aoi_cull_ratio > 1.0) {
@@ -658,7 +720,46 @@ private:
     bool status_ok_ = false;
 };
 
+// What is known about a run before it starts.
+NetScaleLoadReport describe_run(const NetScaleLoadConfig& cfg) {
+    NetScaleLoadReport report{};
+    report.transport = cfg.use_udp ? "udp" : "loopback";
+    report.profile = std::string(to_string(cfg.profile));
+    report.configured_clients = cfg.client_count;
+    report.configured_entities = cfg.extra_world_entities;
+    report.configured_ticks = cfg.ticks;
+    report.churn_enabled = cfg.enable_churn;
+    report.max_tick_p99_ms = cfg.max_tick_p99_ms;
+    report.max_bw_kbps = cfg.max_bw_kbps;
+    return report;
+}
+
 } // namespace
+
+std::string_view to_string(NetScaleLoadOutcome outcome) noexcept {
+    switch (outcome) {
+        case NetScaleLoadOutcome::Passed: return "passed";
+        case NetScaleLoadOutcome::TooSlow: return "too_slow";
+        case NetScaleLoadOutcome::Failed: return "failed";
+        case NetScaleLoadOutcome::HarnessError: return "harness_error";
+    }
+    return "harness_error";
+}
+
+double default_scale_load_tick_limit_ms() noexcept {
+#if defined(NDEBUG)
+    return core::is_compiled_with_sanitizer() ? 150.0 : 25.0;
+#else
+    return 150.0;
+#endif
+}
+
+NetScaleLoadReport make_net_scale_load_error_report(const NetScaleLoadConfig& cfg, std::string_view error) {
+    NetScaleLoadReport report = describe_run(cfg);
+    report.outcome = NetScaleLoadOutcome::HarnessError;
+    report.failure_reason = std::string(kHarnessErrorPrefix) + std::string(error);
+    return report;
+}
 
 Status validate_net_scale_load_config(const NetScaleLoadConfig& cfg) {
     if (cfg.client_count == 0u || cfg.client_count > 512u) {
@@ -702,16 +803,9 @@ Result<NetScaleLoadReport> run_net_scale_load(const NetScaleLoadConfig& cfg) {
             ? cfg.custom_impairment
             : make_impairment_profile(cfg.profile, cfg.seed);
 
-    NetScaleLoadReport report{};
-    report.schema_version = kNetScaleLoadSchemaVersion;
-    report.transport = cfg.use_udp ? "udp" : "loopback";
-    report.profile = std::string(to_string(cfg.profile));
-    report.configured_clients = cfg.client_count;
-    report.configured_entities = cfg.extra_world_entities;
-    report.churn_enabled = cfg.enable_churn;
-    report.max_tick_p99_ms = cfg.max_tick_p99_ms;
-    report.max_bw_kbps = cfg.max_bw_kbps;
+    NetScaleLoadReport report = describe_run(cfg);
 
+    std::string harness_error; // ends the run early, but what was measured until then is kept
     std::vector<double> tick_durations_ms;
     tick_durations_ms.reserve(cfg.ticks);
     uint64_t total_snapshots_rx = 0ULL;
@@ -775,7 +869,7 @@ Result<NetScaleLoadReport> run_net_scale_load(const NetScaleLoadConfig& cfg) {
 
         DedicatedServer srv;
         if (auto ist = srv.init(scfg); !ist) {
-            return std::unexpected(ist.error());
+            return make_net_scale_load_error_report(cfg, "server start: " + ist.error().message);
         }
 
         // Spawn ambient world entities: 50% static props, 50% moving NPCs spread across world.
@@ -889,8 +983,8 @@ Result<NetScaleLoadReport> run_net_scale_load(const NetScaleLoadConfig& cfg) {
 
             auto tr_res = make_client_transport(ci, hc->port_generation, 0.0, hc->impaired);
             if (!tr_res.has_value()) {
-                srv.shutdown();
-                return std::unexpected(tr_res.error());
+                harness_error = "connection of client " + std::to_string(ci) + ": " + tr_res.error().message;
+                break;
             }
             hc->transport = std::move(*tr_res);
             (void)hc->client.connect_with_token(hc->token, srv_addr, *hc->transport, 0.0);
@@ -914,7 +1008,7 @@ Result<NetScaleLoadReport> run_net_scale_load(const NetScaleLoadConfig& cfg) {
         bool blackout_wave_fired = false;
         bool clean_wave2_fired = false;
 
-        for (uint32_t tick_idx = 1u; tick_idx <= cfg.ticks; ++tick_idx) {
+        for (uint32_t tick_idx = 1u; tick_idx <= cfg.ticks && harness_error.empty(); ++tick_idx) {
             const double sim_now = static_cast<double>(tick_idx) * step_dt;
 
             // Keep ambient moving entities patrolling inside world bounds so they stay in AOI space.
@@ -1019,8 +1113,9 @@ Result<NetScaleLoadReport> run_net_scale_load(const NetScaleLoadConfig& cfg) {
                         ++hc.port_generation;
                         auto tr_res = make_client_transport(hc.slot_idx, hc.port_generation, sim_now, hc.impaired);
                         if (!tr_res.has_value()) {
-                            srv.shutdown();
-                            return std::unexpected(tr_res.error());
+                            harness_error = "reconnection of client " + std::to_string(hc.slot_idx) + ": " +
+                                            tr_res.error().message;
+                            break;
                         }
                         hc.transport = std::move(*tr_res);
                         hc.churn_state = ClientChurnState::Active;
@@ -1042,8 +1137,9 @@ Result<NetScaleLoadReport> run_net_scale_load(const NetScaleLoadConfig& cfg) {
                         hc.max_tick_seen = 0u;
                         auto tr_res = make_client_transport(hc.slot_idx, hc.port_generation, sim_now, hc.impaired);
                         if (!tr_res.has_value()) {
-                            srv.shutdown();
-                            return std::unexpected(tr_res.error());
+                            harness_error = "reconnection of client " + std::to_string(hc.slot_idx) + ": " +
+                                            tr_res.error().message;
+                            break;
                         }
                         hc.transport = std::move(*tr_res);
                         (void)hc.client.connect_with_token(hc.token, srv_addr, *hc.transport, sim_now);
@@ -1116,6 +1212,10 @@ Result<NetScaleLoadReport> run_net_scale_load(const NetScaleLoadConfig& cfg) {
                     (void)hc.client.send_input(cmd, *hc.transport);
                 }
                 hc.impaired->pump(sim_now);
+            }
+
+            if (!harness_error.empty()) {
+                break;
             }
 
             if (cfg.use_udp) {
@@ -1251,7 +1351,14 @@ Result<NetScaleLoadReport> run_net_scale_load(const NetScaleLoadConfig& cfg) {
         srv.shutdown();
     }
 
-    report.ticks_executed = cfg.ticks;
+    report.ticks_executed = static_cast<uint32_t>(tick_durations_ms.size());
+    // Before the percentiles, which sort the samples.
+    if (const auto slowest = std::ranges::max_element(tick_durations_ms); slowest != tick_durations_ms.end()) {
+        report.server_tick_max_ms = *slowest;
+        report.slowest_tick = static_cast<uint32_t>(slowest - tick_durations_ms.begin()) + 1u;
+    }
+    report.ticks_over_budget = static_cast<uint32_t>(
+        std::ranges::count_if(tick_durations_ms, [&](double ms) { return ms > cfg.max_tick_p99_ms; }));
     report.peak_clients = final_stats.peak_clients;
     report.total_connects = final_stats.total_connects;
     report.total_disconnects = final_stats.total_disconnects;
@@ -1288,6 +1395,9 @@ Result<NetScaleLoadReport> run_net_scale_load(const NetScaleLoadConfig& cfg) {
 
     // Evaluate pass/fail gates
     std::vector<std::string> failures;
+    if (!harness_error.empty()) {
+        failures.push_back(std::string(kHarnessErrorPrefix) + harness_error);
+    }
     if (report.live_bytes != 0ULL) {
         failures.push_back("memory_leak: live_bytes=" + std::to_string(report.live_bytes));
     }
@@ -1300,45 +1410,55 @@ Result<NetScaleLoadReport> run_net_scale_load(const NetScaleLoadConfig& cfg) {
     if (report.backward_snapshots != 0ULL) {
         failures.push_back("backward_snapshots=" + std::to_string(report.backward_snapshots));
     }
-    if (report.peak_clients < cfg.client_count) {
-        failures.push_back("peak_clients=" + std::to_string(report.peak_clients) +
-                           " < expected=" + std::to_string(cfg.client_count));
-    }
-    if (report.server_tick_p99_ms > cfg.max_tick_p99_ms) {
-        failures.push_back("server_tick_p99_ms=" + format_double(report.server_tick_p99_ms) +
-                           " > max=" + format_double(cfg.max_tick_p99_ms));
-    }
     if (report.peak_client_tx_kbps > cfg.max_bw_kbps + 1e-6) {
         failures.push_back("peak_client_tx_kbps=" + format_double(report.peak_client_tx_kbps) +
                            " > cap=" + format_double(cfg.max_bw_kbps));
     }
-    if (cfg.min_aoi_cull_ratio > 0.0 && report.aoi_cull_ratio < cfg.min_aoi_cull_ratio) {
-        failures.push_back("aoi_cull_ratio=" + format_double(report.aoi_cull_ratio) +
-                           " < min=" + format_double(cfg.min_aoi_cull_ratio));
-    }
     if (report.full_scan_fallbacks != 0ULL) {
         failures.push_back("full_scan_fallbacks=" + std::to_string(report.full_scan_fallbacks));
     }
-    if (cfg.extra_world_entities > 0u &&
-        (report.lag_comp_hits_verified == 0ULL || report.lag_comp_hits_rejected == 0ULL ||
-         lag_valid_failures > 0ULL || adversarial_false_positive)) {
-        failures.push_back("lag_comp_validation_failed");
+    // A run that was cut short cannot have reached these.
+    if (harness_error.empty()) {
+        if (report.peak_clients < cfg.client_count) {
+            failures.push_back("peak_clients=" + std::to_string(report.peak_clients) +
+                               " < expected=" + std::to_string(cfg.client_count));
+        }
+        if (cfg.min_aoi_cull_ratio > 0.0 && report.aoi_cull_ratio < cfg.min_aoi_cull_ratio) {
+            failures.push_back("aoi_cull_ratio=" + format_double(report.aoi_cull_ratio) +
+                               " < min=" + format_double(cfg.min_aoi_cull_ratio));
+        }
+        if (cfg.extra_world_entities > 0u &&
+            (report.lag_comp_hits_verified == 0ULL || report.lag_comp_hits_rejected == 0ULL ||
+             lag_valid_failures > 0ULL || adversarial_false_positive)) {
+            failures.push_back("lag_comp_validation_failed: verified=" + std::to_string(report.lag_comp_hits_verified) +
+                               " missed=" + std::to_string(lag_valid_failures) +
+                               " rejected=" + std::to_string(report.lag_comp_hits_rejected) +
+                               " wrongly_accepted=" + (adversarial_false_positive ? "true" : "false"));
+        }
+        if (report.snapshots_received < static_cast<uint64_t>(cfg.client_count)) {
+            failures.push_back("insufficient_snapshots_received=" + std::to_string(report.snapshots_received));
+        }
+        if ((blackout_wave_executed || global_blackout_executed) && report.blackout_recoveries == 0ULL) {
+            failures.push_back("blackout_recoveries=0");
+        }
     }
-    if (report.snapshots_received < static_cast<uint64_t>(cfg.client_count)) {
-        failures.push_back("insufficient_snapshots_received=" + std::to_string(report.snapshots_received));
-    }
-    if ((blackout_wave_executed || global_blackout_executed) && report.blackout_recoveries == 0ULL) {
-        failures.push_back("blackout_recoveries=0");
+    const bool functional_fault = failures.size() > (harness_error.empty() ? 0u : 1u);
+    if (report.server_tick_p99_ms > cfg.max_tick_p99_ms) {
+        failures.push_back("server_tick_p99_ms=" + format_double(report.server_tick_p99_ms) +
+                           " > max=" + format_double(cfg.max_tick_p99_ms) + " (" +
+                           std::to_string(report.ticks_over_budget) + " of " + std::to_string(report.ticks_executed) +
+                           " ticks over it, slowest " + format_double(report.server_tick_max_ms) + " ms at tick " +
+                           std::to_string(report.slowest_tick) + ")");
     }
 
     report.passed = failures.empty();
-    if (!failures.empty()) {
-        std::ostringstream oss;
-        for (size_t i = 0; i < failures.size(); ++i) {
-            if (i > 0u) oss << "; ";
-            oss << failures[i];
-        }
-        report.failure_reason = oss.str();
+    report.outcome = report.passed             ? NetScaleLoadOutcome::Passed
+                     : functional_fault        ? NetScaleLoadOutcome::Failed
+                     : !harness_error.empty()  ? NetScaleLoadOutcome::HarnessError
+                                               : NetScaleLoadOutcome::TooSlow;
+    for (const std::string& f : failures) {
+        if (!report.failure_reason.empty()) report.failure_reason += "; ";
+        report.failure_reason += f;
     }
 
     return report;
@@ -1355,10 +1475,12 @@ std::string net_scale_load_report_to_json(const NetScaleLoadReport& report, int 
     oss << pad << "\"schema_version\":" << sp << report.schema_version << "," << nl;
     oss << pad << "\"status\":" << sp << json_escape(report.passed ? "ok" : "fail") << "," << nl;
     oss << pad << "\"passed\":" << sp << (report.passed ? "true" : "false") << "," << nl;
+    oss << pad << "\"outcome\":" << sp << json_escape(to_string(report.outcome)) << "," << nl;
     oss << pad << "\"transport\":" << sp << json_escape(report.transport) << "," << nl;
     oss << pad << "\"profile\":" << sp << json_escape(report.profile) << "," << nl;
     oss << pad << "\"configured_clients\":" << sp << report.configured_clients << "," << nl;
     oss << pad << "\"configured_entities\":" << sp << report.configured_entities << "," << nl;
+    oss << pad << "\"configured_ticks\":" << sp << report.configured_ticks << "," << nl;
     oss << pad << "\"ticks_executed\":" << sp << report.ticks_executed << "," << nl;
     oss << pad << "\"churn_enabled\":" << sp << (report.churn_enabled ? "true" : "false") << "," << nl;
     oss << pad << "\"peak_clients\":" << sp << report.peak_clients << "," << nl;
@@ -1368,6 +1490,9 @@ std::string net_scale_load_report_to_json(const NetScaleLoadReport& report, int 
     oss << pad << "\"server_tick_p50_ms\":" << sp << format_double(report.server_tick_p50_ms) << "," << nl;
     oss << pad << "\"server_tick_p95_ms\":" << sp << format_double(report.server_tick_p95_ms) << "," << nl;
     oss << pad << "\"server_tick_p99_ms\":" << sp << format_double(report.server_tick_p99_ms) << "," << nl;
+    oss << pad << "\"server_tick_max_ms\":" << sp << format_double(report.server_tick_max_ms) << "," << nl;
+    oss << pad << "\"slowest_tick\":" << sp << report.slowest_tick << "," << nl;
+    oss << pad << "\"ticks_over_budget\":" << sp << report.ticks_over_budget << "," << nl;
     oss << pad << "\"max_tick_p99_ms\":" << sp << format_double(report.max_tick_p99_ms) << "," << nl;
     oss << pad << "\"aoi_cull_ratio\":" << sp << format_double(report.aoi_cull_ratio) << "," << nl;
     oss << pad << "\"delta_compression_ratio\":" << sp << format_double(report.delta_compression_ratio) << "," << nl;

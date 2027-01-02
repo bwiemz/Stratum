@@ -1,3 +1,4 @@
+#include "stratum/core/crash_reporter.hpp"
 #include "stratum/core/memory.hpp"
 #include "stratum/core/os.hpp"
 #include "stratum/network/dedicated_server.hpp"
@@ -35,6 +36,7 @@
     #include <cerrno>
     #include <csignal>
     #include <spawn.h>
+    #include <sys/resource.h>
     #include <sys/wait.h>
     #include <unistd.h>
     #if defined(__APPLE__)
@@ -50,13 +52,12 @@ using namespace stratum::network;
 
 namespace {
 
-#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || !defined(NDEBUG)
-constexpr double kScaleTickP99BudgetMs = 180.0;
-[[maybe_unused]] constexpr bool kRelaxedPerfBuild = true;
+#if defined(NDEBUG)
+constexpr bool kRelaxedPerfBuild = core::is_compiled_with_sanitizer();
 #else
-constexpr double kScaleTickP99BudgetMs = 25.0;
-[[maybe_unused]] constexpr bool kRelaxedPerfBuild = false;
+constexpr bool kRelaxedPerfBuild = true;
 #endif
+constexpr double kScaleTickP99BudgetMs = kRelaxedPerfBuild ? 180.0 : 25.0;
 
 fs::path g_self_exe_path;
 
@@ -1571,6 +1572,101 @@ STRATUM_TEST(multiprocess_real_os_udp_64_clients_churn_and_blackout) {
 }
 
 // ============================================================================
+// A failed run must still say what was measured, and why it failed
+// ============================================================================
+STRATUM_TEST(a_failed_run_keeps_its_measurements_and_says_why) {
+    const auto small = [] {
+        NetScaleLoadConfig cfg{};
+        cfg.client_count = 16u;
+        cfg.extra_world_entities = 40u;
+        cfg.ticks = 40u;
+        cfg.enable_churn = false;
+        cfg.profile = NetworkImpairmentPreset::None;
+        cfg.max_tick_p99_ms = 10000.0;
+        return cfg;
+    };
+    const auto keeps_everything = [](const NetScaleLoadReport& r) {
+        STRATUM_EXPECT_FALSE(r.passed);
+        STRATUM_EXPECT_FALSE(r.failure_reason.empty());
+        const auto back = parse_net_scale_load_report_json(net_scale_load_report_to_json(r, 0));
+        STRATUM_EXPECT_TRUE(back.has_value());
+        if (!back) std::fprintf(stderr, "  %s\n", back.error().message.c_str());
+        STRATUM_EXPECT_TRUE(back && back->outcome == r.outcome && back->peak_clients == r.peak_clients &&
+                            back->ticks_executed == r.ticks_executed && back->failure_reason == r.failure_reason);
+    };
+
+    // Too slow for an impossible limit, and nothing else.
+    NetScaleLoadConfig cfg = small();
+    cfg.max_tick_p99_ms = 0.0001;
+    auto slow = run_net_scale_load(cfg);
+    STRATUM_EXPECT_TRUE(slow.has_value());
+    if (slow) {
+        keeps_everything(*slow);
+        STRATUM_EXPECT_TRUE(slow->outcome == NetScaleLoadOutcome::TooSlow);
+        STRATUM_EXPECT_EQ(slow->peak_clients, 16u);
+        STRATUM_EXPECT_EQ(slow->ticks_executed, 40u);
+        STRATUM_EXPECT_EQ(slow->ticks_over_budget, 40u);
+        STRATUM_EXPECT_TRUE(slow->slowest_tick >= 1u && slow->slowest_tick <= 40u);
+        STRATUM_EXPECT_TRUE(slow->server_tick_p50_ms > 0.0 && slow->server_tick_max_ms >= slow->server_tick_p99_ms);
+        STRATUM_EXPECT_TRUE(slow->failure_reason.starts_with("server_tick_p99_ms="));
+    }
+
+    // A functional fault stays one when the run was slow as well.
+    cfg.min_aoi_cull_ratio = 1.0;
+    auto failed = run_net_scale_load(cfg);
+    STRATUM_EXPECT_TRUE(failed.has_value());
+    if (failed) {
+        keeps_everything(*failed);
+        STRATUM_EXPECT_TRUE(failed->outcome == NetScaleLoadOutcome::Failed);
+        STRATUM_EXPECT_TRUE(failed->failure_reason.find("aoi_cull_ratio=") != std::string::npos);
+        STRATUM_EXPECT_TRUE(failed->failure_reason.find("server_tick_p99_ms=") != std::string::npos);
+    }
+
+    const NetScaleLoadReport not_started = make_net_scale_load_error_report(small(), "no network");
+    keeps_everything(not_started);
+    STRATUM_EXPECT_TRUE(not_started.outcome == NetScaleLoadOutcome::HarnessError);
+    STRATUM_EXPECT_EQ(not_started.configured_clients, 16u);
+
+#if !defined(_WIN32)
+    // The system runs out of sockets while the clients connect.
+    rlimit before{};
+    STRATUM_EXPECT_EQ(getrlimit(RLIMIT_NOFILE, &before), 0);
+    const int next_free = dup(0);
+    STRATUM_EXPECT_TRUE(next_free >= 0);
+    (void)close(next_free);
+    rlimit few = before;
+    few.rlim_cur = static_cast<rlim_t>(next_free) + 8u;
+    STRATUM_EXPECT_EQ(setrlimit(RLIMIT_NOFILE, &few), 0);
+    cfg = small();
+    cfg.use_udp = true;
+    auto broken = run_net_scale_load(cfg);
+    // The same with memory left over, which is a fault of its own that must not hide behind the missing sockets.
+    MemoryTracker::record_alloc(MemoryTag::Core, 64u);
+    auto leaking = run_net_scale_load(cfg);
+    MemoryTracker::record_free(MemoryTag::Core, 64u);
+    STRATUM_EXPECT_EQ(setrlimit(RLIMIT_NOFILE, &before), 0);
+    STRATUM_EXPECT_TRUE(leaking.has_value());
+    if (leaking) {
+        keeps_everything(*leaking);
+        STRATUM_EXPECT_TRUE(leaking->outcome == NetScaleLoadOutcome::Failed);
+        STRATUM_EXPECT_TRUE(leaking->failure_reason.starts_with("harness_error: "));
+        STRATUM_EXPECT_TRUE(leaking->failure_reason.find("memory_leak: ") != std::string::npos);
+    }
+    STRATUM_EXPECT_TRUE(broken.has_value());
+    if (broken) {
+        keeps_everything(*broken);
+        STRATUM_EXPECT_TRUE(broken->outcome == NetScaleLoadOutcome::HarnessError);
+        STRATUM_EXPECT_TRUE(broken->failure_reason.starts_with("harness_error: "));
+        STRATUM_EXPECT_EQ(broken->configured_clients, 16u);
+        STRATUM_EXPECT_EQ(broken->leaked_client_slots, 0u);
+        STRATUM_EXPECT_EQ(broken->live_bytes, 0ULL);
+        std::printf("  %s\n", broken->failure_reason.c_str());
+    }
+#endif
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+// ============================================================================
 // Test 5: Strict JSON parser & negative/positive CLI tests
 // ============================================================================
 STRATUM_TEST(strict_json_parser_and_negative_cli_tests) {
@@ -1579,10 +1675,12 @@ STRATUM_TEST(strict_json_parser_and_negative_cli_tests) {
         NetScaleLoadReport rep{};
         rep.schema_version = kNetScaleLoadSchemaVersion;
         rep.passed = true;
+        rep.outcome = NetScaleLoadOutcome::Passed;
         rep.transport = "udp";
         rep.profile = "hostile";
         rep.configured_clients = 64u;
         rep.configured_entities = 200u;
+        rep.configured_ticks = 180u;
         rep.ticks_executed = 180u;
         rep.churn_enabled = true;
         rep.peak_clients = 64u;
@@ -1592,6 +1690,8 @@ STRATUM_TEST(strict_json_parser_and_negative_cli_tests) {
         rep.server_tick_p50_ms = 0.45;
         rep.server_tick_p95_ms = 0.92;
         rep.server_tick_p99_ms = 1.35;
+        rep.server_tick_max_ms = 1.6;
+        rep.slowest_tick = 41u;
         rep.max_tick_p99_ms = 25.0;
         rep.aoi_cull_ratio = 0.78;
         rep.delta_compression_ratio = 0.64;
@@ -1720,6 +1820,21 @@ STRATUM_TEST(strict_json_parser_and_negative_cli_tests) {
             bad_rep.failure_reason = "should not pass with non-empty failure_reason";
             STRATUM_EXPECT_FALSE(parse_net_scale_load_report_json(net_scale_load_report_to_json(bad_rep, 0)).has_value());
         }
+
+        // The outcome, the ticks and the reason must agree with each other.
+        const auto rejects = [&](auto change) {
+            NetScaleLoadReport bad_rep = rep;
+            change(bad_rep);
+            return !parse_net_scale_load_report_json(net_scale_load_report_to_json(bad_rep, 0)).has_value();
+        };
+        STRATUM_EXPECT_TRUE(rejects([](auto& r) { r.outcome = NetScaleLoadOutcome::TooSlow; }));
+        STRATUM_EXPECT_TRUE(rejects([](auto& r) { r.passed = false; r.failure_reason = "x"; }));
+        STRATUM_EXPECT_TRUE(rejects([](auto& r) { r.passed = false; r.outcome = NetScaleLoadOutcome::Failed; }));
+        STRATUM_EXPECT_TRUE(rejects([](auto& r) { r.ticks_executed = 179u; }));
+        STRATUM_EXPECT_TRUE(rejects([](auto& r) { r.slowest_tick = 181u; }));
+        STRATUM_EXPECT_TRUE(rejects([](auto& r) { r.slowest_tick = 0u; }));
+        STRATUM_EXPECT_TRUE(rejects([](auto& r) { r.ticks_over_budget = 181u; }));
+        STRATUM_EXPECT_TRUE(rejects([](auto& r) { r.server_tick_max_ms = 1.0; }));
     }
 
     // 5B: Negative & Positive CLI tests against real `stratum` executable
@@ -1761,6 +1876,8 @@ STRATUM_TEST(strict_json_parser_and_negative_cli_tests) {
             if (parsed.has_value()) {
                 STRATUM_EXPECT_FALSE(parsed->passed);
                 STRATUM_EXPECT_TRUE(parsed->server_tick_p99_ms > 0.0001);
+                STRATUM_EXPECT_TRUE(parsed->outcome == NetScaleLoadOutcome::TooSlow);
+                STRATUM_EXPECT_EQ(parsed->peak_clients, 16u);
                 STRATUM_EXPECT_EQ(parsed->live_bytes, 0ULL);
             }
         }
