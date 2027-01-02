@@ -38,7 +38,7 @@ Stratum figures below are fresh 300-frame Release measurements (`1280x720` Vulka
 
 ### Hardware-Specific Performance Regression Budgets (`stratum_bench --check-budget`, Dual-GPU)
 
-Enforced via `./build/benchmarks/stratum_bench --scene all --frames 300 --gpu <0|1> --check-budget --budget-dir benchmarks/budgets` (or `stratum bench --check-budget`), automatically matching hardware-specific profiles in `benchmarks/budgets/` (`nvidia_rtx_pro_4500_blackwell.json`, `amd_radv_raphael_mendocino.json`, `generic_gpu.json`, `software_cpu.json`) on P50/P95/P99 frame time, CPU/GPU time, peak RAM, peak VRAM, draw calls, and `live_bytes == 0` (**40/40 checks PASS on both GPUs, `CLEAN (0 live bytes)`**):
+Enforced via `./build/benchmarks/stratum_bench --scene all --frames 300 --gpu <0|1> --check-budget --budget-dir benchmarks/budgets` (or `stratum bench --check-budget`), automatically matching hardware-specific profiles in `benchmarks/budgets/` (`nvidia_rtx_pro_4500_blackwell.json`, `amd_radv_raphael_mendocino.json`, `generic_gpu.json`, `software_cpu.json`) on P50/P95/P99 frame time, CPU/GPU time, peak RAM, peak VRAM, draw calls, and `live_bytes == 0`. A run with fewer than 30 measured frames always fails ([what a PASS requires](docs/BENCHMARKS.md#what-a-budget-pass-requires)). Current result: **48/48 checks PASS on both GPUs, `CLEAN (0 live bytes)`**:
 
 | GPU / Profile | Scene | Avg Frame | P50 / P95 / P99 | FPS | CPU / GPU | Peak RSS | Tracked VRAM (Driver) | Budget Limit (Avg / P95) | Gate |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -63,6 +63,8 @@ Built **100% externally** against a relocated installed Stratum CMake SDK (`find
 | **Accelerated 10-Min Vertical Slice (`36,000` ticks)** | `1280 × 720` GPU0 Vulkan (`18.6 s` wall) | `victory=true`, `360` LWC rebases (`204,634 m`), `120+40` fractured+collapsed, `408,910` VFX spawned | `tracked_drift +0.005 MiB`, `vram_drift 0.000 MiB` (`203.6 MiB`), `p99_ratio 1.15x` | **`0 / 0`**, `live_bytes=0` |
 | **Accelerated 4.0-Hour Stability Soak (`864,000` ticks)** | `1280 × 720` GPU0 Vulkan (`389.8 s` wall) | `victory=true`, `61,422` ECS entities recycled, `0` physics wraps | **`rss_drift +1.13 MiB`**, **`tracked_drift 0.000 MiB`**, **`vram_drift 0.000 MiB`** (`203.55 MiB`, 15 slabs), **`p99_ratio 0.97x`** | **`0 / 0`**, `live_bytes=0` |
 | **Cross-FPS Determinism & Odd-Tick Parity** | `30 / 60 / 120 FPS` + `179 @ 30 FPS` | Exact `300` ticks (`0x33b3de904d2e3ea4` bit-identical across 30/60/120 FPS, GCC/Clang, & Vulkan/Software) & exact `179` ticks | DET2 save/reload (`--verify-save-reload`) bit-exact incl. Retarget + `.stvfx` | `0 / 0`, `live_bytes=0` |
+
+> **Note on the `0 SyncVal` results above:** they were recorded with the validation layer's default settings, which do not check shader reads and writes. The engine now turns that check on (`syncval_shader_accesses_heuristic`), which exposed missing barriers that have since been fixed.
 
 ---
 

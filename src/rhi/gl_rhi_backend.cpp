@@ -860,6 +860,11 @@ uint32_t query_context_glsl_version_num(const GlDispatchTable& g) noexcept {
     return (ver >= 330u && ver <= 460u) ? ver : 460u;
 }
 
+// Compute shaders and storage buffers are core since OpenGL 4.3. macOS stops at 4.1, and a context can fall back to 3.3.
+bool context_has_compute(const GlDispatchTable& g) noexcept {
+    return query_context_glsl_version_num(g) >= 430u;
+}
+
 bool is_software_gl_renderer(std::string_view device_name) noexcept {
     std::string lower;
     lower.reserve(device_name.size());
@@ -1388,6 +1393,10 @@ void GlRhiBackend::destroy_cached_resources() noexcept {
     del_buf(ui_vbo_);
     del_buf(ui_ebo_);
     del_vao(empty_vao_);
+    if (frame_timer_query_ != 0u && gl_.delete_queries) {
+        gl_.delete_queries(1, &frame_timer_query_);
+        frame_timer_query_ = 0u;
+    }
 }
 
 Status GlRhiBackend::init(const RhiDeviceConfig& config) {
@@ -1492,7 +1501,7 @@ Status GlRhiBackend::init(const RhiDeviceConfig& config) {
     gl_.get_integerv(gl::kGlMaxTextureSize, &max_tex);
     caps_.max_texture_dim = static_cast<uint32_t>(std::max<gl::GLint>(1024, max_tex));
     caps_.hardware_accelerated = !is_software_gl_renderer(caps_.device_name);
-    caps_.supports_compute = true;
+    caps_.supports_compute = context_has_compute(gl_);
     caps_.supports_headless = true;
     caps_.supports_shadows = true;
     caps_.supports_textures = true;
@@ -1521,6 +1530,7 @@ void GlRhiBackend::shutdown() noexcept {
         terrains_.clear();
         textures_.clear();
         linear_textures_.clear();
+        frame_timer_query_ = 0u; // died with its context
     }
 
     if (sdl_gl_ctx_ && config_.window) {
@@ -1761,6 +1771,12 @@ Result<RhiFrameStats> GlRhiBackend::render_world(
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t w = config_.width;
     const uint32_t h = config_.height;
+
+    const bool gpu_timer = gl_.gen_queries && gl_.begin_query && gl_.end_query && gl_.get_query_object_ui64v;
+    if (gpu_timer) {
+        if (frame_timer_query_ == 0u) gl_.gen_queries(1, &frame_timer_query_);
+        gl_.begin_query(gl::kGlTimeElapsed, frame_timer_query_);
+    }
 
     const RhiSceneCameraAndLights sc = extract_rhi_scene_camera_and_lights(world, config_.ambient_color);
     const float aspect = static_cast<float>(w) / static_cast<float>(h);
@@ -2625,6 +2641,10 @@ Result<RhiFrameStats> GlRhiBackend::render_world(
         gl_.bind_vertex_array(0u);
     }
 
+    if (gpu_timer) {
+        gl_.end_query(gl::kGlTimeElapsed);
+    }
+
     // 4. Optional windowed presentation via FBO blit + SDL3 swap
     if (sdl_gl_ctx_ && config_.window) {
         const gl::GLint win_w = static_cast<gl::GLint>(std::max(1u, config_.window->width()));
@@ -2641,7 +2661,11 @@ Result<RhiFrameStats> GlRhiBackend::render_world(
 
     const auto t1 = std::chrono::steady_clock::now();
     stats.cpu_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
-    stats.gpu_ms = stats.cpu_ms;
+    if (gpu_timer) {
+        gl::GLuint64 elapsed_ns = 0u; // glFinish() above guarantees the result is available
+        gl_.get_query_object_ui64v(frame_timer_query_, gl::kGlQueryResult, &elapsed_ns);
+        stats.gpu_ms = static_cast<float>(static_cast<double>(elapsed_ns) * 1.0e-6);
+    }
     stats.tracked_memory_bytes = tracked_cpu_bytes_;
     return stats;
 }
@@ -2749,7 +2773,7 @@ RhiBackendInfo probe_opengl_backend() {
 #endif
 
     info.runtime_available = true;
-    info.caps.supports_compute = true;
+    info.caps.supports_compute = context_has_compute(g);
     info.caps.supports_headless = true;
     info.caps.supports_shadows = true;
     info.caps.supports_textures = true;
@@ -2766,7 +2790,7 @@ RhiBackendInfo probe_opengl_backend() {
     gl::GLint max_tex = 4096;
     g.get_integerv(gl::kGlMaxTextureSize, &max_tex);
     info.caps.max_texture_dim = static_cast<uint32_t>(std::max<gl::GLint>(1024, max_tex));
-    info.detail = std::format("{} OpenGL 4.6 Core ready ({})", ctx_label, info.caps.device_name);
+    info.detail = std::format("{} OpenGL {} ready ({})", ctx_label, info.caps.api_version, info.caps.device_name);
 #if defined(_WIN32)
     wgl.shutdown();
 #elif defined(__APPLE__)

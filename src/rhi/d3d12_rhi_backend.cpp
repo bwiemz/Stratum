@@ -1369,7 +1369,6 @@ Result<RhiFrameStats> D3d12RhiBackend::render_world(const ecs::World& world, con
 
     const auto t1 = std::chrono::steady_clock::now();
     stats.cpu_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
-    stats.gpu_ms = stats.cpu_ms;
     return stats;
 }
 

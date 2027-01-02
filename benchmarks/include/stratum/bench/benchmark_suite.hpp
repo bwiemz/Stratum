@@ -70,7 +70,8 @@ struct SceneBenchResult {
     uint32_t mesh_instance_count = 0;
     uint32_t physics_body_count = 0;
     uint32_t warmup_frames = 0;
-    uint32_t measured_frames = 0;
+    uint32_t measured_frames = 0;     // Frames actually timed
+    uint32_t measured_gpu_frames = 0; // Frames with a resolved GPU timestamp
     uint32_t width = 0;
     uint32_t height = 0;
 

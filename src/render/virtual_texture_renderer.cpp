@@ -1096,7 +1096,7 @@ void VirtualTextureRenderer::record_feedback_resolve(VkCommandBuffer cmd, uint32
         pre_clear.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
         pre_clear.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
                                   VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        pre_clear.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        pre_clear.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
         pre_clear.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         pre_clear.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         pre_clear.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1113,11 +1113,11 @@ void VirtualTextureRenderer::record_feedback_resolve(VkCommandBuffer cmd, uint32
 
     vk.cmd_fill_buffer(cmd, fs.hash_buf.buffer, 0u, VK_WHOLE_SIZE, 0u);
 
-    // 2. Barrier: CLEAR -> COMPUTE
+    // 2. Barrier: transfer -> compute
     {
         VkBufferMemoryBarrier2 to_comp{};
         to_comp.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-        to_comp.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        to_comp.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
         to_comp.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         to_comp.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         to_comp.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;

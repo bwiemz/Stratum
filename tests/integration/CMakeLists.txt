@@ -29,6 +29,9 @@ target_compile_definitions(test_integration
 add_dependencies(test_integration stratum_cli orbital_foundry stratum_demo stratum_bench sample_plugin)
 
 add_test(NAME test_integration COMMAND test_integration)
+# 56 end-to-end cases that build, package and run games: about 2 minutes on a desktop GPU and 25 minutes on a hosted
+# CI runner with software Vulkan. This overrides the 240 s limit of the presets and CI, which suits single suites.
+set_tests_properties(test_integration PROPERTIES TIMEOUT 3600)
 
 add_executable(test_soak_gpu
     test_soak_gpu.cpp

@@ -64,6 +64,28 @@
 
 namespace stratum::core {
 
+std::filesystem::path os_weakly_canonical(const std::filesystem::path& path, std::error_code& ec) {
+    constexpr int kMaxTries = 32;
+    for (int i = 0; i < kMaxTries; ++i) {
+        std::filesystem::path resolved = std::filesystem::weakly_canonical(path, ec);
+        // libstdc++ can also return an empty path without an error.
+        bool vanished = ec == std::errc::no_such_file_or_directory || (!ec && resolved.empty() && !path.empty());
+#if defined(_WIN32)
+        // Opening a file whose deletion is pending is denied. NTFS names a file that is deleted while it is open as an
+        // entry of its deleted-files folder, and the call then succeeds with that path.
+        vanished = vanished || ec == std::errc::permission_denied ||
+                   resolved.native().find(L"\\$Extend\\$Deleted\\") != std::wstring::npos;
+#endif
+        if (!vanished) {
+            return resolved;
+        }
+    }
+    if (!ec) {
+        ec = std::make_error_code(std::errc::no_such_file_or_directory);
+    }
+    return {};
+}
+
 #if defined(_WIN32)
 
 namespace {
@@ -126,18 +148,50 @@ void os_unload_library(void* lib_handle) noexcept {
     }
 }
 
+namespace {
+
+// Win32 accepts paths of 260 characters or more only in this form. A temporary file needs it although its target does
+// not: its name is that of the target plus about 40 characters.
+std::wstring extended_length_path(const std::filesystem::path& path) {
+    const std::wstring plain = path.wstring();
+    const DWORD size = ::GetFullPathNameW(plain.c_str(), 0u, nullptr, nullptr);
+    if (size == 0u) {
+        return plain;
+    }
+    std::wstring full(size, L'\0');
+    const DWORD length = ::GetFullPathNameW(plain.c_str(), size, full.data(), nullptr);
+    if (length == 0u || length >= size) {
+        return plain;
+    }
+    full.resize(length);
+    if (full.starts_with(L"\\\\?\\") || full.starts_with(L"\\\\.\\")) {
+        return full;
+    }
+    return full.starts_with(L"\\\\") ? L"\\\\?\\UNC" + full.substr(1u) : L"\\\\?\\" + full;
+}
+
+} // namespace
+
 Status os_atomic_replace_file(const std::filesystem::path& tmp_path,
                               const std::filesystem::path& dst_path) {
-    const std::wstring wtmp = tmp_path.wstring();
+    const std::wstring wtmp = extended_length_path(tmp_path);
     const std::wstring wdst = dst_path.wstring();
     DWORD last_err = 0;
-    for (int attempt = 0; attempt < 25; ++attempt) {
+    // The replacement is refused as long as someone has the target open, for example to read it.
+    constexpr ULONGLONG kMaxWaitMs = 1000u;
+    const ULONGLONG start_ms = ::GetTickCount64();
+    for (int attempt = 0; attempt == 0 || ::GetTickCount64() - start_ms < kMaxWaitMs; ++attempt) {
         if (::MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             return {};
         }
         last_err = ::GetLastError();
         if (last_err != ERROR_SHARING_VIOLATION && last_err != ERROR_ACCESS_DENIED) {
             break;
+        }
+        const DWORD attributes = ::GetFileAttributesW(wdst.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES &&
+            (attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY)) != 0u) {
+            break; // waiting does not help
         }
         ::Sleep(static_cast<DWORD>(attempt < 5 ? 1 : 4));
     }
@@ -190,7 +244,7 @@ Status os_write_file_atomic_durable(const std::filesystem::path& dst_path,
             std::chrono::steady_clock::now().time_since_epoch().count()) ^ (tid_hash << 1u) ^ seq;
         tmp_path = dst_path;
         tmp_path += std::format(".{}.{}.{:x}.{}.{:x}", tag, pid, tid_hash & 0xFFFFFFFFULL, seq, nonce & 0xFFFFFFFFULL);
-        const std::wstring wtmp = tmp_path.wstring();
+        const std::wstring wtmp = extended_length_path(tmp_path);
         h = ::CreateFileW(
             wtmp.c_str(),
             GENERIC_WRITE,
@@ -230,7 +284,7 @@ Status os_write_file_atomic_durable(const std::filesystem::path& dst_path,
                 std::filesystem::remove(p, ec);
             }
         }
-    } cleanup{tmp_path, h, true};
+    } cleanup{extended_length_path(tmp_path), h, true};
 
     size_t offset = 0u;
     while (offset < bytes.size()) {

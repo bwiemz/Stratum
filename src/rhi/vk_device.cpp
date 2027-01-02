@@ -714,7 +714,10 @@ VkBool32 VkContext::debug_utils_callback(
     const VkDebugUtilsMessengerCallbackDataEXT* data,
     void* user_data) {
     auto* self = static_cast<VkContext*>(user_data);
-    const char* msg = (data && data->pMessage) ? data->pMessage : "(null validation message)";
+    std::string msg = (data && data->pMessage) ? data->pMessage : "(null validation message)";
+    if (data && data->cmdBufLabelCount > 0u && data->pCmdBufLabels && data->pCmdBufLabels[0].pLabelName) {
+        msg += std::string(" [pass: ") + data->pCmdBufLabels[0].pLabelName + "]";
+    }
     const char* id = (data && data->pMessageIdName) ? data->pMessageIdName : "VULKAN";
     const int32_t id_num = data ? data->messageIdNumber : 0;
 
@@ -878,6 +881,11 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     for (const VkLayerProperties& lp : avail_layers) {
         if (std::string_view(lp.layerName) == kValidationLayer) {
             validation_layer_available_ = true;
+            // Layers before 1.3.290 forget the viewport and scissor calls of earlier draws only when a graphics
+            // pipeline is bound, so every trace after a draw is reported even though its pipeline was just bound.
+            if (lp.specVersion < VK_MAKE_API_VERSION(0, 1, 3, 290)) {
+                add_allowed_vuid("VUID-vkCmdTraceRaysKHR-None-08608");
+            }
             break;
         }
     }
@@ -943,6 +951,8 @@ Status VkContext::init_instance(const VkContextConfig& config) {
     }
 
     bool enable_debug_utils = false;
+    // Current validation layers skip hazards caused by shader reads and writes unless asked.
+    bool want_shader_access_checks = false;
     std::vector<VkValidationFeatureEnableEXT> enabled_val_features;
     if (validation_enabled_) {
         constexpr const char* kDebugUtilsExt = "VK_EXT_debug_utils";
@@ -961,6 +971,7 @@ Status VkContext::init_instance(const VkContextConfig& config) {
         if (want_sync || want_best_practices || want_gpu_assisted) {
             if (has_extension_prop(avail_exts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
                 if (want_sync) {
+                    want_shader_access_checks = has_extension_prop(avail_exts, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
                     enabled_val_features.push_back(
                         VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT);
                     sync_validation_enabled_ = true;
@@ -978,6 +989,10 @@ Status VkContext::init_instance(const VkContextConfig& config) {
                 if (!enabled_val_features.empty() &&
                     !contains_cstr(enabled_exts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
                     enabled_exts.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+                }
+                if (want_shader_access_checks &&
+                    !contains_cstr(enabled_exts, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME)) {
+                    enabled_exts.push_back(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
                 }
             } else if (validation_required_ && want_sync) {
                 vk_.unload();
@@ -1069,7 +1084,20 @@ Status VkContext::init_instance(const VkContextConfig& config) {
 
     VkValidationFeaturesEXT val_features{};
     val_features.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT;
-    val_features.pNext = enable_debug_utils ? &dbg_ci : nullptr;
+    const VkBool32 shader_access_checks_on = VK_TRUE;
+    VkLayerSettingEXT shader_access_setting{};
+    shader_access_setting.pLayerName = kValidationLayer;
+    shader_access_setting.pSettingName = "syncval_shader_accesses_heuristic";
+    shader_access_setting.type = VK_LAYER_SETTING_TYPE_BOOL32_EXT;
+    shader_access_setting.valueCount = 1u;
+    shader_access_setting.pValues = &shader_access_checks_on;
+    VkLayerSettingsCreateInfoEXT layer_settings{};
+    layer_settings.sType = VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT;
+    layer_settings.pNext = enable_debug_utils ? &dbg_ci : nullptr;
+    layer_settings.settingCount = 1u;
+    layer_settings.pSettings = &shader_access_setting;
+
+    val_features.pNext = want_shader_access_checks ? static_cast<const void*>(&layer_settings) : layer_settings.pNext;
     val_features.enabledValidationFeatureCount = static_cast<uint32_t>(enabled_val_features.size());
     val_features.pEnabledValidationFeatures =
         enabled_val_features.empty() ? nullptr : enabled_val_features.data();
@@ -1826,6 +1854,9 @@ Status VkContext::init_device(VkSurfaceKHR surface) {
     if (auto st = vk_.load_device(device_, has_swapchain_, has_mesh_shader_,
                                   has_acceleration_structure_, has_ray_tracing_pipeline_); !st) {
         return st;
+    }
+    if (debug_messenger_ != VK_NULL_HANDLE) {
+        vk_.load_debug_labels(device_);
     }
 
     vk_.get_device_queue(device_, graphics_queue_family_, 0, &graphics_queue_);

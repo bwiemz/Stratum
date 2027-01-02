@@ -96,3 +96,14 @@ target_compile_definitions(test_large_world_coords_cpu
 add_dependencies(test_large_world_coords_cpu stratum_cli)
 
 add_test(NAME test_large_world_coords_cpu COMMAND test_large_world_coords_cpu)
+
+# The benchmark library needs the Vulkan renderer.
+if(NOT STRATUM_NO_VULKAN)
+    add_executable(test_perf_regression
+        test_perf_regression.cpp
+    )
+
+    target_link_libraries(test_perf_regression PRIVATE stratum_bench_lib)
+
+    add_test(NAME test_perf_regression COMMAND test_perf_regression)
+endif()

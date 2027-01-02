@@ -42,11 +42,11 @@ public:
             throw std::bad_alloc();
         }
         const size_t align = std::max<size_t>(alignof(T), 16u);
-        return static_cast<T*>(tracked_alloc(bytes, align, MemoryTag::Scene));
+        return tracked_container_alloc<T>(bytes, align, MemoryTag::Scene);
     }
 
     void deallocate(T* p, size_t n) noexcept {
-        tracked_free(p, n * sizeof(T), MemoryTag::Scene);
+        tracked_container_free(p, n * sizeof(T), MemoryTag::Scene);
     }
 
     template <typename U>

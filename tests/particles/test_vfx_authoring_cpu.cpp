@@ -87,7 +87,13 @@ std::string make_ppm_4x4(uint8_t r, uint8_t g, uint8_t b) {
 #if defined(STRATUM_CLI_PATH)
 std::string run_cli_capture(const std::string& cmd, int& out_exit_code) {
     std::string output;
-    FILE* pipe = STRATUM_POPEN(cmd.c_str(), "r");
+#if defined(_WIN32)
+    // cmd.exe removes the first and last quote of a command that has more than two, so add a pair for it to remove.
+    const std::string line = "\"" + cmd + "\"";
+#else
+    const std::string& line = cmd;
+#endif
+    FILE* pipe = STRATUM_POPEN(line.c_str(), "r");
     if (!pipe) {
         out_exit_code = -1;
         return output;

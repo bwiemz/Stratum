@@ -1002,7 +1002,10 @@ STRATUM_TEST(deploy_verify_windows_pe64_import_table_and_macos_macho_rpath_audit
         const fs::path b = make_clone("pe64_valid");
         const std::vector<uint8_t> helper_dll = make_synthetic_pe64_with_imports({"KERNEL32.dll"});
         const std::vector<uint8_t> app_exe = make_synthetic_pe64_with_imports(
-            {"KERNEL32.dll", "VCRUNTIME140.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "stratum_local_helper.dll"});
+            {"KERNEL32.dll", "VCRUNTIME140.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "stratum_local_helper.dll",
+             // Parts of the C++ runtime that <atomic> and <filesystem> need, in release and debug builds
+             "MSVCP140_ATOMIC_WAIT.dll", "MSVCP140D_ATOMIC_WAIT.dll", "MSVCP140_CODECVT_IDS.dll",
+             "MSVCP140D_CODECVT_IDS.dll"});
         write_bytes(b / "bin" / "stratum_local_helper.dll", helper_dll.data(), helper_dll.size());
         write_bytes(b / "bin" / "win_helper.exe", app_exe.data(), app_exe.size());
 

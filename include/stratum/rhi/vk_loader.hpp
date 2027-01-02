@@ -20,6 +20,9 @@ struct VkDispatchTable {
     PFN_vkDestroyInstance destroy_instance = nullptr;
     PFN_vkCreateDebugUtilsMessengerEXT create_debug_utils_messenger_ext = nullptr;
     PFN_vkDestroyDebugUtilsMessengerEXT destroy_debug_utils_messenger_ext = nullptr;
+    // Set only while a debug messenger listens; labels name the pass in validation messages
+    PFN_vkCmdBeginDebugUtilsLabelEXT cmd_begin_debug_utils_label_ext = nullptr;
+    PFN_vkCmdEndDebugUtilsLabelEXT cmd_end_debug_utils_label_ext = nullptr;
     PFN_vkEnumeratePhysicalDevices enumerate_physical_devices = nullptr;
     PFN_vkGetPhysicalDeviceProperties get_physical_device_properties = nullptr;
     PFN_vkGetPhysicalDeviceProperties2 get_physical_device_properties2 = nullptr;
@@ -163,6 +166,7 @@ struct VkDispatchTable {
                                      bool load_mesh_shader_ext = false,
                                      bool load_accel_struct_ext = false,
                                      bool load_rt_pipeline_ext = false);
+    void load_debug_labels(VkDevice device) noexcept;
     static void pin_driver_modules_for_sanitizer() noexcept;
     void unload() noexcept;
 };

@@ -339,6 +339,8 @@ STRATUM_TEST(prewarm_queue_priority_dedup_cancellation_and_superseding) {
         struct CancelPayload {
             std::atomic<uint64_t>* counter = nullptr;
             ~CancelPayload() noexcept {
+                // Slow, like destroying a pipeline can be: the queue must not count as idle before this is done.
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
                 if (counter) counter->fetch_add(1ULL, std::memory_order_acq_rel);
             }
         };
@@ -408,6 +410,53 @@ STRATUM_TEST(prewarm_queue_priority_dedup_cancellation_and_superseding) {
             STRATUM_EXPECT_FALSE(cj.result.has_value());
         }
         STRATUM_EXPECT_EQ(cancel_payload_destroyed.load(std::memory_order_acquire), 2ULL);
+    }
+
+    // What a compile function holds on to is released before the queue counts as idle, too, whether it ran or not.
+    {
+        std::atomic<uint64_t> released{0ULL};
+        struct Held {
+            std::atomic<uint64_t>* counter = nullptr;
+            explicit Held(std::atomic<uint64_t>* c) : counter(c) {}
+            Held(const Held&) = delete;
+            Held& operator=(const Held&) = delete;
+            ~Held() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                counter->fetch_add(1ULL, std::memory_order_acq_rel);
+            }
+        };
+        std::atomic<bool> entered{false};
+        std::atomic<bool> release{false};
+        const auto submit_holder = [&](uint64_t material) {
+            PrewarmJobRequest r{};
+            r.material_id = material;
+            r.dedup_hash = material * 10ULL;
+            r.debug_name = "holder";
+            r.compile_fn = [held = std::make_shared<Held>(&released), &entered, &release](
+                               const std::atomic<bool>&) -> Result<PrewarmJobArtifact> {
+                entered.store(true, std::memory_order_release);
+                for (int i = 0; i < 500 && !release.load(std::memory_order_acquire); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                PrewarmJobArtifact a{};
+                a.spv_words = make_synthetic_spv(3u);
+                return a;
+            };
+            return queue.submit(std::move(r));
+        };
+        STRATUM_EXPECT_TRUE(submit_holder(900ULL).accepted);
+        for (int i = 0; i < 500 && !entered.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const auto waiting = submit_holder(901ULL); // stays in the queue, because there is one worker
+        STRATUM_EXPECT_TRUE(queue.cancel_job(waiting.job_id));
+        release.store(true, std::memory_order_release);
+        STRATUM_EXPECT_TRUE(queue.wait_idle(5000u));
+        STRATUM_EXPECT_EQ(released.load(std::memory_order_acquire), 2ULL);
+        // Alone in the queue: taking the next job from it cannot be what releases this one.
+        STRATUM_EXPECT_TRUE(submit_holder(902ULL).accepted);
+        STRATUM_EXPECT_TRUE(queue.wait_idle(5000u));
+        STRATUM_EXPECT_EQ(released.load(std::memory_order_acquire), 3ULL);
     }
 
     queue.shutdown();
@@ -665,6 +714,26 @@ STRATUM_TEST(hitch_telemetry_frame_capture_and_mcp_json_exposure) {
 }
 
 #if defined(STRATUM_CLI_PATH)
+#if !defined(STRATUM_NO_VULKAN)
+// Asks the CLI itself whether this machine has a usable Vulkan driver.
+bool cli_reports_vulkan_driver(const fs::path& cli_exe) {
+    std::string out;
+    const auto rc = core::os_run_process(cli_exe, {"info", "--backends", "--json"}, &out);
+    STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+    const size_t pos = out.find('{');
+    const auto info = scene::parse_json(pos != std::string::npos ? std::string_view(out).substr(pos) : std::string_view(out));
+    const auto* backends = (info && info->is_object()) ? info->find("backends") : nullptr;
+    STRATUM_EXPECT_TRUE(backends && backends->is_array());
+    if (!backends || !backends->is_array()) return false;
+    for (const scene::JsonValue& b : backends->array_val) {
+        const auto* name = b.find("name");
+        const auto* available = b.find("runtime_available");
+        if (name && name->string_val == "vulkan") return available && available->bool_val;
+    }
+    return false;
+}
+#endif
+
 STRATUM_TEST(cli_prewarm_cache_cpu_and_structured_json_errors) {
     NvmeTempDir tmp("cli");
     const fs::path cli_exe(STRATUM_CLI_PATH);
@@ -744,11 +813,17 @@ STRATUM_TEST(cli_prewarm_cache_cpu_and_structured_json_errors) {
                 "--json"
             },
             &out);
-        if (!rc.has_value() || *rc != 0) {
+#if defined(STRATUM_NO_VULKAN)
+        bool can_prewarm = true; // not const, because MSVC warns about conditions that are constant
+#else
+        // A full build prewarms on a Vulkan device. Without a driver the command has to fail and say why.
+        const bool can_prewarm = cli_reports_vulkan_driver(cli_exe);
+#endif
+        if (can_prewarm && (!rc.has_value() || *rc != 0)) {
             std::fprintf(stderr, "stratum prewarm-cache failed (rc=%d):\n%s\n",
                          rc.has_value() ? *rc : -1, out.c_str());
         }
-        STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+        STRATUM_EXPECT_TRUE(rc.has_value() && (*rc == 0) == can_prewarm);
         // core::os_run_process merges stderr logs ahead of stdout JSON; slice from first '{'.
         std::string_view jsv(out);
         if (const size_t pos = jsv.find('{'); pos != std::string_view::npos) {
@@ -756,7 +831,13 @@ STRATUM_TEST(cli_prewarm_cache_cpu_and_structured_json_errors) {
         }
         auto pj = scene::parse_json(jsv);
         STRATUM_EXPECT_TRUE(pj.has_value() && pj->is_object());
-        if (pj && pj->is_object()) {
+        if (pj && pj->is_object() && !can_prewarm) {
+            STRATUM_EXPECT_TRUE(pj->find("passed") && !pj->find("passed")->bool_val);
+            const auto* errs = pj->find("errors");
+            STRATUM_EXPECT_TRUE(errs && errs->is_array() && !errs->array_val.empty() &&
+                                errs->array_val[0].string_val.starts_with("Renderer init failed: "));
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(pj->find("live_bytes")->number_val), 0ULL);
+        } else if (pj && pj->is_object()) {
             STRATUM_EXPECT_TRUE(pj->find("passed") && pj->find("passed")->bool_val);
             STRATUM_EXPECT_TRUE(pj->find("warm_verified") && pj->find("warm_verified")->bool_val);
             STRATUM_EXPECT_EQ(static_cast<uint64_t>(pj->find("materials_discovered")->number_val), 1ULL);

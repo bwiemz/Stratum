@@ -642,6 +642,43 @@ STRATUM_TEST(regression_forged_snapshot_count_no_alloc_spike) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0u);
 }
 
+STRATUM_TEST(udp_keeps_receiving_after_peers_closed_their_ports) {
+    UdpTransport server;
+    UdpTransport live_peer;
+    STRATUM_EXPECT_TRUE(server.bind(NetAddress::loopback_v4(0u)).has_value());
+    STRATUM_EXPECT_TRUE(live_peer.bind(NetAddress::loopback_v4(0u)).has_value());
+
+    std::vector<NetAddress> closed_ports;
+    for (int i = 0; i < 8; ++i) {
+        UdpTransport gone;
+        STRATUM_EXPECT_TRUE(gone.bind(NetAddress::loopback_v4(0u)).has_value());
+        closed_ports.push_back(gone.local_address());
+    }
+
+    // Winsock reports each datagram sent to a closed port as an error of a later receive call on the same socket.
+    const std::array<uint8_t, 3> payload{1u, 2u, 3u};
+    for (const NetAddress& dst : closed_ports) {
+        (void)server.send(dst, payload);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    STRATUM_EXPECT_TRUE(live_peer.send(server.local_address(), payload).has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    std::array<uint8_t, 64> buf{};
+    NetAddress src{};
+    const auto received = server.recv(src, buf);
+    STRATUM_EXPECT_TRUE(received.has_value() && *received == payload.size());
+    STRATUM_EXPECT_TRUE(src == live_peer.local_address());
+
+    // A datagram larger than the buffer is cut to its size on every platform.
+    std::array<uint8_t, 2> small{};
+    STRATUM_EXPECT_TRUE(live_peer.send(server.local_address(), payload).has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto cut = server.recv(src, small);
+    STRATUM_EXPECT_TRUE(cut.has_value() && *cut == small.size());
+    STRATUM_EXPECT_EQ(small[1], payload[1]);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0) {

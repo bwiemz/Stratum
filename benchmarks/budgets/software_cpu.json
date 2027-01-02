@@ -4,6 +4,7 @@
   "display_name": "Software / CPU Rasterizer (Pure-CPU & Lavapipe CI)",
   "description": "Performance and memory regression budgets for pure-CPU headless runs, Software PBR Rasterizer, and Mesa Lavapipe / SwiftShader software Vulkan CI runners.",
   "debug_time_scale": 4.0,
+  "max_host_time_scale": 4.0,
   "matchers": [
     {
       "backends": ["software", "cpu"]

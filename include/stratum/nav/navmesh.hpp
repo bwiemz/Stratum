@@ -33,11 +33,11 @@ struct NavAllocator {
         if (n > std::numeric_limits<size_t>::max() / sizeof(T)) {
             throw std::bad_alloc();
         }
-        return static_cast<T*>(tracked_alloc(n * sizeof(T), alignof(T), MemoryTag::Navigation));
+        return tracked_container_alloc<T>(n * sizeof(T), alignof(T), MemoryTag::Navigation);
     }
 
     void deallocate(T* p, size_t n) noexcept {
-        tracked_free(p, n * sizeof(T), MemoryTag::Navigation);
+        tracked_container_free(p, n * sizeof(T), MemoryTag::Navigation);
     }
 
     template <typename U>

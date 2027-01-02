@@ -634,7 +634,8 @@ int main(int argc, char** argv) {
         cfg.height = opts.height;
         cfg.pipeline_cache_dir = opts.cache_dir;
         cfg.enable_pipeline_cache = true;
-        cfg.software_render_interval = 12u;
+        // A budget run has to draw every frame it is judged on.
+        cfg.software_render_interval = opts.check_budget ? 1u : 12u;
         cfg.title = opts.p3_all
             ? "Solaris Vanguard: Orbital Bastion (P3 Edition)"
             : "Solaris Vanguard: Orbital Bastion";
@@ -2311,6 +2312,7 @@ int main(int argc, char** argv) {
                 rt.set_target_tick(target_ticks);
                 uint32_t frames_run = 0u;
                 while (!rt.target_tick_reached() && frames_run < max_frame_cap) {
+                    const uint64_t rendered_before = rt.rendered_frame_count();
                     const auto f_t0 = std::chrono::steady_clock::now();
                     if (auto st = rt.step_frame(frame_dt); !st) {
                         runtime_error_msg = "Frame " + std::to_string(frames_run) + " failed: " + st.error().message;
@@ -2321,19 +2323,21 @@ int main(int argc, char** argv) {
                     const auto f_t1 = std::chrono::steady_clock::now();
                     const double f_ms = std::chrono::duration<double, std::milli>(f_t1 - f_t0).count();
                     cycle_frame_ms.push_back(f_ms);
-                    if (soak_cycle == 0u && frames_run >= 4u) {
+                    // Steps that drew nothing are not frames; counting them hides the real frame cost.
+                    const bool perf_frame = soak_cycle == 0u && frames_run >= 4u &&
+                                            rt.rendered_frame_count() > rendered_before;
+                    if (perf_frame) {
                         perf_frame_times_ms.push_back(f_ms);
                     }
 #if !defined(STRATUM_NO_VULKAN)
                     if (rt.renderer().is_initialized()) {
                         const auto& lfs = rt.renderer().last_frame_stats();
-                        if (soak_cycle == 0u && frames_run >= 4u && lfs.total_gpu_ms > 0.0f) {
+                        if (perf_frame && lfs.total_gpu_ms > 0.0f) {
                             perf_gpu_times_ms.push_back(static_cast<double>(lfs.total_gpu_ms));
                         }
-                        perf_max_draw_calls = std::max(
-                            perf_max_draw_calls, lfs.main_visible_draws + lfs.shadow_visible_draws);
                     }
 #endif
+                    perf_max_draw_calls = std::max(perf_max_draw_calls, rt.rendered_draw_calls());
                     ++frames_run;
 
                     // Mid-run Save/Reload + Corrupt Rejection + .bak Fallback (after Wave 1 cleared)
@@ -2882,6 +2886,7 @@ int main(int argc, char** argv) {
     core::PerfBudgetSample perf_sample{};
     perf_sample.scene = "solaris_vanguard";
     perf_sample.measured_frames = static_cast<uint32_t>(perf_frame_times_ms.size());
+    perf_sample.measured_gpu_frames = static_cast<uint32_t>(perf_gpu_times_ms.size());
     if (!perf_frame_times_ms.empty()) {
         double sum = 0.0;
         for (double v : perf_frame_times_ms) sum += v;
@@ -2890,6 +2895,9 @@ int main(int argc, char** argv) {
         perf_sample.p95_frame_ms = calc_pct(perf_frame_times_ms, 0.95);
         perf_sample.p99_frame_ms = calc_pct(perf_frame_times_ms, 0.99);
         perf_sample.avg_cpu_ms = perf_sample.avg_frame_ms;
+        perf_sample.p50_cpu_ms = perf_sample.p50_frame_ms;
+        perf_sample.p95_cpu_ms = perf_sample.p95_frame_ms;
+        perf_sample.p99_cpu_ms = perf_sample.p99_frame_ms;
     }
     if (!perf_gpu_times_ms.empty()) {
         double gsum = 0.0;
@@ -2970,6 +2978,8 @@ int main(int argc, char** argv) {
         sr.backend = active_backend_name;
         sr.gpu_device_name = gpu_device_name;
         sr.gpu_enabled = (active_backend_name == "vulkan");
+        sr.gpu_is_software = hw_feature_report.selected_device.has_value() &&
+            rhi::vulkan_device_type_name(hw_feature_report.selected_device->device_type) == "cpu";
         sr.total_ticks = soak_cumulative_ticks;
         sr.simulated_hours = static_cast<double>(soak_cumulative_ticks) /
                              runtime::kGameplaySoakTicksPerHour60Hz;
@@ -3123,6 +3133,7 @@ int main(int argc, char** argv) {
         {
             scene::JsonValue pmj = scene::JsonValue::make_object();
             pmj.set("measured_frames", perf_sample.measured_frames);
+            pmj.set("measured_gpu_frames", perf_sample.measured_gpu_frames);
             pmj.set("avg_frame_ms", perf_sample.avg_frame_ms);
             pmj.set("p50_frame_ms", perf_sample.p50_frame_ms);
             pmj.set("p95_frame_ms", perf_sample.p95_frame_ms);

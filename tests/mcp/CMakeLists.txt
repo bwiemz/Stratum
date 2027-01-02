@@ -30,6 +30,7 @@ if(NOT STRATUM_NO_VULKAN)
     )
     target_compile_definitions(test_mcp_server PRIVATE
         STRATUM_CLI_BIN="$<TARGET_FILE:stratum_cli>"
+        STRATUM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     )
     if(TARGET sample_plugin)
         target_compile_definitions(test_mcp_server PRIVATE

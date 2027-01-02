@@ -24,6 +24,7 @@ This document details Stratum's reproducible benchmark methodology, **fresh dual
 - **System RAM**: Sampled identically from `/proc/self/status` (`VmRSS` steady-state average, `VmHWM` peak RSS).
 - **VRAM**: Reported via `rhi::GpuAllocator` (`tracked_used_bytes` / `tracked_peak_bytes`) and `VK_EXT_memory_budget` (`driver_usage_bytes`), and cross-checked on the UE 5.9 same-host comparison with per-PID `nvidia-smi -q -d PIDS`.
 - **Zero-Leak Teardown Gate**: Every workload verifies `MemoryTracker::total_live_bytes() == 0` after teardown.
+- **Minimum Sample Counts**: No budget verdict can pass without measurements behind it. See [What a budget PASS requires](#what-a-budget-pass-requires).
 
 ### Reproduce Locally & Enforce Hardware Regression Budgets
 
@@ -38,6 +39,26 @@ cmake --build build -j4
 # Or via unified CLI:
 ./build/src/cli/stratum bench --scene all --frames 300 --gpu 0 --check-budget --budget-dir benchmarks/budgets
 ```
+
+### What a Budget PASS Requires
+
+`--check-budget` (bench, CLI and all three demo games) and MCP `profiler.capture` share one evaluator, `core::evaluate_perf_budget()`. It fails closed when data is missing:
+
+| Condition | Result |
+|---|---|
+| Fewer than `30` measured frames (`core::kMinPerfBudgetMeasuredFrames`) | **FAIL** on `measured_frames`; frame and CPU timings are left out of the report rather than listed as passing |
+| A GPU time limit is configured and fewer than `30` frames have a resolved GPU timestamp | **FAIL** on `measured_gpu_frames`; GPU timings are left out |
+| Enough frames, but a budgeted time or peak RAM is exactly `0` | **FAIL**, reported as "was not measured" |
+| Peak VRAM or draw calls are `0` | Allowed; a software-rendered run uses no VRAM and an empty scene draws nothing |
+| The workload is still running (MCP `profiler.capture`) | The teardown leak check is left out of the report |
+
+Counts are frames that were drawn and timed, not frames that were requested: warm-up frames, simulation ticks skipped by `--render-interval` and MCP captures without a GPU do not count. The games only collect timings with `--headless`, so a windowed `--check-budget` run fails. The game limits in `software_cpu.json` are meant for a small image: pass `--width 320 --height 180` when checking the software renderer, because Aether Citadel at its default 1280x720 takes about 10 times longer per frame than the limit. GPU time is only reported by backends that measure it on the GPU (Vulkan timestamps, OpenGL timer queries); the D3D12, Metal, WebGPU and software backends report none, so D3D12, Metal and WebGPU cannot pass a profile with GPU limits, which includes `generic_gpu.json`. A profile can demand more samples for a scene with `"min_measured_frames"`, but a value below `30` is rejected when the profile loads.
+
+The baseline comparison (`--baseline`, in `stratum_bench` and `stratum bench`) follows the same rule. It fails with fewer than `30` measured frames, when the run did not measure a time or RAM value that the baseline has, and when the baseline has no average frame time. Scenes without a baseline entry are listed as `[NOT CHECKED]`; the comparison fails if no scene has one. `--save-baseline` writes only after every requested check has passed, and refuses runs without enough measurements.
+
+**Slow shared hosts.** `STRATUM_PERF_HOST_TIME_SCALE=<factor>` multiplies the frame and CPU time limits of profiles that set `"max_host_time_scale"`, up to that maximum. Only `software_cpu.json` does (`4.0`). GPU time, memory, VRAM, draw-call and leak limits are never scaled this way. A value that is not a plain number above `1` is ignored, which leaves the normal limits in place. The factor in use, combined with any Debug factor, appears as `time_scale` in text reports and `applied_time_scale` in JSON. CI sets `2`, because hosted runners share their CPUs with other jobs and frame times vary from run to run; leave it unset when checking a release.
+
+Each check in the JSON report has a `kind` (`upper_limit`, `minimum_required` or `unmeasured`), and each scene lists `measured_frames`, `measured_gpu_frames` and `min_measured_frames`.
 
 ---
 
@@ -74,12 +95,14 @@ Result on GPU0 (`NVIDIA RTX PRO 4500 Blackwell`): **`dense` dropped from `1.075 
 
 ### Live Demo Games (`--p3-all --verify-completion --check-budget`)
 
-| Game | Hardware / Profile | Avg / P95 Frame | Avg GPU | Peak RSS / VRAM | Teardown | Gate |
-|---|---|---:|---:|---:|---:|---|
-| **Aether Citadel** (full P3 campaign, 160 ticks) | GPU0 (`nvidia_rtx_pro_4500_blackwell`) | 9.98 / 18.46 ms | 1.16 ms | 380.1 / 196.9 MiB | 0 B | **PASS** (10/10) |
-| **Aether Citadel** (full P3 campaign, 160 ticks) | GPU1 (`amd_radv_raphael_mendocino`) | 38.34 / 59.18 ms | 36.10 ms | 147.9 / 209.0 MiB | 0 B | **PASS** (10/10) |
-| **Solaris Vanguard** (relocated pure-SDK, 180 ticks) | GPU0 (`nvidia_rtx_pro_4500_blackwell`) | 2.87 / 3.00 ms | 0.80 ms | 374.4 / 188.7 MiB | 0 B | **PASS** (10/10) |
-| **Solaris Vanguard** (relocated pure-SDK, 180 ticks) | GPU1 (`amd_radv_raphael_mendocino`) | 34.29 / 35.05 ms | 33.21 ms | 146.2 / 200.2 MiB | 0 B | **PASS** (10/10) |
+| Game | Hardware / Profile | Measured Frames | Avg / P95 Frame | Avg GPU | Peak RSS / VRAM | Teardown | Gate |
+|---|---|---:|---:|---:|---:|---:|---|
+| **Aether Citadel** (full P3 campaign, 160 ticks) | GPU0 (`nvidia_rtx_pro_4500_blackwell`) | 156 | 10.41 / 19.27 ms | 1.14 ms | 381.7 / 197.0 MiB | 0 B | **PASS** (12/12) |
+| **Aether Citadel** (full P3 campaign, 160 ticks) | GPU1 (`amd_radv_raphael_mendocino`) | 156 | 41.43 / 60.44 ms | 36.21 ms | 149.2 / 209.1 MiB | 0 B | **PASS** (12/12) |
+| **Solaris Vanguard** (relocated pure-SDK, 180 ticks) | GPU0 (`nvidia_rtx_pro_4500_blackwell`) | 176 | 2.86 / 2.96 ms | 0.73 ms | 374.7 / 188.7 MiB | 0 B | **PASS** (12/12) |
+| **Solaris Vanguard** (relocated pure-SDK, 180 ticks) | GPU1 (`amd_radv_raphael_mendocino`) | 176 | 34.25 / 34.96 ms | 33.18 ms | 146.8 / 200.2 MiB | 0 B | **PASS** (12/12) |
+| **Aether Frontiers** (relocated pure-SDK, `--sim-ticks 300`, no `--p3-all`) | GPU0 (`nvidia_rtx_pro_4500_blackwell`) | 280 | 4.50 / 7.40 ms | 3.40 ms | 448.0 / 211.0 MiB | 0 B | **PASS** (12/12) |
+| **Aether Frontiers** (relocated pure-SDK, `--sim-ticks 300`, no `--p3-all`) | GPU1 (`amd_radv_raphael_mendocino`) | 280 | 28.00 / 32.03 ms | 27.96 ms | 160.8 / 211.8 MiB | 0 B | **PASS** (12/12) |
 
 ---
 

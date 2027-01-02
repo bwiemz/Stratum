@@ -355,7 +355,12 @@ ProcessMemoryInfo query_process_memory_info() noexcept {
                                static_cast<DWORD>(sizeof(pmc)))) {
         info.rss_bytes = static_cast<uint64_t>(pmc.WorkingSetSize);
         info.hwm_bytes = static_cast<uint64_t>(pmc.PeakWorkingSetSize);
-        info.virtual_bytes = static_cast<uint64_t>(pmc.PrivateUsage);
+        // PrivateUsage leaves out shared pages such as DLL code, so it can be smaller than the working set.
+        MEMORYSTATUSEX address_space{};
+        address_space.dwLength = static_cast<DWORD>(sizeof(address_space));
+        if (::GlobalMemoryStatusEx(&address_space)) {
+            info.virtual_bytes = address_space.ullTotalVirtual - address_space.ullAvailVirtual;
+        }
     }
     return info;
 #elif defined(__APPLE__)

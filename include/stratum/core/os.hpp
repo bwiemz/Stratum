@@ -8,6 +8,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #ifndef STRATUM_EXPORT
@@ -115,6 +116,11 @@ void os_unload_library(void* lib_handle) noexcept;
 
 // Returns absolute path to the currently running executable (read_symlink("/proc/self/exe") vs GetModuleFileNameW).
 [[nodiscard]] std::filesystem::path os_executable_path();
+
+// std::filesystem::weakly_canonical for a file that another process may delete at any moment, such as a lock file.
+// The standard function fails with "not found" if the file disappears during the call; this one resolves the path
+// as that of a missing file.
+[[nodiscard]] std::filesystem::path os_weakly_canonical(const std::filesystem::path& path, std::error_code& ec);
 
 // Returns a writable temporary directory.
 [[nodiscard]] std::filesystem::path os_temp_dir();

@@ -5,6 +5,7 @@
 #include "stratum/rhi/vk_device.hpp"
 #include "stratum/scene/json.hpp"
 #include "stratum/test/test_harness.hpp"
+#include "../support/vulkan_validation.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -69,27 +70,6 @@ struct ScopedUnsetEnv {
         }
     }
 };
-
-bool ensure_host_vvl_layer_path() {
-    rhi::VulkanLayerAvailability avail = rhi::probe_vulkan_validation_layers();
-    if (avail.validation_layer_available) {
-        return true;
-    }
-    static constexpr const char* kHostVvlDir = "/home/brandon/Android/Sdk/emulator/lib64/vulkan/layers";
-    std::error_code ec;
-    const fs::path manifest = fs::path(kHostVvlDir) / "VkLayer_khronos_validation.json";
-    if (fs::is_regular_file(manifest, ec) && !ec) {
-#if !defined(_WIN32)
-        (void)::setenv("VK_ADD_LAYER_PATH", kHostVvlDir, 1);
-        if (!std::getenv("VK_LAYER_PATH") || std::getenv("VK_LAYER_PATH")[0] == '\0') {
-            (void)::setenv("VK_LAYER_PATH", kHostVvlDir, 1);
-        }
-#endif
-        avail = rhi::probe_vulkan_validation_layers();
-        return avail.validation_layer_available;
-    }
-    return false;
-}
 
 std::string read_text_file(const fs::path& p) {
     std::ifstream ifs(p, std::ios::binary);
@@ -193,7 +173,7 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_gpu_e2e) {
     NvmeWorkDirGuard work("gpu_all20");
     ScopedUnsetEnv clear_shader_env("STRATUM_SHADER_DIR");
 
-    const bool vvl_ready = ensure_host_vvl_layer_path();
+    const bool vvl_ready = test::ensure_validation_layer();
 #if !defined(_WIN32)
     if (vvl_ready) {
         (void)::setenv("STRATUM_REQUIRE_VK_VALIDATION", "1", 1);
@@ -404,6 +384,13 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_gpu_e2e) {
     const bool use_1440p_hw = (!is_software_gpu && !is_sanitizer && !is_debug_build && has_blackwell_gpu0);
     const uint32_t run_w = use_1440p_hw ? 2560u : 320u;
     const uint32_t run_h = use_1440p_hw ? 1440u : 180u;
+    // A software GPU needs several minutes to draw every tick of three runs. All ticks are still simulated and
+    // checked; only every fifth one is drawn, which leaves 60 frames per run.
+    const auto draw_less_on_software_gpu = [&](std::vector<std::string>& args) {
+        if (!is_software_gpu) return;
+        args.push_back("--render-interval");
+        args.push_back("5");
+    };
 
     // 4. Cold & Warm Relocated Vulkan Run (VVL+SyncVal, 1440p <= 8.33 ms on Blackwell, PSO cache, PNG readback)
     const fs::path pso_cache = work.path / "gpu_pso_cache";
@@ -432,6 +419,7 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_gpu_e2e) {
             cold_args.push_back("--budget-dir");
             cold_args.push_back(budgets_copy.string());
         }
+        draw_less_on_software_gpu(cold_args);
         std::string out;
         auto rc = core::os_run_process(pkg_exe, cold_args, &out, unrelated_cwd);
         if (!rc.has_value() || *rc != 0) {
@@ -500,6 +488,7 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_gpu_e2e) {
             warm_args.push_back("--budget-dir");
             warm_args.push_back(budgets_copy.string());
         }
+        draw_less_on_software_gpu(warm_args);
         std::string out;
         auto rc = core::os_run_process(pkg_exe, warm_args, &out, unrelated_cwd);
         if (!rc.has_value() || *rc != 0) {

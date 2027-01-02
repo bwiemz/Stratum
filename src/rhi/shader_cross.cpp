@@ -1,5 +1,6 @@
 #include "stratum/rhi/shader_cross.hpp"
 #include "stratum/rhi/shader_cache.hpp"
+#include "stratum/core/log.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -50,6 +51,7 @@ constexpr uint16_t kSpvOpFunction = 54u;
 constexpr uint16_t kSpvOpFunctionParameter = 55u;
 constexpr uint16_t kSpvOpFunctionEnd = 56u;
 constexpr uint16_t kSpvOpVariable = 59u;
+constexpr uint16_t kSpvOpImageTexelPointer = 60u;
 constexpr uint16_t kSpvOpLoad = 61u;
 constexpr uint16_t kSpvOpStore = 62u;
 constexpr uint16_t kSpvOpAccessChain = 65u;
@@ -170,6 +172,7 @@ constexpr uint16_t kSpvOpKill = 252u;
 constexpr uint16_t kSpvOpReturn = 253u;
 constexpr uint16_t kSpvOpReturnValue = 254u;
 constexpr uint16_t kSpvOpUnreachable = 255u;
+constexpr uint16_t kSpvOpCopyLogical = 400u;
 constexpr uint16_t kSpvOpTerminateInvocation = 4416u;
 constexpr uint16_t kSpvOpTypeAccelerationStructureKHR = 5341u;
 constexpr uint16_t kSpvOpDemoteToHelperInvocation = 5380u;
@@ -715,6 +718,11 @@ GlslImageFormatMeta resolve_spv_image_format(uint32_t spv_fmt, SpirvScalarKind f
     }
 }
 
+const char* msl_texel_scalar(SpirvScalarKind scalar) noexcept {
+    if (scalar == SpirvScalarKind::UInt) return "uint";
+    return scalar == SpirvScalarKind::Int ? "int" : "float";
+}
+
 std::string wgsl_image_format(uint32_t spv_fmt) {
     switch (spv_fmt) {
         case 1u:  return "rgba32float";
@@ -890,6 +898,7 @@ Result<SpvModule> parse_spirv_module(std::span<const uint32_t> spv_words) {
                     case kSpvOpInBoundsAccessChain:
                     case kSpvOpImage:
                     case kSpvOpCopyObject:
+                    case kSpvOpCopyLogical:
                     case kSpvOpImageQuerySize:
                     case kSpvOpCompositeExtract:
                     case kSpvOpTranspose:
@@ -902,6 +911,7 @@ Result<SpvModule> parse_spirv_module(std::span<const uint32_t> spv_words) {
                     case kSpvOpDPdx: case kSpvOpDPdy: case kSpvOpFwidth:
                         return 3u;
                     case kSpvOpSampledImage:
+                    case kSpvOpImageTexelPointer:
                     case kSpvOpImageQuerySizeLod:
                     case kSpvOpImageSampleImplicitLod:
                     case kSpvOpImageFetch: case kSpvOpImageRead:
@@ -1943,7 +1953,7 @@ std::string emit_msl23_stub(const SpirvReflection& refl,
             else if (b.image_arrayed) tkind = "texture2d_array";
             const uint32_t tidx = next_tex++;
             slot.target_index = tidx;
-            param_decls.push_back(std::format("{}<float, {}> {} [[texture({})]]", tkind, access, bname, tidx));
+            param_decls.push_back(std::format("{}<{}, {}> {} [[texture({})]]", tkind, msl_texel_scalar(b.image_scalar), access, bname, tidx));
             if (b.kind == SpirvResourceKind::CombinedImageSampler) {
                 const uint32_t sidx = next_samp++;
                 slot.target_space = sidx;
@@ -2590,6 +2600,7 @@ private:
                     if (si.opcode == kSpvOpExtInst && (k == 2u || k == 3u)) continue;
                     if ((si.opcode == kSpvOpVectorShuffle || si.opcode == kSpvOpCompositeExtract) && k >= 4u) continue;
                     if (si.opcode == kSpvOpCompositeInsert && k >= 4u) continue;
+                    used_ids_.insert(si.ops[k]);
                     mark_use(si.ops[k], bb.label_id);
                 }
             }
@@ -2629,6 +2640,8 @@ private:
                     access_chains[si.ops[1]] = &si;
                 } else if (is_atomic_op(si.opcode) && si.ops.size() >= 6u) {
                     atomic_ptrs.insert(si.ops[2]);
+                } else if (si.opcode == kSpvOpImageTexelPointer && si.ops.size() >= 4u) {
+                    atomic_image_vars_.insert(si.ops[2]);
                 }
             }
         }
@@ -3085,7 +3098,8 @@ private:
             if (lang_ == ShaderTargetLanguage::Glsl460) {
                 ss << pad << "imageStore(" << img.code << ", " << coord.code << ", " << texel.code << ");\n";
             } else if (lang_ == ShaderTargetLanguage::HlslSm6) {
-                ss << pad << img.code << "[" << coord.code << "] = " << texel.code << ";\n";
+                ss << pad << img.code << "[" << coord.code << "] = " << texel.code
+                   << (atomic_image_vars_.contains(img.ptr_base_var_id) ? ".x;\n" : ";\n");
             } else if (lang_ == ShaderTargetLanguage::Msl23) {
                 const SpirvTypeDesc ctd = resolve_type_desc(mod_, coord.type_id);
                 const std::string ucoord = (ctd.vector_size == 3u) ? std::format("uint3({})", coord.code)
@@ -3121,6 +3135,13 @@ private:
             exprs_[res_id] = std::move(ev);
             return;
         }
+        if (op == kSpvOpImageTexelPointer && si.ops.size() >= 4u) {
+            const ExprVal img = eval_value(si.ops[2]);
+            const ExprVal coord = eval_value(si.ops[3]);
+            texel_pointers_[res_id] = TexelPointer{img.code, coord.code, resolve_type_desc(mod_, coord.type_id).vector_size};
+            exprs_[res_id] = ExprVal{std::format("{}[{}]", img.code, coord.code), res_tid, true, 0u, "", false, "", ""};
+            return;
+        }
         if (op == kSpvOpLoad && si.ops.size() >= 3u) {
             const ExprVal ptr = eval_value(si.ops[2]);
             if (is_opaque_resource_type(res_tid)) {
@@ -3154,6 +3175,23 @@ private:
         }
         if (op == kSpvOpCopyObject && si.ops.size() >= 3u) {
             exprs_[res_id] = eval_value(si.ops[2]);
+            return;
+        }
+        if (op == kSpvOpCopyLogical && si.ops.size() >= 3u) {
+            const ExprVal src = eval_value(si.ops[2]);
+            const std::string vname = std::format("v_{}", res_id);
+            if (!cross_block_ssa_.contains(res_id)) {
+                const std::string type = format_target_type(lang_, rtd);
+                if (lang_ == ShaderTargetLanguage::Wgsl) {
+                    ss << pad << "var " << vname << ": "
+                       << (rtd.array_size > 1u ? std::format("array<{}, {}>", type, rtd.array_size) : type) << ";\n";
+                } else {
+                    ss << pad << type << " " << vname
+                       << (rtd.array_size > 1u ? std::format("[{}]", rtd.array_size) : std::string{}) << ";\n";
+                }
+            }
+            emit_logical_copy(vname, res_tid, src.code, src.type_id, ss, indent, 0u);
+            exprs_[res_id] = ExprVal{vname, res_tid, false, 0u, "", false, "", ""};
             return;
         }
 
@@ -3238,7 +3276,9 @@ private:
                     ? std::format("imageLoad({}, {})", img.code, coord.code)
                     : std::format("texelFetch({}, {}, {})", img.code, coord.code, lod);
             } else if (lang_ == ShaderTargetLanguage::HlslSm6) {
-                if (op == kSpvOpImageRead) {
+                if (op == kSpvOpImageRead && atomic_image_vars_.contains(img.ptr_base_var_id)) {
+                    rhs = std::format("{}({}[{}], 0, 0, 1)", format_hlsl_type(rtd), img.code, coord.code);
+                } else if (op == kSpvOpImageRead) {
                     rhs = std::format("{}[{}]", img.code, coord.code);
                 } else {
                     const SpirvTypeDesc ctd = resolve_type_desc(mod_, coord.type_id);
@@ -3266,6 +3306,11 @@ private:
              op == kSpvOpAtomicExchange) && si.ops.size() >= 6u) {
             const ExprVal ptr = eval_value(si.ops[2]);
             const ExprVal val = eval_value(si.ops[5]);
+            const auto texel = texel_pointers_.find(si.ops[2]);
+            if (texel != texel_pointers_.end() && lang_ != ShaderTargetLanguage::HlslSm6) {
+                emit_image_atomic(op, texel->second, val.code, res_id, res_tid, ss, indent);
+                return;
+            }
             if (lang_ == ShaderTargetLanguage::Glsl460) {
                 const char* fn_nm = "atomicAdd";
                 if (op == kSpvOpAtomicSMin || op == kSpvOpAtomicUMin) fn_nm = "atomicMin";
@@ -3673,10 +3718,89 @@ private:
                 break;
 
             default:
+                if (warned_opcodes_.insert(op).second) {
+                    core::log_warn("ShaderCross", "SPIR-V opcode {} is not translated; its result becomes zero", op);
+                }
                 rhs = format_zero_value(lang_, rtd);
                 break;
         }
         bind_ssa(res_id, res_tid, rhs, ss, indent);
+    }
+
+    struct TexelPointer {
+        std::string image;
+        std::string coord;
+        uint32_t coord_size = 2u;
+    };
+
+    // HLSL needs no special case: Interlocked* accept a texel of a RWTexture directly.
+    void emit_image_atomic(uint16_t op, const TexelPointer& texel, const std::string& val,
+                           uint32_t res_id, uint32_t res_tid, std::ostringstream& ss, int indent) {
+        const SpirvTypeDesc rtd = resolve_type_desc(mod_, res_tid);
+        if (lang_ == ShaderTargetLanguage::Glsl460) {
+            const char* fn_nm = "imageAtomicAdd";
+            if (op == kSpvOpAtomicSMin || op == kSpvOpAtomicUMin) fn_nm = "imageAtomicMin";
+            else if (op == kSpvOpAtomicSMax || op == kSpvOpAtomicUMax) fn_nm = "imageAtomicMax";
+            else if (op == kSpvOpAtomicAnd) fn_nm = "imageAtomicAnd";
+            else if (op == kSpvOpAtomicOr) fn_nm = "imageAtomicOr";
+            else if (op == kSpvOpAtomicXor) fn_nm = "imageAtomicXor";
+            else if (op == kSpvOpAtomicExchange) fn_nm = "imageAtomicExchange";
+            const std::string operand = (op == kSpvOpAtomicISub)
+                ? std::format("{}(-({}))", format_glsl_type(rtd), val) : val;
+            bind_ssa(res_id, res_tid, std::format("{}({}, {}, {})", fn_nm, texel.image, texel.coord, operand), ss, indent);
+            return;
+        }
+        // Metal 2.3 and WGSL have no image atomics. An exchange still works as a plain store when nothing
+        // uses the old value; anything else cannot be expressed.
+        if (op != kSpvOpAtomicExchange || used_ids_.contains(res_id) || phi_operand_ids_.contains(res_id)) {
+            core::log_warn("ShaderCross", "Image atomic {} has no equivalent in this target; its result becomes zero", op);
+        }
+        const std::string pad(static_cast<size_t>(indent * 4), ' ');
+        const bool is_int = rtd.scalar == SpirvScalarKind::Int;
+        if (op == kSpvOpAtomicExchange && lang_ == ShaderTargetLanguage::Msl23) {
+            ss << pad << std::format("{}.write({}4({}, 0, 0, 0), uint{}({}));\n", texel.image, is_int ? "int" : "uint", val,
+                                     texel.coord_size, texel.coord);
+        } else if (op == kSpvOpAtomicExchange) {
+            ss << pad << std::format("textureStore({}, {}, vec4<{}>({}, 0, 0, 0));\n", texel.image, texel.coord,
+                                     is_int ? "i32" : "u32", val);
+        }
+        bind_ssa(res_id, res_tid, format_zero_value(lang_, rtd), ss, indent);
+    }
+
+    [[nodiscard]] std::string member_name(uint32_t struct_tid, uint32_t idx) const {
+        const auto it = mod_.clean_member_names.find(member_key(struct_tid, idx));
+        return it != mod_.clean_member_names.end() ? it->second : std::format("m_{}", idx);
+    }
+
+    // OpCopyLogical converts between types that differ only in layout decorations. The targets see two
+    // unrelated struct types, so the value is copied member by member.
+    void emit_logical_copy(const std::string& dst, uint32_t dst_tid, const std::string& src, uint32_t src_tid,
+                           std::ostringstream& ss, int indent, uint32_t depth) {
+        const std::string pad(static_cast<size_t>(indent * 4), ' ');
+        const auto dt = mod_.types.find(dst_tid);
+        const auto st = mod_.types.find(src_tid);
+        const bool matching = depth < 32u && dt != mod_.types.end() && st != mod_.types.end() &&
+                              dt->second.opcode == st->second.opcode;
+        if (matching && dt->second.opcode == kSpvOpTypeStruct && dst_tid != src_tid) {
+            const size_t count = std::min(dt->second.members.size(), st->second.members.size());
+            for (uint32_t i = 0u; i < static_cast<uint32_t>(count); ++i) {
+                emit_logical_copy(dst + "." + member_name(dst_tid, i), dt->second.members[i],
+                                  src + "." + member_name(src_tid, i), st->second.members[i], ss, indent, depth + 1u);
+            }
+        } else if (matching && dt->second.opcode == kSpvOpTypeArray) {
+            const std::string idx = std::format("_cl{}", ++tmp_counter_);
+            const uint32_t len = resolve_type_desc(mod_, dst_tid).array_size;
+            if (lang_ == ShaderTargetLanguage::Wgsl) {
+                ss << pad << std::format("for (var {0}: u32 = 0u; {0} < {1}u; {0}++) {{\n", idx, len);
+            } else {
+                ss << pad << std::format("for (uint {0} = 0u; {0} < {1}u; ++{0}) {{\n", idx, len);
+            }
+            const std::string sub = "[" + idx + "]";
+            emit_logical_copy(dst + sub, dt->second.sub_type, src + sub, st->second.sub_type, ss, indent + 1, depth + 1u);
+            ss << pad << "}\n";
+        } else {
+            ss << pad << dst << " = " << src << ";\n";
+        }
     }
 
     std::string emit_cmp(const char* sym, const char* glsl_vec_fn,
@@ -4593,7 +4717,13 @@ private:
                 }
             } else if (m.kind == VarKind::StorageImage) {
                 slot.kind = SpirvResourceKind::StorageImage;
-                const char* tex_u = (m.image_dim == SpirvImageDim::Dim3D) ? "RWTexture3D<float4>" : "RWTexture2D<float4>";
+                std::string texel_type = "float4";
+                if (atomic_image_vars_.contains(binding_var_ids_[bi])) {  // Interlocked* need a scalar texel
+                    const auto img_type = mod_.types.find(m.pointee_type_id);
+                    texel_type = format_hlsl_type(resolve_type_desc(mod_, img_type != mod_.types.end() ? img_type->second.sub_type : 0u));
+                }
+                const std::string tex_u = std::format("{}<{}>", (m.image_dim == SpirvImageDim::Dim3D) ? "RWTexture3D" : "RWTexture2D",
+                                                      texel_type);
                 slot.target_index = next_u++;
                 slot.hlsl_register_kind = 'u';
                 ss << tex_u << " " << m.name << " : register(u" << slot.target_index << ", space" << m.set << ");\n";
@@ -4715,13 +4845,14 @@ private:
                 if (m.image_dim == SpirvImageDim::Dim3D) tkind = "texture3d";
                 else if (m.image_dim == SpirvImageDim::Cube) tkind = "texturecube";
                 else if (m.image_arrayed) tkind = "texture2d_array";
+                const char* texel = msl_texel_scalar(m.image_scalar);
                 slot.target_index = next_tex++;
                 const SpirvTypeDesc ptd = resolve_type_desc(mod_, m.pointee_type_id);
                 if (ptd.array_size > 1u) {
-                    params.push_back(std::format("array<{}<float, {}>, {}> {} [[texture({})]]",
-                                                 tkind, access, ptd.array_size, m.name, slot.target_index));
+                    params.push_back(std::format("array<{}<{}, {}>, {}> {} [[texture({})]]",
+                                                 tkind, texel, access, ptd.array_size, m.name, slot.target_index));
                 } else {
-                    params.push_back(std::format("{}<float, {}> {} [[texture({})]]", tkind, access, m.name, slot.target_index));
+                    params.push_back(std::format("{}<{}, {}> {} [[texture({})]]", tkind, texel, access, m.name, slot.target_index));
                 }
                 if (m.kind == VarKind::CombinedSampler) {
                     slot.target_space = next_samp++;
@@ -4983,6 +5114,10 @@ private:
     uint32_t gl_max_sampler_arr_ = 1u;
     uint32_t gl_max_img_arr_ = 1u;
     uint32_t tmp_counter_ = 0u;
+    std::unordered_set<uint16_t> warned_opcodes_;
+    std::unordered_map<uint32_t, TexelPointer> texel_pointers_;
+    std::unordered_set<uint32_t> atomic_image_vars_;
+    std::unordered_set<uint32_t> used_ids_;
     uint32_t translated_insn_count_ = 0u;
 
     bool need_helper_unpack_snorm_ = false;

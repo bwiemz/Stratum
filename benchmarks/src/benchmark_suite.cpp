@@ -292,7 +292,6 @@ Result<SceneBenchResult> execute_workload(const BenchConfig& cfg,
     res.mesh_instance_count = mesh_instance_count;
     res.physics_body_count = physics_body_count;
     res.warmup_frames = cfg.warmup;
-    res.measured_frames = cfg.frames;
     res.width = cfg.width;
     res.height = cfg.height;
 
@@ -439,6 +438,11 @@ Result<SceneBenchResult> execute_workload(const BenchConfig& cfg,
         return std::max<uint32_t>(cnt, 1u);
     }();
 
+    if (frame_times_ms.empty()) {
+        return std::unexpected(make_error(ErrorCode::InvalidArgument, "Benchmark measured zero frames"));
+    }
+    res.measured_frames = static_cast<uint32_t>(frame_times_ms.size());
+    res.measured_gpu_frames = gpu_sample_count;
     const double n_frames = static_cast<double>(frame_times_ms.size());
     const double total_ms = std::accumulate(frame_times_ms.begin(), frame_times_ms.end(), 0.0);
     std::vector<double> sorted = frame_times_ms;
@@ -1290,6 +1294,7 @@ std::vector<core::PerfBudgetSample> make_bench_budget_samples(const BenchSuiteRe
         core::PerfBudgetSample item{};
         item.scene = s.name;
         item.measured_frames = s.measured_frames;
+        item.measured_gpu_frames = s.measured_gpu_frames;
         item.avg_frame_ms = s.avg_frame_ms;
         item.p50_frame_ms = s.p50_frame_ms;
         item.p95_frame_ms = s.p95_frame_ms;
@@ -1354,6 +1359,7 @@ std::string format_bench_json(const BenchSuiteResult& result,
         sj.set("physics_body_count", s.physics_body_count);
         sj.set("warmup_frames", s.warmup_frames);
         sj.set("measured_frames", s.measured_frames);
+        sj.set("measured_gpu_frames", s.measured_gpu_frames);
         sj.set("width", s.width);
         sj.set("height", s.height);
 

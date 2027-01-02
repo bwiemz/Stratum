@@ -435,9 +435,9 @@ template <typename KeyT, typename GetterFn>
 }
 
 [[nodiscard]] std::optional<uint8_t> parse_param_value_kind(std::string_view name) noexcept {
-    if (name == "float" || name == "Float" || name == "scalar" || name == "Scalar") return 0u;
-    if (name == "vec3" || name == "Vec3") return 2u;
-    if (name == "vec4" || name == "Vec4" || name == "color" || name == "Color") return 3u;
+    if (name == "float" || name == "Float" || name == "scalar" || name == "Scalar") return uint8_t{0};
+    if (name == "vec3" || name == "Vec3") return uint8_t{2};
+    if (name == "vec4" || name == "Vec4" || name == "color" || name == "Color") return uint8_t{3};
     return std::nullopt;
 }
 

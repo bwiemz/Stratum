@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <string>
@@ -635,6 +636,62 @@ STRATUM_TEST(portable_from_chars_fp_and_fallback_parity) {
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(os_weakly_canonical_survives_a_file_that_comes_and_goes) {
+    namespace fs = std::filesystem;
+    const fs::path dir = core::os_temp_dir() / ("stratum_canon_" + std::to_string(core::os_pid()));
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path expected = fs::canonical(dir, ec) / "cell.lock";
+    const fs::path file = dir / "cell.lock";
+
+    std::atomic<bool> stop{false};
+    std::thread other([&] { // stands in for another process that takes and releases a lock file
+        while (!stop.load(std::memory_order_relaxed)) {
+            std::ofstream(file).put('x');
+            std::error_code rec;
+            fs::remove(file, rec);
+        }
+    });
+    uint32_t failed = 0u;
+    uint32_t wrong = 0u;
+    for (uint32_t i = 0u; i < 5'000u; ++i) {
+        std::error_code cec;
+        const fs::path p = core::os_weakly_canonical(file, cec);
+        if (cec) ++failed;
+        else if (p != expected) ++wrong;
+    }
+    stop.store(true, std::memory_order_relaxed);
+    other.join();
+    fs::remove_all(dir, ec);
+    STRATUM_EXPECT_EQ(failed, 0u);
+    STRATUM_EXPECT_EQ(wrong, 0u);
+}
+
+STRATUM_TEST(atomic_write_works_next_to_the_windows_path_limit) {
+    namespace fs = std::filesystem;
+    const fs::path root = core::os_temp_dir() / ("stratum_long_path_" + std::to_string(core::os_pid()));
+    std::error_code ec;
+    const fs::path dir = root / std::string(90u, 'd');
+    fs::create_directories(dir, ec);
+    STRATUM_EXPECT_TRUE(!ec);
+    // Windows limits ordinary paths to 259 characters. The temporary name, about 40 characters longer, is over that.
+    constexpr size_t kTargetLength = 250u;
+    const size_t dir_length = dir.native().size() + 1u;
+    STRATUM_EXPECT_TRUE(dir_length + 8u < kTargetLength);
+    if (dir_length + 8u < kTargetLength) {
+        const fs::path target = dir / std::string(kTargetLength - dir_length, 'f');
+        for (const std::string_view text : {std::string_view("first"), std::string_view("second")}) {
+            const Status st = core::os_write_file_atomic_durable(target, text, "long_path");
+            STRATUM_EXPECT_TRUE(st.has_value());
+            std::ifstream in(target, std::ios::binary);
+            const std::string read((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            STRATUM_EXPECT_EQ(read, std::string(text));
+        }
+        STRATUM_EXPECT_EQ(std::distance(fs::directory_iterator(dir, ec), fs::directory_iterator{}), 1);
+    }
+    fs::remove_all(root, ec);
 }
 
 int main() {

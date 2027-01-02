@@ -1,4 +1,5 @@
 #include "stratum/render/atmosphere_renderer.hpp"
+#include "stratum/rhi/vk_barriers.hpp"
 #include "stratum_shaders.hpp"
 
 #include <algorithm>
@@ -977,12 +978,16 @@ void AtmosphereRenderer::record_all(VkCommandBuffer cmd, uint32_t slot) {
                         (kCloudBaseNoiseSize + 3u) / 4u,
                         (kCloudBaseNoiseSize + 3u) / 4u);
 
+        rhi::cmd_compute_write_barrier(vk, cmd);
+
         CloudPush pc1{1u, 0u, 0u, 0u};
         vk.cmd_push_constants(cmd, noise_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc1), &pc1);
         vk.cmd_dispatch(cmd,
                         (kCloudDetailNoiseSize + 3u) / 4u,
                         (kCloudDetailNoiseSize + 3u) / 4u,
                         (kCloudDetailNoiseSize + 3u) / 4u);
+
+        rhi::cmd_compute_write_barrier(vk, cmd);
 
         CloudPush pc2{2u, 0u, 0u, 0u};
         vk.cmd_push_constants(cmd, noise_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(pc2), &pc2);
@@ -1065,6 +1070,8 @@ void AtmosphereRenderer::record_all(VkCommandBuffer cmd, uint32_t slot) {
         vk.cmd_push_constants(cmd, cloud_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
                               0u, sizeof(pc_march), &pc_march);
         vk.cmd_dispatch(cmd, (half_width_ + 7u) / 8u, (half_height_ + 7u) / 8u, 1u);
+
+        rhi::cmd_compute_write_barrier(vk, cmd);
 
         CloudPush pc_shadow{1u, 0u, 0u, 0u};
         vk.cmd_push_constants(cmd, cloud_pipe_layout_, VK_SHADER_STAGE_COMPUTE_BIT,

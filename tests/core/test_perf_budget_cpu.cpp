@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -79,9 +80,10 @@ double percentile_sorted(const std::vector<double>& sorted, double p) noexcept {
     return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
 }
 
-core::PerfBudgetSample measure_live_game_cpu_sample(const std::filesystem::path& scene_path,
-                                                    std::string_view game_scene_name,
-                                                    uint32_t frames) {
+// Times simulation steps only and draws nothing: input for the evaluator, not a rendering check.
+core::PerfBudgetSample measure_live_game_simulation_sample(const std::filesystem::path& scene_path,
+                                                           std::string_view game_scene_name,
+                                                           uint32_t frames) {
     core::PerfBudgetSample sample{};
     sample.scene = std::string(game_scene_name);
     {
@@ -166,6 +168,23 @@ core::PerfBudgetSample measure_live_game_cpu_sample(const std::filesystem::path&
     return sample;
 }
 
+class ScopedHostTimeScale {
+public:
+    explicit ScopedHostTimeScale(const char* value) { set(value); }
+    ~ScopedHostTimeScale() { set(""); }
+    ScopedHostTimeScale(const ScopedHostTimeScale&) = delete;
+    ScopedHostTimeScale& operator=(const ScopedHostTimeScale&) = delete;
+
+private:
+    static void set(const char* value) {
+#if defined(_WIN32)
+        (void)::_putenv_s("STRATUM_PERF_HOST_TIME_SCALE", value);
+#else
+        (void)::setenv("STRATUM_PERF_HOST_TIME_SCALE", value, 1);
+#endif
+    }
+};
+
 } // namespace
 
 STRATUM_TEST(perf_budget_shipped_profiles_load_and_match_hardware) {
@@ -176,6 +195,11 @@ STRATUM_TEST(perf_budget_shipped_profiles_load_and_match_hardware) {
 
     const auto& profiles = *profiles_res;
     STRATUM_EXPECT_TRUE(profiles.size() >= 4u);
+
+    // A slow host may only relax software rendering, never a real GPU's budgets
+    for (const core::PerfBudgetProfile& p : profiles) {
+        STRATUM_EXPECT_NEAR(p.max_host_time_scale, p.profile_id == "software_cpu" ? 4.0 : 1.0, 1e-9);
+    }
 
     // 1. GPU0 NVIDIA RTX PRO 4500 Blackwell (Vulkan exact PCI match)
     {
@@ -418,6 +442,7 @@ STRATUM_TEST(perf_budget_strict_violation_detection_all_metrics) {
     core::PerfBudgetSample good{};
     good.scene = "dense";
     good.measured_frames = 300u;
+    good.measured_gpu_frames = 298u;
     good.avg_frame_ms = 0.41;
     good.p50_frame_ms = 0.40;
     good.p95_frame_ms = 0.42;
@@ -499,6 +524,41 @@ STRATUM_TEST(perf_budget_strict_violation_detection_all_metrics) {
     expect_single_fail("p99_frame_ms", [](auto& s) { s.p99_frame_ms = std::numeric_limits<double>::infinity(); });
     expect_single_fail("peak_vram_mib", [](auto& s) { s.peak_vram_mib = -1.0; });
 
+    // Host scaling needs a profile that allows it, is capped by that profile and never touches memory
+    {
+        core::PerfBudgetProfile shared_host = *prof_res;
+        shared_host.max_host_time_scale = 4.0;
+        core::PerfBudgetSample slow = good;
+        slow.avg_frame_ms = 1.80;
+        slow.p50_frame_ms = 1.70;
+        slow.p95_frame_ms = 2.10;
+        slow.p99_frame_ms = 2.50;
+        core::PerfBudgetSample slow_and_fat = slow;
+        slow_and_fat.peak_ram_mib = 405.0;
+        const std::array<core::PerfBudgetSample, 1> slow_samples{slow};
+        const std::array<core::PerfBudgetSample, 1> fat_samples{slow_and_fat};
+        core::PerfBudgetSample slow_gpu = slow;
+        slow_gpu.avg_gpu_ms = 0.51;
+        const std::array<core::PerfBudgetSample, 1> gpu_samples{slow_gpu};
+        auto scale_for = [&](const char* value, const core::PerfBudgetProfile& p) {
+            const ScopedHostTimeScale env(value);
+            return core::evaluate_perf_budget(hw, p, slow_samples);
+        };
+        STRATUM_EXPECT_NEAR(scale_for("3", shared_host).applied_time_scale, 3.0, 1e-9);
+        STRATUM_EXPECT_TRUE(scale_for("3", shared_host).passed);
+        STRATUM_EXPECT_NEAR(scale_for("50", shared_host).applied_time_scale, 4.0, 1e-9);
+        STRATUM_EXPECT_FALSE(scale_for("3", *prof_res).passed);
+        for (const char* bad : {"0.1", "-3", "nan", "inf", "3x", "fast"}) {
+            STRATUM_EXPECT_NEAR(scale_for(bad, shared_host).applied_time_scale, 1.0, 1e-9);
+            STRATUM_EXPECT_FALSE(scale_for(bad, shared_host).passed);
+        }
+        const ScopedHostTimeScale env("3");
+        STRATUM_EXPECT_FALSE(core::evaluate_perf_budget(hw, shared_host, fat_samples).passed);
+        const auto gpu_rep = core::evaluate_perf_budget(hw, shared_host, gpu_samples);
+        STRATUM_EXPECT_EQ(gpu_rep.checks_failed, 1u);
+        STRATUM_EXPECT_TRUE(!gpu_rep.violations.empty() && gpu_rep.violations[0].metric == "avg_gpu_ms");
+    }
+
     // 4. Debug time scaling applies ONLY to time metrics, NEVER to RAM/VRAM/leaks!
     {
         core::HardwareFingerprint dbg_hw = hw;
@@ -546,6 +606,187 @@ STRATUM_TEST(perf_budget_strict_violation_detection_all_metrics) {
         const auto r3 = core::evaluate_perf_budgets(other_hw, one_prof, s_ok);
         STRATUM_EXPECT_FALSE(r3.passed);
         STRATUM_EXPECT_EQ(r3.violations[0].metric, std::string("no_matching_profile"));
+    }
+
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+STRATUM_TEST(perf_budget_rejects_missing_and_insufficient_measurements) {
+    auto prof_res = core::parse_perf_budget_profile_json(R"({
+        "profile_id": "sample_count_gate",
+        "match": { "is_generic_fallback": true },
+        "scenes": [
+            {
+                "scene": "cpu_only",
+                "max_avg_frame_ms": 50.0,
+                "max_p50_frame_ms": 50.0,
+                "max_p95_frame_ms": 60.0,
+                "max_p99_frame_ms": 70.0,
+                "max_cpu_frame_ms": 50.0,
+                "max_peak_ram_mib": 1024.0,
+                "max_peak_vram_mib": 64.0,
+                "max_draw_calls": 1000,
+                "require_zero_live_bytes": true
+            },
+            {
+                "scene": "gpu",
+                "max_avg_frame_ms": 50.0,
+                "max_gpu_frame_ms": 10.0,
+                "max_p99_gpu_ms": 12.0
+            },
+            {
+                "scene": "strict",
+                "min_measured_frames": 240,
+                "max_avg_frame_ms": 50.0
+            }
+        ]
+    })");
+    STRATUM_EXPECT_TRUE(prof_res.has_value());
+    if (!prof_res) return;
+    const core::HardwareFingerprint hw{0u, 0u, "Sample Count Gate", "software", "x86_64", "Release"};
+
+    auto evaluate = [&](const core::PerfBudgetSample& s) {
+        const std::array<core::PerfBudgetSample, 1> samples{s};
+        return core::evaluate_perf_budget(hw, *prof_res, samples);
+    };
+    auto has_violation = [](const core::PerfBudgetReport& rep, std::string_view metric) {
+        return std::any_of(rep.violations.begin(), rep.violations.end(),
+                           [&](const core::PerfBudgetMetricCheck& v) { return v.metric == metric; });
+    };
+    auto has_check = [](const core::PerfBudgetReport& rep, std::string_view metric) {
+        return !rep.scenes.empty() &&
+               std::any_of(rep.scenes[0].checks.begin(), rep.scenes[0].checks.end(),
+                           [&](const core::PerfBudgetMetricCheck& c) { return c.metric == metric; });
+    };
+
+    core::PerfBudgetSample cpu{};
+    cpu.scene = "cpu_only";
+    cpu.measured_frames = core::kMinPerfBudgetMeasuredFrames;
+    cpu.avg_frame_ms = cpu.p50_frame_ms = cpu.p95_frame_ms = cpu.p99_frame_ms = 5.0;
+    cpu.avg_cpu_ms = 5.0;
+    cpu.peak_ram_mib = 100.0;
+
+    // 1. Exactly the minimum is accepted, and the count itself is reported as a check.
+    {
+        const auto rep = evaluate(cpu);
+        STRATUM_EXPECT_TRUE(rep.passed);
+        STRATUM_EXPECT_TRUE(has_check(rep, "measured_frames"));
+        STRATUM_EXPECT_NEAR(rep.min_headroom_pct, 90.0, 0.25); // 5 of 50 ms; sample count is not headroom
+    }
+
+    // 2. The reported false positive: a run that measured nothing must never pass.
+    {
+        core::PerfBudgetSample none{};
+        none.scene = "cpu_only";
+        none.peak_ram_mib = 100.0;
+        const auto rep = evaluate(none);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_TRUE(has_violation(rep, "measured_frames"));
+        STRATUM_EXPECT_FALSE(rep.error_reason.empty());
+        STRATUM_EXPECT_TRUE(rep.min_headroom_pct <= -99.0);
+        // Timings with no samples behind them are not reported as passing checks...
+        STRATUM_EXPECT_FALSE(has_check(rep, "avg_frame_ms"));
+        STRATUM_EXPECT_FALSE(has_check(rep, "p99_frame_ms"));
+        // ...while measurements that do not depend on frame samples still are.
+        STRATUM_EXPECT_TRUE(has_check(rep, "peak_ram_mib"));
+        STRATUM_EXPECT_TRUE(has_check(rep, "live_bytes_after_teardown"));
+
+        const std::string summary = core::format_perf_budget_report_summary(rep);
+        STRATUM_EXPECT_TRUE(summary.find("Gate: FAIL") != std::string::npos);
+        STRATUM_EXPECT_TRUE(summary.find("cpu_only.measured_frames actual=0 < required=30") != std::string::npos);
+
+        auto j = scene::parse_json(core::format_perf_budget_report_json(rep));
+        STRATUM_EXPECT_TRUE(j.has_value());
+        if (j) {
+            const auto* scenes = j->find("scenes");
+            STRATUM_EXPECT_TRUE(scenes && scenes->is_array() && scenes->array_val.size() == 1u);
+            if (scenes && scenes->is_array() && !scenes->array_val.empty()) {
+                const auto* mf = scenes->array_val[0].find("measured_frames");
+                const auto* rq = scenes->array_val[0].find("min_measured_frames");
+                STRATUM_EXPECT_TRUE(mf && mf->is_number() && mf->number_val == 0.0);
+                STRATUM_EXPECT_TRUE(rq && rq->is_number() && rq->number_val == 30.0);
+            }
+        }
+    }
+
+    // 3. One frame short of the minimum fails even with plausible timings.
+    {
+        core::PerfBudgetSample few = cpu;
+        few.measured_frames = core::kMinPerfBudgetMeasuredFrames - 1u;
+        const auto rep = evaluate(few);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_EQ(rep.violations.size(), 1u);
+        STRATUM_EXPECT_TRUE(has_violation(rep, "measured_frames"));
+    }
+
+    // 4. A claimed frame count with a zero timing is an unmeasured metric, not 100% headroom.
+    {
+        core::PerfBudgetSample hollow = cpu;
+        hollow.p95_frame_ms = 0.0;
+        const auto rep = evaluate(hollow);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_EQ(rep.violations.size(), 1u);
+        STRATUM_EXPECT_TRUE(has_violation(rep, "p95_frame_ms"));
+        STRATUM_EXPECT_TRUE(core::format_perf_budget_report_summary(rep).find("cpu_only.p95_frame_ms was not measured") !=
+                            std::string::npos);
+
+        core::PerfBudgetSample no_ram = cpu;
+        no_ram.peak_ram_mib = 0.0;
+        STRATUM_EXPECT_TRUE(has_violation(evaluate(no_ram), "peak_ram_mib"));
+    }
+
+    // 5. GPU limits need GPU samples: CPU frames alone cannot satisfy them.
+    {
+        core::PerfBudgetSample gpu{};
+        gpu.scene = "gpu";
+        gpu.measured_frames = 120u;
+        gpu.avg_frame_ms = 5.0;
+        const auto missing = evaluate(gpu);
+        STRATUM_EXPECT_FALSE(missing.passed);
+        STRATUM_EXPECT_EQ(missing.violations.size(), 1u);
+        STRATUM_EXPECT_TRUE(has_violation(missing, "measured_gpu_frames"));
+        STRATUM_EXPECT_FALSE(has_check(missing, "avg_gpu_ms"));
+
+        gpu.measured_gpu_frames = 118u;
+        gpu.avg_gpu_ms = 3.0;
+        gpu.p99_gpu_ms = 4.0;
+        STRATUM_EXPECT_TRUE(evaluate(gpu).passed);
+
+        gpu.p99_gpu_ms = 0.0;
+        STRATUM_EXPECT_TRUE(has_violation(evaluate(gpu), "p99_gpu_ms"));
+        // A profile without GPU limits does not demand GPU samples.
+        STRATUM_EXPECT_FALSE(has_check(evaluate(cpu), "measured_gpu_frames"));
+    }
+
+    // 6. A scene may demand more samples than the engine floor, never fewer.
+    {
+        core::PerfBudgetSample strict{};
+        strict.scene = "strict";
+        strict.avg_frame_ms = 5.0;
+        strict.measured_frames = 239u;
+        STRATUM_EXPECT_FALSE(evaluate(strict).passed);
+        strict.measured_frames = 240u;
+        STRATUM_EXPECT_TRUE(evaluate(strict).passed);
+
+        for (const char* too_low : {"0", "1", "29"}) {
+            const std::string json = std::string(R"({"profile_id":"lax","match":{"is_generic_fallback":true},)") +
+                R"("scenes":{"*":{"max_avg_frame_ms":50.0,"min_measured_frames":)" + too_low + "}}}";
+            STRATUM_EXPECT_FALSE(core::parse_perf_budget_profile_json(json).has_value());
+        }
+    }
+
+    // 7. One unmeasured scene fails the suite even when another scene is healthy.
+    {
+        core::PerfBudgetSample none{};
+        none.scene = "strict";
+        const std::array<core::PerfBudgetSample, 2> samples{cpu, none};
+        const auto rep = core::evaluate_perf_budget(hw, *prof_res, samples);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_EQ(rep.scenes.size(), 2u);
+        if (rep.scenes.size() == 2u) {
+            STRATUM_EXPECT_TRUE(rep.scenes[0].passed);
+            STRATUM_EXPECT_FALSE(rep.scenes[1].passed);
+        }
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
@@ -664,12 +905,12 @@ STRATUM_TEST(perf_budget_live_aether_citadel_and_solaris_vanguard_and_mcp_profil
 
     // 1. Live Aether Citadel & Solaris Vanguard CPU frame-budget evaluation
     const core::PerfBudgetSample aether_sample =
-        measure_live_game_cpu_sample(aether_scene, "aether_citadel", 20u);
+        measure_live_game_simulation_sample(aether_scene, "aether_citadel", 60u);
     const core::PerfBudgetSample solaris_sample =
-        measure_live_game_cpu_sample(solaris_scene, "solaris_vanguard", 20u);
+        measure_live_game_simulation_sample(solaris_scene, "solaris_vanguard", 60u);
 
-    STRATUM_EXPECT_EQ(aether_sample.measured_frames, 20u);
-    STRATUM_EXPECT_EQ(solaris_sample.measured_frames, 20u);
+    STRATUM_EXPECT_EQ(aether_sample.measured_frames, 60u);
+    STRATUM_EXPECT_EQ(solaris_sample.measured_frames, 60u);
     STRATUM_EXPECT_EQ(aether_sample.live_bytes_after_teardown, 0ULL);
     STRATUM_EXPECT_EQ(solaris_sample.live_bytes_after_teardown, 0ULL);
 
@@ -734,7 +975,7 @@ STRATUM_TEST(perf_budget_live_aether_citadel_and_solaris_vanguard_and_mcp_profil
         STRATUM_EXPECT_EQ(defs.size(), 43u);
 
         scene::JsonValue args = scene::JsonValue::make_object();
-        args.set("frames", 4u);
+        args.set("frames", core::kMinPerfBudgetMeasuredFrames);
         args.set("include_gpu", false);
         args.set("budget_scene", "aether_citadel");
         args.set("budget_dir", bdir.string());
@@ -749,7 +990,11 @@ STRATUM_TEST(perf_budget_live_aether_citadel_and_solaris_vanguard_and_mcp_profil
                 const auto* mp = hb->find("matched_profile");
                 const auto* headroom = hb->find("min_headroom_pct");
                 STRATUM_EXPECT_TRUE(avail && avail->is_bool() && avail->bool_val);
-                STRATUM_EXPECT_TRUE(passed && passed->is_bool() && passed->bool_val);
+                // The CPU-only capture draws nothing, so it can match a profile but never pass it.
+                STRATUM_EXPECT_TRUE(passed && passed->is_bool() && !passed->bool_val);
+                const auto* reason = hb->find("reason");
+                STRATUM_EXPECT_TRUE(reason && reason->is_string() &&
+                                    reason->string_val.find("rendered no frames") != std::string::npos);
                 STRATUM_EXPECT_TRUE(headroom && headroom->is_number());
                 STRATUM_EXPECT_TRUE(mp && mp->is_object());
                 if (mp && mp->is_object()) {
@@ -778,6 +1023,26 @@ STRATUM_TEST(perf_budget_live_aether_citadel_and_solaris_vanguard_and_mcp_profil
             if (hb && hb->is_object()) {
                 const auto* passed = hb->find("passed");
                 STRATUM_EXPECT_TRUE(passed && passed->is_bool() && !passed->bool_val);
+                // measured_frames fails on this path too, so name the RAM violation explicitly.
+                bool ram_violation = false;
+                bool leak_check_listed = false;
+                const auto* scenes = hb->find("scenes");
+                STRATUM_EXPECT_TRUE(scenes && scenes->is_array() && scenes->array_val.size() == 1u);
+                if (scenes && scenes->is_array() && !scenes->array_val.empty()) {
+                    const auto* checks = scenes->array_val[0].find("checks");
+                    STRATUM_EXPECT_TRUE(checks && checks->is_array());
+                    if (checks && checks->is_array()) {
+                        for (const auto& check : checks->array_val) {
+                            const auto* metric = check.find("metric");
+                            const auto* ok = check.find("passed");
+                            if (!metric || !ok) continue;
+                            ram_violation |= metric->string_val == "peak_ram_mib" && !ok->bool_val;
+                            leak_check_listed |= metric->string_val == "live_bytes_after_teardown";
+                        }
+                    }
+                }
+                STRATUM_EXPECT_TRUE(ram_violation);
+                STRATUM_EXPECT_FALSE(leak_check_listed); // the session is still alive, so nothing was measured
             }
         }
 

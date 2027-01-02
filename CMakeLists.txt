@@ -53,7 +53,8 @@ if(STRATUM_HEADLESS_CPU_ONLY)
 endif()
 
 if(MSVC)
-    add_compile_options(/W4 /wd4324 /permissive- /utf-8 /EHsc /Zc:__cplusplus /fp:precise)
+    # /bigobj: some template-heavy files need more sections than the default object format allows
+    add_compile_options(/W4 /wd4324 /bigobj /permissive- /utf-8 /EHsc /Zc:__cplusplus /fp:precise)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
     if(STRATUM_WERROR)
         add_compile_options(/WX)

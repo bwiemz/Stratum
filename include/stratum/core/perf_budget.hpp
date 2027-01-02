@@ -11,6 +11,10 @@
 
 namespace stratum::core {
 
+// Fewest measured frames that can support a pass/fail performance verdict. Below this, P95/P99 are
+// decided by one or two frames, and a run that measured nothing would otherwise read as 0 ms.
+inline constexpr uint32_t kMinPerfBudgetMeasuredFrames = 30u;
+
 // ============================================================================
 // Hardware-Specific Performance Regression Budgets (Pure-CPU / stratum_core)
 // Zero Vulkan / SDL3 / OpenGL / stratum_scene dependencies.
@@ -89,6 +93,10 @@ struct ScenePerfBudget {
     double max_peak_vram_mib = 0.0;
     uint32_t max_draw_calls = 0u;
 
+    // Samples required before any result for this scene can pass. A profile may raise this above
+    // kMinPerfBudgetMeasuredFrames but never lower it.
+    uint32_t min_measured_frames = kMinPerfBudgetMeasuredFrames;
+
     // Strict zero-leak teardown gate (MemoryTracker::total_live_bytes() == 0)
     bool require_zero_live_bytes = true;
 
@@ -102,6 +110,9 @@ struct PerfBudgetProfile {
     std::string description;
     std::string source_path;
     double debug_time_scale = 1.0; // Multiplier applied to time budgets only on Debug builds when > 1.0
+    // Largest STRATUM_PERF_HOST_TIME_SCALE this profile accepts. That variable lets a slow shared CI host relax
+    // time budgets; reports show the applied scale. 1.0 (the default) ignores the variable.
+    double max_host_time_scale = 1.0;
     std::vector<PerfBudgetMatcher> matchers;
     std::vector<ScenePerfBudget> scenes;
 
@@ -110,7 +121,8 @@ struct PerfBudgetProfile {
 
 struct PerfBudgetSample {
     std::string scene;
-    uint32_t measured_frames = 0u;
+    uint32_t measured_frames = 0u;     // Frames whose wall time was actually recorded (not frames requested)
+    uint32_t measured_gpu_frames = 0u; // Frames with a resolved GPU timestamp; required by GPU time limits
 
     double avg_frame_ms = 0.0;
     double p50_frame_ms = 0.0;
@@ -131,11 +143,22 @@ struct PerfBudgetSample {
     double peak_vram_mib = 0.0;
     uint32_t draw_calls = 0u;
     uint64_t live_bytes_after_teardown = 0ULL;
+    // false while the workload is still running: the leak check is left out, not reported as passed
+    bool teardown_measured = true;
 };
+
+enum class PerfBudgetCheckKind : uint8_t {
+    UpperLimit = 0,      // actual must not exceed limit
+    MinimumRequired = 1, // actual must reach limit (sample counts)
+    Unmeasured = 2,      // a limit is configured but the metric was never measured; always a failure
+};
+
+[[nodiscard]] std::string_view to_string(PerfBudgetCheckKind kind) noexcept;
 
 struct PerfBudgetMetricCheck {
     std::string scene;
     std::string metric;
+    PerfBudgetCheckKind kind = PerfBudgetCheckKind::UpperLimit;
     double actual = 0.0;
     double limit = 0.0;
     double headroom_pct = 0.0; // Positive = under budget, negative = over budget
@@ -155,6 +178,9 @@ struct PerfBudgetMatchResult {
 struct PerfBudgetSceneResult {
     std::string scene;
     std::string matched_budget_scene;
+    uint32_t measured_frames = 0u;
+    uint32_t measured_gpu_frames = 0u;
+    uint32_t min_measured_frames = 0u;
     bool passed = true;
     double min_headroom_pct = 0.0;
     std::vector<PerfBudgetMetricCheck> checks;

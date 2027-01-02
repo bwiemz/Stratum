@@ -57,6 +57,16 @@ endif()
 if(WIN32)
     target_compile_definitions(stratum_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(stratum_core PUBLIC psapi)
+    # Give programs the 8 MiB stack they have on Linux. The Windows default is 1 MiB, and a debug build needs about
+    # that much to parse a file with the deepest nesting the parsers accept.
+    if(MSVC)
+        set(_stratum_stack_option "/STACK:8388608")
+    else()
+        set(_stratum_stack_option "-Wl,--stack,8388608")
+    endif()
+    target_link_options(stratum_core INTERFACE
+        "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:${_stratum_stack_option}>"
+    )
 else()
     target_link_libraries(stratum_core PUBLIC pthread dl m)
 endif()

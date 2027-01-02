@@ -45,6 +45,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -831,7 +832,7 @@ STRATUM_TEST(stratum_bench_nextgen_meets_targets_and_clean_teardown) {
 
         const auto* clean = parsed->find("all_teardowns_clean");
         STRATUM_EXPECT_TRUE(clean && clean->is_bool() && clean->bool_val);
-        if (!is_software_vk || require_hw) {
+        if ((!is_software_vk || require_hw) && !stratum::test::kAsanCompiledIn) { // includes the memory target
             const auto* met = parsed->find("all_targets_met");
             STRATUM_EXPECT_TRUE(met && met->is_bool() && met->bool_val);
         }
@@ -844,7 +845,8 @@ STRATUM_TEST(stratum_bench_nextgen_meets_targets_and_clean_teardown) {
             STRATUM_EXPECT_TRUE(avg_ms && avg_ms->is_number() && avg_ms->number_val > 0.0);
             const auto* cmp = scenes->array_val[0].find("comparison");
             const auto* mem_ok = (cmp && cmp->is_object()) ? cmp->find("passes_memory_target") : nullptr;
-            STRATUM_EXPECT_TRUE(mem_ok && mem_ok->is_bool() && mem_ok->bool_val);
+            // The address sanitizer multiplies process memory, so the target only applies to normal builds.
+            STRATUM_EXPECT_TRUE(mem_ok && mem_ok->is_bool() && (mem_ok->bool_val || stratum::test::kAsanCompiledIn));
         }
     }
 }
@@ -2705,25 +2707,55 @@ scene "Rank4ReplayCLI" {
         STRATUM_EXPECT_EQ(run_process({
             STRATUM_CLI_BIN, "bench",
             "--scene", "empty",
-            "--frames", "12", "--warmup", "4",
+            "--frames", "120", "--warmup", "4",
             "--width", "320", "--height", "240",
             "--save-baseline", baseline_path.string()
         }, {}, &save_out), 0);
         STRATUM_EXPECT_TRUE(fs::exists(baseline_path));
         STRATUM_EXPECT_TRUE(save_out.find("CLEAN (0 live bytes)") != std::string::npos);
 
-        // Passing run against saved baseline (generous ratio to tolerate CI load jitter)
+        // Passing run against saved baseline. An empty frame takes about 0.03 ms, so one preempted frame dominates
+        // a short run; 120 frames and a generous ratio keep scheduler noise out of the verdict.
         std::string pass_out;
         STRATUM_EXPECT_EQ(run_process({
             STRATUM_CLI_BIN, "bench",
             "--scene", "empty",
-            "--frames", "12", "--warmup", "4",
+            "--frames", "120", "--warmup", "4",
             "--width", "320", "--height", "240",
             "--baseline", baseline_path.string(),
             "--max-frame-ratio", "4.0",
             "--max-mem-ratio", "2.0"
         }, {}, &pass_out), 0);
         STRATUM_EXPECT_TRUE(pass_out.find("Performance Regression Gate: PASS") != std::string::npos);
+        if (pass_out.find("Performance Regression Gate: PASS") == std::string::npos) {
+            std::fprintf(stderr, "Regression gate output:\n%s\n", pass_out.c_str());
+        }
+
+        // Too few frames must fail both the comparison and saving a baseline, however good the timings look.
+        std::string few_out;
+        STRATUM_EXPECT_NE(run_process({
+            STRATUM_CLI_BIN, "bench",
+            "--scene", "empty",
+            "--frames", "12", "--warmup", "4",
+            "--width", "320", "--height", "240",
+            "--baseline", baseline_path.string(),
+            "--max-frame-ratio", "1000.0",
+            "--max-mem-ratio", "1000.0"
+        }, {}, &few_out), 0);
+        STRATUM_EXPECT_TRUE(few_out.find("measured_frames actual=12 < required=30") != std::string::npos);
+        const fs::path few_path = tmp.path / "few_frames_baseline.json";
+        STRATUM_EXPECT_NE(run_process({
+            STRATUM_BENCH_BIN,
+            "--scene", "empty",
+            "--frames", "12", "--warmup", "4",
+            "--width", "320", "--height", "240",
+            "--save-baseline", few_path.string()
+        }), 0);
+        STRATUM_EXPECT_FALSE(fs::exists(few_path));
+
+        // An empty path (an unset shell variable) must not switch the comparison off.
+        STRATUM_EXPECT_EQ(run_process({STRATUM_CLI_BIN, "bench", "--scene", "empty", "--baseline", ""}), 2);
+        STRATUM_EXPECT_EQ(run_process({STRATUM_CLI_BIN, "bench", "--scene", "empty", "--save-baseline", ""}), 2);
 
         // Failing run against an impossible tight budget (both `stratum_bench` and `stratum bench`)
         write_file_text(impossible_path, R"({
@@ -2744,13 +2776,27 @@ scene "Rank4ReplayCLI" {
         STRATUM_EXPECT_NE(run_process({
             STRATUM_BENCH_BIN,
             "--scene", "empty",
-            "--frames", "10", "--warmup", "2",
+            "--frames", "30", "--warmup", "2",
             "--width", "320", "--height", "240",
             "--baseline", impossible_path.string(),
             "--max-frame-ratio", "1.0",
             "--max-mem-ratio", "1.0"
         }, {}, &fail_out), 0);
         STRATUM_EXPECT_TRUE(fail_out.find("Performance Regression Gate: FAIL") != std::string::npos);
+        STRATUM_EXPECT_TRUE(fail_out.find("empty.avg_frame_ms actual=") != std::string::npos);
+
+        // With one path for both options the run is judged against the old file, and a failed run leaves it alone.
+        const std::string impossible_before = read_file_text(impossible_path);
+        for (const char* bin : {STRATUM_BENCH_BIN, STRATUM_CLI_BIN}) {
+            std::vector<std::string> args{bin};
+            if (std::string_view(bin) == STRATUM_CLI_BIN) args.push_back("bench");
+            args.insert(args.end(), {
+                "--scene", "empty", "--frames", "30", "--warmup", "2", "--width", "320", "--height", "240",
+                "--baseline", impossible_path.string(), "--save-baseline", impossible_path.string()
+            });
+            STRATUM_EXPECT_NE(run_process(args), 0);
+            STRATUM_EXPECT_TRUE(read_file_text(impossible_path) == impossible_before);
+        }
     }
 
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
@@ -8775,10 +8821,11 @@ STRATUM_TEST(chained_final_aether_citadel_standalone_external_game_e2e) {
                 STRATUM_EXPECT_TRUE(avg_ms && avg_ms->is_number() && avg_ms->number_val > 0.0);
                 const auto* cmp = scenes->array_val[0].find("comparison");
                 const auto* mem_ok = (cmp && cmp->is_object()) ? cmp->find("passes_memory_target") : nullptr;
-                STRATUM_EXPECT_TRUE(mem_ok && mem_ok->is_bool() && mem_ok->bool_val);
+                // The address sanitizer multiplies process memory, so the target only applies to normal builds.
+                STRATUM_EXPECT_TRUE(mem_ok && mem_ok->is_bool() && (mem_ok->bool_val || stratum::test::kAsanCompiledIn));
             }
 
-            if (!is_software_vk || require_hw) {
+            if ((!is_software_vk || require_hw) && !stratum::test::kAsanCompiledIn) { // includes the memory target
                 const auto* met = parsed_bench->find("all_targets_met");
                 STRATUM_EXPECT_TRUE(met && met->is_bool() && met->bool_val);
                 STRATUM_EXPECT_TRUE(bench_out.find("PASS") != std::string::npos);
@@ -11471,6 +11518,16 @@ scene "CliFixedDt120" {
         }
         STRATUM_EXPECT_TRUE(fs::exists(aether_bin));
         if (fs::exists(aether_bin)) {
+            // The seven full runs below draw 1,980 frames and compare simulation hashes, which do not depend on the
+            // image size. A software GPU needs about 17 minutes for them at the default 1280x720.
+            const std::vector<std::string> small_image = is_software_vulkan_env()
+                ? std::vector<std::string>{"--width", "160", "--height", "90"}
+                : std::vector<std::string>{};
+            const auto run_citadel = [&](std::vector<std::string> args, std::string* out) {
+                args.insert(args.begin(), aether_bin.string());
+                args.insert(args.end(), small_image.begin(), small_image.end());
+                return run_process(args, tmp.path, out);
+            };
             // 2a. Rank 2 exact fixed-tick execution: live 30 FPS + --verify-save-reload MUST hit
             //     strictly 180 ticks (never 181), AND --sim-ticks 179 --fps 30 MUST hit strictly 179 ticks!
             {
@@ -11512,12 +11569,11 @@ scene "CliFixedDt120" {
             }
             const fs::path ac_replay = tmp.path / "aether_full.streplay";
             std::string rec_out;
-            const int rrc = run_process({
-                aether_bin.string(),
+            const int rrc = run_citadel({
                 "--headless",
                 "--replay-out", ac_replay.string(),
                 "--verify-completion"
-            }, tmp.path, &rec_out);
+            }, &rec_out);
             if (rrc != 0) {
                 std::fprintf(stderr, "AetherCitadel replay-out failed (rc=%d):\n%s\n", rrc, rec_out.c_str());
             }
@@ -11526,15 +11582,14 @@ scene "CliFixedDt120" {
 
             for (const char* fps_str : {"30", "120"}) {
                 std::string pb_out;
-                const int prc = run_process({
-                    aether_bin.string(),
+                const int prc = run_citadel({
                     "--headless",
                     "--replay-in", ac_replay.string(),
                     "--fps", fps_str,
                     "--verify-save-reload",
                     "--verify-pause-menu",
                     "--verify-completion"
-                }, tmp.path, &pb_out);
+                }, &pb_out);
                 if (prc != 0) {
                     std::fprintf(stderr, "AetherCitadel replay-in (%s fps) failed (rc=%d):\n%s\n",
                                  fps_str, prc, pb_out.c_str());
@@ -11551,14 +11606,13 @@ scene "CliFixedDt120" {
             // 3. Bug 1 regression: AetherCitadel --p3-all replay at 60 FPS replayed at 30/120/240 FPS bit-exact!
             const fs::path ac_p3_replay = tmp.path / "aether_p3_60.streplay";
             std::string p3_rec_out;
-            const int p3_rrc = run_process({
-                aether_bin.string(),
+            const int p3_rrc = run_citadel({
                 "--headless",
                 "--p3-all",
                 "--fps", "60",
                 "--replay-out", ac_p3_replay.string(),
                 "--verify-completion"
-            }, tmp.path, &p3_rec_out);
+            }, &p3_rec_out);
             if (p3_rrc != 0) {
                 std::fprintf(stderr, "AetherCitadel --p3-all replay-out failed (rc=%d):\n%s\n",
                              p3_rrc, p3_rec_out.c_str());
@@ -11568,14 +11622,13 @@ scene "CliFixedDt120" {
 
             for (const char* fps_str : {"30", "120", "240"}) {
                 std::string p3_pb_out;
-                const int p3_prc = run_process({
-                    aether_bin.string(),
+                const int p3_prc = run_citadel({
                     "--headless",
                     "--p3-all",
                     "--fps", fps_str,
                     "--replay-in", ac_p3_replay.string(),
                     "--verify-completion"
-                }, tmp.path, &p3_pb_out);
+                }, &p3_pb_out);
                 if (p3_prc != 0) {
                     std::fprintf(stderr, "AetherCitadel --p3-all replay-in (%s fps) failed (rc=%d):\n%s\n",
                                  fps_str, p3_prc, p3_pb_out.c_str());
@@ -12575,8 +12628,29 @@ scene "All15Det2Scene" {
 }
 
 STRATUM_TEST(rank7_hardware_perf_budget_and_honest_bench_separation) {
+    // Time budgets are for the engine alone. CI and strict local runs request the validation layer through these
+    // variables, and it takes most of the frame time of a small scene.
+    const std::vector<std::pair<std::string, std::string>> engine_only = {
+        {"STRATUM_REQUIRE_VK_VALIDATION", "0"},
+        {"STRATUM_VK_SYNC_VALIDATION", "0"},
+    };
     TempDir tmp("stratum_rank7_budget");
-    const fs::path budgets_dir = fs::path(STRATUM_SOURCE_DIR) / "benchmarks" / "budgets";
+    fs::path budgets_dir = fs::path(STRATUM_SOURCE_DIR) / "benchmarks" / "budgets";
+    if (stratum::test::kAsanCompiledIn) {
+        // The address sanitizer multiplies process memory. Raise that limit and keep all others.
+        const fs::path copies = tmp.path / "budgets";
+        fs::create_directories(copies);
+        constexpr std::string_view key = "\"max_peak_ram_mib\": ";
+        for (const auto& entry : fs::directory_iterator(budgets_dir)) {
+            std::string text = read_file_text(entry.path());
+            for (size_t at = text.find(key); at != std::string::npos; at = text.find(key, at + key.size())) {
+                const size_t value = at + key.size();
+                text.replace(value, text.find_first_of(",\n", value) - value, "4096.0");
+            }
+            write_file_text(copies / entry.path().filename(), text);
+        }
+        budgets_dir = copies;
+    }
     const fs::path bench_json = tmp.path / "bench_out.json";
     const fs::path budget_report_json = tmp.path / "budget_report.json";
     const fs::path impossible_budget = tmp.path / "impossible_budget.json";
@@ -12596,7 +12670,7 @@ STRATUM_TEST(rank7_hardware_perf_budget_and_honest_bench_separation) {
             "--budget-dir", budgets_dir.string(),
             "--json", bench_json.string(),
             "--write-report", budget_report_json.string()
-        }, {}, &out);
+        }, {}, &out, engine_only);
         if (rc != 0) {
             std::fprintf(stderr, "[rank7 diag] stratum_bench rc=%d output:\n%s\n", rc, out.c_str());
         }
@@ -12659,7 +12733,7 @@ STRATUM_TEST(rank7_hardware_perf_budget_and_honest_bench_separation) {
             "--height", "240",
             "--check-budget",
             "--budget-dir", budgets_dir.string()
-        }, {}, &out);
+        }, {}, &out, engine_only);
         if (rc != 0) {
             std::fprintf(stderr, "[rank7 diag] stratum cli bench rc=%d output:\n%s\n", rc, out.c_str());
         }
@@ -12678,7 +12752,7 @@ STRATUM_TEST(rank7_hardware_perf_budget_and_honest_bench_separation) {
             "--check-budget",
             "--budget-dir", budgets_dir.string(),
             "--json"
-        }, {}, &cli_json_out);
+        }, {}, &cli_json_out, engine_only);
         if (rc_cli_json != 0) {
             std::fprintf(stderr, "[rank7 diag] stratum cli bench --json rc=%d output:\n%s\n",
                          rc_cli_json, cli_json_out.c_str());
@@ -12706,7 +12780,7 @@ STRATUM_TEST(rank7_hardware_perf_budget_and_honest_bench_separation) {
             "--check-budget",
             "--budget-dir", budgets_dir.string(),
             "--json"
-        }, {}, &bin_json_out);
+        }, {}, &bin_json_out, engine_only);
         STRATUM_EXPECT_EQ(rc_bin_json, 0);
         auto bin_j = stratum::scene::parse_json(bin_json_out);
         STRATUM_EXPECT_TRUE(bin_j.has_value());
@@ -12734,30 +12808,31 @@ STRATUM_TEST(rank7_hardware_perf_budget_and_honest_bench_separation) {
         const int rc1 = run_process({
             STRATUM_BENCH_BIN,
             "--scene", "empty",
-            "--frames", "10",
-            "--warmup", "2",
+            "--frames", "40",
+            "--warmup", "4",
             "--width", "320",
             "--height", "240",
             "--check-budget",
             "--budget-file", impossible_budget.string()
-        }, {}, &fail_out);
+        }, {}, &fail_out, engine_only);
         STRATUM_EXPECT_NE(rc1, 0);
         STRATUM_EXPECT_TRUE(fail_out.find("Hardware Performance Regression Budget Gate: FAIL") != std::string::npos);
-        STRATUM_EXPECT_TRUE(fail_out.find("[VIOLATION]") != std::string::npos);
+        STRATUM_EXPECT_TRUE(fail_out.find("[VIOLATION] empty.p99_frame_ms") != std::string::npos);
 
         std::string fail_cli_out;
         const int rc2 = run_process({
             STRATUM_CLI_BIN, "bench",
             "--scene", "empty",
-            "--frames", "10",
-            "--warmup", "2",
+            "--frames", "40",
+            "--warmup", "4",
             "--width", "320",
             "--height", "240",
             "--check-budget",
             "--budget-file", impossible_budget.string()
-        }, {}, &fail_cli_out);
+        }, {}, &fail_cli_out, engine_only);
         STRATUM_EXPECT_NE(rc2, 0);
         STRATUM_EXPECT_TRUE(fail_cli_out.find("Hardware Performance Regression Budget Gate: FAIL") != std::string::npos);
+        STRATUM_EXPECT_TRUE(fail_cli_out.find("[VIOLATION] empty.p99_frame_ms") != std::string::npos);
     }
 
     // 4. Strict negative: malformed & missing budget JSON MUST fail fast with non-zero exit + structured JSON in --json mode!

@@ -27,8 +27,9 @@ namespace stratum::test {
 
 // Numerically stable mean-centered Ordinary Least Squares slope in KiB per 1,000 frames
 // over (frame_index, bytes) pairs. Returns 0.0 when fewer than 2 distinct frame points exist.
+// `std_error`, when given, receives the slope's standard error in the same unit (0 with fewer than 3 points).
 [[nodiscard]] double compute_ols_slope_kb_per_1k_frames(
-    std::span<const std::pair<double, double>> frame_bytes_samples) noexcept;
+    std::span<const std::pair<double, double>> frame_bytes_samples, double* std_error = nullptr) noexcept;
 
 // Audits every alive entity's TransformComponent (pos/rot/scale/world_matrix),
 // RigidBodyDescComponent & PhysicsWorld body pose/velocities, CharacterControllerComponent,
@@ -127,6 +128,7 @@ struct SoakReport {
     double peak_rss_mb = 0.0;
     double rss_growth_mb = 0.0;
     double rss_slope_kb_per_1k_frames = 0.0;
+    double rss_slope_std_error_kb_per_1k = 0.0; // Uncertainty of the fitted slope; large for short runs
     double rss_driver_step_mb = 0.0;
     double rss_steady_growth_mb = 0.0;
     double rss_steady_slope_kb_per_1k_frames = 0.0;

@@ -612,6 +612,36 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_cpu_e2e) {
         }
     }
 
+    // Negative: a run that renders nothing past warm-up measured no performance, so the budget
+    // gate must fail the game instead of reporting 0 ms at 100% headroom.
+    {
+        const fs::path sparse_rep = work.path / "budget_without_samples.json";
+        std::string out;
+        auto rc = core::os_run_process(
+            pkg_exe,
+            {
+                "--headless", "--backend", "software",
+                "--width", "64", "--height", "64",
+                "--sim-ticks", "300", "--render-interval", "1000",
+                "--check-budget", "--budget-dir", budgets_copy.string(),
+                "--json-report", sparse_rep.string()
+            },
+            &out,
+            unrelated_cwd);
+        STRATUM_EXPECT_TRUE(rc.has_value() && *rc != 0);
+        STRATUM_EXPECT_TRUE(out.find("Budget Gate: FAIL") != std::string::npos);
+        STRATUM_EXPECT_TRUE(out.find("victory=true") != std::string::npos); // only the perf verdict fails
+        auto pj = scene::parse_json(read_text_file(sparse_rep));
+        STRATUM_EXPECT_TRUE(pj.has_value() && pj->is_object());
+        if (pj.has_value()) {
+            const auto* perf = pj->find("perf");
+            STRATUM_EXPECT_FALSE(json_bool(&(*pj), "passed"));
+            STRATUM_EXPECT_TRUE(perf && perf->is_object());
+            STRATUM_EXPECT_FALSE(json_bool(perf, "budget_passed"));
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(json_num(perf, "measured_frames")), 0ULL);
+        }
+    }
+
     // =========================================================================
     // STAGE 4: Rank 2 Exact Fixed-Tick Parity Across 30 / 60 / 120 FPS + Odd 179
     // =========================================================================

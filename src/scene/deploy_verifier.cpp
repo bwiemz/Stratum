@@ -1251,7 +1251,8 @@ bool is_standard_windows_system_dll(std::string_view dll_name) {
         "vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140d.dll", "vcruntime140_1d.dll",
         "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
         "msvcp140d.dll", "msvcp140_1d.dll", "msvcp140_2d.dll",
-        "msvcp140_atomic_wait.dll", "msvcp140_atomic_waitd.dll",
+        "msvcp140_atomic_wait.dll", "msvcp140d_atomic_wait.dll",
+        "msvcp140_codecvt_ids.dll", "msvcp140d_codecvt_ids.dll",
         "concrt140.dll", "concrt140d.dll", "vcomp140.dll", "vcomp140d.dll"
     };
     return kSystemDlls.contains(lower);

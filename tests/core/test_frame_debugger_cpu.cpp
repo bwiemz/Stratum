@@ -561,6 +561,46 @@ STRATUM_TEST(frame_debugger_adversarial_flame_memory_and_json_safety) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(cpu_runtime_rendered_frame_count_excludes_skipped_frames) {
+    {
+        runtime::EngineRuntime rt;
+        runtime::RuntimeConfig cfg{};
+        cfg.backend = rhi::RhiBackendKind::Software;
+        cfg.headless = true;
+        cfg.enable_renderer = true;
+        cfg.width = 64u;
+        cfg.height = 36u;
+        cfg.enable_audio = false;
+        cfg.enable_ui = false;
+        cfg.software_render_interval = 10u;
+        STRATUM_EXPECT_TRUE(rt.init(cfg).has_value());
+        STRATUM_EXPECT_EQ(rt.rendered_frame_count(), 0ULL);
+
+        scene::SceneDocument doc{};
+        doc.name = "RenderedFrameCountScene";
+        scene::SceneCamera cam{};
+        cam.name = "Cam";
+        cam.pos = {0.0f, 2.0f, 5.0f};
+        cam.look_at = {0.0f, 0.0f, 0.0f};
+        doc.cameras.push_back(cam);
+        scene::SceneEntity cube{};
+        cube.name = "Cube";
+        cube.mesh = "proc://cube";
+        doc.entities.push_back(cube);
+        STRATUM_EXPECT_EQ(rt.rendered_draw_calls(), 0u);
+        STRATUM_EXPECT_TRUE(rt.load_scene_document(doc).has_value());
+
+        // 12 steps at interval 10 draw only steps 0 and 10.
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            STRATUM_EXPECT_TRUE(rt.step_frame(1.0f / 60.0f).has_value());
+        }
+        STRATUM_EXPECT_EQ(rt.rendered_frame_count(), 2ULL);
+        STRATUM_EXPECT_TRUE(rt.rendered_draw_calls() >= 1u);
+        rt.shutdown();
+    }
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 int main() {
     const int rc = stratum::run_all_tests();
     if (stratum::MemoryTracker::total_live_bytes() != 0ULL) {

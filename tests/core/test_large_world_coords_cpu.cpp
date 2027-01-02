@@ -101,7 +101,8 @@ CliRunResult run_cli_capture_stdout(const std::vector<std::string>& args) {
     const int status = ::pclose(pipe);
     res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #else
-    cmd += " 2>NUL";
+    // cmd.exe removes the first and last quote of a command that has more than two, so add a pair for it to remove.
+    cmd = "\"" + cmd + " 2>NUL\"";
     FILE* pipe = ::_popen(cmd.c_str(), "r");
     if (!pipe) {
         return res;

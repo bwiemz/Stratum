@@ -6,10 +6,12 @@
 #include "stratum/ecs/components.hpp"
 #include "stratum/ecs/world.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -657,7 +659,13 @@ private:
     [[nodiscard]] static TypeRegistry& raw_instance();
     TypeRegistry() = default;
 
+    // glibc's shared_mutex lets a steady stream of readers hold off a writer without limit, so new readers let a
+    // waiting writer go first. Never take either lock while holding one: a reader would wait for itself.
+    [[nodiscard]] std::shared_lock<std::shared_mutex> lock_for_read() const;
+    [[nodiscard]] std::unique_lock<std::shared_mutex> lock_for_write();
+
     mutable std::shared_mutex mutex_;
+    std::atomic<uint32_t> waiting_writers_{0u};
     std::unordered_map<std::string, std::shared_ptr<const ComponentTypeDesc>> by_name_;
     std::unordered_map<std::string, std::string> short_to_canonical_;
     std::unordered_map<ComponentId, std::string> id_to_canonical_;

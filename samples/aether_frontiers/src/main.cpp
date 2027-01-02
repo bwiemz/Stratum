@@ -1050,6 +1050,9 @@ int main(int argc, char** argv) {
         mcfg.worker_threads = 2u;
         mcfg.profile = opts.net_profile;
         mcfg.enable_churn = true;
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || !defined(NDEBUG)
+        mcfg.max_tick_p99_ms = 150.0;
+#endif
         auto mres = network::run_net_scale_load(mcfg);
         if (!mres || !mres->passed) {
             mp_scale_ok = false;
@@ -2385,6 +2388,7 @@ int main(int argc, char** argv) {
                 bool save_verified_done = false;
                 uint32_t frames_run = 0u;
                 while (!rt.target_tick_reached() && frames_run < max_frame_cap) {
+                    const uint64_t rendered_before = rt.rendered_frame_count();
                     const auto f_t0 = std::chrono::steady_clock::now();
                     const bool render_this_frame = (render_every <= 1u) || ((frames_run % render_every) == 0u);
                     if (render_this_frame) {
@@ -2402,19 +2406,19 @@ int main(int argc, char** argv) {
                     }
                     const auto f_t1 = std::chrono::steady_clock::now();
                     const double f_ms = std::chrono::duration<double, std::milli>(f_t1 - f_t0).count();
-                    if (frames_run >= warmup_frames && render_this_frame) {
+                    const bool perf_frame = frames_run >= warmup_frames && rt.rendered_frame_count() > rendered_before;
+                    if (perf_frame) {
                         perf_frame_times_ms.push_back(f_ms);
                     }
 #if !defined(STRATUM_NO_VULKAN)
                     if (render_this_frame && rt.renderer().is_initialized()) {
                         const auto& lfs = rt.renderer().last_frame_stats();
-                        if (frames_run >= warmup_frames && lfs.total_gpu_ms > 0.0f) {
+                        if (perf_frame && lfs.total_gpu_ms > 0.0f) {
                             perf_gpu_times_ms.push_back(static_cast<double>(lfs.total_gpu_ms));
                         }
-                        perf_max_draw_calls = std::max(
-                            perf_max_draw_calls, lfs.main_visible_draws + lfs.shadow_visible_draws);
                     }
 #endif
+                    perf_max_draw_calls = std::max(perf_max_draw_calls, rt.rendered_draw_calls());
                     ++frames_run;
 
                     // Mid-run DET2 Save/Reload + Corrupt Rejection + .bak Fallback at exact tick 120!
@@ -2452,6 +2456,11 @@ int main(int argc, char** argv) {
                     on_fixed_step(rt, fdt);
                 };
 
+                // Budget timings come from one continuously rendered window. The sparse renders below are
+                // unusable for that: the GPU drops its clocks between them, so identical frames read
+                // several times slower.
+                constexpr uint64_t kPerfWindowWarmupTicks = 60ULL;
+                constexpr uint64_t kPerfWindowEndTick = kPerfWindowWarmupTicks + 120ULL;
                 std::vector<double> window_tick_ms;
                 window_tick_ms.reserve(4096u);
 
@@ -2485,7 +2494,9 @@ int main(int argc, char** argv) {
                     }
 
                     const auto t0 = std::chrono::steady_clock::now();
-                    const bool do_render = (render_every > 0u) && ((t % render_every) == 0ULL || t + 1ULL == hard_cap);
+                    const bool in_perf_window = opts.check_budget && t < kPerfWindowEndTick;
+                    const bool do_render = in_perf_window ||
+                        ((render_every > 0u) && ((t % render_every) == 0ULL || t + 1ULL == hard_cap));
                     if (do_render) {
                         rt.set_target_tick(cur_tick + 1ULL);
                         if (auto st = rt.step_frame(1.0f / 60.0f); !st) {
@@ -2502,7 +2513,21 @@ int main(int argc, char** argv) {
                         rt.input().begin_frame();
                     }
                     const auto t1 = std::chrono::steady_clock::now();
-                    if (window_tick_ms.size() < 4096u) {
+                    if (in_perf_window && t >= kPerfWindowWarmupTicks) {
+                        perf_frame_times_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+#if !defined(STRATUM_NO_VULKAN)
+                        if (rt.renderer().is_initialized()) {
+                            const auto& lfs = rt.renderer().last_frame_stats();
+                            if (lfs.total_gpu_ms > 0.0f) {
+                                perf_gpu_times_ms.push_back(static_cast<double>(lfs.total_gpu_ms));
+                            }
+                        }
+#endif
+                        perf_max_draw_calls = std::max(perf_max_draw_calls, rt.rendered_draw_calls());
+                    }
+                    // Rendering every tick is not steady-state soak load; counting it would inflate the
+                    // baseline that later P99 degradation is judged against.
+                    if (!in_perf_window && window_tick_ms.size() < 4096u) {
                         window_tick_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
                     }
 
@@ -2743,7 +2768,9 @@ int main(int argc, char** argv) {
     double p95_frame_ms = 0.0;
     double p99_frame_ms = 0.0;
     double avg_gpu_ms = 0.0;
+    double p50_gpu_ms = 0.0;
     double p95_gpu_ms = 0.0;
+    double p99_gpu_ms = 0.0;
     if (!perf_frame_times_ms.empty()) {
         double sum = 0.0;
         for (double v : perf_frame_times_ms) sum += v;
@@ -2756,7 +2783,9 @@ int main(int argc, char** argv) {
         double sum = 0.0;
         for (double v : perf_gpu_times_ms) sum += v;
         avg_gpu_ms = sum / static_cast<double>(perf_gpu_times_ms.size());
+        p50_gpu_ms = calc_percentile(perf_gpu_times_ms, 0.50);
         p95_gpu_ms = calc_percentile(perf_gpu_times_ms, 0.95);
+        p99_gpu_ms = calc_percentile(perf_gpu_times_ms, 0.99);
     }
     const double avg_fps = (avg_frame_ms > 1e-6) ? (1000.0 / avg_frame_ms) : 0.0;
 
@@ -2768,6 +2797,7 @@ int main(int argc, char** argv) {
         core::PerfBudgetSample sample{};
         sample.scene = "aether_frontiers";
         sample.measured_frames = static_cast<uint32_t>(perf_frame_times_ms.size());
+        sample.measured_gpu_frames = static_cast<uint32_t>(perf_gpu_times_ms.size());
         sample.avg_frame_ms = avg_frame_ms;
         sample.p50_frame_ms = p50_frame_ms;
         sample.p95_frame_ms = p95_frame_ms;
@@ -2777,7 +2807,9 @@ int main(int argc, char** argv) {
         sample.p95_cpu_ms = p95_frame_ms;
         sample.p99_cpu_ms = p99_frame_ms;
         sample.avg_gpu_ms = avg_gpu_ms;
+        sample.p50_gpu_ms = p50_gpu_ms;
         sample.p95_gpu_ms = p95_gpu_ms;
+        sample.p99_gpu_ms = p99_gpu_ms;
         sample.peak_ram_mib = perf_peak_ram_mib;
         sample.peak_vram_mib = perf_peak_vram_mib;
         sample.draw_calls = perf_max_draw_calls;
@@ -2843,6 +2875,8 @@ int main(int argc, char** argv) {
         sr.backend = active_backend_name;
         sr.gpu_device_name = gpu_device_name;
         sr.gpu_enabled = (active_backend_name == "vulkan");
+        sr.gpu_is_software = hw_feature_report.selected_device.has_value() &&
+            rhi::vulkan_device_type_name(hw_feature_report.selected_device->device_type) == "cpu";
         sr.total_ticks = soak_cumulative_ticks;
         sr.simulated_hours = static_cast<double>(soak_cumulative_ticks) /
                              runtime::kGameplaySoakTicksPerHour60Hz;
@@ -2983,7 +3017,7 @@ int main(int argc, char** argv) {
         "AetherFrontiers | victory=%s | world=%.0fm | biomes=%u/5 | towns=%u | scatter=%u | cells=%u | "
         "collab_layers=%u | rebases=%llu | dist=%.0fm | npcs=%u | nav_breach=%s | "
         "retarget=%u | crig6=%s | warps=4/4:%s | frac=%u+%u | vfx=%u(%llu) | "
-        "frame=%.3fms (p95=%.3fms, p99=%.3fms, %.1f FPS) | gpu=%.3fms | vram=%.1fMiB | "
+        "measured_frames=%zu | frame=%.3fms (p95=%.3fms, p99=%.3fms, %.1f FPS) | gpu=%.3fms | vram=%.1fMiB | "
         "backend=%s | %ux%u | ticks=%llu | hash=0x%016llx | fps=%u | vvl=%llu/%llu | "
         "stalls=%llu | save=%s | replay=%s | budget=%s | mp=%s | live_bytes=%llu\n",
         victory ? "true" : "false",
@@ -3004,7 +3038,7 @@ int main(int argc, char** argv) {
         barricade_chunks_collapsed,
         vfx_stages_active,
         static_cast<unsigned long long>(vfx_total_spawned),
-        avg_frame_ms, p95_frame_ms, p99_frame_ms, avg_fps,
+        perf_frame_times_ms.size(), avg_frame_ms, p95_frame_ms, p99_frame_ms, avg_fps,
         avg_gpu_ms, perf_peak_vram_mib,
         active_backend_name.c_str(),
         opts.width, opts.height,
@@ -3111,6 +3145,7 @@ int main(int argc, char** argv) {
 
         scene::JsonValue perf_j = scene::JsonValue::make_object();
         perf_j.set("measured_frames", scene::JsonValue(static_cast<uint64_t>(perf_frame_times_ms.size())));
+        perf_j.set("measured_gpu_frames", scene::JsonValue(static_cast<uint64_t>(perf_gpu_times_ms.size())));
         perf_j.set("avg_frame_ms", scene::JsonValue(avg_frame_ms));
         perf_j.set("p50_frame_ms", scene::JsonValue(p50_frame_ms));
         perf_j.set("p95_frame_ms", scene::JsonValue(p95_frame_ms));

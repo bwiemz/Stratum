@@ -428,6 +428,8 @@ public:
         frame_times_ms.reserve(n);
         std::vector<double> gpu_times_ms;
         gpu_times_ms.reserve(n);
+        std::vector<double> cpu_times_ms;
+        cpu_times_ms.reserve(n);
         double sum_cpu_ms = 0.0;
 
         const auto t0 = std::chrono::steady_clock::now();
@@ -452,7 +454,9 @@ public:
             const auto f1 = std::chrono::steady_clock::now();
             const double fms = std::chrono::duration<double, std::milli>(f1 - f0).count();
             frame_times_ms.push_back(fms);
-            sum_cpu_ms += std::min(fms, static_cast<double>(last_stats.cpu_record_ms));
+            const double cpu_ms = std::min(fms, static_cast<double>(last_stats.cpu_record_ms));
+            cpu_times_ms.push_back(cpu_ms);
+            sum_cpu_ms += cpu_ms;
             if (last_stats.total_gpu_ms > 0.0f) {
                 gpu_times_ms.push_back(static_cast<double>(last_stats.total_gpu_ms));
             }
@@ -479,17 +483,22 @@ public:
         renderer.shutdown();
 
         std::sort(frame_times_ms.begin(), frame_times_ms.end());
+        std::sort(cpu_times_ms.begin(), cpu_times_ms.end());
         std::sort(gpu_times_ms.begin(), gpu_times_ms.end());
 
         const double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         GpuProfileSample sample{};
         sample.gpu_active = true;
-        sample.frames = n;
+        sample.frames = static_cast<uint32_t>(frame_times_ms.size());
+        sample.measured_gpu_frames = static_cast<uint32_t>(gpu_times_ms.size());
         sample.avg_frame_ms = total_ms / static_cast<double>(n);
         sample.p50_frame_ms = pct_sorted(frame_times_ms, 0.50);
         sample.p95_frame_ms = pct_sorted(frame_times_ms, 0.95);
         sample.p99_frame_ms = pct_sorted(frame_times_ms, 0.99);
         sample.avg_cpu_ms = sum_cpu_ms / static_cast<double>(n);
+        sample.p50_cpu_ms = pct_sorted(cpu_times_ms, 0.50);
+        sample.p95_cpu_ms = pct_sorted(cpu_times_ms, 0.95);
+        sample.p99_cpu_ms = pct_sorted(cpu_times_ms, 0.99);
         sample.avg_gpu_ms = static_cast<double>(last_stats.total_gpu_ms);
         if (!gpu_times_ms.empty()) {
             double gsum = 0.0;

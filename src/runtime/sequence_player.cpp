@@ -500,7 +500,6 @@ void SequencePlayer::apply_tracks_at(ecs::World& world,
             vc->coverage = ev->cloud_coverage;
             vc->wind_velocity = ev->cloud_wind;
         }
-        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
         const float el = std::clamp(ev->sun_elevation_deg, -89.9f, 89.9f) * kDegToRad;
         const float az = ev->sun_azimuth_deg * kDegToRad;
         const float cos_el = std::cos(el);

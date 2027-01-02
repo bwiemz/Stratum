@@ -152,7 +152,7 @@ layout(std140, set = 0, binding = 20) uniform VtUBO {
 
 layout(set = 0, binding = 21) uniform usampler2DArray vt_page_table;
 layout(set = 0, binding = 22) uniform sampler2D vt_physical_atlas;
-layout(set = 0, binding = 23, r32ui) uniform writeonly uimage2D vt_feedback_img;
+layout(set = 0, binding = 23, r32ui) uniform uimage2D vt_feedback_img;
 // Rank 29 Hardware Ray-Traced Soft Shadow Mask (r = sun_vis, g = primary_local_vis)
 layout(set = 0, binding = 24) uniform sampler2D rt_shadow_mask;
 
@@ -206,7 +206,8 @@ vec4 sample_virtual_texture(uint vt_slot, vec2 uv) {
                               ((desired_mip & 0xFu) << 22u) |
                               ((des_ty & 0x7FFu) << 11u) |
                               (des_tx & 0x7FFu);
-            imageStore(vt_feedback_img, fb_coord, uvec4(packed_req, 0u, 0u, 0u));
+            // Atomic because overlapping draws write the same texel without a barrier; any winner is fine
+            imageAtomicExchange(vt_feedback_img, fb_coord, packed_req);
         }
     }
 

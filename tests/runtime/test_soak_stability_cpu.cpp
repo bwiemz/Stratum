@@ -515,6 +515,49 @@ STRATUM_TEST(gameplay_soak_negative_fault_injection_drift_leak_p99_rss_nan) {
         STRATUM_EXPECT_TRUE(saw_sync);
     }
 
+    // 4a. A software GPU keeps its video memory in the process: growth that the video memory gate judges must not count
+    // against the RSS gate as well, but everything beyond it still must. The first numbers are from a CI run on llvmpipe.
+    {
+        const auto judge = [](double rss_rise, double vram_rise, bool software, double max_vram_drift = 32.0) {
+            auto rep = make_synthetic_passing_report();
+            rep.gpu_enabled = true;
+            rep.gpu_is_software = software;
+            for (size_t i = 0u; i < rep.samples.size(); ++i) {
+                const bool late = i * 2u >= rep.samples.size();
+                rep.samples[i].rss_mib = 300.0 + (late ? rss_rise : 0.0);
+                rep.samples[i].vram_used_mib = 100.0 + (late ? vram_rise : 0.0);
+            }
+            stratum::runtime::GameplaySoakConfig gate{};
+            gate.max_rss_drift_mib = 64.0;
+            gate.max_vram_drift_mib = max_vram_drift;
+            rep.drift = stratum::runtime::compute_gameplay_soak_drift(
+                rep.samples, rep.warmup_ticks, 0ULL, true, gate.max_rss_drift_mib);
+            rep.violations.clear();
+            stratum::runtime::evaluate_gameplay_soak_gates(rep, gate);
+            return rep.passed;
+        };
+        STRATUM_EXPECT_TRUE(judge(64.42, 23.08, true));
+        STRATUM_EXPECT_FALSE(judge(64.42, 23.08, false)); // a real GPU has memory of its own
+        STRATUM_EXPECT_FALSE(judge(88.0, 23.08, true));   // 64.92 MiB are not video memory
+        STRATUM_EXPECT_FALSE(judge(64.42, 0.0, true));
+        STRATUM_EXPECT_TRUE(judge(50.0, -23.08, true));   // shrinking video memory is not held against the process
+        STRATUM_EXPECT_FALSE(judge(40.0, 33.0, true));    // and its own gate still works
+        STRATUM_EXPECT_FALSE(judge(520.0, 500.0, true, 0.0)); // with that gate off, the RSS gate judges everything
+
+        auto rep = make_synthetic_passing_report();
+        rep.gpu_is_software = true;
+        stratum::scene::JsonValue json = stratum::runtime::gameplay_soak_report_to_json(rep);
+        auto back = stratum::runtime::parse_gameplay_soak_report_json(stratum::scene::dump_json(json, 2));
+        STRATUM_EXPECT_TRUE(back.has_value() && back->gpu_is_software);
+        std::string old = stratum::scene::dump_json(json, 2);
+        const size_t key = old.find("\"gpu_is_software\"");
+        STRATUM_EXPECT_TRUE(key != std::string::npos);
+        if (key == std::string::npos) return;
+        old.erase(key, old.find('\n', key) - key); // a report from before the field existed
+        back = stratum::runtime::parse_gameplay_soak_report_json(old);
+        STRATUM_EXPECT_TRUE(back.has_value() && !back->gpu_is_software);
+    }
+
     // 4b. Zero-baseline P99 degradation MUST NOT bypass the P99 failure gate!
     {
         auto rep = make_synthetic_passing_report();
@@ -535,6 +578,36 @@ STRATUM_TEST(gameplay_soak_negative_fault_injection_drift_leak_p99_rss_nan) {
             if (v.find("p99_degradation_ratio") != std::string::npos) saw_p99 = true;
         }
         STRATUM_EXPECT_TRUE(saw_p99);
+    }
+
+    // 4c. Short windows: one scheduler burst is not degradation, a slowdown larger than a burst is
+    {
+        auto passes = [](uint64_t window_ticks, double early_ms, double late_ms, double max_ratio) {
+            auto rep = make_synthetic_passing_report();
+            for (size_t i = 0u; i < rep.samples.size(); ++i) {
+                rep.samples[i].sim_ticks = window_ticks * (i + 1u);
+                rep.samples[i].p99_tick_ms = (i < 3u) ? early_ms : late_ms;
+            }
+            rep.warmup_ticks = window_ticks;
+            stratum::runtime::GameplaySoakConfig cfg{};
+            cfg.max_p99_ratio = max_ratio;
+            rep.drift = stratum::runtime::compute_gameplay_soak_drift(
+                rep.samples, rep.warmup_ticks, 0ULL, false, 32.0);
+            rep.violations.clear();
+            stratum::runtime::evaluate_gameplay_soak_gates(rep, cfg);
+            return rep.passed;
+        };
+        // Recorded in a run that shared its CPU: 0.13 ms ticks, ratio 9.6
+        STRATUM_EXPECT_TRUE(passes(240ULL, 0.1337, 1.2825, 4.0));
+        STRATUM_EXPECT_FALSE(passes(240ULL, 0.1337, 4.0, 4.0));
+        STRATUM_EXPECT_FALSE(passes(80ULL, 0.1337, 6.0, 4.0));
+        // Over windows of a long soak the same rise is a real slowdown
+        STRATUM_EXPECT_FALSE(passes(36000ULL, 0.1337, 1.2825, 4.0));
+        STRATUM_EXPECT_TRUE(passes(36000ULL, 0.1337, 0.2, 4.0));
+        // A limit below 1 is judged on the ratio alone, also when the late ticks are faster
+        STRATUM_EXPECT_FALSE(passes(240ULL, 0.1, 0.1, 0.5));
+        STRATUM_EXPECT_FALSE(passes(240ULL, 0.1, 0.08, 0.5));
+        STRATUM_EXPECT_TRUE(passes(240ULL, 0.1, 0.04, 0.5));
     }
 
     // 5. Invalid, overflowing, and over-cap config parameters rejected with InvalidArgument (never truncated/UB)

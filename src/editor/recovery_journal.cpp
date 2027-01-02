@@ -371,8 +371,8 @@ public:
         if (handle_ != nullptr) {
             HANDLE h = static_cast<HANDLE>(handle_);
             if (unlink_lock_file) {
-                FILE_DISPOSITION_INFO fdi{};
-                fdi.DeleteFile = TRUE;
+                // Positional, because <windows.h> can rename the DeleteFile member through a macro of that name
+                FILE_DISPOSITION_INFO fdi{TRUE};
                 (void)::SetFileInformationByHandle(h, FileDispositionInfo, &fdi, sizeof(fdi));
             }
             OVERLAPPED ov{};
@@ -2432,8 +2432,8 @@ void RecoveryJournal::close(bool preserve_pending_recovery) noexcept {
         remove_recovery_artifacts(dir_to_clean);
 #if defined(_WIN32)
         if (lock_handle_ != nullptr) {
-            FILE_DISPOSITION_INFO fdi{};
-            fdi.DeleteFile = TRUE;
+            // Positional, because <windows.h> can rename the DeleteFile member through a macro of that name
+            FILE_DISPOSITION_INFO fdi{TRUE};
             (void)::SetFileInformationByHandle(
                 static_cast<HANDLE>(lock_handle_), FileDispositionInfo, &fdi, sizeof(fdi));
         }

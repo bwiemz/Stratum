@@ -94,7 +94,7 @@ bool is_valid_sha256_revision_token(std::string_view tok) noexcept {
 
 std::string canonical_path_key(const fs::path& p) {
     std::error_code ec;
-    const fs::path c = fs::weakly_canonical(p, ec);
+    const fs::path c = core::os_weakly_canonical(p, ec);
     if (!ec && !c.empty()) return c.generic_string();
     const fs::path a = fs::absolute(p, ec);
     if (!ec && !a.empty()) return a.lexically_normal().generic_string();
@@ -153,12 +153,12 @@ Status verify_contained_file_path(const fs::path& world_dir, std::string_view sa
         }
     }
 
-    const fs::path canon_base = fs::weakly_canonical(clean_world, ec);
+    const fs::path canon_base = core::os_weakly_canonical(clean_world, ec);
     if (ec) {
         return std::unexpected(make_error(ErrorCode::IoError,
                                           "Failed resolving canonical world_dir: " + ec.message()));
     }
-    const fs::path canon_target = fs::weakly_canonical(clean_world / fs::path(safe_rel), ec);
+    const fs::path canon_target = core::os_weakly_canonical(clean_world / fs::path(safe_rel), ec);
     if (ec) {
         return std::unexpected(make_error(ErrorCode::IoError,
                                           "Failed resolving target path: " + ec.message()));

@@ -114,7 +114,7 @@ struct RhiFrameStats {
     uint32_t triangles_rendered = 0u;
     uint32_t shadow_draws = 0u;
     float cpu_ms = 0.0f;
-    float gpu_ms = 0.0f;
+    float gpu_ms = 0.0f; // Measured by the GPU; stays 0 when the backend has no GPU timer
     uint64_t tracked_memory_bytes = 0u;
     RhiBackendKind active_backend = RhiBackendKind::Software;
 };

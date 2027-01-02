@@ -52,6 +52,7 @@ Result<GameplaySoakReport> run_gameplay_soak_gpu(const GameplaySoakConfig& confi
     uint64_t post_teardown_vvl_errors = 0ULL;
     uint64_t post_teardown_sync_errors = 0ULL;
     std::string gpu_device_name;
+    bool gpu_is_software = false;
 
     {
         EngineRuntime rt;
@@ -107,6 +108,7 @@ Result<GameplaySoakReport> run_gameplay_soak_gpu(const GameplaySoakConfig& confi
 
         if (rt.renderer().is_initialized() && rt.renderer().context().is_initialized()) {
             gpu_device_name = rt.renderer().context().device_properties().deviceName;
+            gpu_is_software = rt.renderer().context().device_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
         }
 
         detail::GameplaySoakSessionAdapters adapters{};
@@ -198,6 +200,7 @@ Result<GameplaySoakReport> run_gameplay_soak_gpu(const GameplaySoakConfig& confi
     if (report.gpu_device_name.empty()) {
         report.gpu_device_name = gpu_device_name;
     }
+    report.gpu_is_software = gpu_is_software;
     report.vvl_error_count = std::max(report.vvl_error_count, post_teardown_vvl_errors);
     report.vvl_sync_error_count = std::max(report.vvl_sync_error_count, post_teardown_sync_errors);
     if (!report.samples.empty()) {

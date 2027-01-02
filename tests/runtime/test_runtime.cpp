@@ -4229,6 +4229,8 @@ on_update {
         }
         STRATUM_EXPECT_EQ(pre_ticks, 5ULL);
         STRATUM_EXPECT_EQ(rt.renderer().frame_index(), 1ULL);
+        STRATUM_EXPECT_EQ(rt.rendered_frame_count(), 1ULL); // 5 steps, 1 drawn frame
+        STRATUM_EXPECT_TRUE(rt.rendered_draw_calls() >= 1u);
 
         // readback_rgba8 MUST lazily rasterize the dirty latest frame (frame_index becomes 2)!
         std::vector<uint8_t> rgba8;

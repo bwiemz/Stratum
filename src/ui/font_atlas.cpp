@@ -355,7 +355,7 @@ Status FontAtlas::build_default_sdf(uint32_t cell_size, float spread_px) {
 
     for (uint32_t gi = 0; gi < kGlyphCount; ++gi) {
         const uint8_t* bits = kMasterGlyphs8x8.data() + static_cast<size_t>(gi) * 8u;
-        std::fill(cell_mask.begin(), cell_mask.end(), 0u);
+        std::fill(cell_mask.begin(), cell_mask.end(), uint8_t{0});
 
         int min_col = 8;
         int max_col = -1;

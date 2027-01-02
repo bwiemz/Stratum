@@ -716,6 +716,52 @@ Status RenderGraph::compile(rhi::VkContext* ctx) {
     return {};
 }
 
+void RenderGraph::collect_pass_sync(const PassNode& node, std::vector<PassSync>& out) {
+    out.clear();
+    for (const ResourceAccess& acc : node.accesses) {
+        PassSync use{};
+        use.resource_index = acc.resource_index;
+        use.is_image = acc.is_image;
+        use.is_write = acc.is_write;
+        usage_to_sync2(node.type, acc.usage, use.stage, use.access, use.layout);
+        const auto same = std::find_if(out.begin(), out.end(), [&use](const PassSync& prev) {
+            return prev.is_image == use.is_image && prev.resource_index == use.resource_index &&
+                   (!use.is_image || prev.layout == use.layout);
+        });
+        if (same == out.end()) {
+            out.push_back(use);
+        } else {
+            same->is_write = same->is_write || use.is_write;
+            same->stage |= use.stage;
+            same->access |= use.access;
+        }
+    }
+}
+
+bool RenderGraph::advance_sync_state(const PassSync& use,
+                                     VkImageLayout& layout,
+                                     VkPipelineStageFlags2& stage,
+                                     VkAccessFlags2& access) noexcept {
+    constexpr VkAccessFlags2 kWrites = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                       VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                                       VK_ACCESS_2_HOST_WRITE_BIT;
+    const bool transition = use.is_image && layout != use.layout;
+    const bool first_use = stage == VK_PIPELINE_STAGE_2_NONE;
+    const bool after_write = (access & kWrites) != 0;
+    if (transition || after_write || use.is_write) {
+        layout = use.layout;
+        stage = use.stage;
+        access = use.access;
+        return transition || after_write || use.is_image || !first_use;
+    }
+    const bool unseen = !first_use && ((use.stage & ~stage) != 0 || (use.access & ~access) != 0);
+    stage |= use.stage;
+    access |= use.access;
+    return unseen;
+}
+
 void RenderGraph::usage_to_sync2(RGPassType pass_type,
                                  RGUsage usage,
                                  VkPipelineStageFlags2& out_stage,
@@ -898,17 +944,14 @@ void RenderGraph::inspect_capture(core::FrameDebugCapture& out,
     out.total_barrier_batches = last_barrier_batches_;
 
     // Optional simulated layout/stage tracking for virtual CPU-only graphs
-    struct SimImg {
+    struct SimState {
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_NONE;
         VkAccessFlags2 access = VK_ACCESS_2_NONE;
     };
-    struct SimBuf {
-        VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_NONE;
-        VkAccessFlags2 access = VK_ACCESS_2_NONE;
-    };
-    std::vector<SimImg> sim_imgs;
-    std::vector<SimBuf> sim_bufs;
+    std::vector<SimState> sim_imgs;
+    std::vector<SimState> sim_bufs;
+    std::vector<PassSync> pass_uses;
     uint32_t sim_batches = 0u;
     if (simulate_barriers) {
         sim_imgs.resize(images_.size());
@@ -950,59 +993,23 @@ void RenderGraph::inspect_capture(core::FrameDebugCapture& out,
         fill_pass_io(node, p);
 
         if (simulate_barriers) {
-            for (const ResourceAccess& acc : node.accesses) {
-                VkPipelineStageFlags2 dst_stage = 0;
-                VkAccessFlags2 dst_access = 0;
-                VkImageLayout dst_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-                usage_to_sync2(node.type, acc.usage, dst_stage, dst_access, dst_layout);
-                if (acc.is_image) {
-                    SimImg& si = sim_imgs[acc.resource_index];
-                    const bool needs_barrier =
-                        (si.layout != dst_layout) ||
-                        ((si.access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-                                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-                                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                                       VK_ACCESS_2_TRANSFER_WRITE_BIT)) != 0) ||
-                        acc.is_write;
-                    if (needs_barrier) {
-                        const VkPipelineStageFlags2 src_st = (si.stage == 0ULL)
-                            ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : si.stage;
-                        p.barriers.push_back(core::FrameDebugBarrier{
-                            images_[acc.resource_index].desc.name,
-                            true,
-                            vk_layout_name(si.layout),
-                            vk_layout_name(dst_layout),
-                            vk_stage2_name(src_st),
-                            vk_stage2_name(dst_stage),
-                            vk_access2_name(si.access),
-                            vk_access2_name(dst_access)
-                        });
-                    }
-                    si.layout = dst_layout;
-                    si.stage = dst_stage;
-                    si.access = dst_access;
-                } else {
-                    SimBuf& sb = sim_bufs[acc.resource_index];
-                    const bool prev_write = (sb.access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-                                                          VK_ACCESS_2_TRANSFER_WRITE_BIT |
-                                                          VK_ACCESS_2_HOST_WRITE_BIT)) != 0;
-                    if (prev_write || (acc.is_write && sb.stage != VK_PIPELINE_STAGE_2_NONE)) {
-                        const VkPipelineStageFlags2 src_st = (sb.stage == 0ULL)
-                            ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : sb.stage;
-                        p.barriers.push_back(core::FrameDebugBarrier{
-                            buffers_[acc.resource_index].desc.name,
-                            false,
-                            "BUFFER",
-                            "BUFFER",
-                            vk_stage2_name(src_st),
-                            vk_stage2_name(dst_stage),
-                            vk_access2_name(sb.access),
-                            vk_access2_name(dst_access)
-                        });
-                    }
-                    sb.stage = dst_stage;
-                    sb.access = dst_access;
+            collect_pass_sync(node, pass_uses);
+            for (const PassSync& use : pass_uses) {
+                SimState& st = use.is_image ? sim_imgs[use.resource_index] : sim_bufs[use.resource_index];
+                const SimState before = st;
+                if (!advance_sync_state(use, st.layout, st.stage, st.access)) {
+                    continue;
                 }
+                p.barriers.push_back(core::FrameDebugBarrier{
+                    use.is_image ? images_[use.resource_index].desc.name : buffers_[use.resource_index].desc.name,
+                    use.is_image,
+                    use.is_image ? vk_layout_name(before.layout) : "BUFFER",
+                    use.is_image ? vk_layout_name(use.layout) : "BUFFER",
+                    vk_stage2_name(before.stage == 0ULL ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : before.stage),
+                    vk_stage2_name(use.stage),
+                    vk_access2_name(before.access),
+                    vk_access2_name(use.access)
+                });
             }
             if (!p.barriers.empty()) {
                 ++sim_batches;
@@ -1090,6 +1097,7 @@ void RenderGraph::execute(VkCommandBuffer cmd,
     std::vector<VkImageMemoryBarrier2> img_barriers;
     std::vector<VkBufferMemoryBarrier2> buf_barriers;
     std::vector<core::FrameDebugBarrier> observed_barriers;
+    std::vector<PassSync> pass_uses;
 
     for (uint32_t exec_idx = 0u; exec_idx < static_cast<uint32_t>(compiled_order_.size()); ++exec_idx) {
         const uint32_t pass_idx = compiled_order_[exec_idx];
@@ -1099,89 +1107,77 @@ void RenderGraph::execute(VkCommandBuffer cmd,
         if (observer) [[unlikely]] {
             observed_barriers.clear();
         }
+        if (vk.cmd_begin_debug_utils_label_ext) [[unlikely]] {
+            VkDebugUtilsLabelEXT label{};
+            label.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+            label.pLabelName = node.name.c_str();
+            vk.cmd_begin_debug_utils_label_ext(cmd, &label);
+        }
 
-        for (const ResourceAccess& acc : node.accesses) {
-            VkPipelineStageFlags2 dst_stage = 0;
-            VkAccessFlags2 dst_access = 0;
-            VkImageLayout dst_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-            usage_to_sync2(node.type, acc.usage, dst_stage, dst_access, dst_layout);
-
-            if (acc.is_image) {
-                ImageResource& img = images_[acc.resource_index];
-                const bool needs_barrier =
-                    (img.current_layout != dst_layout) ||
-                    ((img.last_access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-                                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-                                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                                         VK_ACCESS_2_TRANSFER_WRITE_BIT)) != 0) ||
-                    acc.is_write;
-
-                if (needs_barrier && img.vk_image != VK_NULL_HANDLE) {
-                    VkImageMemoryBarrier2 b{};
-                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                    b.srcStageMask = img.last_stage == 0 ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : img.last_stage;
-                    b.srcAccessMask = img.last_access;
-                    b.dstStageMask = dst_stage;
-                    b.dstAccessMask = dst_access;
-                    b.oldLayout = img.current_layout;
-                    b.newLayout = dst_layout;
-                    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    b.image = img.vk_image;
-                    b.subresourceRange = VkImageSubresourceRange{img.desc.aspect, 0, std::max(1u, img.desc.mip_levels), 0, std::max(1u, img.desc.array_layers)};
-                    img_barriers.push_back(b);
-                    if (observer) [[unlikely]] {
-                        observed_barriers.push_back(core::FrameDebugBarrier{
-                            img.desc.name,
-                            true,
-                            vk_layout_name(b.oldLayout),
-                            vk_layout_name(b.newLayout),
-                            vk_stage2_name(b.srcStageMask),
-                            vk_stage2_name(b.dstStageMask),
-                            vk_access2_name(b.srcAccessMask),
-                            vk_access2_name(b.dstAccessMask)
-                        });
-                    }
+        collect_pass_sync(node, pass_uses);
+        for (const PassSync& use : pass_uses) {
+            if (use.is_image) {
+                ImageResource& img = images_[use.resource_index];
+                VkImageMemoryBarrier2 b{};
+                b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                b.srcStageMask = img.last_stage == 0 ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : img.last_stage;
+                b.srcAccessMask = img.last_access;
+                b.dstStageMask = use.stage;
+                b.dstAccessMask = use.access;
+                b.oldLayout = img.current_layout;
+                b.newLayout = use.layout;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = img.vk_image;
+                b.subresourceRange = VkImageSubresourceRange{img.desc.aspect, 0, std::max(1u, img.desc.mip_levels), 0, std::max(1u, img.desc.array_layers)};
+                if (!advance_sync_state(use, img.current_layout, img.last_stage, img.last_access) ||
+                    img.vk_image == VK_NULL_HANDLE) {
+                    continue;
                 }
-
-                img.current_layout = dst_layout;
-                img.last_stage = dst_stage;
-                img.last_access = dst_access;
+                img_barriers.push_back(b);
+                if (observer) [[unlikely]] {
+                    observed_barriers.push_back(core::FrameDebugBarrier{
+                        img.desc.name,
+                        true,
+                        vk_layout_name(b.oldLayout),
+                        vk_layout_name(b.newLayout),
+                        vk_stage2_name(b.srcStageMask),
+                        vk_stage2_name(b.dstStageMask),
+                        vk_access2_name(b.srcAccessMask),
+                        vk_access2_name(b.dstAccessMask)
+                    });
+                }
             } else {
-                BufferResource& buf = buffers_[acc.resource_index];
-                const bool prev_write = (buf.last_access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-                                                            VK_ACCESS_2_TRANSFER_WRITE_BIT |
-                                                            VK_ACCESS_2_HOST_WRITE_BIT)) != 0;
-                if ((prev_write || (acc.is_write && buf.last_stage != VK_PIPELINE_STAGE_2_NONE)) &&
-                    buf.vk_buffer != VK_NULL_HANDLE) {
-                    VkBufferMemoryBarrier2 b{};
-                    b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-                    b.srcStageMask = buf.last_stage == 0 ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : buf.last_stage;
-                    b.srcAccessMask = buf.last_access;
-                    b.dstStageMask = dst_stage;
-                    b.dstAccessMask = dst_access;
-                    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    b.buffer = buf.vk_buffer;
-                    b.offset = 0;
-                    b.size = VK_WHOLE_SIZE;
-                    buf_barriers.push_back(b);
-                    if (observer) [[unlikely]] {
-                        observed_barriers.push_back(core::FrameDebugBarrier{
-                            buf.desc.name,
-                            false,
-                            "BUFFER",
-                            "BUFFER",
-                            vk_stage2_name(b.srcStageMask),
-                            vk_stage2_name(b.dstStageMask),
-                            vk_access2_name(b.srcAccessMask),
-                            vk_access2_name(b.dstAccessMask)
-                        });
-                    }
+                BufferResource& buf = buffers_[use.resource_index];
+                VkBufferMemoryBarrier2 b{};
+                b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+                b.srcStageMask = buf.last_stage == 0 ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : buf.last_stage;
+                b.srcAccessMask = buf.last_access;
+                b.dstStageMask = use.stage;
+                b.dstAccessMask = use.access;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.buffer = buf.vk_buffer;
+                b.offset = 0;
+                b.size = VK_WHOLE_SIZE;
+                VkImageLayout unused_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                if (!advance_sync_state(use, unused_layout, buf.last_stage, buf.last_access) ||
+                    buf.vk_buffer == VK_NULL_HANDLE) {
+                    continue;
                 }
-
-                buf.last_stage = dst_stage;
-                buf.last_access = dst_access;
+                buf_barriers.push_back(b);
+                if (observer) [[unlikely]] {
+                    observed_barriers.push_back(core::FrameDebugBarrier{
+                        buf.desc.name,
+                        false,
+                        "BUFFER",
+                        "BUFFER",
+                        vk_stage2_name(b.srcStageMask),
+                        vk_stage2_name(b.dstStageMask),
+                        vk_access2_name(b.srcAccessMask),
+                        vk_access2_name(b.dstAccessMask)
+                    });
+                }
             }
         }
 
@@ -1210,6 +1206,9 @@ void RenderGraph::execute(VkCommandBuffer cmd,
             observer->on_pass_executed(exec_idx, pass_idx, node.name, submit_ms);
         } else if (node.exec) {
             node.exec(cmd, *this);
+        }
+        if (vk.cmd_begin_debug_utils_label_ext) [[unlikely]] {
+            vk.cmd_end_debug_utils_label_ext(cmd);
         }
     }
 }

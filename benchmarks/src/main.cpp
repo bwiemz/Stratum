@@ -136,6 +136,12 @@ int main(int argc, char** argv) {
                     stratum::ErrorCode::InvalidArgument, 2);
                 return {};
             }
+            if (argv[i + 1][0] == '\0') {
+                (void)emit_bench_error(
+                    "Empty value for " + std::string(flag),
+                    stratum::ErrorCode::InvalidArgument, 2);
+                return {};
+            }
             return argv[++i];
         };
 
@@ -361,16 +367,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!save_baseline_path.empty()) {
-        if (auto st = stratum::bench::save_perf_baseline(save_baseline_path, *res); !st) {
-            std::cerr << "Failed saving baseline: " << st.error().message << '\n';
-            return 1;
-        }
-        if (!json_stdout) {
-            std::cout << "Saved performance baseline to: " << save_baseline_path << '\n';
-        }
-    }
-
     if (!res->all_teardowns_clean) {
         std::cerr << "Memory leak detected after benchmark teardown!\n";
         return 1;
@@ -389,9 +385,23 @@ int main(int argc, char** argv) {
         const auto report = stratum::bench::evaluate_perf_regression(*res, *base_res, perf_thresh);
         if (!json_stdout) {
             std::cout << stratum::bench::format_perf_regression_report(report);
+        } else if (!report.passed || !report.scenes_without_baseline.empty()) {
+            std::cerr << stratum::bench::format_perf_regression_report(report);
         }
         if (!report.passed) {
             return 1;
+        }
+    }
+
+    // Saved last: a run that failed a check must not become the baseline, and with the same path for both options
+    // the comparison has to read the old file first.
+    if (!save_baseline_path.empty()) {
+        if (auto st = stratum::bench::save_perf_baseline(save_baseline_path, *res); !st) {
+            std::cerr << "Failed saving baseline: " << st.error().message << '\n';
+            return 1;
+        }
+        if (!json_stdout) {
+            std::cout << "Saved performance baseline to: " << save_baseline_path << '\n';
         }
     }
 
