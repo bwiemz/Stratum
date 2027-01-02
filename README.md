@@ -137,6 +137,9 @@ cmake --build build-frontiers -j4
 
 # Run Aether Frontiers 1440p Vulkan flagship completion + hardware budget + DET2 save/reload + cook + MP scale gate
 ./build-frontiers/run.sh --headless --width 2560 --height 1440 --gpu 0 --sim-ticks 300 --verify-completion --verify-save-reload --check-budget --cook-verify --mp-scale-check
+# Add --verify-upscaler-hardware to test DLSS, FSR and XeSS, as far as they are installed, and the fallback picture on the selected GPU ("upscaler.evidence" in --json-report)
+# The multiplayer load report ("mp_scale" in --json-report) is complete for failed runs too. Its "outcome" is passed, too_slow,
+# failed or harness_error. --mp-max-tick-p99-ms <ms> sets the server tick limit for slower machines.
 # Run accelerated 10-minute vertical slice (36,000 ticks) or 4.0-hour continuous stability soak (864,000 ticks)
 ./build-frontiers/run.sh --headless --vertical-slice-10min
 ./build-frontiers/run.sh --headless --soak-hours 4.0

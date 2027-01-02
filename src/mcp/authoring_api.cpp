@@ -6260,6 +6260,9 @@ Result<JsonValue> AuthoringSession::tool_render_capabilities(const JsonValue& ar
         if (const auto* ut = parsed_rep->find("upscaler_telemetry")) {
             out.set("upscaler_telemetry", *ut);
         }
+        if (const auto* ue = parsed_rep->find("upscaler_evidence")) {
+            out.set("upscaler_evidence", *ue);
+        }
         out.set("hardware_feature_report", std::move(*parsed_rep));
     }
     return out;

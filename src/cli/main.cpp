@@ -2845,11 +2845,12 @@ int cmd_net_test(int argc, char** argv) {
             std::fputc('\n', stdout);
         } else {
             std::printf(
-                "StratumNetScaleLoad | status=%s | transport=%s | profile=%s | peak_clients=%u/%u | "
+                "StratumNetScaleLoad | status=%s | outcome=%s | transport=%s | profile=%s | peak_clients=%u/%u | "
                 "connects=%llu | disconnects=%llu | reconnects=%llu | tick_p50=%.3fms | tick_p95=%.3fms | tick_p99=%.3fms | "
-                "aoi_cull=%.1f%% | delta_comp=%.1f%% | tx_avg=%.1fkbps | tx_peak=%.1fkbps | throttled=%llu | "
+                "tick_max=%.3fms@%u | over_budget=%u/%u | aoi_cull=%.1f%% | delta_comp=%.1f%% | tx_avg=%.1fkbps | tx_peak=%.1fkbps | throttled=%llu | "
                 "lag_ok=%llu | lag_rej=%llu | resyncs=%llu | blackout_rec=%llu | ghosts=%u | leaks=%u | live_bytes=%llu\n",
                 rep.passed ? "ok" : "fail",
+                std::string(stratum::network::to_string(rep.outcome)).c_str(),
                 rep.transport.c_str(),
                 rep.profile.c_str(),
                 rep.peak_clients,
@@ -2860,6 +2861,10 @@ int cmd_net_test(int argc, char** argv) {
                 rep.server_tick_p50_ms,
                 rep.server_tick_p95_ms,
                 rep.server_tick_p99_ms,
+                rep.server_tick_max_ms,
+                rep.slowest_tick,
+                rep.ticks_over_budget,
+                rep.ticks_executed,
                 rep.aoi_cull_ratio * 100.0,
                 rep.delta_compression_ratio * 100.0,
                 rep.avg_client_tx_kbps,
@@ -5036,6 +5041,11 @@ int cmd_validate_render(int argc, char** argv, const std::vector<std::filesystem
                              d.validation_probe.best_practices_detail.c_str(),
                              d.validation_probe.gpu_assisted_active ? "active" : "inactive",
                              d.validation_probe.gpu_assisted_detail.c_str());
+                for (const auto& part : stratum::rhi::kUpscalerEvidenceParts) {
+                    const stratum::rhi::CheckResult& r = d.upscaler_evidence.*part.result;
+                    std::fprintf(stdout, "         upscaler: %-23s %-11s %s\n", std::string(part.name).c_str(),
+                                 std::string(stratum::rhi::to_string(r.state)).c_str(), r.detail.c_str());
+                }
             }
             for (const auto& f : d.features) {
                 if (!f.passed) {
@@ -5893,6 +5903,9 @@ int cmd_info(int argc, char** argv) {
             upj.set("circuit_breaker_tripped", stratum::scene::JsonValue(hw_report.upscaler_telemetry.circuit_breaker_tripped));
             upj.set("last_error_code", stratum::scene::JsonValue(hw_report.upscaler_telemetry.last_error_code));
             upj.set("last_error_message", stratum::scene::JsonValue(hw_report.upscaler_telemetry.last_error_message));
+            if (auto evidence = stratum::scene::parse_json(stratum::rhi::to_json(hw_report.upscaler_evidence, 0))) {
+                upj.set("evidence", std::move(*evidence));
+            }
             stratum::scene::JsonValue uarr = stratum::scene::JsonValue::make_array();
             for (const auto& u : hw_report.upscalers) {
                 stratum::scene::JsonValue uo = stratum::scene::JsonValue::make_object();

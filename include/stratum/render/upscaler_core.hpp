@@ -2,7 +2,9 @@
 
 #include "stratum/core/error.hpp"
 #include "stratum/core/math.hpp"
+#include "stratum/rhi/feature_report.hpp"
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -43,6 +45,20 @@ struct UpscalerResolution {
     uint32_t jitter_phase_count = 8u;
 };
 
+// What one vendor's own library did since the upscaler was created. Stand-ins used by tests are not counted.
+struct VendorUpscalerActivity {
+    bool tried = false;
+    uint64_t starts = 0ULL;
+    uint64_t start_failures = 0ULL; // errors of the library itself; a missing library or an unsupported GPU is not one
+    uint64_t dispatches = 0ULL;
+    uint64_t dispatch_failures = 0ULL;
+    std::string start_detail; // the last error, or why it is not available
+    std::string dispatch_error;
+};
+
+inline constexpr std::array<UpscalerBackend, 3> kVendorUpscalers{UpscalerBackend::Dlss, UpscalerBackend::Fsr,
+                                                                 UpscalerBackend::Xess};
+
 struct UpscalerStats {
     bool active = false;
     UpscalerBackend requested_backend = UpscalerBackend::Auto;
@@ -79,6 +95,8 @@ struct UpscalerStats {
     uint64_t history_resets = 0ULL;
     uint32_t circuit_breaker_threshold = 1u;
     UpscalerBackend last_failed_backend = UpscalerBackend::NativeTsr;
+    std::array<VendorUpscalerActivity, kVendorUpscalers.size()> vendors; // in the order of kVendorUpscalers
+    bool vendor_stand_in_used = false;
     std::string active_backend_name = "none";
     std::string probe_detail;
     std::string last_error_code;
@@ -147,6 +165,16 @@ private:
     bool pending_active_history_reset_ = true;
     bool pending_fallback_history_reset_ = true;
 };
+
+// Count what a vendor's library did. `vendor` is one of kVendorUpscalers; others are ignored.
+void note_vendor_start(UpscalerStats& stats, UpscalerBackend vendor, bool started, bool failed, std::string_view detail);
+void note_vendor_dispatch(UpscalerStats& stats, UpscalerBackend vendor, const Status& result);
+
+// Feeds made-up errors to UpscalerRecoveryController. Says nothing about any GPU or vendor library.
+[[nodiscard]] rhi::CheckResult check_upscaler_recovery_logic();
+
+// What the running upscaler proves about vendor libraries. Leaves the two parts that need a test of their own at NotRun.
+[[nodiscard]] rhi::UpscalerEvidence make_upscaler_evidence(const UpscalerStats& stats, std::string_view gpu_name);
 
 struct CameraCutCheckInput {
     bool has_prev_frame = false;

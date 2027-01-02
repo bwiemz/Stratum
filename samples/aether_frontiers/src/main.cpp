@@ -28,6 +28,7 @@
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/platform/stats.hpp"
+#include "stratum/render/hardware_validation.hpp"
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/pipeline_prewarm.hpp"
@@ -146,6 +147,7 @@ struct GameOptions {
     bool verify_completion = false;
     bool p3_all = false;
     bool upscaler_specified = false;
+    bool verify_upscaler_hardware = false;
     bool upscaler_enabled = true;
     render::UpscalerBackend upscaler_backend = render::UpscalerBackend::Auto;
     render::UpscalerQuality upscaler_quality = render::UpscalerQuality::Quality;
@@ -153,6 +155,7 @@ struct GameOptions {
     float upscaler_sharpness = 0.35f;
     bool mp_scale_check = false;
     uint32_t mp_scale_clients = 64u;
+    double mp_max_tick_p99_ms = 0.0; // 0: the limit for this kind of build
     network::NetworkImpairmentPreset net_profile = network::NetworkImpairmentPreset::Hostile;
     bool cook_verify = false;
     bool no_plugin = false;
@@ -274,10 +277,12 @@ void print_usage(const char* argv0) {
         "  --debug-fault-tick <N>     Inject deterministic fault at tick N for causal diagnosis\n"
         "  --mp-scale-check           Run Rank 11 64-client spatial AOI + lag-comp multiplayer scale verification\n"
         "  --mp-clients <N>           Client count for --mp-scale-check (default 64)\n"
+        "  --mp-max-tick-p99-ms <ms>  Server tick limit for --mp-scale-check (default 25; 150 in debug and sanitizer builds)\n"
         "  --net-profile <name>       Impairment profile: none|lan|wifi|mobile_4g|hostile|blackout_3s\n"
         "  --cook-verify              Verify glTF/GLB interchange -> Rank 10 SHA-256 incremental cook pipeline\n"
         "  --p3-all                   Enable full P3 next-gen rendering stack (DDGI+VGeo+VT+RT+Upscale+Clouds)\n"
         "  --upscaler <mode>          Upscaler: off|auto|native_tsr|dlss|fsr|xess\n"
+        "  --verify-upscaler-hardware Test each vendor upscaler and the fallback picture on the selected GPU before the game starts\n"
         "  --upscaler-quality <q>     Quality: native_aa|ultra_quality|quality|balanced|performance|ultra_performance\n"
         "  --replay-out <path>        Record deterministic .streplay\n"
         "  --replay-in <path>         Verify deterministic .streplay playback\n"
@@ -364,6 +369,8 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             if (!parse_u32(argv[++i], opts.mp_scale_clients) || opts.mp_scale_clients < 2u || opts.mp_scale_clients > 256u) {
                 return false;
             }
+        } else if (arg == "--mp-max-tick-p99-ms" && i + 1 < argc) {
+            if (!parse_f64(argv[++i], opts.mp_max_tick_p99_ms) || opts.mp_max_tick_p99_ms <= 0.0) return false;
         } else if (arg == "--net-profile" && i + 1 < argc) {
             network::NetworkImpairmentPreset p = network::NetworkImpairmentPreset::Hostile;
             if (!network::parse_impairment_preset(argv[++i], p)) return false;
@@ -373,6 +380,8 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
                 return false;
             }
             opts.upscaler_specified = true;
+        } else if (arg == "--verify-upscaler-hardware") {
+            opts.verify_upscaler_hardware = true;
         } else if (arg == "--upscaler-quality" && i + 1 < argc) {
             if (!render::parse_upscaler_quality(argv[++i], opts.upscaler_quality)) return false;
             opts.upscaler_quality_specified = true;
@@ -758,44 +767,6 @@ animation::MotionWarpTrack build_vanguard_warp_track() {
     return tr;
 }
 
-// Rank 5: Verified Upscaler Failure-Recovery Telemetry Probe (deterministic pure-CPU proof
-// alongside live GPU UpscalerManager telemetry)
-struct UpscalerRecoveryVerification {
-    bool verified = false;
-    uint64_t dispatch_failures = 0ULL;
-    uint64_t recovery_fallbacks = 0ULL;
-    uint64_t history_resets = 0ULL;
-    bool circuit_breaker_tripped = false;
-};
-
-UpscalerRecoveryVerification verify_upscaler_failure_recovery() {
-    UpscalerRecoveryVerification out{};
-    render::UpscalerRecoveryController ctrl{};
-    ctrl.reset_all(2u);
-    render::UpscalerStats st{};
-    st.active = true;
-    st.requested_backend = render::UpscalerBackend::Dlss;
-    st.active_backend = render::UpscalerBackend::Dlss;
-    st.circuit_breaker_threshold = 2u;
-
-    const Error err1 = make_error(ErrorCode::VulkanError, "simulated_vendor_dispatch_fault_1");
-    const bool trip1 = ctrl.on_active_dispatch_failure(st, render::UpscalerBackend::Dlss, "dlss", err1);
-    ctrl.on_recovery_fallback_dispatched(st);
-
-    const Error err2 = make_error(ErrorCode::VulkanError, "simulated_vendor_dispatch_fault_2");
-    const bool trip2 = ctrl.on_active_dispatch_failure(st, render::UpscalerBackend::Dlss, "dlss", err2);
-    ctrl.on_recovery_fallback_dispatched(st);
-
-    out.dispatch_failures = st.dispatch_failures;
-    out.recovery_fallbacks = st.recovery_fallbacks;
-    out.history_resets = st.history_resets;
-    out.circuit_breaker_tripped = st.circuit_breaker_tripped;
-    out.verified = (!trip1) && trip2 && st.circuit_breaker_tripped &&
-                   st.fallback_active && st.dispatch_failures == 2ULL &&
-                   st.recovery_fallbacks == 2ULL && st.history_resets == 2ULL;
-    return out;
-}
-
 // Content Pipeline Verification: glTF/GLB export -> reimport -> Rank 10 SHA-256 incremental cook
 struct ContentPipelineReport {
     bool ran = false;
@@ -1092,8 +1063,19 @@ int main(int argc, char** argv) {
     uint64_t soak_rendered_frames = 0ULL;
     bool soak_aborted_rss = false;
 
-    // Rank 5 upscaler recovery verification
-    const UpscalerRecoveryVerification up_recovery = verify_upscaler_failure_recovery();
+    // What is known about the vendor upscalers (Rank 5). The check on the GPU runs on its own, before the game.
+    rhi::UpscalerEvidence upscaler_evidence{};
+    for (const auto& part : rhi::kUpscalerEvidenceParts) {
+        (upscaler_evidence.*part.result).detail = "the game ended before this was known";
+    }
+    rhi::UpscalerEvidence upscaler_gpu_check{};
+    if (opts.verify_upscaler_hardware) {
+        if (auto e = render::verify_upscaler_on_gpu(opts.gpu_selection)) {
+            upscaler_gpu_check = std::move(*e);
+        } else {
+            upscaler_gpu_check.hardware_fallback_image = {rhi::CheckState::Failed, e.error().message};
+        }
+    }
 
     // Rank 10 Content Pipeline Verification (optional flag)
     ContentPipelineReport content_rep{};
@@ -1105,9 +1087,9 @@ int main(int argc, char** argv) {
     }
 
     // Rank 11 Multiplayer Scale-Load Verification (optional flag)
-    bool mp_scale_ok = true;
-    network::NetScaleLoadReport mp_scale_rep{};
-    if (opts.mp_scale_check && runtime_error_msg.empty()) {
+    // Its report is kept whatever the result is, and a failure does not stop the rest of the run.
+    std::optional<network::NetScaleLoadReport> mp_scale_report;
+    if (opts.mp_scale_check) {
         network::NetScaleLoadConfig mcfg{};
         mcfg.client_count = opts.mp_scale_clients;
         mcfg.extra_world_entities = 200u;
@@ -1116,18 +1098,16 @@ int main(int argc, char** argv) {
         mcfg.worker_threads = 2u;
         mcfg.profile = opts.net_profile;
         mcfg.enable_churn = true;
-#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || !defined(NDEBUG)
-        mcfg.max_tick_p99_ms = 150.0;
-#endif
+        mcfg.max_tick_p99_ms = opts.mp_max_tick_p99_ms > 0.0 ? opts.mp_max_tick_p99_ms
+                                                             : network::default_scale_load_tick_limit_ms();
         auto mres = network::run_net_scale_load(mcfg);
-        if (!mres || !mres->passed) {
-            mp_scale_ok = false;
-            runtime_error_msg = "MP scale check failed: " +
-                (mres ? mres->failure_reason : mres.error().message);
-        } else {
-            mp_scale_rep = *mres;
+        mp_scale_report = mres ? std::move(*mres)
+                               : network::make_net_scale_load_error_report(mcfg, mres.error().message);
+        if (!mp_scale_report->passed) {
+            std::fprintf(stderr, "Multiplayer load check: %s\n", mp_scale_report->failure_reason.c_str());
         }
     }
+    const bool mp_scale_ok = !mp_scale_report || mp_scale_report->passed;
 
     // Main Scoped Engine Session (guarantees 100% teardown before MemoryTracker check!)
     if (runtime_error_msg.empty()) {
@@ -3015,6 +2995,7 @@ int main(int argc, char** argv) {
 
             active_backend_name = std::string(rt.active_backend_name());
             hw_feature_report = rt.hardware_feature_report();
+            upscaler_evidence = hw_feature_report.upscaler_evidence;
             pipeline_hitch_stats = rt.pipeline_hitch_stats();
             if (hw_feature_report.selected_device.has_value()) {
                 gpu_device_name = hw_feature_report.selected_device->device_name;
@@ -3289,8 +3270,24 @@ int main(int argc, char** argv) {
     checks.push_back({"vfx_5stage_stvfx", true,
                       vfx_stages_active == 5u && vfx_total_spawned > 0ULL && vfx_ribbon_verts > 0u,
                       "stages=" + std::to_string(vfx_stages_active) + " spawned=" + std::to_string(vfx_total_spawned)});
-    checks.push_back({"upscaler_recovery_verified", true, up_recovery.verified,
-                      "fallbacks=" + std::to_string(up_recovery.recovery_fallbacks)});
+    upscaler_evidence.simulated_recovery = render::check_upscaler_recovery_logic();
+    if (opts.verify_upscaler_hardware) {
+        upscaler_evidence.merge(upscaler_gpu_check);
+        std::string found;
+        for (const auto& part : rhi::kUpscalerEvidenceParts) {
+            const rhi::CheckResult& r = upscaler_evidence.*part.result;
+            const std::string line = std::format("{} {}: {}", part.name, rhi::to_string(r.state), r.detail);
+            std::fprintf(r.state == rhi::CheckState::Failed ? stderr : stdout, "Upscaler check: %s\n", line.c_str());
+            if (r.state == rhi::CheckState::Failed) found += (found.empty() ? "" : "; ") + line;
+        }
+        checks.push_back({"upscaler_on_gpu", true, !upscaler_evidence.any_failed(),
+                          found.empty() ? upscaler_evidence.hardware_fallback_image.detail : found});
+    } else if (upscaler_evidence.hardware_fallback_image.state == rhi::CheckState::NotRun) {
+        upscaler_evidence.hardware_fallback_image.detail = "needs --verify-upscaler-hardware";
+    }
+    checks.push_back({"upscaler_recovery_logic", true,
+                      upscaler_evidence.simulated_recovery.state == rhi::CheckState::Passed,
+                      upscaler_evidence.simulated_recovery.detail});
     checks.push_back({"pso_prewarm_zero_stalls", true, pipeline_hitch_stats.sync_compile_stalls == 0ULL,
                       "stalls=" + std::to_string(pipeline_hitch_stats.sync_compile_stalls)});
     checks.push_back({"victory", true, victory, victory ? "true" : "false"});
@@ -3304,9 +3301,9 @@ int main(int argc, char** argv) {
     if (opts.check_budget) {
         checks.push_back({"hardware_perf_budget", true, budget_passed, budget_detail});
     }
-    if (opts.mp_scale_check) {
+    if (mp_scale_report) {
         checks.push_back({"mp_scale_64_clients", true, mp_scale_ok,
-                          mp_scale_ok ? "ok" : mp_scale_rep.failure_reason});
+                          mp_scale_ok ? "ok" : mp_scale_report->failure_reason});
     }
     if (opts.cook_verify) {
         checks.push_back({"gltf_sha256_cook", true, content_rep.ok,
@@ -3332,6 +3329,7 @@ int main(int argc, char** argv) {
         (!opts.check_budget || budget_passed) &&
         (!opts.mp_scale_check || mp_scale_ok) &&
         (!opts.cook_verify || content_rep.ok) &&
+        (!opts.verify_upscaler_hardware || !upscaler_evidence.any_failed()) &&
         (!soak_mode || soak_passed) &&
         // The test player has to win and to get through the menu. Recorded games leave out the menu, and a run that
         // was given a length with --sim-ticks ends wherever the test player is by then.
@@ -3507,10 +3505,9 @@ int main(int argc, char** argv) {
         up_j.set("render_height", scene::JsonValue(upscaler_render_h));
         up_j.set("display_width", scene::JsonValue(upscaler_display_w));
         up_j.set("display_height", scene::JsonValue(upscaler_display_h));
-        up_j.set("recovery_verified", scene::JsonValue(up_recovery.verified));
-        up_j.set("recovery_fallbacks", scene::JsonValue(up_recovery.recovery_fallbacks));
-        up_j.set("recovery_history_resets", scene::JsonValue(up_recovery.history_resets));
-        up_j.set("recovery_circuit_breaker_tripped", scene::JsonValue(up_recovery.circuit_breaker_tripped));
+        if (auto ev = scene::parse_json(rhi::to_json(upscaler_evidence, 0))) {
+            up_j.set("evidence", std::move(*ev));
+        }
         root.set("upscaler", std::move(up_j));
 
         scene::JsonValue ph_j = scene::JsonValue::make_object();
@@ -3546,14 +3543,11 @@ int main(int argc, char** argv) {
             cj.set("warm_hit_rate", scene::JsonValue(content_rep.warm_hit_rate));
             root.set("content_pipeline", std::move(cj));
         }
-        if (opts.mp_scale_check) {
-            scene::JsonValue mj = scene::JsonValue::make_object();
-            mj.set("passed", scene::JsonValue(mp_scale_ok));
-            mj.set("clients", scene::JsonValue(mp_scale_rep.configured_clients));
-            mj.set("aoi_cull_ratio", scene::JsonValue(mp_scale_rep.aoi_cull_ratio));
-            mj.set("lag_comp_hits_verified", scene::JsonValue(mp_scale_rep.lag_comp_hits_verified));
-            mj.set("server_tick_p99_ms", scene::JsonValue(mp_scale_rep.server_tick_p99_ms));
-            root.set("mp_scale", std::move(mj));
+        if (mp_scale_report) {
+            if (auto mj = scene::parse_json(network::net_scale_load_report_to_json(*mp_scale_report, 0))) {
+                mj->set("clients", scene::JsonValue(mp_scale_report->peak_clients));
+                root.set("mp_scale", std::move(*mj));
+            }
         }
         if (soak_report) {
             root.set("soak_cycles_completed", scene::JsonValue(soak_cycles_completed));
