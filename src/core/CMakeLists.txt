@@ -1,4 +1,5 @@
 add_library(stratum_core STATIC
+    cpp_heap.cpp
     crash_reporter.cpp
     frame_debugger.cpp
     large_world_coords.cpp
@@ -11,6 +12,12 @@ add_library(stratum_core STATIC
 )
 
 add_library(Stratum::stratum_core ALIAS stratum_core)
+
+# Lets a program count the memory its C++ code holds (core/cpp_heap.hpp). It replaces the program's operator new, so
+# programs opt in and the engine libraries never do it on their own.
+function(stratum_count_cpp_heap target)
+    target_sources(${target} PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/cpp_heap_counter.cpp")
+endfunction()
 
 target_include_directories(stratum_core
     PUBLIC

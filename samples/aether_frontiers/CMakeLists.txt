@@ -90,6 +90,7 @@ add_custom_command(
 stratum_stage_plugin(aether_frontiers aether_frontiers_plugin)
 stratum_stage_runtime_shaders(aether_frontiers)
 stratum_generate_launchers(aether_frontiers)
+stratum_count_cpp_heap(aether_frontiers) # for the stability tests
 
 # 5. Optional asset validation target powered by relocated Stratum::cli
 if(TARGET Stratum::cli)

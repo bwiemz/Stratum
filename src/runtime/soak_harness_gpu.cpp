@@ -52,9 +52,9 @@ Result<GameplaySoakReport> run_gameplay_soak_gpu(const GameplaySoakConfig& confi
     uint64_t post_teardown_vvl_errors = 0ULL;
     uint64_t post_teardown_sync_errors = 0ULL;
     std::string gpu_device_name;
-    bool gpu_is_software = false;
 
     {
+        bool gpu_is_software = false;
         EngineRuntime rt;
         RuntimeConfig rcfg{};
         rcfg.headless = true;
@@ -116,6 +116,7 @@ Result<GameplaySoakReport> run_gameplay_soak_gpu(const GameplaySoakConfig& confi
             ? std::string(rt.renderer().active_backend_name())
             : std::string("vulkan");
         adapters.gpu_enabled = true;
+        adapters.gpu_is_software = gpu_is_software;
 
         adapters.load_base_scene = [&](const std::filesystem::path& sp) -> Status {
             return rt.load_scene_transactional(sp, SceneTransitionMode::ReplaceWorld);
@@ -145,6 +146,10 @@ Result<GameplaySoakReport> run_gameplay_soak_gpu(const GameplaySoakConfig& confi
             (void)rt.renderer().flush_deferred_evictions(false);
             rt.renderer().sync_residency_gpu_usage(s.assets());
             return {};
+        };
+        adapters.last_gpu_frame_ms = [&]() -> double {
+            return rt.renderer().is_initialized()
+                ? static_cast<double>(rt.renderer().last_frame_stats().total_gpu_ms) : 0.0;
         };
         adapters.query_gpu_telemetry = [&]() -> GpuSoakTelemetry {
             GpuSoakTelemetry gt{};
@@ -200,7 +205,6 @@ Result<GameplaySoakReport> run_gameplay_soak_gpu(const GameplaySoakConfig& confi
     if (report.gpu_device_name.empty()) {
         report.gpu_device_name = gpu_device_name;
     }
-    report.gpu_is_software = gpu_is_software;
     report.vvl_error_count = std::max(report.vvl_error_count, post_teardown_vvl_errors);
     report.vvl_sync_error_count = std::max(report.vvl_sync_error_count, post_teardown_sync_errors);
     if (!report.samples.empty()) {

@@ -61,6 +61,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -303,7 +304,8 @@ void print_soak_usage(FILE* stream, std::string_view argv0) {
         "  --height <H>                     Offscreen render height (default: 180)\n"
         "  --backend <name>                 auto|vulkan|opengl|software (default: auto)\n"
         "  --p3-all                         Enable full P3 GPU stack (DDGI+VGeo+VT+RT+Upscale+Cloth/Hair+Clouds)\n"
-        "  --max-rss-growth-mb <M>          Max post-warmup RSS growth in MiB (default: 32.0)\n"
+        "  --max-rss-growth-mb <M>          Max post-warmup RSS growth in MiB (default: 32.0). On a hardware GPU\n"
+        "                                   this judges the engine's own heap, apart from the driver\n"
         "  --max-rss-slope-kb-per-1k <K>    Max post-warmup RSS slope in KiB/1k frames (default: 4096.0)\n"
         "  --max-tracked-growth-kb <K>      Max post-warmup tracked memory growth in KiB (default: 256.0)\n"
         "  --max-tag-growth-kb <K>          Max per-MemoryTag growth in KiB (default: 256.0)\n"
@@ -312,12 +314,25 @@ void print_soak_usage(FILE* stream, std::string_view argv0) {
         "  --output-report <path>           Write gameplay soak JSON report to <path>\n"
         "  --gameplay-soak                  Run multi-hour realistic multi-system gameplay stability soak\n"
         "  --hours <H>                      Simulated gameplay hours @ 60 Hz (default: 4.0 = 864,000 ticks)\n"
+        "  --minutes <M>                    The same duration in minutes\n"
+        "  --real-time                      Play at real speed: 60 ticks per second of wall-clock time, every tick\n"
+        "                                   rendered (default size 1280x720; --render-every 2 for 30 pictures per\n"
+        "                                   second). Hours and minutes are then real ones\n"
+        "                                   (default: 30 minutes). Ctrl+C ends the run and keeps its report\n"
+        "  --max-late-frame-pct <P>         Max frames that miss their deadline, or take the GPU longer than one\n"
+        "                                   frame, in a real-time run (default: 1.0)\n"
+        "  --max-longest-frame-ms <M>       Longest single frame allowed in a real-time run (default: 250)\n"
+        "  --max-rss-growth-mib-per-hour <M> Max memory growth in the second half of a real-time run (default: 16)\n"
         "  --ticks <N>                      Explicit tick count override for gameplay soak\n"
         "  --warmup-ticks <W>               Warmup ticks before steady-state drift window\n"
         "  --sample-interval-ticks <S>      Telemetry sample interval in ticks\n"
-        "  --gpu <0|1|sel>                  Enable GPU (0|1 in gameplay soak) or Vulkan device selector\n"
+        "  --gpu <0|1|sel>                  Gameplay soak: 0 = off, 1 = on (which GPU: --gpu-device);\n"
+        "                                   scene soak: Vulkan device selector\n"
         "  --gpu-device <sel>               Explicit Vulkan GPU device selector (0, 1, discrete, integrated)\n"
-        "  --max-rss-drift-mib <M>          Max steady-state early-vs-late RSS drift MiB (default: 32.0)\n"
+        "  --max-rss-drift-mib <M>          Max steady-state early-vs-late RSS drift MiB (default: 32.0). On a\n"
+        "                                   hardware GPU this judges the engine's own heap, apart from the driver\n"
+        "  --max-driver-rss-drift-mib <M>   Max growth of the GPU driver's memory in this process (default: 192).\n"
+        "                                   Driver memory that grows during the whole run has the engine's limit\n"
         "  --max-tracked-drift-mib <M>      Max steady-state tracked memory drift MiB (default: 1.0)\n"
         "  --max-vram-drift-mib <M>         Max steady-state VRAM drift MiB (default: 16.0)\n"
         "  --max-vram-fragmentation-pct <P> Max GPU allocator fragmentation %% (default: 35.0)\n"
@@ -3191,6 +3206,13 @@ std::vector<std::filesystem::path> discover_soak_project_plugins(const std::file
     return found;
 }
 
+volatile std::sig_atomic_t g_soak_stop_signal = 0;
+
+extern "C" void on_soak_stop_signal(int sig) {
+    g_soak_stop_signal = 1;
+    (void)std::signal(sig, SIG_DFL);
+}
+
 int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& global_plugins) {
     const std::string_view argv0 = argc > 0 ? std::string_view(argv[0]) : std::string_view("stratum");
     stratum::test::SoakConfig cfg{};
@@ -3211,6 +3233,9 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
     bool warmup_explicit = false;
     bool frames_explicit = false;
     bool hours_explicit = false;
+    bool size_explicit = false;
+    bool render_every_explicit = false;
+    bool sample_interval_explicit = false;
     bool streaming_stress = false;
     bool gameplay_soak = false;
     stratum::test::StreamingStressConfig ss_cfg{};
@@ -3278,6 +3303,42 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
                 return fail_soak(2, "Invalid --hours value (expected finite number > 0)");
             }
             hours_explicit = true;
+        } else if (arg == "--minutes") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            double minutes = 0.0;
+            if (!parse_f64(v, minutes) || minutes <= 0.0) {
+                return fail_soak(2, "Invalid --minutes value (expected finite number > 0)");
+            }
+            gp_cfg.simulated_hours = minutes / 60.0;
+            hours_explicit = true;
+        } else if (arg == "--real-time") {
+            gp_cfg.real_time = true;
+        } else if (arg == "--max-late-frame-pct") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_f64(v, gp_cfg.max_late_frame_pct) || gp_cfg.max_late_frame_pct < 0.0) {
+                return fail_soak(2, "Invalid --max-late-frame-pct value");
+            }
+        } else if (arg == "--max-longest-frame-ms") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_f64(v, gp_cfg.max_longest_frame_ms) || gp_cfg.max_longest_frame_ms < 0.0) {
+                return fail_soak(2, "Invalid --max-longest-frame-ms value");
+            }
+        } else if (arg == "--max-rss-growth-mib-per-hour") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_f64(v, gp_cfg.max_rss_growth_mib_per_hour) || gp_cfg.max_rss_growth_mib_per_hour < 0.0) {
+                return fail_soak(2, "Invalid --max-rss-growth-mib-per-hour value");
+            }
+        } else if (arg == "--max-driver-rss-drift-mib") {
+            const char* v = need_val(arg);
+            if (!v) return 2;
+            if (!parse_f64(v, gp_cfg.max_driver_rss_drift_mib) || gp_cfg.max_driver_rss_drift_mib < 0.0) {
+                return fail_soak(2, "Invalid --max-driver-rss-drift-mib value");
+            }
+            cfg.max_driver_rss_growth_mb = gp_cfg.max_driver_rss_drift_mib; // the scene soak has the same limit
         } else if (arg == "--ticks") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -3296,6 +3357,7 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             if (!parse_u64(v, gp_cfg.sample_interval_ticks) || gp_cfg.sample_interval_ticks == 0ULL) {
                 return fail_soak(2, "Invalid --sample-interval-ticks value (expected integer >= 1)");
             }
+            sample_interval_explicit = true;
         } else if (arg == "--max-rss-drift-mib") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -3338,6 +3400,7 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             if (!parse_u32(v, gp_cfg.render_every_n_ticks)) {
                 return fail_soak(2, "Invalid --render-every value");
             }
+            render_every_explicit = true;
         } else if (arg == "--catastrophic-rss-limit-mib") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -3392,12 +3455,14 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             if (!parse_u32(v, width) || width == 0u) {
                 return fail_soak(2, "Invalid --width value");
             }
+            size_explicit = true;
         } else if (arg == "--height") {
             const char* v = need_val(arg);
             if (!v) return 2;
             if (!parse_u32(v, height) || height == 0u) {
                 return fail_soak(2, "Invalid --height value");
             }
+            size_explicit = true;
         } else if (arg == "--backend") {
             const char* v = need_val(arg);
             if (!v) return 2;
@@ -3513,6 +3578,15 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
         if (warmup_explicit && gp_cfg.warmup_ticks == 3600ULL) {
             gp_cfg.warmup_ticks = static_cast<uint64_t>(cfg.warmup_frames);
         }
+        if (gp_cfg.real_time) {
+            if (!hours_explicit) gp_cfg.simulated_hours = 0.5;
+            if (!render_every_explicit) gp_cfg.render_every_n_ticks = 1u;
+            if (!sample_interval_explicit) gp_cfg.sample_interval_ticks = 1800ULL; // Every 30 seconds
+            if (!size_explicit) {
+                width = 1280u;
+                height = 720u;
+            }
+        }
         if (stratum::runtime::resolve_gameplay_soak_total_ticks(gp_cfg) < 2ULL) {
             return fail_soak(
                 2,
@@ -3576,18 +3650,28 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
         }
 #endif
 
-        auto res = want_gpu
-            ? stratum::runtime::run_gameplay_soak_gpu(gp_cfg)
-            : stratum::runtime::run_gameplay_soak(gp_cfg);
-        if (!res) {
-            return fail_soak(1, "Gameplay soak failed: " + res.error().message);
-        }
-        const stratum::runtime::GameplaySoakReport& grep = *res;
-
         const bool emit_stdout_json = (json_out == "-");
         const std::string report_file = !output_report_path.empty()
             ? output_report_path
             : ((!json_out.empty() && json_out != "-") ? json_out : std::string());
+        gp_cfg.progress_report_path = report_file;
+
+        // A long run is often stopped by hand or by a job system. Let it finish its tick and write its report; a second
+        // signal ends the program at once.
+        stratum::runtime::GameplaySoakHooks gp_hooks{};
+        gp_hooks.stop_requested = [] { return g_soak_stop_signal != 0; };
+        g_soak_stop_signal = 0;
+        const auto previous_int = std::signal(SIGINT, on_soak_stop_signal);
+        const auto previous_term = std::signal(SIGTERM, on_soak_stop_signal);
+        auto res = want_gpu
+            ? stratum::runtime::run_gameplay_soak_gpu(gp_cfg, std::move(gp_hooks))
+            : stratum::runtime::run_gameplay_soak(gp_cfg, std::move(gp_hooks));
+        if (previous_int != SIG_ERR) (void)std::signal(SIGINT, previous_int);
+        if (previous_term != SIG_ERR) (void)std::signal(SIGTERM, previous_term);
+        if (!res) {
+            return fail_soak(1, "Gameplay soak failed: " + res.error().message);
+        }
+        const stratum::runtime::GameplaySoakReport& grep = *res;
 
         if (!report_file.empty()) {
             if (auto wst = stratum::runtime::write_gameplay_soak_report_json(report_file, grep); !wst) {
@@ -3601,19 +3685,22 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             std::fflush(stdout);
         } else {
             std::printf(
-                "StratumGameplaySoak | backend=%s | hours=%.3f (%llu ticks, wall=%.2fs) | "
-                "rss=%.2f->%.2fMiB (drift=%.2fMiB) | tracked=%.3f->%.3fMiB (drift=%.4fMiB) | "
+                "StratumGameplaySoak | backend=%s%s%s | hours=%.3f (%llu ticks, wall=%.2fs) | "
+                "rss=%.2f->%.2fMiB (drift=%.2fMiB, engine_heap=%+.2fMiB) | tracked=%.3f->%.3fMiB (drift=%.4fMiB) | "
                 "vram=%.2f->%.2fMiB (drift=%.2fMiB, frag=%.2f%%, slabs=%u, pools=%u) | "
                 "p99=%.4f->%.4fms (ratio=%.3fx) | ecs_recycled=%llu phys_wraps=%llu | "
                 "saves=%llu stream_in=%llu stream_out=%llu waves=%llu undo=%llu renders=%llu | "
                 "vvl=%llu sync=%llu nan=%llu live_bytes=%llu | status=%s\n",
                 grep.backend.c_str(),
+                grep.gpu_device_name.empty() ? "" : " on ",
+                grep.gpu_device_name.c_str(),
                 grep.simulated_hours,
                 static_cast<unsigned long long>(grep.total_ticks),
                 grep.wall_elapsed_sec,
                 grep.drift.early_rss_mib,
                 grep.drift.late_rss_mib,
                 grep.drift.rss_drift_mib,
+                grep.drift.cpp_heap_drift_mib,
                 grep.drift.early_tracked_mib,
                 grep.drift.late_tracked_mib,
                 grep.drift.tracked_drift_mib,
@@ -3639,6 +3726,19 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
                 static_cast<unsigned long long>(grep.nan_count),
                 static_cast<unsigned long long>(grep.drift.leaked_bytes_after_teardown),
                 grep.passed ? "PASS" : "FAIL");
+            if (const auto& rt = grep.real_time; rt.enabled) {
+                std::printf(
+                    "RealTime | %.1f Hz for %.1f s | late=%llu of %llu frames (%.3f%%) | longest=%.2fms | "
+                    "frame p50=%.2f p95=%.2f p99=%.2fms | slow_gpu=%.3f%% longest_gpu=%.2fms | lost=%.1fms | "
+                    "rss_growth=%s\n",
+                    rt.target_hz, rt.frames.elapsed_sec,
+                    static_cast<unsigned long long>(rt.frames.late_frames),
+                    static_cast<unsigned long long>(rt.frames.frames), rt.late_frame_pct,
+                    rt.frames.longest_frame_ms, rt.frames.p50_frame_ms, rt.frames.p95_frame_ms, rt.frames.p99_frame_ms,
+                    rt.slow_gpu_frame_pct, rt.frames.longest_gpu_frame_ms, rt.frames.lost_ms,
+                    rt.rss_growth_judged ? (std::to_string(rt.rss_growth_mib_per_hour) + " MiB/h").c_str()
+                                         : "run too short to judge");
+            }
         }
 
         if (!grep.passed) {
@@ -4090,6 +4190,8 @@ int cmd_soak(int argc, char** argv, const std::vector<std::filesystem::path>& gl
             if (rt.renderer().is_initialized()) {
                 cfg.backend_name = std::string(rt.renderer().active_backend_name());
                 cfg.check_vram = (rt.renderer().active_backend() == stratum::rhi::RhiBackendKind::Vulkan);
+                cfg.gpu_is_software = cfg.check_vram && rt.renderer().context().is_initialized() &&
+                    rt.renderer().context().device_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
                 analyzer.begin(cfg);
             }
 

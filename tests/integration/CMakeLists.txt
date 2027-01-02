@@ -53,6 +53,8 @@ target_compile_definitions(test_soak_gpu
 
 add_dependencies(test_soak_gpu stratum_cli)
 
+stratum_count_cpp_heap(test_soak_gpu)
+
 add_test(NAME test_soak_gpu COMMAND test_soak_gpu)
 
 add_executable(test_streaming_stress_gpu

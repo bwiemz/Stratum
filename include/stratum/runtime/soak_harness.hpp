@@ -2,6 +2,7 @@
 
 #include "stratum/core/error.hpp"
 #include "stratum/core/memory.hpp"
+#include "stratum/runtime/real_time_pacer.hpp"
 #include "stratum/scene/json.hpp"
 
 #include <cstdint>
@@ -41,6 +42,14 @@ struct GameplaySoakConfig {
     uint32_t render_height = 180u;
     uint32_t render_every_n_ticks = 60u;      // Render every N ticks (1 = every tick in GPU soak mode)
 
+    // Runs the game at its real speed instead of as fast as possible: one tick per fixed_dt of wall-clock time, with
+    // the sleeps, clock changes and idle times a player's machine has. Hours then mean hours on the clock.
+    // Rendering every 2nd tick is a game at 30 FPS: both ticks and the picture share one deadline.
+    bool real_time = false;
+
+    // If set, the report so far is written here at every sample, so a crash or power cut still leaves the data
+    std::filesystem::path progress_report_path;
+
     // Multi-system workload cadences (0 disables that workload category)
     uint32_t save_reload_cycles = 16u;        // DET2 binary save + reload checkpoints across the soak
     uint32_t entity_churn_interval_ticks = 120u;
@@ -57,12 +66,23 @@ struct GameplaySoakConfig {
 
     // Steady-state drift, performance degradation & host memory safety gates (<= 0 disables check)
     double max_rss_drift_mib = 32.0;
+    // On a hardware GPU in a program that counts its C++ heap, max_rss_drift_mib judges that heap. The rest of the
+    // growth belongs to the driver, which can take over 100 MiB when it recompiles shaders, and has this limit. Growth
+    // there that goes on through both halves of the run is a leak too and has to stay within max_rss_drift_mib.
+    double max_driver_rss_drift_mib = 192.0;
     double max_tracked_drift_mib = 1.0;
     double max_vram_drift_mib = 16.0;
     double max_vram_fragmentation_pct = 35.0;
     // late_p99_tick_ms / early_p99_tick_ms. From 1 up, the rise must also exceed what 10 ms of scheduler delay can add
     // to the P99 of a sample window: 3.3 ms for 200-tick windows, negligible in long runs.
     double max_p99_ratio = 2.5;
+
+    // Real-time gates. They leave out the warm-up and the time spent taking samples.
+    double max_late_frame_pct = 1.0;          // Frames that end after their deadline
+    double max_longest_frame_ms = 250.0;      // A longer frame is a visible freeze
+    double max_lost_time_pct = 0.5;           // Wall-clock time the simulation fell behind and gave up
+    // Process memory growth in the second half of the run, when warm-up effects are over. Needs 10 minutes of it.
+    double max_rss_growth_mib_per_hour = 16.0;
     uint64_t catastrophic_rss_limit_mib = 4096ULL;
     uint64_t max_absolute_iterations = 2000000ULL;
     bool require_zero_teardown_leaks = true;
@@ -81,6 +101,7 @@ struct SoakSamplePoint {
     double sim_hours = 0.0;
     uint64_t tracked_live_bytes = 0ULL;
     double rss_mib = 0.0;
+    double cpp_heap_mib = 0.0;                // 0 = this program does not count it
     double vram_used_mib = 0.0;
     double vram_fragmentation_pct = 0.0;
     uint32_t gpu_slab_count = 0u;
@@ -98,6 +119,12 @@ struct SoakSamplePoint {
     uint64_t stream_cell_loads = 0ULL;
     uint64_t stream_cell_unloads = 0ULL;
 
+    // Real-time runs only, counted since the previous sample
+    uint64_t late_frames = 0ULL;
+    double longest_frame_ms = 0.0;
+    double avg_gpu_ms = 0.0;
+    double max_gpu_ms = 0.0;
+
     bool operator==(const SoakSamplePoint&) const = default;
 };
 
@@ -107,6 +134,12 @@ struct SoakDriftMetrics {
     double rss_drift_mib = 0.0;
     double rss_driver_step_mib = 0.0;
     double peak_rss_mib = 0.0;
+
+    bool cpp_heap_measured = false;
+    double early_cpp_heap_mib = 0.0;
+    double late_cpp_heap_mib = 0.0;
+    double cpp_heap_drift_mib = 0.0;
+    double driver_rss_lasting_growth_mib = 0.0; // Outside the heap: twice the smaller growth of the run's two halves
 
     double early_tracked_mib = 0.0;
     double late_tracked_mib = 0.0;
@@ -142,6 +175,20 @@ struct SoakDriftMetrics {
     bool operator==(const SoakDriftMetrics&) const = default;
 };
 
+struct SoakRealTimeMetrics {
+    bool enabled = false;
+    double target_hz = 0.0;
+    RealTimeStats frames{};                   // After the warm-up
+    double late_frame_pct = 0.0;
+    double slow_gpu_frame_pct = 0.0;          // Share of the pictures with a known GPU time
+    double lost_time_pct = 0.0;
+    bool rss_growth_judged = false;           // The second half was long enough to tell growth from noise
+    double rss_growth_mib_per_hour = 0.0;     // Kept up through the whole second half; a single step does not count
+    double cpp_heap_growth_mib_per_hour = 0.0; // The same for the engine's own heap, 0 if that is not counted
+
+    bool operator==(const SoakRealTimeMetrics&) const = default;
+};
+
 struct GameplaySoakReport {
     uint32_t schema_version = kGameplaySoakReportSchemaVersion;
     std::string backend = "cpu";
@@ -173,7 +220,10 @@ struct GameplaySoakReport {
     uint64_t vvl_error_count = 0ULL;
     uint64_t vvl_sync_error_count = 0ULL;
     bool aborted_catastrophic_rss = false;
+    bool completed = true;                    // False while a run is going on and when it ended early
+    std::string runtime_error;                // Why the run broke off, such as a lost GPU
 
+    SoakRealTimeMetrics real_time{};
     SoakDriftMetrics drift{};
     std::vector<SoakSamplePoint> samples;
 
@@ -198,6 +248,7 @@ struct GameplaySoakHooks {
     std::function<GpuSoakTelemetry()> query_gpu_telemetry;
     std::function<void(const assets::AssetRegistry&)> on_assets_evicted;
     std::function<void()> on_shutdown;
+    std::function<bool()> stop_requested;     // Asked once per tick; a stopped run keeps its data but cannot pass
 };
 
 // Resolves effective total ticks from `config.override_total_ticks` or `config.simulated_hours` (at 60 Hz).
@@ -211,7 +262,18 @@ struct GameplaySoakHooks {
     bool gpu_enabled = false,
     double max_rss_drift_mib = 0.0) noexcept;
 
-// Evaluates all stability, drift, fragmentation, P99 degradation, VVL, and teardown-leak gates.
+// How many ticks share one frame in a real-time run. Above 6 (10 FPS), pictures are only samples and each tick counts.
+[[nodiscard]] uint32_t real_time_ticks_per_frame(uint32_t render_every_n_ticks) noexcept;
+
+// Fills in the shares and the memory growth rate of a real-time run from its frame counts and samples.
+[[nodiscard]] SoakRealTimeMetrics compute_soak_real_time_metrics(
+    const RealTimeStats& frames,
+    double target_hz, // Frames per second
+    std::span<const SoakSamplePoint> samples,
+    uint64_t warmup_ticks,
+    uint32_t ticks_per_frame = 1u);
+
+// Evaluates all stability, drift, fragmentation, P99 degradation, real-time, VVL, and teardown-leak gates.
 void evaluate_gameplay_soak_gates(GameplaySoakReport& report, const GameplaySoakConfig& config);
 
 // Runs a complete multi-hour realistic gameplay soak on CPU (or Software RHI when backend == "software").

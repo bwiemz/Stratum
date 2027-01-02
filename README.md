@@ -80,7 +80,7 @@ cd Stratum
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATUM_WERROR=ON
 cmake --build build -j4
 
-# Run full automated CTest suite (104 GPU suites / 79 CPU-only suites, incl. Aether Frontiers 4x4km flagship, Aether Citadel, Solaris Vanguard, SDK relocation, deploy verification & all-20-rank E2E)
+# Run full automated CTest suite (106 GPU suites / 80 CPU-only suites, incl. Aether Frontiers 4x4km flagship, Aether Citadel, Solaris Vanguard, SDK relocation, deploy verification & all-20-rank E2E)
 ctest --test-dir build --output-on-failure -j1 --timeout 240
 ```
 
@@ -134,6 +134,8 @@ cmake --build build-frontiers -j4
 # Run accelerated 10-minute vertical slice (36,000 ticks) or 4.0-hour continuous stability soak (864,000 ticks)
 ./build-frontiers/run.sh --headless --vertical-slice-10min
 ./build-frontiers/run.sh --headless --soak-hours 4.0
+# Run it at real speed for one hour (every tick drawn at 60 Hz; reports late frames, freezes and memory growth per hour)
+./build-frontiers/run.sh --headless --real-time --soak-hours 1
 
 # Build Aether Citadel & Solaris Vanguard out-of-tree against your Stratum build or installed SDK
 cmake -S samples/aether_citadel -B build-aether -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="/opt/stratum-sdk"
@@ -172,6 +174,7 @@ cmake --build build-solaris -j4
 # Long-duration stability soak & large-world async streaming stress harness
 ./build/src/cli/stratum soak --scene samples/aether_citadel/scenes/level1_courtyard.stscene --frames 600 --backend vulkan --json -
 ./build/src/cli/stratum soak --streaming-stress --grid 4 --frames 48 --teleports 4 --budget-mb 10 --backend software --json -
+./build/src/cli/stratum soak --gameplay-soak --backend vulkan --gpu 1 --real-time --minutes 30 --output-report build/soak.json
 
 # Lossless GLB 2.0 round-trip export & 3-way override-preserving reimport diff
 ./build/src/cli/stratum export samples/aether_citadel/scenes/level1_courtyard.stscene --out build/courtyard.glb --json
@@ -238,7 +241,7 @@ Stratum/
 │   ├── orbital_foundry/         # Physics + PBR + input sample
 │   └── sample_plugin/           # Reference plugin & ABI negative-test plugins
 ├── benchmarks/                  # Reproducible benchmark suite (stratum_bench) + hardware budgets & regression baselines
-├── tests/                       # 104 CTest suites (79 CPU-only) + 22 checked-in PNG goldens (21 640x360 manifest + 1 320x240 unit) + all-20-rank flagship E2E
+├── tests/                       # 106 CTest suites (80 CPU-only) + 22 checked-in PNG goldens (21 640x360 manifest + 1 320x240 unit) + all-20-rank flagship E2E
 └── docs/                        # Guides, SDK docs, schema reference, architecture, benchmarks
 ```
 

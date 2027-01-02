@@ -77,6 +77,7 @@ set(STRATUM_CONFIG_INCLUDEDIR "${CMAKE_SOURCE_DIR}/include")
 set(STRATUM_CONFIG_LIBDIR "${CMAKE_BINARY_DIR}/src")
 set(STRATUM_CONFIG_BINDIR "${CMAKE_BINARY_DIR}/src/cli")
 set(STRATUM_CONFIG_SHADERDIR "${CMAKE_BINARY_DIR}/share/stratum/shaders")
+set(STRATUM_CONFIG_SOURCEDIR "${CMAKE_SOURCE_DIR}/src/core")
 
 configure_package_config_file(
     "${CMAKE_SOURCE_DIR}/cmake/StratumConfig.cmake.in"
@@ -87,6 +88,7 @@ configure_package_config_file(
         STRATUM_CONFIG_LIBDIR
         STRATUM_CONFIG_BINDIR
         STRATUM_CONFIG_SHADERDIR
+        STRATUM_CONFIG_SOURCEDIR
     NO_SET_AND_CHECK_MACRO
     NO_CHECK_REQUIRED_COMPONENTS_MACRO
 )
@@ -107,6 +109,7 @@ install(EXPORT StratumTargets
 )
 
 set(STRATUM_CONFIG_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+set(STRATUM_CONFIG_SOURCEDIR "${CMAKE_INSTALL_DATADIR}/stratum/src")
 set(STRATUM_CONFIG_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
 set(STRATUM_CONFIG_BINDIR "${CMAKE_INSTALL_BINDIR}")
 set(STRATUM_CONFIG_SHADERDIR "${CMAKE_INSTALL_DATADIR}/stratum/shaders")
@@ -121,6 +124,7 @@ configure_package_config_file(
         STRATUM_CONFIG_LIBDIR
         STRATUM_CONFIG_BINDIR
         STRATUM_CONFIG_SHADERDIR
+        STRATUM_CONFIG_SOURCEDIR
     NO_SET_AND_CHECK_MACRO
     NO_CHECK_REQUIRED_COMPONENTS_MACRO
 )
@@ -148,6 +152,11 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/benchmarks/budgets")
         FILES_MATCHING PATTERN "*.json"
     )
 endif()
+
+# Games opt in to this source with stratum_count_cpp_heap(); no library may replace their operator new
+install(FILES "${CMAKE_SOURCE_DIR}/src/core/cpp_heap_counter.cpp"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/stratum/src"
+)
 
 # 4. Compiled SPIR-V shaders (when GPU/Vulkan enabled)
 if(NOT STRATUM_NO_VULKAN)

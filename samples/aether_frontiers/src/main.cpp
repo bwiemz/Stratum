@@ -6,6 +6,7 @@
 #include "stratum/assets/dependency_graph.hpp"
 #include "stratum/assets/gltf_export.hpp"
 #include "stratum/audio/audio_system.hpp"
+#include "stratum/core/cpp_heap.hpp"
 #include "stratum/core/large_world_coords.hpp"
 #include "stratum/core/log.hpp"
 #include "stratum/core/memory.hpp"
@@ -47,6 +48,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -68,6 +70,7 @@ namespace fs = std::filesystem;
 
 constexpr uint32_t kDefaultSimTicks = 300u;
 constexpr uint32_t kVerticalSlice10MinTicks = 36000u; // 10 minutes @ 60 Hz
+constexpr uint64_t kMaxSoakTicks = 2000000ULL;          // 9.25 hours @ 60 Hz
 constexpr uint32_t kPopulationNpcCount = 64u;         // 32 Riverwatch + 32 MesaOutpost
 constexpr uint64_t kFrontiersRngSeed = 0xAF202644ULL;
 
@@ -154,6 +157,7 @@ struct GameOptions {
     bool vertical_slice_10min = false;
     double soak_hours = 0.0;
     uint32_t soak_cycles = 0u;
+    bool real_time = false;
     uint32_t render_interval = 0u;
     double max_rss_drift_mib = 64.0;
     double max_tracked_drift_mib = 2.0;
@@ -237,6 +241,14 @@ bool parse_f64(std::string_view sv, double& out) noexcept {
     return true;
 }
 
+volatile std::sig_atomic_t g_soak_stop_signal = 0;
+
+// The first signal lets the soak finish its tick and write its report, a second one ends the program at once
+extern "C" void on_soak_stop_signal(int sig) {
+    g_soak_stop_signal = 1;
+    (void)std::signal(sig, SIG_DFL);
+}
+
 void print_usage(const char* argv0) {
     std::fprintf(stderr,
         "Aether Frontiers: Shattered Horizons (4x4 km Flagship Standalone Pure-SDK Stratum Action RPG)\n"
@@ -251,6 +263,10 @@ void print_usage(const char* argv0) {
         "  --vertical-slice-10min     Run accelerated 10-minute playable vertical slice (36,000 ticks @ 60Hz)\n"
         "  --soak-hours <H>           Run accelerated continuous stability soak covering H hours (e.g. 4.0 = 864,000 ticks)\n"
         "  --soak-cycles <N>          Run N continuous soak cycles\n"
+        "  --real-time                Soak at real speed: 60 ticks per second of wall-clock time, every tick rendered\n"
+        "                             (--render-interval 2 for 30 frames per second).\n"
+        "                             Counts late frames and freezes; --soak-hours then means hours on the clock.\n"
+        "                             Ctrl+C ends the soak and keeps its report\n"
         "  --render-interval <N>      Render every N ticks in accelerated 10-min / soak mode\n"
         "  --verify-save-reload       Mid-run DET2 save + corrupt rejection + .bak fallback + bit-exact reload\n"
         "  --verify-completion        Enforce strict exit-0 completion gate across all 20 roadmap ranks\n"
@@ -329,6 +345,9 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
         } else if (arg == "--soak-hours" && i + 1 < argc) {
             if (!parse_f64(argv[++i], opts.soak_hours) || opts.soak_hours <= 0.0) return false;
             opts.headless = true;
+        } else if (arg == "--real-time") {
+            opts.real_time = true;
+            opts.headless = true;
         } else if (arg == "--soak-cycles" && i + 1 < argc) {
             if (!parse_u32(argv[++i], opts.soak_cycles) || opts.soak_cycles == 0u) return false;
             opts.headless = true;
@@ -391,6 +410,14 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
                          static_cast<int>(arg.size()), arg.data());
             return false;
         }
+    }
+    if (opts.real_time && opts.soak_hours <= 0.0 && opts.soak_cycles == 0u && !opts.vertical_slice_10min) {
+        opts.soak_hours = 0.5;
+    }
+    if (opts.soak_hours * runtime::kGameplaySoakTicksPerHour60Hz > static_cast<double>(kMaxSoakTicks)) {
+        std::fprintf(stderr, "--soak-hours: at most %.2f hours fit into one run\n",
+                     static_cast<double>(kMaxSoakTicks) / runtime::kGameplaySoakTicksPerHour60Hz);
+        return false;
     }
     return true;
 }
@@ -1029,6 +1056,8 @@ int main(int argc, char** argv) {
     uint64_t soak_save_cycles_total = 0ULL;
     uint64_t soak_rendered_frames = 0ULL;
     bool soak_aborted_rss = false;
+    bool soak_stopped = false;
+    runtime::SoakRealTimeMetrics soak_real_time{};
 
     // Rank 5 upscaler recovery verification
     const UpscalerRecoveryVerification up_recovery = verify_upscaler_failure_recovery();
@@ -2442,9 +2471,11 @@ int main(int argc, char** argv) {
                 // Accelerated 10-minute (36,000 ticks) or 4.0-hour (864,000 ticks) Continuous Stability Soak!
                 const uint32_t render_every = (opts.render_interval > 0u)
                     ? opts.render_interval
-                    : (total_target_ticks >= 200000ULL ? 3600u : 300u);
-                const uint64_t sample_every = std::max<uint64_t>(
-                    300ULL, total_target_ticks / 24ULL);
+                    : (opts.real_time ? 1u : (total_target_ticks >= 200000ULL ? 3600u : 300u));
+                // A real-time soak samples every 30 seconds, so that the report also shows when something happened
+                const uint64_t sample_every = opts.real_time
+                    ? std::clamp<uint64_t>(total_target_ticks / 24ULL, 60ULL, 1800ULL)
+                    : std::max<uint64_t>(300ULL, total_target_ticks / 24ULL);
                 const uint64_t save_every = std::max<uint64_t>(
                     1800ULL, total_target_ticks / 12ULL);
 
@@ -2466,9 +2497,25 @@ int main(int argc, char** argv) {
                 std::vector<double> window_tick_ms;
                 window_tick_ms.reserve(4096u);
 
+                // Real-time mode: the first minute, or a fifth of a short run, is warm-up
+                const double tick_hz = 1.0 / static_cast<double>(rt.clock().fixed_dt());
+                const uint64_t real_time_warmup = std::min<uint64_t>(3600ULL, total_target_ticks / 5ULL);
+                const uint32_t ticks_per_frame = runtime::real_time_ticks_per_frame(render_every);
+                const double frame_hz = tick_hz / static_cast<double>(ticks_per_frame);
+                runtime::RealTimePacer pacer(runtime::RealTimePacerConfig{.period_ms = 1000.0 / frame_hz});
+                const auto previous_int = std::signal(SIGINT, on_soak_stop_signal);
+                const auto previous_term = std::signal(SIGTERM, on_soak_stop_signal);
+
                 // Bound loop explicitly (host safety invariant!)
-                const uint64_t hard_cap = std::min<uint64_t>(total_target_ticks, 2000000ULL);
+                const uint64_t hard_cap = std::min<uint64_t>(total_target_ticks, kMaxSoakTicks);
+                if (opts.real_time) {
+                    pacer.begin();
+                }
                 for (uint64_t t = 0ULL; t < hard_cap; ++t) {
+                    if (g_soak_stop_signal != 0) {
+                        soak_stopped = true;
+                        break;
+                    }
                     const uint64_t cur_tick = rt.clock().fixed_tick();
                     const uint64_t ctick = cur_tick - cycle_tick_offset;
 
@@ -2533,6 +2580,15 @@ int main(int argc, char** argv) {
                         window_tick_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
                     }
 
+                    if (opts.real_time) {
+#if !defined(STRATUM_NO_VULKAN)
+                        if (do_render && rt.renderer().is_initialized()) {
+                            pacer.add_gpu_frame(static_cast<double>(rt.renderer().last_frame_stats().total_gpu_ms));
+                        }
+#endif
+                        pacer.begin_excluded(); // The save checks and samples below are not part of the game
+                    }
+
                     // Periodic DET2 Save + Reload + .bak verification during continuous soak!
                     if (t > 0ULL && (t % save_every) == 0ULL) {
                         if (!run_verify_save_and_bak()) {
@@ -2551,6 +2607,15 @@ int main(int argc, char** argv) {
                         sp.sim_hours = static_cast<double>(t + 1ULL) / runtime::kGameplaySoakTicksPerHour60Hz;
                         sp.tracked_live_bytes = MemoryTracker::total_live_bytes();
                         sp.rss_mib = static_cast<double>(pm.rss_bytes) / (1024.0 * 1024.0);
+                        sp.cpp_heap_mib =
+                            static_cast<double>(stratum::core::query_cpp_heap_bytes().value_or(0ULL)) / (1024.0 * 1024.0);
+                        if (opts.real_time) {
+                            const runtime::RealTimeWindow w = pacer.take_window();
+                            sp.late_frames = w.late_frames;
+                            sp.longest_frame_ms = w.longest_frame_ms;
+                            sp.avg_gpu_ms = w.avg_gpu_ms;
+                            sp.max_gpu_ms = w.max_gpu_ms;
+                        }
                         sp.ecs_live_entities = rt.world().alive_count();
                         sp.ecs_slot_capacity = rt.world().slot_capacity();
                         sp.ecs_archetype_count = static_cast<uint32_t>(rt.world().archetype_count());
@@ -2580,13 +2645,40 @@ int main(int argc, char** argv) {
                         }
 #endif
                         soak_samples.push_back(sp);
+                        if (opts.real_time) {
+                            // The report is only written at the end, so this is what remains of a run that crashes
+                            std::printf(
+                                "AetherFrontiersRealTimeSample | %.1f min | late=%llu | longest=%.2fms | gpu=%.2f/%.2fms | "
+                                "rss=%.1fMiB | tracked=%.2fMiB | vram=%.1fMiB\n",
+                                static_cast<double>(sp.sim_ticks) / tick_hz / 60.0,
+                                static_cast<unsigned long long>(sp.late_frames), sp.longest_frame_ms, sp.avg_gpu_ms,
+                                sp.max_gpu_ms, sp.rss_mib,
+                                static_cast<double>(sp.tracked_live_bytes) / (1024.0 * 1024.0), sp.vram_used_mib);
+                            std::fflush(stdout);
+                        }
                         window_tick_ms.clear();
                         if (pm.rss_bytes > 4096ULL * 1024ULL * 1024ULL) {
                             soak_aborted_rss = true;
                             break;
                         }
                     }
+
+                    if (opts.real_time) {
+                        pacer.end_excluded();
+                        if ((t + 1ULL) % ticks_per_frame == 0ULL || t + 1ULL == hard_cap) {
+                            pacer.end_frame();
+                        }
+                        if (t + 1ULL == real_time_warmup) {
+                            pacer.reset_stats(); // Loading and first-time shader compiles are not steady play
+                        }
+                    }
                 }
+                if (opts.real_time) {
+                    soak_real_time = runtime::compute_soak_real_time_metrics(
+                        pacer.stats(), frame_hz, soak_samples, real_time_warmup, ticks_per_frame);
+                }
+                if (previous_int != SIG_ERR) (void)std::signal(SIGINT, previous_int);
+                if (previous_term != SIG_ERR) (void)std::signal(SIGTERM, previous_term);
                 soak_cumulative_ticks = rt.clock().fixed_tick();
                 ++soak_cycles_completed;
             } else {
@@ -2883,7 +2975,9 @@ int main(int argc, char** argv) {
         sr.simulated_hours = static_cast<double>(soak_cumulative_ticks) /
                              runtime::kGameplaySoakTicksPerHour60Hz;
         sr.requested_hours = (opts.soak_hours > 0.0) ? opts.soak_hours : sr.simulated_hours;
-        sr.warmup_ticks = (soak_samples.size() >= 3u)
+        sr.warmup_ticks = opts.real_time
+            ? std::min<uint64_t>({3600ULL, expected_target_ticks / 5ULL, soak_cumulative_ticks})
+            : (soak_samples.size() >= 3u)
             ? soak_samples[1u].sim_ticks
             : (soak_samples.empty() ? 0ULL : soak_samples.front().sim_ticks);
         sr.wall_elapsed_sec = std::chrono::duration<double>(soak_wall_t1 - soak_wall_t0).count();
@@ -2892,6 +2986,9 @@ int main(int argc, char** argv) {
         sr.vvl_error_count = vk_validation_errors;
         sr.vvl_sync_error_count = vk_sync_errors;
         sr.aborted_catastrophic_rss = soak_aborted_rss;
+        sr.runtime_error = runtime_error_msg;
+        sr.completed = runtime_error_msg.empty() && !soak_stopped && !soak_aborted_rss;
+        sr.real_time = soak_real_time;
         sr.samples = soak_samples;
         sr.drift = runtime::compute_gameplay_soak_drift(
             sr.samples, sr.warmup_ticks, live_bytes, sr.gpu_enabled, scfg.max_rss_drift_mib);
@@ -2919,6 +3016,18 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(sr.vvl_sync_error_count),
             static_cast<unsigned long long>(live_bytes),
             sr.passed ? "PASS" : "FAIL");
+        if (const auto& m = sr.real_time; m.enabled) {
+            std::printf(
+                "AetherFrontiersRealTime | %.1f Hz for %.1f s | late=%llu of %llu frames (%.3f%%) | longest=%.2fms | "
+                "frame p50=%.2f p95=%.2f p99=%.2fms | slow_gpu=%.3f%% longest_gpu=%.2fms | lost=%.1fms | rss_growth=%s\n",
+                m.target_hz, m.frames.elapsed_sec,
+                static_cast<unsigned long long>(m.frames.late_frames),
+                static_cast<unsigned long long>(m.frames.frames), m.late_frame_pct, m.frames.longest_frame_ms,
+                m.frames.p50_frame_ms, m.frames.p95_frame_ms, m.frames.p99_frame_ms, m.slow_gpu_frame_pct,
+                m.frames.longest_gpu_frame_ms, m.frames.lost_ms,
+                m.rss_growth_judged ? (std::to_string(m.rss_growth_mib_per_hour) + " MiB/h").c_str()
+                                    : "run too short to judge");
+        }
         for (const std::string& v : sr.violations) {
             std::fprintf(stderr, "  [SOAK FAIL] %s\n", v.c_str());
         }

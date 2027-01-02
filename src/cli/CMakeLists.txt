@@ -7,6 +7,7 @@ set_target_properties(stratum_cli PROPERTIES
 )
 
 target_compile_features(stratum_cli PRIVATE cxx_std_23)
+stratum_count_cpp_heap(stratum_cli) # for the soak command
 
 if(STRATUM_NO_VULKAN)
     target_compile_definitions(stratum_cli PRIVATE STRATUM_NO_VULKAN=1)

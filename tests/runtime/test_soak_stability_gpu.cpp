@@ -231,6 +231,64 @@ STRATUM_TEST(gameplay_soak_gpu_vulkan_streaming_churn_save_vvl_clean) {
     STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+STRATUM_TEST(gameplay_soak_gpu_real_time_measures_frames_and_both_memories) {
+    NvmeGpuTestDir tmp("vk_real_time");
+    stratum::runtime::GameplaySoakConfig cfg{};
+    cfg.backend = "vulkan";
+    cfg.enable_gpu = true;
+    cfg.real_time = true;
+    cfg.render_width = 160u;
+    cfg.render_height = 90u;
+    cfg.render_every_n_ticks = 1u;
+    cfg.override_total_ticks = 300ULL; // 5 seconds on the clock
+    cfg.warmup_ticks = 60ULL;
+    cfg.sample_interval_ticks = 60ULL;
+    cfg.save_reload_cycles = 1u;
+    cfg.stream_cell_grid_dim = 4u;
+    cfg.work_dir = tmp.path;
+    cfg.progress_report_path = tmp.path / "progress.json";
+    // Test machines are shared and some render in software, so this judges what is measured, not how fast it is
+    cfg.max_late_frame_pct = 0.0;
+    cfg.max_longest_frame_ms = 0.0;
+    cfg.max_lost_time_pct = 0.0;
+    cfg.max_p99_ratio = 0.0;
+    cfg.max_rss_drift_mib = is_sanitizer_build() ? 0.0 : 48.0;
+
+    auto res = stratum::runtime::run_gameplay_soak_gpu(cfg);
+    STRATUM_EXPECT_TRUE(res.has_value());
+    if (res) {
+        const auto& rep = *res;
+        for (const std::string& v : rep.violations) {
+            std::fprintf(stderr, "  [GPU REAL-TIME SOAK VIOLATION] %s\n", v.c_str());
+        }
+        STRATUM_EXPECT_TRUE(rep.passed);
+        STRATUM_EXPECT_TRUE(rep.completed);
+        STRATUM_EXPECT_TRUE(rep.real_time.enabled);
+        STRATUM_EXPECT_EQ(rep.rendered_frames, 300ULL);
+        STRATUM_EXPECT_EQ(rep.real_time.frames.frames, 240ULL);
+        // 240 frames of 1/60 s take 4 seconds, or longer where the machine cannot keep up
+        STRATUM_EXPECT_TRUE(rep.real_time.frames.elapsed_sec > 3.9);
+        STRATUM_EXPECT_TRUE(rep.real_time.frames.longest_frame_ms > 0.0);
+        STRATUM_EXPECT_FALSE(rep.real_time.rss_growth_judged);
+        STRATUM_EXPECT_TRUE(rep.real_time.frames.gpu_frames >= 200ULL);
+        bool gpu_timed = false;
+        for (const auto& s : rep.samples) {
+            gpu_timed = gpu_timed || (s.avg_gpu_ms > 0.0 && s.max_gpu_ms >= s.avg_gpu_ms);
+        }
+        STRATUM_EXPECT_TRUE(gpu_timed);
+#if defined(__linux__)
+        STRATUM_EXPECT_EQ(rep.drift.cpp_heap_measured, !is_sanitizer_build());
+#endif
+        STRATUM_EXPECT_EQ(rep.vvl_error_count, 0ULL);
+        STRATUM_EXPECT_EQ(rep.vvl_sync_error_count, 0ULL);
+
+        auto progress = stratum::runtime::parse_gameplay_soak_report_json(read_text_file(cfg.progress_report_path));
+        STRATUM_EXPECT_TRUE(progress.has_value());
+        if (progress) STRATUM_EXPECT_FALSE(progress->samples.empty());
+    }
+    STRATUM_EXPECT_EQ(stratum::MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 STRATUM_TEST(gameplay_soak_gpu_cli_vulkan_and_negative_budget_e2e) {
     NvmeGpuTestDir tmp("cli_vk");
     const bool sw_vk = is_software_vulkan_env();

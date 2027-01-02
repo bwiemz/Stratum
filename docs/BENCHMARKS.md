@@ -60,6 +60,50 @@ The baseline comparison (`--baseline`, in `stratum_bench` and `stratum bench`) f
 
 Each check in the JSON report has a `kind` (`upper_limit`, `minimum_required` or `unmeasured`), and each scene lists `measured_frames`, `measured_gpu_frames` and `min_measured_frames`.
 
+### Real-Time Stability Runs
+
+The accelerated soaks run hours of simulation in minutes. They find leaks, but never sleep between frames, draw only a fraction of the ticks and cannot tell whether a player would have seen a stutter. `--real-time` runs at the speed of a real game instead:
+
+```bash
+# Built-in workload, 30 minutes, every tick drawn at 1280x720. --gpu-device picks the GPU
+./build/src/cli/stratum soak --gameplay-soak --backend vulkan --gpu 1 --gpu-device 0 --real-time --minutes 30 --output-report build/soak.json
+
+# The full Aether Frontiers world for one hour
+./build-frontiers/run.sh --headless --backend vulkan --real-time --soak-hours 1 --json-report build/frontiers_soak.json
+
+# Slower GPUs: 30 pictures per second. Two ticks and one picture share a deadline
+./build-frontiers/run.sh --headless --backend vulkan --width 640 --height 360 --real-time --render-interval 2 --soak-hours 1
+```
+
+| Measured after the warm-up | Limit | Option (`stratum soak`) |
+|---|---|---|
+| Frames that end over 0.5 ms after their deadline | 1 % | `--max-late-frame-pct` |
+| Pictures that take the GPU longer than one frame. It works in parallel, so a single slow picture makes no frame late | 1 % | `--max-late-frame-pct` |
+| Longest frame, and longest picture on the GPU | 250 ms | `--max-longest-frame-ms` |
+| Time given up because the game fell more than 250 ms behind | 0.5 % | |
+| Growth of the process, and of the counted heap, that goes on through the whole second half of the run, as a rate. One single step does not count. Judged from about 21 minutes on; shorter runs say so | 16 MiB per hour | `--max-rss-growth-mib-per-hour` |
+| C++ heap of the engine (Linux) | 32 MiB | `--max-rss-drift-mib` |
+| Rest of the process memory, which belongs to the GPU driver | 192 MiB, and 32 MiB for growth that goes on through both halves of the run | `--max-driver-rss-drift-mib`, `--max-rss-drift-mib` |
+
+Time spent on taking samples and, in Aether Frontiers, on checking save files is left out of frames and deadlines. The limits for validation errors, video memory, tracked memory and leaks at exit are those of the accelerated soak.
+
+A run counts as passed only when it reached its end. `stratum soak` rewrites its report at every sample, so a crash, a lost GPU or a power cut still leaves the measurements up to that point, marked `"completed": false`. Aether Frontiers prints a line per sample for the same purpose. Ctrl+C ends either run in an orderly way, writes the report and exits with an error code.
+
+Measured on 2027-01-01 with the full Aether Frontiers world, 30 minutes each:
+
+| | AMD iGPU, `640x360`, 30 FPS | NVIDIA RTX PRO 4500, `1280x720`, 60 FPS |
+|---|---|---|
+| Result | **PASS** | **PASS** |
+| Late frames | `0` of `52,200` | `1` of `104,400` (`0.001 %`) |
+| Longest frame / longest picture on the GPU | `22.6 ms` / `29.5 ms` | `17.9 ms` / `17.3 ms` |
+| Pictures that took the GPU longer than one frame | `0 %` | `0.015 %` (limit `1 %`) |
+| Process growth in the second half | `0.0 MiB` per hour | `8.6 MiB` per hour (limit `16`), all of it outside the C++ heap |
+| C++ heap, tracked memory and video memory | flat | flat |
+
+The NVIDIA card was idle apart from the game. In an earlier run, with another program using the card most of the time, `1.58 %` of the pictures took too long and the run failed, so measure on a GPU that does nothing else. The AMD iGPU does not hold 60 FPS in this world even at `480x270`, where a frame takes about 19 ms.
+
+**Engine or driver?** GPU drivers allocate inside the game's process, and NVIDIA's recompiles shaders in the background minutes into a run, which looks like a leak. On Linux, `stratum`, the sample games and the soak tests count every C++ allocation, and that driver does not use the C++ allocator, so the two can be judged separately. Mesa's hardware drivers do use it; their share counts as engine memory. Mesa's software renderer is judged by the whole process, as before. A game built against the SDK gets the same with `stratum_count_cpp_heap(<target>)` in its CMake file, as the three sample games do; without it, it is judged by the growth of the whole process. Outside Linux nothing is counted.
+
 ---
 
 ## 2. Fresh Dual-GPU Stratum Measurements & Hardware Budgets (`benchmarks/budgets/`)

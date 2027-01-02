@@ -5,11 +5,13 @@
 #include "stratum/test/soak_harness.hpp"
 #include "stratum/test/test_harness.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <initializer_list>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -442,15 +444,135 @@ STRATUM_TEST(soak_rss_slope_needs_more_than_sampling_noise) {
     STRATUM_EXPECT_TRUE(noise.rss_slope_std_error_kb_per_1k > 0.0);
     STRATUM_EXPECT_TRUE(noise.passed);
     STRATUM_EXPECT_TRUE(run({{40u, 637.99}, {60u, 636.17}, {80u, 639.03}, {100u, 641.07}, {119u, 640.05}}).passed);
-    // The same average slope without the noise is a leak, however short the run
-    const auto leak = run({{40u, 628.2}, {60u, 628.6}, {80u, 629.0}, {100u, 629.4}, {119u, 629.8}});
-    STRATUM_EXPECT_FALSE(leak.passed);
+    // Two more, with more growth and less scatter. Over 800 frames the same test stays flat within 1 MiB
+    STRATUM_EXPECT_TRUE(run({{40u, 554.44}, {60u, 555.05}, {80u, 557.04}, {100u, 557.51}, {119u, 557.61}}).passed);
+    STRATUM_EXPECT_TRUE(run({{40u, 568.99}, {60u, 571.03}, {80u, 570.28}, {100u, 572.96}, {119u, 572.89}}).passed);
+    // More growth than noise can explain is a leak, however short the run, and a slower leak shows in a longer one
+    STRATUM_EXPECT_FALSE(run({{40u, 628.2}, {60u, 630.2}, {80u, 632.2}, {100u, 634.2}, {119u, 636.2}}).passed);
+    STRATUM_EXPECT_FALSE(run({{40u, 628.2}, {60u, 628.6}, {80u, 629.0}, {100u, 629.4}, {120u, 629.8}, {140u, 630.2},
+                              {160u, 630.6}, {180u, 631.0}, {200u, 631.4}}).passed);
     // Leaks that arrive in steps scatter far from the fitted line; that must not count as noise
     STRATUM_EXPECT_FALSE(run({{40u, 600.0}, {60u, 610.0}, {80u, 640.0}}).passed);
     STRATUM_EXPECT_FALSE(run({{40u, 600.0}, {60u, 600.0}, {80u, 600.0}, {100u, 600.0}, {119u, 640.0}}).passed);
     // So is a slope just above the limit with the same noise over a long run
-    const auto slow = run({{40u, 628.2}, {240u, 631.4}, {440u, 632.6}, {640u, 635.6}, {840u, 636.8}, {1040u, 640.1}, {1199u, 641.0}});
+    const auto slow = run({{40u, 628.2}, {140u, 630.1}, {240u, 631.4}, {340u, 631.5}, {440u, 632.6}, {540u, 634.4},
+                           {640u, 635.6}, {740u, 635.8}, {840u, 636.8}, {940u, 638.7}, {1040u, 640.1}, {1199u, 641.0}});
     STRATUM_EXPECT_FALSE(slow.passed);
+}
+
+STRATUM_TEST(soak_analyzer_judges_the_counted_heap_apart_from_the_driver) {
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    struct Curve {
+        uint64_t rss_step = 0ULL;
+        uint64_t heap_step = 0ULL;
+        uint32_t rss_steps = 10u; // Then the process stops growing
+        bool counted = true;
+        bool gpu = true;
+        bool software_gpu = false;
+        uint32_t samples = 11u;
+        uint32_t interval = 50u;
+    };
+    auto run = [](const Curve& c) {
+        stratum::test::SoakConfig cfg{};
+        cfg.backend_name = c.gpu ? "vulkan" : "software";
+        cfg.frames = 600u;
+        cfg.warmup_frames = 100u;
+        cfg.sample_interval = c.interval;
+        cfg.check_vram = c.gpu;
+        cfg.gpu_is_software = c.software_gpu;
+        cfg.max_rss_growth_mb = 32.0;
+        cfg.max_rss_slope_kb_per_1k = 4096.0;
+        cfg.max_driver_rss_growth_mb = 128.0;
+        stratum::test::SoakAnalyzer an;
+        an.begin(cfg);
+        for (uint32_t i = 0u; i < c.samples; ++i) {
+            stratum::test::SoakSample s{};
+            s.frame = 100u + i * c.interval;
+            s.rss_bytes = (300ULL + std::min(i, c.rss_steps) * c.rss_step) * kMiB;
+            s.peak_rss_bytes = s.rss_bytes;
+            s.cpp_heap_bytes = c.counted ? (20ULL + i * c.heap_step) * kMiB : 0ULL;
+            s.tracked_live_bytes = 2ULL * kMiB;
+            s.vram_used_bytes = 64ULL * kMiB;
+            s.vram_peak_bytes = 64ULL * kMiB;
+            an.record_sample_raw(s);
+        }
+        return an.finalize(0ULL);
+    };
+    auto names = [](const stratum::test::SoakReport& rep, std::string_view what) {
+        return std::ranges::any_of(rep.violations, [&](const std::string& v) { return v.find(what) != std::string::npos; });
+    };
+
+    // +60 MiB in the process, none of it from the engine: the driver compiled shaders
+    const auto driver = run({.rss_step = 15ULL, .heap_step = 0ULL, .rss_steps = 4u});
+    STRATUM_EXPECT_TRUE(driver.passed);
+    STRATUM_EXPECT_NEAR(driver.driver_rss_lasting_growth_mb, 0.0, 1e-6);
+    STRATUM_EXPECT_TRUE(driver.cpp_heap_measured);
+    STRATUM_EXPECT_NEAR(driver.driver_rss_growth_mb, 60.0, 1e-6);
+    STRATUM_EXPECT_NEAR(driver.cpp_heap_growth_mb, 0.0, 1e-6);
+
+    // Growth that never stops is no shader compiler. Vulkan objects the engine forgets to destroy look like this
+    const auto objects = run({.rss_step = 6ULL, .heap_step = 0ULL});
+    STRATUM_EXPECT_FALSE(objects.passed);
+    STRATUM_EXPECT_NEAR(objects.driver_rss_lasting_growth_mb, 60.0, 1e-6);
+    STRATUM_EXPECT_TRUE(names(objects, "driver_rss_lasting_growth_mb=60.000"));
+    STRATUM_EXPECT_TRUE(run({.rss_step = 3ULL, .heap_step = 0ULL}).passed);
+
+    // The same growth from the engine is a leak, and so is growth without a count to explain it
+    const auto engine = run({.rss_step = 6ULL, .heap_step = 6ULL});
+    STRATUM_EXPECT_FALSE(engine.passed);
+    STRATUM_EXPECT_TRUE(names(engine, "cpp_heap"));
+    STRATUM_EXPECT_NEAR(engine.driver_rss_growth_mb, 0.0, 1e-6);
+    // The allowance for short runs is for process memory only: 4 MiB over 5 samples is a leak when it is counted exactly
+    const auto short_run = run({.rss_step = 0ULL, .heap_step = 1ULL, .samples = 5u, .interval = 20u});
+    STRATUM_EXPECT_FALSE(short_run.passed);
+    STRATUM_EXPECT_TRUE(names(short_run, "cpp_heap_slope_kb_per_1k_frames"));
+    STRATUM_EXPECT_TRUE(run({.rss_step = 1ULL, .counted = false, .samples = 5u, .interval = 20u}).passed);
+    const auto uncounted = run({.rss_step = 6ULL, .counted = false});
+    STRATUM_EXPECT_FALSE(uncounted.passed);
+    STRATUM_EXPECT_FALSE(uncounted.cpp_heap_measured);
+
+    // A driver step makes the process's fit uncertain. That must not excuse a leak in the engine's exact count
+    {
+        stratum::test::SoakConfig cfg{};
+        cfg.backend_name = "vulkan";
+        cfg.frames = 600u;
+        cfg.warmup_frames = 150u;
+        cfg.check_vram = true;
+        stratum::test::SoakAnalyzer an;
+        an.begin(cfg);
+        for (uint32_t i = 0u; i <= 18u; ++i) {
+            stratum::test::SoakSample s{};
+            s.frame = 150u + i * 25u;
+            s.rss_bytes = (i < 9u ? 300ULL : 380ULL) * kMiB;
+            s.peak_rss_bytes = s.rss_bytes;
+            s.cpp_heap_bytes = 20ULL * kMiB + static_cast<uint64_t>(i) * 256ULL * 1024ULL; // 10 MiB per 1000 frames
+            s.tracked_live_bytes = 2ULL * kMiB;
+            s.vram_used_bytes = 64ULL * kMiB;
+            s.vram_peak_bytes = 64ULL * kMiB;
+            an.record_sample_raw(s);
+        }
+        const auto rep = an.finalize(0ULL);
+        STRATUM_EXPECT_NEAR(rep.cpp_heap_slope_kb_per_1k_frames, 10240.0, 1.0);
+        STRATUM_EXPECT_FALSE(rep.passed);
+        STRATUM_EXPECT_TRUE(names(rep, "cpp_heap_slope_kb_per_1k_frames"));
+    }
+
+    // Software Vulkan allocates in the engine's heap, so the count cannot tell them apart
+    STRATUM_EXPECT_FALSE(run({.rss_step = 0ULL, .heap_step = 0ULL, .software_gpu = true}).cpp_heap_measured);
+
+    // The driver has a limit of its own, and without a GPU there is no driver to blame
+    const auto runaway = run({.rss_step = 20ULL, .heap_step = 0ULL});
+    STRATUM_EXPECT_FALSE(runaway.passed);
+    STRATUM_EXPECT_TRUE(names(runaway, "driver_rss_growth_mb"));
+    STRATUM_EXPECT_FALSE(run({.rss_step = 6ULL, .heap_step = 0ULL, .gpu = false}).passed);
+
+    auto parsed = stratum::scene::parse_json(stratum::test::format_soak_report_json(driver, 2));
+    STRATUM_EXPECT_TRUE(parsed.has_value() && parsed->is_object());
+    if (parsed) {
+        const auto* growth = parsed->find("driver_rss_growth_mb");
+        STRATUM_EXPECT_TRUE(growth != nullptr);
+        if (growth) STRATUM_EXPECT_NEAR(growth->number_val, 60.0, 1e-3);
+    }
 }
 
 STRATUM_TEST(rank8_gpu_driver_step_guard_strict_vs_monotonic_leaks) {
