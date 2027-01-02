@@ -383,6 +383,13 @@ if(NOT STRATUM_NO_VULKAN)
 
     add_test(NAME test_cinematic_sequencer_gpu COMMAND test_cinematic_sequencer_gpu)
 
+    # Stands for an installed vendor library in test_upscaler_gpu.
+    add_library(fake_xess_library SHARED
+        fake_xess_library.cpp
+    )
+    target_include_directories(fake_xess_library PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_compile_features(fake_xess_library PRIVATE cxx_std_23)
+
     add_executable(test_upscaler_gpu
         test_upscaler_gpu.cpp
     )
@@ -404,7 +411,11 @@ if(NOT STRATUM_NO_VULKAN)
             STRATUM_CLI_PATH="$<TARGET_FILE:stratum_cli>"
     )
 
-    add_dependencies(test_upscaler_gpu stratum_cli)
+    target_compile_definitions(test_upscaler_gpu
+        PRIVATE
+            STRATUM_FAKE_XESS_LIBRARY="$<TARGET_FILE:fake_xess_library>"
+    )
+    add_dependencies(test_upscaler_gpu stratum_cli fake_xess_library)
     if(TARGET aether_citadel)
         target_compile_definitions(test_upscaler_gpu
             PRIVATE

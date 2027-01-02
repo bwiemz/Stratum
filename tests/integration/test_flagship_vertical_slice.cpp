@@ -408,6 +408,7 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_gpu_e2e) {
             "--verify-save-reload",
             "--cook-verify",
             "--mp-scale-check",
+            "--verify-upscaler-hardware",
             "--cache-dir", pso_cache.string(),
             "--dump-png", gpu_png.string(),
             "--json-report", cold_rep.string()
@@ -454,6 +455,18 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_gpu_e2e) {
             STRATUM_EXPECT_TRUE(json_bool(gp, "nav_pre_breach_blocked"));
             STRATUM_EXPECT_TRUE(json_bool(gp, "nav_post_breach_open"));
             STRATUM_EXPECT_TRUE(json_num(gp, "vfx_ribbon_verts") > 0.0);
+
+            const auto* up = r->find("upscaler");
+            const auto* evidence = up ? up->find("evidence") : nullptr;
+            STRATUM_EXPECT_TRUE(evidence && evidence->is_object());
+            if (evidence) {
+                STRATUM_EXPECT_EQ(json_str(evidence->find("simulated_recovery"), "state"), "passed");
+                STRATUM_EXPECT_TRUE(json_str(evidence->find("vendor_initialization"), "state") != "failed");
+                STRATUM_EXPECT_TRUE(json_str(evidence->find("vendor_dispatch"), "state") != "failed");
+                const std::string image = json_str(evidence->find("hardware_fallback_image"), "detail");
+                STRATUM_EXPECT_TRUE(image.find("picture right") != std::string::npos);
+                std::printf("  upscaler fallback: %s\n", image.c_str());
+            }
 
             const auto* ph = r->find("pipeline_hitch");
             STRATUM_EXPECT_TRUE(ph && ph->is_object());
@@ -540,6 +553,40 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_gpu_e2e) {
         if (g1j.has_value()) {
             STRATUM_EXPECT_EQ(static_cast<uint64_t>(json_num(&(*g1j), "vk_validation_errors")), 0ULL);
             STRATUM_EXPECT_EQ(static_cast<uint64_t>(json_num(&(*g1j), "vk_sync_errors")), 0ULL);
+        }
+    }
+
+    // 5b. The player-controlled game with its on-screen display, drawn by the GPU. The test player runs for ten seconds.
+    //     (The CPU test plays the whole game.)
+    {
+        const fs::path rep = work.path / "player_gpu.json";
+        const fs::path png = work.path / "player_gpu.png";
+        std::string out;
+        const auto rc = core::os_run_process(
+            pkg_exe,
+            {
+                "--headless", "--backend", "vulkan",
+                "--width", "320", "--height", "180",
+                "--player-bot", "--sim-ticks", "600", "--render-interval", "60",
+                "--dump-png", png.string(),
+                "--json-report", rep.string()
+            },
+            &out,
+            unrelated_cwd);
+        if (!rc.has_value() || *rc != 0) {
+            std::fprintf(stderr, "Player-controlled GPU run failed (rc=%d):\n%s\n", rc.has_value() ? *rc : -1, out.c_str());
+        }
+        STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+        STRATUM_EXPECT_TRUE(verify_nonblank_png(png, 320u, 180u));
+        const auto pj = scene::parse_json(read_text_file(rep));
+        STRATUM_EXPECT_TRUE(pj.has_value() && pj->is_object());
+        if (pj.has_value()) {
+            STRATUM_EXPECT_EQ(json_str(&(*pj), "backend"), "vulkan");
+            STRATUM_EXPECT_EQ(json_str(pj->find("player"), "controlled_by"), "test_player");
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(json_num(&(*pj), "fixed_ticks")), 600ULL);
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(json_num(&(*pj), "live_bytes")), 0ULL);
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(json_num(&(*pj), "vk_validation_errors")), 0ULL);
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(json_num(&(*pj), "vk_sync_errors")), 0ULL);
         }
     }
 

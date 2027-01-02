@@ -442,14 +442,19 @@ STRATUM_TEST(soak_rss_slope_needs_more_than_sampling_noise) {
     STRATUM_EXPECT_TRUE(noise.rss_slope_std_error_kb_per_1k > 0.0);
     STRATUM_EXPECT_TRUE(noise.passed);
     STRATUM_EXPECT_TRUE(run({{40u, 637.99}, {60u, 636.17}, {80u, 639.03}, {100u, 641.07}, {119u, 640.05}}).passed);
-    // The same average slope without the noise is a leak, however short the run
-    const auto leak = run({{40u, 628.2}, {60u, 628.6}, {80u, 629.0}, {100u, 629.4}, {119u, 629.8}});
-    STRATUM_EXPECT_FALSE(leak.passed);
+    // Two more, with more growth and less scatter. Over 800 frames the same test stays flat within 1 MiB
+    STRATUM_EXPECT_TRUE(run({{40u, 554.44}, {60u, 555.05}, {80u, 557.04}, {100u, 557.51}, {119u, 557.61}}).passed);
+    STRATUM_EXPECT_TRUE(run({{40u, 568.99}, {60u, 571.03}, {80u, 570.28}, {100u, 572.96}, {119u, 572.89}}).passed);
+    // More growth than noise can explain is a leak, however short the run, and a slower leak shows in a longer one
+    STRATUM_EXPECT_FALSE(run({{40u, 628.2}, {60u, 630.2}, {80u, 632.2}, {100u, 634.2}, {119u, 636.2}}).passed);
+    STRATUM_EXPECT_FALSE(run({{40u, 628.2}, {60u, 628.6}, {80u, 629.0}, {100u, 629.4}, {120u, 629.8}, {140u, 630.2},
+                              {160u, 630.6}, {180u, 631.0}, {200u, 631.4}}).passed);
     // Leaks that arrive in steps scatter far from the fitted line; that must not count as noise
     STRATUM_EXPECT_FALSE(run({{40u, 600.0}, {60u, 610.0}, {80u, 640.0}}).passed);
     STRATUM_EXPECT_FALSE(run({{40u, 600.0}, {60u, 600.0}, {80u, 600.0}, {100u, 600.0}, {119u, 640.0}}).passed);
     // So is a slope just above the limit with the same noise over a long run
-    const auto slow = run({{40u, 628.2}, {240u, 631.4}, {440u, 632.6}, {640u, 635.6}, {840u, 636.8}, {1040u, 640.1}, {1199u, 641.0}});
+    const auto slow = run({{40u, 628.2}, {140u, 630.1}, {240u, 631.4}, {340u, 631.5}, {440u, 632.6}, {540u, 634.4},
+                           {640u, 635.6}, {740u, 635.8}, {840u, 636.8}, {940u, 638.7}, {1040u, 640.1}, {1199u, 641.0}});
     STRATUM_EXPECT_FALSE(slow.passed);
 }
 

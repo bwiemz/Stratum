@@ -258,6 +258,42 @@ STRATUM_TEST(nineslice_exact_nine_quads_and_border_clamping) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
 }
 
+// The left mouse button also triggers the Fire action, and Fire confirms the focused widget on a controller.
+STRATUM_TEST(a_mouse_click_presses_only_the_button_under_the_pointer) {
+    {
+        UiContext ctx;
+        STRATUM_EXPECT_TRUE(ctx.init().has_value());
+        int clicks = 0;
+        const UiNodeId btn = ctx.tree().create_button("Btn", "Save");
+        if (auto* n = ctx.tree().get(btn)) {
+            n->layout.offset_min = {100, 100};
+            n->layout.size = {160, 44};
+            n->on_click = [&](UiNodeId) { ++clicks; };
+        }
+        platform::InputSystem inp;
+        ctx.layout_and_build(1280, 720);
+        ctx.input_router().set_focus(ctx.tree(), btn);
+        const auto click_at = [&](float x, float y) {
+            for (const bool down : {true, false}) {
+                inp.begin_frame();
+                inp.on_sdl_mouse_motion(0.0f, 0.0f, x, y);
+                inp.on_sdl_mouse_button(1u, down);
+                ctx.update(inp, 1280, 720, 0.016f, 0.016f);
+            }
+        };
+        click_at(900.0f, 600.0f); // empty space
+        STRATUM_EXPECT_EQ(clicks, 0);
+        click_at(150.0f, 120.0f);
+        STRATUM_EXPECT_EQ(clicks, 1);
+
+        inp.begin_frame();
+        inp.inject_action(platform::ActionId::Fire, true); // a controller button
+        ctx.update(inp, 1280, 720, 0.016f, 0.016f);
+        STRATUM_EXPECT_EQ(clicks, 2);
+    }
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 STRATUM_TEST(mouse_keyboard_and_controller_focus_navigation_and_widgets) {
     {
         UiContext ctx;

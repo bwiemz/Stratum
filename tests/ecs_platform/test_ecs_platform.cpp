@@ -280,6 +280,17 @@ STRATUM_TEST(ecs_standard_components_hierarchy_and_safety) {
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0u);
 }
 
+// The engine, a game and a plugin may each be built with a different compiler. They share one world, so every compiler
+// has to arrive at the same component ids.
+STRATUM_TEST(component_ids_do_not_depend_on_the_compiler) {
+    static_assert(detail::plain_type_name<TransformComponent>() == "stratum::ecs::TransformComponent");
+    static_assert(detail::plain_type_name<int>() == "int");
+    static_assert(component_id<TransformComponent>() == 0x23fd4f02u);
+    static_assert(component_id<const TransformComponent&>() == component_id<TransformComponent>());
+    static_assert(component_id<TransformComponent>() != component_id<MeshRendererComponent>());
+    STRATUM_EXPECT_TRUE(detail::plain_type_name<VelocityComp>().ends_with("::VelocityComp"));
+}
+
 STRATUM_TEST(platform_headless_window_and_input_system) {
     PlatformWindow win;
     WindowDesc desc;
@@ -299,6 +310,13 @@ STRATUM_TEST(platform_headless_window_and_input_system) {
 
     uint64_t surf = 0;
     STRATUM_EXPECT_FALSE(win.create_vulkan_surface(nullptr, &surf));
+
+    // There is no cursor to capture without a window, and the state must not claim otherwise.
+    win.set_mouse_captured(true);
+    STRATUM_EXPECT_FALSE(win.is_mouse_captured());
+    PlatformWindow never_opened;
+    never_opened.set_mouse_captured(true);
+    STRATUM_EXPECT_FALSE(never_opened.is_mouse_captured());
 
     InputSystem input;
 

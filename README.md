@@ -80,7 +80,7 @@ cd Stratum
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATUM_WERROR=ON
 cmake --build build -j4
 
-# Run full automated CTest suite (104 GPU suites / 79 CPU-only suites, incl. Aether Frontiers 4x4km flagship, Aether Citadel, Solaris Vanguard, SDK relocation, deploy verification & all-20-rank E2E)
+# Run full automated CTest suite (106 GPU suites / 80 CPU-only suites, incl. Aether Frontiers 4x4km flagship, Aether Citadel, Solaris Vanguard, SDK relocation, deploy verification & all-20-rank E2E)
 ctest --test-dir build --output-on-failure -j1 --timeout 240
 ```
 
@@ -117,7 +117,7 @@ cmake --build build-aether -j4
 
 ### Build & Play All Three Standalone Games (`samples/aether_frontiers/`, `samples/aether_citadel/`, & `samples/solaris_vanguard/`)
 
-- **`samples/aether_frontiers/` ("Aether Frontiers: Shattered Horizons" — Flagship 4×4 km Vertical Slice)**: Strictly external pure-SDK 4×4 km 5-biome open-world action RPG vertical slice built solely against an installed/relocated Stratum SDK (`find_package(Stratum CONFIG REQUIRED)` linking `Stratum::Engine`, `Stratum::PluginAPI`, & `Stratum::cli`), chaining all 20 roadmap ranks (`19,322` PCG props, 2 towns, 64 active AI/NPCs, collaborative `.stlayer` streaming, LWC floating-origin rebasing, Cross-Skeleton IK Retargeting + 6-node Control Rig, 4/4 Motion Warps, Voronoi barricade breach + NavMesh update + water ripples, 5-stage `.stvfx` VFX, 1440p `>200 FPS` Blackwell rendering, SHA-256 incremental cook, AI gameplay debugger `.sttrace`, and 4.0-hour `864,000`-tick stability soak).
+- **`samples/aether_frontiers/` ("Aether Frontiers: Shattered Horizons" — Flagship 4×4 km Vertical Slice)**: Playable with keyboard and mouse or a gamepad (third-person movement, melee combat with parry and dodge, objectives, checkpoints, save and load), with a scripted showcase run for automated checks. Strictly external pure-SDK 4×4 km 5-biome open-world action RPG vertical slice built solely against an installed/relocated Stratum SDK (`find_package(Stratum CONFIG REQUIRED)` linking `Stratum::Engine`, `Stratum::PluginAPI`, & `Stratum::cli`), chaining all 20 roadmap ranks (`19,322` PCG props, 2 towns, 64 active AI/NPCs, collaborative `.stlayer` streaming, LWC floating-origin rebasing, Cross-Skeleton IK Retargeting + 6-node Control Rig, 4/4 Motion Warps, Voronoi barricade breach + NavMesh update + water ripples, 5-stage `.stvfx` VFX, 1440p `>200 FPS` Blackwell rendering, SHA-256 incremental cook, AI gameplay debugger `.sttrace`, and 4.0-hour `864,000`-tick stability soak).
 - **`samples/aether_citadel/` ("Aether Citadel: Relic Run — P3 Edition")**: Standalone 3D action-adventure game built via `find_package(Stratum CONFIG REQUIRED)` (linking `Stratum::Engine` + external `aether_game_plugin` linking only `Stratum::PluginAPI`), exercising full P3 rendering, Motion Matching + Inertializer + Foot/Aim/Hand IK, `.stbp` Blueprints, `.stseq` v2 cinematics, hostile multiplayer, temporal upscaling, save/reload, and pause menus.
 - **`samples/solaris_vanguard/` ("Solaris Vanguard: Orbital Bastion")**: Strictly external pure-SDK sci-fi arena wave-defense game built solely against an installed/relocated Stratum SDK (`find_package(Stratum CONFIG REQUIRED)` consuming `Stratum::Engine`, `Stratum::PluginAPI`, `Stratum::cli`, and SDK CMake helpers `stratum_stage_plugin` / `stratum_stage_runtime_shaders` / `stratum_generate_launchers`), featuring grapple-hook physics, custom reflected host/plugin ECS components, P3 rendering, and hostile multiplayer with zero source-tree references.
 
@@ -127,8 +127,17 @@ cmake --install build --prefix /opt/stratum-sdk
 cmake -S samples/aether_frontiers -B build-frontiers -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="/opt/stratum-sdk"
 cmake --build build-frontiers -j4
 
+# Play Aether Frontiers (opens a window; see the controls below)
+./build-frontiers/run.sh
+# Let a test player win the whole game through the same controls, with or without a window
+./build-frontiers/run.sh --player-bot
+./build-frontiers/run.sh --player-bot --headless --render-interval 30
+# Watch the scripted showcase run in a window
+./build-frontiers/run.sh --autopilot
+
 # Run Aether Frontiers 1440p Vulkan flagship completion + hardware budget + DET2 save/reload + cook + MP scale gate
 ./build-frontiers/run.sh --headless --width 2560 --height 1440 --gpu 0 --sim-ticks 300 --verify-completion --verify-save-reload --check-budget --cook-verify --mp-scale-check
+# Add --verify-upscaler-hardware to test DLSS, FSR and XeSS, as far as they are installed, and the fallback picture on the selected GPU ("upscaler.evidence" in --json-report)
 # The multiplayer load report ("mp_scale" in --json-report) is complete for failed runs too. Its "outcome" is passed, too_slow,
 # failed or harness_error. --mp-max-tick-p99-ms <ms> sets the server tick limit for slower machines.
 # Run accelerated 10-minute vertical slice (36,000 ticks) or 4.0-hour continuous stability soak (864,000 ticks)
@@ -153,6 +162,21 @@ cmake --build build-solaris -j4
 ./build-aether/run.sh --headless --frames 15 --backend opengl
 ./build-aether/run.sh --headless --frames 15 --backend software
 ```
+
+#### Playing Aether Frontiers
+
+Follow the valley from Riverwatch to the river crossing (a checkpoint), smash the raiders' barricade at MesaOutpost with a heavy attack, defeat the raider captain and activate the shrine. An enemy glows before it strikes: parry just before the hit and strike back for extra damage, or dodge. The mouse is captured while playing and released in the menu.
+
+| Action | Keyboard and mouse | Gamepad |
+|---|---|---|
+| Move / sprint | `W` `A` `S` `D` / `Shift` | Left stick / press it |
+| Look | Mouse | Right stick |
+| Light / heavy attack | Left / right click | X / right shoulder |
+| Parry / dodge | `Q` / `Left Ctrl` | Left shoulder / B |
+| Jump / activate | `Space` / `E` | A / Y |
+| Menu (resume, save, load, quit) | `Esc` | Start |
+
+Games are saved in the user's data folder, or in the file given with `--save-slot <path>`. `--replay-out <file>` records the input of a game, and `--player --headless --replay-in <file>` plays it back bit for bit, also at another `--fps`. While recording or playing back, the menu does not load saved games, because a replay is one unbroken game.
 
 ### Run Samples, Quality Gates, Debuggers, Dedicated Server, Editor, MCP Server & Benchmarks
 
@@ -238,7 +262,7 @@ Stratum/
 │   ├── orbital_foundry/         # Physics + PBR + input sample
 │   └── sample_plugin/           # Reference plugin & ABI negative-test plugins
 ├── benchmarks/                  # Reproducible benchmark suite (stratum_bench) + hardware budgets & regression baselines
-├── tests/                       # 104 CTest suites (79 CPU-only) + 22 checked-in PNG goldens (21 640x360 manifest + 1 320x240 unit) + all-20-rank flagship E2E
+├── tests/                       # 106 CTest suites (80 CPU-only) + 22 checked-in PNG goldens (21 640x360 manifest + 1 320x240 unit) + all-20-rank flagship E2E
 └── docs/                        # Guides, SDK docs, schema reference, architecture, benchmarks
 ```
 

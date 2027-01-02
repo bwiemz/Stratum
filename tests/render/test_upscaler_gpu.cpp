@@ -1813,6 +1813,68 @@ STRATUM_TEST(upscaler_gpu_all_four_fault_injection_same_frame_fallback_and_circu
 // Test 5: MCP `render.capabilities` & `profiler.frame_capture`, Editor Upscaling
 // Panel, and Live Aether Citadel Headless GPU Fault-Recovery Verification
 // ============================================================================
+// ============================================================================
+// The report about vendor libraries, with a library that is really loaded and called
+// ============================================================================
+STRATUM_TEST(upscaler_gpu_reports_what_a_vendor_library_really_did) {
+    using rhi::CheckState;
+    const ScopedEnvVar library("STRATUM_XESS_LIBRARY", STRATUM_FAKE_XESS_LIBRARY);
+    const ScopedEnvVar fault("STRATUM_TEST_FAKE_XESS", nullptr);
+    const auto gpus = select_target_gpus();
+    STRATUM_EXPECT_FALSE(gpus.empty());
+    for (const auto& gpu : gpus) {
+        ecs::World world;
+        assets::AssetRegistry assets;
+        (void)build_upscaler_test_scene(world, assets);
+        RendererConfig cfg{};
+        cfg.headless = true;
+        cfg.width = 320u;
+        cfg.height = 180u;
+        cfg.device_selection.gpu_index = gpu.index;
+        cfg.enable_pipeline_cache = false;
+        cfg.enable_upscaling = true;
+        cfg.enable_taa = false;
+        cfg.upscaler_backend = UpscalerBackend::Xess;
+        cfg.upscaler_circuit_breaker_threshold = 1u;
+
+        // Starts a renderer, draws `frames`, lets `later` happen and compares the report.
+        const auto expect = [&](const char* at_start, uint32_t frames, auto later, CheckState start_state, const char* start_text,
+                                CheckState dispatch_state, const char* dispatch_text) {
+            fault.set(at_start);
+            Renderer ren;
+            STRATUM_EXPECT_TRUE(ren.init(cfg).has_value());
+            const auto draw = [&] { STRATUM_EXPECT_TRUE(ren.render_world(world, assets).has_value()); };
+            for (uint32_t i = 0u; i < frames; ++i) draw();
+            later(ren, draw);
+            const rhi::UpscalerEvidence e = ren.hardware_feature_report().upscaler_evidence;
+            const bool ok = e.vendor_initialization.state == start_state && e.vendor_dispatch.state == dispatch_state &&
+                            e.vendor_initialization.detail.find(start_text) != std::string::npos &&
+                            e.vendor_dispatch.detail.find(dispatch_text) != std::string::npos;
+            STRATUM_EXPECT_TRUE(ok);
+            std::printf("%s    %s: %s\n", ok ? "" : "  WRONG", at_start ? at_start : "no fault", rhi::to_json(e, 0).c_str());
+            ren.shutdown();
+        };
+        const auto nothing = [](Renderer&, const auto&) {};
+
+        expect(nullptr, 3u, nothing, CheckState::Passed, "XeSS started", CheckState::Passed, "XeSS upscaled 3 frames");
+        expect(nullptr, 3u, [&](Renderer&, const auto& draw) {
+            fault.set("execute");
+            draw();
+        }, CheckState::Passed, "XeSS started", CheckState::Failed, "XeSS failed in 1 of 4 frames");
+        // It worked until the picture size changed.
+        expect(nullptr, 3u, [&](Renderer& ren, const auto& draw) {
+            fault.set("init");
+            RendererConfig smaller = cfg;
+            smaller.upscaler_quality = UpscalerQuality::Performance;
+            STRATUM_EXPECT_TRUE(ren.set_config(smaller).has_value());
+            draw();
+        }, CheckState::Failed, "XeSS failed to start (1 of 2 times)", CheckState::Passed, "XeSS upscaled 3 frames");
+        expect("init", 2u, nothing, CheckState::Failed, "XeSS failed to start (1 of 1 times)", CheckState::NotRun, "no vendor library");
+        expect("unsupported", 2u, nothing, CheckState::Unavailable, "XeSS is not available", CheckState::Unavailable, "no vendor library");
+    }
+    STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
 STRATUM_TEST(upscaler_gpu_mcp_editor_and_aether_citadel_fault_recovery) {
     // 5A. MCP render.capabilities & profiler.frame_capture surface live dispatch failure telemetry
     {

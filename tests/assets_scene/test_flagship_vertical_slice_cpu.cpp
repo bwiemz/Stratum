@@ -596,7 +596,17 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_cpu_e2e) {
             STRATUM_EXPECT_TRUE(json_num(gp, "plugins_loaded") >= 1.0);
 
             const auto* up = r->find("upscaler");
-            STRATUM_EXPECT_TRUE(up && up->is_object() && json_bool(up, "recovery_verified"));
+            const auto* evidence = up ? up->find("evidence") : nullptr;
+            const auto upscaler_check = [&](const char* name) -> std::string {
+                const auto* item = evidence ? evidence->find(name) : nullptr;
+                const auto* state = item ? item->find("state") : nullptr;
+                return state ? state->string_val : "missing";
+            };
+            // Without a GPU only the logic can be checked, and the report must not claim more.
+            STRATUM_EXPECT_EQ(upscaler_check("simulated_recovery"), std::string("passed"));
+            STRATUM_EXPECT_EQ(upscaler_check("vendor_initialization"), std::string("unavailable"));
+            STRATUM_EXPECT_EQ(upscaler_check("vendor_dispatch"), std::string("unavailable"));
+            STRATUM_EXPECT_EQ(upscaler_check("hardware_fallback_image"), std::string("unavailable"));
 
             const auto* ph = r->find("pipeline_hitch");
             STRATUM_EXPECT_TRUE(ph && ph->is_object());
@@ -733,6 +743,48 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_cpu_e2e) {
         if (odd_j.has_value()) {
             STRATUM_EXPECT_EQ(static_cast<uint64_t>(json_num(&(*odd_j), "fixed_ticks")), 179ULL);
             STRATUM_EXPECT_EQ(static_cast<uint64_t>(json_num(&(*odd_j), "live_bytes")), 0ULL);
+        }
+    }
+
+    // =========================================================================
+    // STAGE 4b: The player-controlled game: a test player uses the real controls, and its
+    //           recorded input leads to the same game at another frame rate.
+    // =========================================================================
+    {
+        const auto play = [&](const char* name, std::vector<std::string> args) {
+            const fs::path rep = work.path / (std::string("player_") + name + ".json");
+            args.insert(args.begin(), {"--headless", "--backend", "software", "--width", "64", "--height", "64",
+                                       "--render-interval", "60", "--json-report", rep.string()});
+            std::string out;
+            const auto rc = core::os_run_process(pkg_exe, args, &out, unrelated_cwd);
+            if (!rc.has_value() || *rc != 0) {
+                std::fprintf(stderr, "Player-controlled run '%s' failed (rc=%d):\n%s\n", name,
+                             rc.has_value() ? *rc : -1, out.c_str());
+            }
+            STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 0);
+            auto pj = scene::parse_json(read_text_file(rep));
+            STRATUM_EXPECT_TRUE(pj.has_value() && pj->is_object());
+            if (pj.has_value()) STRATUM_EXPECT_EQ(static_cast<uint64_t>(json_num(&(*pj), "live_bytes")), 0ULL);
+            return pj.has_value() ? std::move(*pj) : scene::JsonValue::make_object();
+        };
+
+        const std::string recorded = (work.path / "player.streplay").string();
+        const scene::JsonValue rec =
+            play("recorded", {"--player-bot", "--sim-ticks", "600", "--replay-out", recorded});
+        const scene::JsonValue again = play("replayed", {"--player", "--fps", "30", "--replay-in", recorded});
+        STRATUM_EXPECT_EQ(json_str(rec.find("player"), "controlled_by"), std::string("test_player"));
+        STRATUM_EXPECT_EQ(json_str(again.find("player"), "controlled_by"), std::string("replay"));
+        STRATUM_EXPECT_TRUE(json_num(rec.find("player"), "play_time_s") > 9.9);
+        STRATUM_EXPECT_FALSE(json_str(rec.find("player"), "state_hash").empty());
+        STRATUM_EXPECT_EQ(json_str(rec.find("player"), "state_hash"), json_str(again.find("player"), "state_hash"));
+        STRATUM_EXPECT_EQ(json_str(&rec, "state_hash"), json_str(&again, "state_hash"));
+        STRATUM_EXPECT_TRUE(json_str(&rec, "state_hash") != stage3_hash60); // not the scripted run
+
+        // The whole game takes two and a half minutes of game time, too long for slow builds.
+        if (strict_release_perf) {
+            const scene::JsonValue won = play("won", {"--player-bot"});
+            STRATUM_EXPECT_TRUE(json_bool(won.find("player"), "victory"));
+            STRATUM_EXPECT_TRUE(json_bool(won.find("player"), "menu_save_load_ok"));
         }
     }
 

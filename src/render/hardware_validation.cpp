@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <format>
 #include <mutex>
+#include <numbers>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -121,6 +122,11 @@ struct RecoveryNgxBag final : public rhi::ngx::NgxParameter {
     }
 };
 
+// How close the frame after a failed vendor call must be to one of the built-in upscaler. They are equal in a scene
+// that stands still. Cloth and hair settle a little in between: 38.8 dB and 0.994 on NVIDIA and AMD GPUs.
+constexpr double kMinFallbackPsnrDb = 32.0;
+constexpr double kMinFallbackSsim = 0.97;
+
 std::mutex g_hwval_upscaler_hook_mutex;
 uint32_t g_hwval_dlss_handle_dummy = 0x57A10001u;
 
@@ -169,6 +175,107 @@ DlssTestDispatchHook make_failing_dlss_recovery_hook() {
         return rhi::ngx::kNgxFailFeatureNotSupported;
     };
     return hook;
+}
+
+// Runs each vendor upscaler in `ren` and then a stand-in for one that fails. Leaves `ren` with the configuration `cfg`.
+rhi::UpscalerEvidence collect_upscaler_evidence(Renderer& ren, const RendererConfig& cfg, ecs::World& world,
+                                                assets::AssetRegistry& assets, const PixelIntegrityThresholds& thresholds) {
+    using rhi::CheckState;
+    const std::string gpu = ren.context().device_properties().deviceName;
+    rhi::UpscalerEvidence e{};
+    struct Picture {
+        std::vector<uint8_t> rgba;
+        uint32_t w = 0u;
+        uint32_t h = 0u;
+    };
+    const auto draw = [&](const RendererConfig& c, uint32_t frames, Picture* out) -> Status {
+        if (auto st = ren.set_config(c); !st) return st;
+        for (uint32_t i = 0u; i < frames; ++i) {
+            ren.set_particle_step_params(0u, 1.0f / 60.0f, Vec3::zero(), nullptr);
+            if (auto st = ren.render_world(world, assets); !st) return std::unexpected(st.error());
+        }
+        FrameStats stats{};
+        if (auto st = ren.flush_and_readback_stats(stats); !st) return st;
+        return out != nullptr ? ren.readback_ldr_rgba8(out->rgba, out->w, out->h) : Status{};
+    };
+    const auto failed = [](const Error& err) { return rhi::CheckResult{CheckState::Failed, err.message}; };
+
+    std::lock_guard<std::mutex> lock(g_hwval_upscaler_hook_mutex);
+    RendererConfig up = cfg;
+    up.enable_upscaling = true;
+    up.enable_taa = false;
+    up.upscaler_circuit_breaker_threshold = 1u;
+
+    // The vendors' own libraries, as far as this system has them.
+    // Auto would stop at the first one that works.
+    Status vendor_run{};
+    for (const UpscalerBackend vendor : kVendorUpscalers) {
+        up.upscaler_backend = vendor;
+        if (auto st = draw(up, 3u, nullptr); !st && vendor_run) vendor_run = st;
+    }
+    e = make_upscaler_evidence(ren.upscaler_stats(), gpu);
+    if (!vendor_run) e.vendor_dispatch = failed(vendor_run.error());
+    e.simulated_recovery = check_upscaler_recovery_logic();
+
+    // A failing one. The same frame must show what the built-in upscaler shows with the same jitter, which repeats after
+    // `jitter_phase_count` frames. The camera looks the other way in the frame before, so that a picture which nobody
+    // replaced is a wrong one.
+    std::vector<Quat> forward;
+    const auto turn_camera = [&](bool away) {
+        size_t n = 0u;
+        world.each<ecs::CameraComponent, ecs::TransformComponent>(
+            [&](ecs::Entity, ecs::CameraComponent&, ecs::TransformComponent& tr) {
+                if (away) forward.push_back(tr.rotation);
+                const Quat half_turn = Quat::from_axis_angle(Vec3::unit_y(), std::numbers::pi_v<float>);
+                tr.rotation = away ? half_turn * tr.rotation : forward[n++];
+                tr.dirty = true;
+            });
+        ecs::propagate_transforms(world);
+    };
+    const auto likeness = [](const Picture& a, const Picture& b) {
+        return compare_rgba8_images(a.rgba, a.w, a.h, b.rgba, b.w, b.h, 4u);
+    };
+    const auto alike = [](const ImageParityMetrics& m) {
+        return m.psnr_db >= kMinFallbackPsnrDb && m.ssim >= kMinFallbackSsim;
+    };
+    Picture expected;
+    Picture other_way;
+    up.upscaler_backend = UpscalerBackend::NativeTsr;
+    Status prepared = draw(up, 1u, &expected);
+    if (prepared) prepared = draw(up, std::max(ren.upscaler_stats().jitter_phase_count, 2u) - 2u, nullptr);
+    turn_camera(true);
+    if (prepared) prepared = draw(up, 1u, &other_way);
+    turn_camera(false);
+    if (!prepared) {
+        e.hardware_fallback_image = failed(prepared.error());
+    } else if (alike(likeness(expected, other_way))) {
+        e.hardware_fallback_image = {CheckState::Failed, "the test scene cannot show whether a picture is an old one"};
+    } else {
+        ScopedDlssTestHook hook_guard(make_failing_dlss_recovery_hook());
+        Picture recovered;
+        up.upscaler_backend = UpscalerBackend::Dlss;
+        const uint64_t failures_before = ren.upscaler_stats().dispatch_failures;
+        if (auto rst = draw(up, 1u, &recovered); !rst) {
+            e.hardware_fallback_image = failed(rst.error());
+        } else {
+            const UpscalerStats s = ren.upscaler_stats();
+            const PixelIntegrityStats px = analyze_rgba8_pixels(recovered.rgba, recovered.w, recovered.h, thresholds);
+            const ImageParityMetrics same = likeness(recovered, expected);
+            const bool replaced = s.dispatch_failures > failures_before && s.recovery_fallbacks > 0ULL &&
+                                  s.circuit_breaker_tripped && s.active_backend == UpscalerBackend::NativeTsr;
+            const bool right = px.passed && alike(same);
+            const bool software = ren.context().device_properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+            e.hardware_fallback_image.state = !(replaced && right) ? CheckState::Failed
+                                              : software           ? CheckState::Unavailable
+                                                                   : CheckState::Passed;
+            e.hardware_fallback_image.detail = std::format(
+                "injected error on {}{}: {}, picture {} (PSNR {:.2f} dB, SSIM {:.4f}){}", gpu,
+                software ? ", a software driver" : "", replaced ? "replaced in the same frame" : "NOT replaced",
+                right ? "right" : "WRONG", same.psnr_db, same.ssim, px.passed ? "" : "; " + px.failure_reason);
+        }
+    }
+    (void)ren.set_config(cfg);
+    return e;
 }
 
 // Probes Vulkan Best-Practices and GPU-Assisted validation honestly on a specific GPU.
@@ -998,64 +1105,16 @@ HardwareDeviceValidationResult validate_vulkan_device(
                     }
                 }
 
-                // Phase C: Live Upscaler Failure Recovery (fault-injected DLSS -> same-frame NativeTSR fallback)
+                // Phase C: vendor upscaling, and a failing vendor call that NativeTSR must replace in the same frame
                 bool recovery_verified = false;
-                double recovery_psnr = 0.0;
-                double recovery_ssim = 0.0;
                 if (config.verify_upscaler_recovery) {
-                    std::lock_guard<std::mutex> lock(g_hwval_upscaler_hook_mutex);
-                    ScopedDlssTestHook hook_guard(make_failing_dlss_recovery_hook());
-
-                    RendererConfig rec_cfg = rcfg;
-                    rec_cfg.enable_upscaling = true;
-                    rec_cfg.enable_taa = false;
-                    rec_cfg.upscaler_backend = UpscalerBackend::Dlss;
-                    rec_cfg.upscaler_circuit_breaker_threshold = 1u;
-
-                    if (auto cst = ren.set_config(rec_cfg); !cst) {
-                        fr.failure_reasons.push_back("Upscaler recovery set_config failed: " + cst.error().message);
-                    } else {
-                        ren.set_particle_step_params(0u, 1.0f / 60.0f, Vec3::zero(), nullptr);
-                        if (auto rres = ren.render_world(world, assets_reg); !rres) {
-                            fr.failure_reasons.push_back("Upscaler recovery render_world failed: " + rres.error().message);
-                        } else {
-                            ++fr.frames_rendered;
-                            FrameStats rec_stats{};
-                            (void)ren.flush_and_readback_stats(rec_stats);
-                            const UpscalerStats ustats = ren.upscaler_stats();
-                            if (ustats.dispatch_failures < 1ULL ||
-                                ustats.recovery_fallbacks < 1ULL ||
-                                !ustats.circuit_breaker_tripped ||
-                                ustats.active_backend != UpscalerBackend::NativeTsr) {
-                                fr.failure_reasons.push_back(std::format(
-                                    "Upscaler failure recovery did not latch NativeTSR (failures={}, fallbacks={}, tripped={}, active={})",
-                                    ustats.dispatch_failures, ustats.recovery_fallbacks,
-                                    ustats.circuit_breaker_tripped ? "true" : "false",
-                                    ustats.active_backend_name));
-                            } else {
-                                std::vector<uint8_t> rec_rgba;
-                                uint32_t rec_w = 0u, rec_h = 0u;
-                                if (auto rrb = ren.readback_ldr_rgba8(rec_rgba, rec_w, rec_h); !rrb) {
-                                    fr.failure_reasons.push_back("Recovered frame readback failed: " + rrb.error().message);
-                                } else {
-                                    const PixelIntegrityStats rec_px =
-                                        analyze_rgba8_pixels(rec_rgba, rec_w, rec_h, config.pixel_thresholds);
-                                    const ImageParityMetrics rec_cmp =
-                                        compare_rgba8_images(rec_rgba, rec_w, rec_h, rgba8, rw, rh, 4u);
-                                    recovery_psnr = rec_cmp.psnr_db;
-                                    recovery_ssim = rec_cmp.ssim;
-                                    if (!rec_px.passed) {
-                                        fr.failure_reasons.push_back("Recovered frame failed pixel integrity: " + rec_px.failure_reason);
-                                    } else if (rec_cmp.psnr_db < 18.0 || rec_cmp.ssim < 0.80) {
-                                        fr.failure_reasons.push_back(std::format(
-                                            "Recovered upscaler frame diverged from NativeTSR reference (PSNR={:.2f} dB, SSIM={:.4f})",
-                                            rec_cmp.psnr_db, rec_cmp.ssim));
-                                    } else {
-                                        recovery_verified = true;
-                                    }
-                                }
-                            }
-                        }
+                    dev.upscaler_evidence = collect_upscaler_evidence(ren, rcfg, world, assets_reg, config.pixel_thresholds);
+                    fr.frames_rendered += 5u;
+                    const rhi::CheckState image = dev.upscaler_evidence.hardware_fallback_image.state;
+                    recovery_verified = image == rhi::CheckState::Passed || image == rhi::CheckState::Unavailable;
+                    if (dev.upscaler_evidence.any_failed()) {
+                        fr.failure_reasons.push_back("Vendor upscaling or its fallback failed: " +
+                                                     rhi::to_json(dev.upscaler_evidence, 0));
                     }
                 }
 
@@ -1064,10 +1123,10 @@ HardwareDeviceValidationResult validate_vulkan_device(
                 fr.active_path = recovery_verified
                     ? "vk_cloth_hair_particles+bloom_ssao_taa_dof+upscaler_recovery"
                     : "vk_cloth_hair_particles+bloom_ssao_taa_dof";
-                fr.detail = std::format("cloth_verts={}, hair_strands={}, recovery={} (PSNR={:.2f}dB, SSIM={:.4f})",
+                fr.detail = std::format("cloth_verts={}, hair_strands={}, fallback={}: {}",
                                         fstats.active_cloth_vertices, fstats.active_hair_strands,
                                         recovery_verified ? "verified" : "skipped/failed",
-                                        recovery_psnr, recovery_ssim);
+                                        dev.upscaler_evidence.hardware_fallback_image.detail);
                 ren.shutdown();
                 record_vk_validation_counts(ren.context(), require_vvl, enable_sync_val,
                                             config.enable_best_practices, config.enable_gpu_assisted, fr, dev);
@@ -1334,6 +1393,8 @@ HardwareDeviceValidationResult validate_opengl_device(
         "opengl", gl_probe.detail);
     dev.active_hardware_features = gl_hfr.active_feature_names();
     dev.fallback_hardware_features = gl_hfr.fallback_feature_names();
+    dev.upscaler_evidence = gl_hfr.upscaler_evidence;
+    dev.upscaler_evidence.simulated_recovery = check_upscaler_recovery_logic();
 
     if (!gl_probe.runtime_available) {
         dev.passed = false;
@@ -2006,6 +2067,27 @@ Result<HardwareRenderValidationReport> run_hardware_render_validation(
 
     hwval_detail::finalize_report_summary(report, baseline_bytes);
     return report;
+}
+
+Result<rhi::UpscalerEvidence> verify_upscaler_on_gpu(const rhi::VkDeviceSelection& gpu) {
+    ecs::World world;
+    assets::AssetRegistry assets;
+    hwval_detail::build_pbr_csm_scene(world, assets);
+    RendererConfig cfg = RendererConfig::nextgen_defaults();
+    cfg.backend = rhi::RhiBackendKind::Vulkan;
+    cfg.headless = true;
+    cfg.width = 320u;
+    cfg.height = 180u;
+    cfg.device_selection = gpu;
+    cfg.enable_taa = false;
+    cfg.enable_pipeline_cache = false;
+    Renderer ren;
+    if (auto st = ren.init(cfg); !st) {
+        return std::unexpected(st.error());
+    }
+    rhi::UpscalerEvidence e = collect_upscaler_evidence(ren, cfg, world, assets, PixelIntegrityThresholds{});
+    ren.shutdown();
+    return e;
 }
 
 } // namespace stratum::render

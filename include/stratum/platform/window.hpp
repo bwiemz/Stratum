@@ -38,6 +38,11 @@ public:
     void poll_events(InputSystem& input);
     void set_text_input_enabled(bool enabled) noexcept;
 
+    // Hides the cursor and keeps it in the window, so that the mouse can turn a camera without reaching an edge.
+    // LookX and LookY keep reporting its movement. Does nothing in a headless window.
+    void set_mouse_captured(bool captured) noexcept;
+    [[nodiscard]] bool is_mouse_captured() const noexcept { return mouse_captured_; }
+
     [[nodiscard]] std::vector<const char*> get_vulkan_instance_extensions() const;
     [[nodiscard]] bool create_vulkan_surface(void* vk_instance, uint64_t* out_surface_handle) const;
 
@@ -79,6 +84,7 @@ private:
     bool sdl_gamepad_acquired_ = false;
     bool should_close_ = false;
     bool resized_ = false;
+    bool mouse_captured_ = false;
     std::vector<void*> open_gamepads_;
 };
 

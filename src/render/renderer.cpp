@@ -12562,7 +12562,10 @@ rhi::HardwareFeatureReport Renderer::hardware_feature_report() const {
         rep.upscaler_telemetry.last_error_code = us_ptr->last_error_code;
         rep.upscaler_telemetry.last_error_message = us_ptr->last_error_message;
         rep.upscaler_telemetry.fallback_reason = us_ptr->fallback_reason;
+        rep.upscaler_evidence = make_upscaler_evidence(*us_ptr, ctx_.device_properties().deviceName);
     } else {
+        rep.upscaler_evidence.vendor_initialization.detail = "upscaling is off";
+        rep.upscaler_evidence.vendor_dispatch.detail = "upscaling is off";
         rep.upscaler_active = "none";
         rep.upscaler_telemetry.circuit_breaker_threshold = std::max(config_.upscaler_circuit_breaker_threshold, 1u);
     }

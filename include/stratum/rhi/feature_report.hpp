@@ -2,6 +2,7 @@
 
 #include "stratum/core/error.hpp"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -191,6 +192,43 @@ struct UpscalerTelemetryReport {
     bool operator==(const UpscalerTelemetryReport&) const = default;
 };
 
+// Whether something was really checked. Only Passed means that it was done and worked.
+enum class CheckState : uint8_t { NotRun = 0, Passed = 1, Failed = 2, Unavailable = 3 };
+
+[[nodiscard]] std::string_view to_string(CheckState state) noexcept;
+[[nodiscard]] bool parse_check_state(std::string_view text, CheckState& out) noexcept;
+
+struct CheckResult {
+    CheckState state = CheckState::NotRun;
+    std::string detail;
+
+    bool operator==(const CheckResult&) const = default;
+};
+
+// Four separate questions about vendor upscaling (DLSS, FSR, XeSS). The answer to one says nothing about the others.
+struct UpscalerEvidence {
+    CheckResult simulated_recovery;      // the recovery logic reacts correctly to made-up errors; needs no GPU
+    CheckResult vendor_initialization;   // the vendors' own libraries that fit this GPU started on it
+    CheckResult vendor_dispatch;         // they upscaled frames without reporting an error; the picture is not judged
+    CheckResult hardware_fallback_image; // on a real GPU a failing call was replaced in the same frame and the picture is right
+
+    [[nodiscard]] bool any_failed() const noexcept;
+    // Adds what another run found out. For each part the stronger answer stays: failed, passed, unavailable, not_run.
+    void merge(const UpscalerEvidence& other);
+    bool operator==(const UpscalerEvidence&) const = default;
+};
+
+struct UpscalerEvidencePart {
+    std::string_view name; // also the key in JSON
+    CheckResult UpscalerEvidence::* result;
+};
+inline constexpr std::array<UpscalerEvidencePart, 4> kUpscalerEvidenceParts{{
+    {"simulated_recovery", &UpscalerEvidence::simulated_recovery},
+    {"vendor_initialization", &UpscalerEvidence::vendor_initialization},
+    {"vendor_dispatch", &UpscalerEvidence::vendor_dispatch},
+    {"hardware_fallback_image", &UpscalerEvidence::hardware_fallback_image},
+}};
+
 struct HardwareFeatureReport {
     std::string backend = "software";
     bool vulkan_active = false;
@@ -222,6 +260,7 @@ struct HardwareFeatureReport {
     float upscaler_mip_lod_bias = 0.0f;
     uint32_t upscaler_jitter_phase_count = 0u;
     UpscalerTelemetryReport upscaler_telemetry{};
+    UpscalerEvidence upscaler_evidence{};
     std::vector<UpscalerBackendReport> upscalers;
 
     std::vector<FeatureStatusEntry> features;
@@ -257,6 +296,7 @@ inline constexpr std::string_view kFeatureSyncValidation = "sync_validation";
     std::string_view reason = "");
 
 // Deterministic JSON serialization & strict round-trip parsing (zero external deps).
+[[nodiscard]] std::string to_json(const UpscalerEvidence& evidence, int indent = 2);
 [[nodiscard]] std::string to_json(const FeatureStatusEntry& entry, int indent = 2);
 [[nodiscard]] std::string to_json(const UpscalerBackendReport& entry, int indent = 2);
 [[nodiscard]] std::string to_json(const VulkanDeviceSummary& dev, int indent = 2);
