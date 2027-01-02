@@ -2845,11 +2845,12 @@ int cmd_net_test(int argc, char** argv) {
             std::fputc('\n', stdout);
         } else {
             std::printf(
-                "StratumNetScaleLoad | status=%s | transport=%s | profile=%s | peak_clients=%u/%u | "
+                "StratumNetScaleLoad | status=%s | outcome=%s | transport=%s | profile=%s | peak_clients=%u/%u | "
                 "connects=%llu | disconnects=%llu | reconnects=%llu | tick_p50=%.3fms | tick_p95=%.3fms | tick_p99=%.3fms | "
-                "aoi_cull=%.1f%% | delta_comp=%.1f%% | tx_avg=%.1fkbps | tx_peak=%.1fkbps | throttled=%llu | "
+                "tick_max=%.3fms@%u | over_budget=%u/%u | aoi_cull=%.1f%% | delta_comp=%.1f%% | tx_avg=%.1fkbps | tx_peak=%.1fkbps | throttled=%llu | "
                 "lag_ok=%llu | lag_rej=%llu | resyncs=%llu | blackout_rec=%llu | ghosts=%u | leaks=%u | live_bytes=%llu\n",
                 rep.passed ? "ok" : "fail",
+                std::string(stratum::network::to_string(rep.outcome)).c_str(),
                 rep.transport.c_str(),
                 rep.profile.c_str(),
                 rep.peak_clients,
@@ -2860,6 +2861,10 @@ int cmd_net_test(int argc, char** argv) {
                 rep.server_tick_p50_ms,
                 rep.server_tick_p95_ms,
                 rep.server_tick_p99_ms,
+                rep.server_tick_max_ms,
+                rep.slowest_tick,
+                rep.ticks_over_budget,
+                rep.ticks_executed,
                 rep.aoi_cull_ratio * 100.0,
                 rep.delta_compression_ratio * 100.0,
                 rep.avg_client_tx_kbps,

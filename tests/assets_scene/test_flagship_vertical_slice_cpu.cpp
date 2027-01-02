@@ -642,6 +642,40 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_cpu_e2e) {
         }
     }
 
+    // Negative: a multiplayer load check that misses its limit fails the game, but keeps everything it measured
+    // and does not keep the rest of the game from running.
+    {
+        const fs::path mp_rep = work.path / "mp_scale_too_slow.json";
+        std::string out;
+        auto rc = core::os_run_process(
+            pkg_exe,
+            {
+                "--headless", "--backend", "software",
+                "--width", "64", "--height", "64",
+                "--sim-ticks", "30", "--render-interval", "30",
+                "--mp-scale-check", "--mp-max-tick-p99-ms", "0.0001",
+                "--json-report", mp_rep.string()
+            },
+            &out,
+            unrelated_cwd);
+        STRATUM_EXPECT_TRUE(rc.has_value() && *rc == 1);
+        STRATUM_EXPECT_TRUE(out.find("Multiplayer load check: server_tick_p99_ms=") != std::string::npos);
+        auto pj = scene::parse_json(read_text_file(mp_rep));
+        STRATUM_EXPECT_TRUE(pj.has_value() && pj->is_object());
+        if (pj.has_value()) {
+            STRATUM_EXPECT_FALSE(json_bool(&(*pj), "passed"));
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(json_num(&(*pj), "fixed_ticks")), 30ULL);
+            const auto* mp = pj->find("mp_scale");
+            STRATUM_EXPECT_TRUE(mp && mp->is_object() && !json_bool(mp, "passed"));
+            STRATUM_EXPECT_EQ(static_cast<uint64_t>(json_num(mp, "clients")), 64ULL);
+            STRATUM_EXPECT_TRUE(json_num(mp, "server_tick_p99_ms") > 0.0);
+            STRATUM_EXPECT_TRUE(json_num(mp, "aoi_cull_ratio") > 0.5);
+            STRATUM_EXPECT_TRUE(json_num(mp, "lag_comp_hits_verified") > 0.0);
+            const auto* outcome = mp ? mp->find("outcome") : nullptr;
+            STRATUM_EXPECT_TRUE(outcome && outcome->is_string() && outcome->string_val == "too_slow");
+        }
+    }
+
     // =========================================================================
     // STAGE 4: Rank 2 Exact Fixed-Tick Parity Across 30 / 60 / 120 FPS + Odd 179
     // =========================================================================

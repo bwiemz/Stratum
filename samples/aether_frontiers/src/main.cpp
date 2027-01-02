@@ -146,6 +146,7 @@ struct GameOptions {
     float upscaler_sharpness = 0.35f;
     bool mp_scale_check = false;
     uint32_t mp_scale_clients = 64u;
+    double mp_max_tick_p99_ms = 0.0; // 0: the limit for this kind of build
     network::NetworkImpairmentPreset net_profile = network::NetworkImpairmentPreset::Hostile;
     bool cook_verify = false;
     bool no_plugin = false;
@@ -260,6 +261,7 @@ void print_usage(const char* argv0) {
         "  --debug-fault-tick <N>     Inject deterministic fault at tick N for causal diagnosis\n"
         "  --mp-scale-check           Run Rank 11 64-client spatial AOI + lag-comp multiplayer scale verification\n"
         "  --mp-clients <N>           Client count for --mp-scale-check (default 64)\n"
+        "  --mp-max-tick-p99-ms <ms>  Server tick limit for --mp-scale-check (default 25; 150 in debug and sanitizer builds)\n"
         "  --net-profile <name>       Impairment profile: none|lan|wifi|mobile_4g|hostile|blackout_3s\n"
         "  --cook-verify              Verify glTF/GLB interchange -> Rank 10 SHA-256 incremental cook pipeline\n"
         "  --p3-all                   Enable full P3 next-gen rendering stack (DDGI+VGeo+VT+RT+Upscale+Clouds)\n"
@@ -344,6 +346,8 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
             if (!parse_u32(argv[++i], opts.mp_scale_clients) || opts.mp_scale_clients < 2u || opts.mp_scale_clients > 256u) {
                 return false;
             }
+        } else if (arg == "--mp-max-tick-p99-ms" && i + 1 < argc) {
+            if (!parse_f64(argv[++i], opts.mp_max_tick_p99_ms) || opts.mp_max_tick_p99_ms <= 0.0) return false;
         } else if (arg == "--net-profile" && i + 1 < argc) {
             network::NetworkImpairmentPreset p = network::NetworkImpairmentPreset::Hostile;
             if (!network::parse_impairment_preset(argv[++i], p)) return false;
@@ -1039,9 +1043,9 @@ int main(int argc, char** argv) {
     }
 
     // Rank 11 Multiplayer Scale-Load Verification (optional flag)
-    bool mp_scale_ok = true;
-    network::NetScaleLoadReport mp_scale_rep{};
-    if (opts.mp_scale_check && runtime_error_msg.empty()) {
+    // Its report is kept whatever the result is, and a failure does not stop the rest of the run.
+    std::optional<network::NetScaleLoadReport> mp_scale_report;
+    if (opts.mp_scale_check) {
         network::NetScaleLoadConfig mcfg{};
         mcfg.client_count = opts.mp_scale_clients;
         mcfg.extra_world_entities = 200u;
@@ -1050,18 +1054,16 @@ int main(int argc, char** argv) {
         mcfg.worker_threads = 2u;
         mcfg.profile = opts.net_profile;
         mcfg.enable_churn = true;
-#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || !defined(NDEBUG)
-        mcfg.max_tick_p99_ms = 150.0;
-#endif
+        mcfg.max_tick_p99_ms = opts.mp_max_tick_p99_ms > 0.0 ? opts.mp_max_tick_p99_ms
+                                                             : network::default_scale_load_tick_limit_ms();
         auto mres = network::run_net_scale_load(mcfg);
-        if (!mres || !mres->passed) {
-            mp_scale_ok = false;
-            runtime_error_msg = "MP scale check failed: " +
-                (mres ? mres->failure_reason : mres.error().message);
-        } else {
-            mp_scale_rep = *mres;
+        mp_scale_report = mres ? std::move(*mres)
+                               : network::make_net_scale_load_error_report(mcfg, mres.error().message);
+        if (!mp_scale_report->passed) {
+            std::fprintf(stderr, "Multiplayer load check: %s\n", mp_scale_report->failure_reason.c_str());
         }
     }
+    const bool mp_scale_ok = !mp_scale_report || mp_scale_report->passed;
 
     // Main Scoped Engine Session (guarantees 100% teardown before MemoryTracker check!)
     if (runtime_error_msg.empty()) {
@@ -2982,9 +2984,9 @@ int main(int argc, char** argv) {
     if (opts.check_budget) {
         checks.push_back({"hardware_perf_budget", true, budget_passed, budget_detail});
     }
-    if (opts.mp_scale_check) {
+    if (mp_scale_report) {
         checks.push_back({"mp_scale_64_clients", true, mp_scale_ok,
-                          mp_scale_ok ? "ok" : mp_scale_rep.failure_reason});
+                          mp_scale_ok ? "ok" : mp_scale_report->failure_reason});
     }
     if (opts.cook_verify) {
         checks.push_back({"gltf_sha256_cook", true, content_rep.ok,
@@ -3195,14 +3197,11 @@ int main(int argc, char** argv) {
             cj.set("warm_hit_rate", scene::JsonValue(content_rep.warm_hit_rate));
             root.set("content_pipeline", std::move(cj));
         }
-        if (opts.mp_scale_check) {
-            scene::JsonValue mj = scene::JsonValue::make_object();
-            mj.set("passed", scene::JsonValue(mp_scale_ok));
-            mj.set("clients", scene::JsonValue(mp_scale_rep.configured_clients));
-            mj.set("aoi_cull_ratio", scene::JsonValue(mp_scale_rep.aoi_cull_ratio));
-            mj.set("lag_comp_hits_verified", scene::JsonValue(mp_scale_rep.lag_comp_hits_verified));
-            mj.set("server_tick_p99_ms", scene::JsonValue(mp_scale_rep.server_tick_p99_ms));
-            root.set("mp_scale", std::move(mj));
+        if (mp_scale_report) {
+            if (auto mj = scene::parse_json(network::net_scale_load_report_to_json(*mp_scale_report, 0))) {
+                mj->set("clients", scene::JsonValue(mp_scale_report->peak_clients));
+                root.set("mp_scale", std::move(*mj));
+            }
         }
         if (soak_report) {
             root.set("soak_cycles_completed", scene::JsonValue(soak_cycles_completed));
