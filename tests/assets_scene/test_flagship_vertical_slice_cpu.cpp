@@ -596,7 +596,17 @@ STRATUM_TEST(flagship_vertical_slice_all_20_ranks_cpu_e2e) {
             STRATUM_EXPECT_TRUE(json_num(gp, "plugins_loaded") >= 1.0);
 
             const auto* up = r->find("upscaler");
-            STRATUM_EXPECT_TRUE(up && up->is_object() && json_bool(up, "recovery_verified"));
+            const auto* evidence = up ? up->find("evidence") : nullptr;
+            const auto upscaler_check = [&](const char* name) -> std::string {
+                const auto* item = evidence ? evidence->find(name) : nullptr;
+                const auto* state = item ? item->find("state") : nullptr;
+                return state ? state->string_val : "missing";
+            };
+            // Without a GPU only the logic can be checked, and the report must not claim more.
+            STRATUM_EXPECT_EQ(upscaler_check("simulated_recovery"), std::string("passed"));
+            STRATUM_EXPECT_EQ(upscaler_check("vendor_initialization"), std::string("unavailable"));
+            STRATUM_EXPECT_EQ(upscaler_check("vendor_dispatch"), std::string("unavailable"));
+            STRATUM_EXPECT_EQ(upscaler_check("hardware_fallback_image"), std::string("unavailable"));
 
             const auto* ph = r->find("pipeline_hitch");
             STRATUM_EXPECT_TRUE(ph && ph->is_object());

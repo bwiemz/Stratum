@@ -74,6 +74,11 @@ public:
     [[nodiscard]] virtual bool sdk_payload_present() const noexcept { return false; }
     [[nodiscard]] virtual bool hardware_supported() const noexcept { return false; }
     [[nodiscard]] virtual std::string_view probe_detail() const noexcept = 0;
+    // True for DLSS, FSR and XeSS, unless a test replaced the vendor's functions with its own.
+    [[nodiscard]] virtual bool is_vendor_library() const noexcept { return false; }
+    [[nodiscard]] virtual bool is_test_stand_in() const noexcept { return false; }
+    // True after init() or resize() failed in the vendor's library, false when something that it needs is missing.
+    [[nodiscard]] virtual bool vendor_start_failed() const noexcept { return false; }
 
     // Lightweight read-only runtime/payload/hardware availability probe used to keep
     // HardwareFeatureReport.upscalers[] honest for non-selected backends without

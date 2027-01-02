@@ -660,6 +660,71 @@ STRATUM_TEST(upscaler_vendor_mock_abi_dispatch_lifecycles) {
         return {};
     };
 
+    // 0. An error of the vendor's library is told apart from something that is only missing or unsupported.
+    {
+        MockNgxState ngx{};
+        MockFsrState ffx{};
+        MockXessState xe{};
+        g_ngx_state = &ngx;
+        g_fsr_state = &ffx;
+        g_xess_state = &xe;
+        const auto dlss_error = [&](auto change, bool payload = true, uint32_t vendor = rhi::ngx::kNgxVendorIdNvidia) {
+            auto table = make_mock_ngx_table();
+            change(table);
+            VendorUpscalerCreateParams p = cparams;
+            p.vendor_id = vendor;
+            DlssNgxAbiSession s;
+            const bool started = s.init(table, p, "mock-ngx", payload).has_value();
+            STRATUM_EXPECT_FALSE(started && s.start_failed());
+            return s.start_failed();
+        };
+        STRATUM_EXPECT_FALSE(dlss_error([](auto&) {}));
+        STRATUM_EXPECT_FALSE(dlss_error([](auto&) {}, false));
+        STRATUM_EXPECT_FALSE(dlss_error([](auto&) {}, true, 0x1002u));
+        STRATUM_EXPECT_TRUE(dlss_error([](auto& t) {
+            t.init_ext2 = [](unsigned long long, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice, PFN_vkGetInstanceProcAddr,
+                             PFN_vkGetDeviceProcAddr, uint32_t, const rhi::ngx::NgxFeatureCommonInfo*) { return rhi::ngx::kNgxFailBase; };
+        }));
+        STRATUM_EXPECT_TRUE(dlss_error([](auto& t) {
+            t.create_feature1 = [](VkDevice, VkCommandBuffer, uint32_t, rhi::ngx::NgxParameter*, rhi::ngx::NgxHandle**) {
+                return rhi::ngx::kNgxFailInvalidParameter;
+            };
+        }));
+        STRATUM_EXPECT_FALSE(dlss_error([](auto& t) {
+            t.create_feature1 = [](VkDevice, VkCommandBuffer, uint32_t, rhi::ngx::NgxParameter*, rhi::ngx::NgxHandle**) {
+                return rhi::ngx::kNgxFailFeatureNotSupported;
+            };
+        }));
+        ngx.simulate_unsupported = true;
+        STRATUM_EXPECT_FALSE(dlss_error([](auto&) {}));
+
+        FsrFfxAbiSession fsr;
+        STRATUM_EXPECT_FALSE(fsr.init({}, cparams, "").has_value());
+        STRATUM_EXPECT_FALSE(fsr.start_failed());
+        auto fsr_table = make_mock_fsr_table(true);
+        fsr_table.context_create = [](auto...) { return rhi::ffx::FfxErrorCode{1}; };
+        STRATUM_EXPECT_FALSE(fsr.init(fsr_table, cparams, "").has_value());
+        STRATUM_EXPECT_TRUE(fsr.start_failed());
+        STRATUM_EXPECT_TRUE(fsr.init(make_mock_fsr_table(true), cparams, "").has_value());
+        STRATUM_EXPECT_FALSE(fsr.start_failed());
+
+        XessVkAbiSession xess;
+        auto xess_table = make_mock_xess_table();
+        xess_table.create_context = [](auto...) { return rhi::xess::kXessResultErrorUnsupportedDevice; };
+        STRATUM_EXPECT_FALSE(xess.init(xess_table, cparams, "").has_value());
+        STRATUM_EXPECT_FALSE(xess.start_failed());
+        xess_table = make_mock_xess_table();
+        xess_table.init = [](auto...) { return rhi::xess::kXessResultErrorDevice; };
+        STRATUM_EXPECT_FALSE(xess.init(xess_table, cparams, "").has_value());
+        STRATUM_EXPECT_TRUE(xess.start_failed());
+
+        fsr.shutdown();
+        xess.shutdown();
+        g_ngx_state = nullptr;
+        g_fsr_state = nullptr;
+        g_xess_state = nullptr;
+    }
+
     // 1. NVIDIA DLSS NGX ABI Session: init -> evaluate -> reset -> resize -> destroy + missing payload guard
     {
         MockNgxState st{};
@@ -1300,6 +1365,9 @@ STRATUM_TEST(upscaler_cpu_all_four_fault_injection_recovery_and_circuit_breaker)
         rep.upscaler_telemetry.last_error_code = "VulkanError";
         rep.upscaler_telemetry.last_error_message = "mock-dlss evaluate failed (0xBAD00001)";
         rep.upscaler_telemetry.fallback_reason = "DLSS-NGX dispatch failed -> same-frame NativeTSR fallback";
+        rep.upscaler_evidence.simulated_recovery = check_upscaler_recovery_logic();
+        rep.upscaler_evidence.vendor_dispatch = {rhi::CheckState::Failed, "a \"quoted\" reason"};
+        rep.upscaler_evidence.hardware_fallback_image = {rhi::CheckState::NotRun, ""};
 
         const std::string j = rhi::to_json(rep, 2);
         auto parsed = rhi::parse_hardware_feature_report_json(j);
@@ -1324,6 +1392,14 @@ STRATUM_TEST(upscaler_cpu_all_four_fault_injection_recovery_and_circuit_breaker)
             R"({"backend":"vulkan","upscaler_telemetry":{"circuit_breaker_tripped":"yes"}})").has_value());
         STRATUM_EXPECT_FALSE(rhi::parse_hardware_feature_report_json(
             R"({"backend":"vulkan","upscaler_telemetry":{"last_error_message":123}})").has_value());
+
+        for (const char* bad : {R"({"backend":"vulkan","upscaler_evidence":[]})",
+                                R"({"backend":"vulkan","upscaler_evidence":{"vendor_dispatch":"passed"}})",
+                                R"({"backend":"vulkan","upscaler_evidence":{"vendor_dispatch":{}}})",
+                                R"({"backend":"vulkan","upscaler_evidence":{"vendor_dispatch":{"state":"ok"}}})",
+                                R"({"backend":"vulkan","upscaler_evidence":{"vendor_dispatch":{"state":"passed","detail":1}}})"}) {
+            STRATUM_EXPECT_FALSE(rhi::parse_hardware_feature_report_json(bad).has_value());
+        }
 
         // FrameDebugCapture upscaler telemetry JSON serialization
         core::FrameDebugCapture cap{};
@@ -1356,6 +1432,78 @@ STRATUM_TEST(upscaler_cpu_all_four_fault_injection_recovery_and_circuit_breaker)
     }
 
     STRATUM_EXPECT_EQ(MemoryTracker::total_live_bytes(), 0ULL);
+}
+
+// A report must not claim more about vendor libraries than what they really did.
+STRATUM_TEST(upscaler_evidence_keeps_its_four_parts_apart) {
+    using rhi::CheckState;
+    const auto states = [](const UpscalerStats& s) {
+        const rhi::UpscalerEvidence e = make_upscaler_evidence(s, "a GPU");
+        STRATUM_EXPECT_TRUE(e.simulated_recovery.state == CheckState::NotRun);
+        STRATUM_EXPECT_TRUE(e.hardware_fallback_image.state == CheckState::NotRun);
+        STRATUM_EXPECT_FALSE(e.vendor_initialization.detail.empty() || e.vendor_dispatch.detail.empty());
+        STRATUM_EXPECT_EQ(e.any_failed(), e.vendor_initialization.state == CheckState::Failed ||
+                                              e.vendor_dispatch.state == CheckState::Failed);
+        return std::pair{e.vendor_initialization.state, e.vendor_dispatch.state};
+    };
+
+    STRATUM_EXPECT_TRUE(check_upscaler_recovery_logic().state == CheckState::Passed);
+
+    UpscalerStats s{};
+    s.requested_backend = UpscalerBackend::NativeTsr;
+    STRATUM_EXPECT_TRUE((states(s) == std::pair{CheckState::NotRun, CheckState::NotRun}));
+
+    // Frames of a test stand-in prove nothing about a vendor.
+    s.vendor_stand_in_used = true;
+    STRATUM_EXPECT_TRUE((states(s) == std::pair{CheckState::NotRun, CheckState::NotRun}));
+
+    const UpscalerStats untouched{};
+    s = untouched;
+    note_vendor_start(s, UpscalerBackend::NativeTsr, true, false, "");
+    note_vendor_dispatch(s, UpscalerBackend::Plugin, {});
+    STRATUM_EXPECT_TRUE((states(s) == std::pair{CheckState::NotRun, CheckState::NotRun}));
+
+    note_vendor_start(s, UpscalerBackend::Dlss, false, false, "the library is not installed");
+    STRATUM_EXPECT_TRUE((states(s) == std::pair{CheckState::Unavailable, CheckState::Unavailable}));
+    note_vendor_start(s, UpscalerBackend::Fsr, true, false, "");
+    STRATUM_EXPECT_TRUE((states(s) == std::pair{CheckState::Passed, CheckState::NotRun}));
+    for (int i = 0; i < 60; ++i) note_vendor_dispatch(s, UpscalerBackend::Fsr, {});
+    STRATUM_EXPECT_TRUE((states(s) == std::pair{CheckState::Passed, CheckState::Passed}));
+    STRATUM_EXPECT_EQ(make_upscaler_evidence(s, "a GPU").vendor_initialization.detail,
+                      std::string("on a GPU: DLSS is not available: the library is not installed; FSR started"));
+    STRATUM_EXPECT_EQ(make_upscaler_evidence(s, "a GPU").vendor_dispatch.detail, std::string("on a GPU: FSR upscaled 60 frames"));
+
+    // One that works does not hide one that fails, and a later reason does not replace the error.
+    note_vendor_start(s, UpscalerBackend::Xess, false, true, "code -5");
+    note_vendor_start(s, UpscalerBackend::Xess, false, false, "not installed");
+    STRATUM_EXPECT_TRUE((states(s) == std::pair{CheckState::Failed, CheckState::Passed}));
+    STRATUM_EXPECT_TRUE(make_upscaler_evidence(s, "a GPU").vendor_initialization.detail.find(
+                            "XeSS failed to start (1 of 1 times): code -5") != std::string::npos);
+    note_vendor_dispatch(s, UpscalerBackend::Fsr, std::unexpected(make_error(ErrorCode::VulkanError, "lost")));
+    STRATUM_EXPECT_TRUE((states(s) == std::pair{CheckState::Failed, CheckState::Failed}));
+    STRATUM_EXPECT_TRUE(make_upscaler_evidence(s, "a GPU").vendor_dispatch.detail.find("FSR failed in 1 of 61 frames: lost") !=
+                        std::string::npos);
+
+    // Two runs together: a failure in either one stays visible.
+    rhi::UpscalerEvidence both{};
+    both.vendor_initialization = {CheckState::Passed, "game"};
+    both.vendor_dispatch = {CheckState::Unavailable, "game"};
+    rhi::UpscalerEvidence check{};
+    check.vendor_initialization = {CheckState::Failed, "check"};
+    check.hardware_fallback_image = {CheckState::Passed, "check"};
+    both.merge(check);
+    STRATUM_EXPECT_TRUE((both.vendor_initialization == rhi::CheckResult{CheckState::Failed, "check"}));
+    STRATUM_EXPECT_TRUE((both.vendor_dispatch == rhi::CheckResult{CheckState::Unavailable, "game"}));
+    STRATUM_EXPECT_TRUE((both.hardware_fallback_image == rhi::CheckResult{CheckState::Passed, "check"}));
+    both.merge(rhi::UpscalerEvidence{{}, {CheckState::Failed, "again"}, {CheckState::Passed, "again"}, {}});
+    STRATUM_EXPECT_EQ(both.vendor_initialization.detail, std::string("check; again"));
+    STRATUM_EXPECT_TRUE(both.vendor_dispatch.state == CheckState::Passed);
+
+    // A backend that cannot run vendor upscalers says so.
+    const rhi::UpscalerEvidence software = rhi::make_non_vulkan_feature_report("software").upscaler_evidence;
+    STRATUM_EXPECT_TRUE(software.vendor_initialization.state == CheckState::Unavailable &&
+                        software.vendor_dispatch.state == CheckState::Unavailable &&
+                        software.hardware_fallback_image.state == CheckState::Unavailable);
 }
 
 int main() {

@@ -157,6 +157,7 @@ struct HardwareDeviceValidationResult {
     uint32_t failed_features = 0u;
     bool passed = false;
     ValidationLayerProbeInfo validation_probe{};
+    rhi::UpscalerEvidence upscaler_evidence{};
     std::vector<std::string> active_hardware_features;
     std::vector<std::string> fallback_hardware_features;
     std::vector<FeatureValidationResult> features;
@@ -327,5 +328,9 @@ struct HardwareRenderValidationReport {
 //   returns ErrorCode::Unsupported for explicit Vulkan/OpenGL/GPU selector requests.
 [[nodiscard]] Result<HardwareRenderValidationReport> run_hardware_render_validation(
     const HardwareRenderValidationConfig& config = {});
+
+// Answers the four questions of rhi::UpscalerEvidence for one GPU, with a small scene of its own. In CPU-only builds
+// only the simulated part can be answered.
+[[nodiscard]] Result<rhi::UpscalerEvidence> verify_upscaler_on_gpu(const rhi::VkDeviceSelection& gpu = {});
 
 } // namespace stratum::render

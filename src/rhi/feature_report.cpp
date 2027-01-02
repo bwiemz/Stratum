@@ -9,6 +9,7 @@
 #include <format>
 #include <limits>
 #include <map>
+#include <utility>
 #include <variant>
 
 namespace stratum::rhi {
@@ -245,6 +246,32 @@ void serialize_upscaler_telemetry(std::string& out, const UpscalerTelemetryRepor
     kv_str("last_error_message", t.last_error_message);
     kv_str("fallback_reason", t.fallback_reason);
 
+    append_nl_indent(out, indent, depth);
+    out.push_back('}');
+}
+
+void serialize_upscaler_evidence(std::string& out, const UpscalerEvidence& e, int indent, int depth) {
+    const std::string_view sep = (indent > 0) ? ": " : ":";
+    out.push_back('{');
+    for (const auto& [name, result] : kUpscalerEvidenceParts) {
+        const CheckResult& r = e.*result;
+        if (out.back() != '{') out.push_back(',');
+        append_nl_indent(out, indent, depth + 1);
+        append_json_escaped(out, name);
+        out += sep;
+        out.push_back('{');
+        append_nl_indent(out, indent, depth + 2);
+        append_json_escaped(out, "state");
+        out += sep;
+        append_json_escaped(out, to_string(r.state));
+        out.push_back(',');
+        append_nl_indent(out, indent, depth + 2);
+        append_json_escaped(out, "detail");
+        out += sep;
+        append_json_escaped(out, r.detail);
+        append_nl_indent(out, indent, depth + 1);
+        out.push_back('}');
+    }
     append_nl_indent(out, indent, depth);
     out.push_back('}');
 }
@@ -953,7 +980,81 @@ Result<UpscalerTelemetryReport> decode_upscaler_telemetry(const MiniJson& obj) {
     return t;
 }
 
+Result<UpscalerEvidence> decode_upscaler_evidence(const MiniJson& obj) {
+    if (obj.kind != MiniJson::Kind::Object) {
+        return std::unexpected(make_error(ErrorCode::ParseError, "'upscaler_evidence' must be a JSON object"));
+    }
+    UpscalerEvidence e{};
+    for (const auto& [name, result] : kUpscalerEvidenceParts) {
+        CheckResult& out = e.*result;
+        const MiniJson* item = obj.find(name);
+        if (item == nullptr) continue;
+        if (item->kind != MiniJson::Kind::Object) {
+            return std::unexpected(make_error(ErrorCode::ParseError, std::format("'{}' must be a JSON object", name)));
+        }
+        std::string state;
+        if (auto st = parse_opt_str_field(*item, "state", state); !st) return std::unexpected(st.error());
+        if (!parse_check_state(state, out.state)) {
+            return std::unexpected(make_error(ErrorCode::ParseError, std::format("'{}' has an unknown state", name)));
+        }
+        if (auto st = parse_opt_str_field(*item, "detail", out.detail); !st) return std::unexpected(st.error());
+    }
+    return e;
+}
+
 } // namespace
+
+std::string_view to_string(CheckState state) noexcept {
+    switch (state) {
+        case CheckState::NotRun: return "not_run";
+        case CheckState::Passed: return "passed";
+        case CheckState::Failed: return "failed";
+        case CheckState::Unavailable: return "unavailable";
+    }
+    return "not_run";
+}
+
+bool parse_check_state(std::string_view text, CheckState& out) noexcept {
+    for (const CheckState s : {CheckState::NotRun, CheckState::Passed, CheckState::Failed, CheckState::Unavailable}) {
+        if (text == to_string(s)) {
+            out = s;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool UpscalerEvidence::any_failed() const noexcept {
+    return std::ranges::any_of(kUpscalerEvidenceParts,
+                               [&](const UpscalerEvidencePart& p) { return (this->*p.result).state == CheckState::Failed; });
+}
+
+void UpscalerEvidence::merge(const UpscalerEvidence& other) {
+    const auto strength = [](CheckState s) {
+        switch (s) {
+            case CheckState::Failed: return 3;
+            case CheckState::Passed: return 2;
+            case CheckState::Unavailable: return 1;
+            case CheckState::NotRun: break;
+        }
+        return 0;
+    };
+    for (const auto& [name, result] : kUpscalerEvidenceParts) {
+        CheckResult& mine = this->*result;
+        const CheckResult& theirs = other.*result;
+        if (strength(theirs.state) > strength(mine.state)) {
+            mine = theirs;
+        } else if (mine.state == CheckState::Failed && theirs.state == CheckState::Failed && mine.detail != theirs.detail) {
+            mine.detail += "; " + theirs.detail;
+        }
+    }
+}
+
+std::string to_json(const UpscalerEvidence& evidence, int indent) {
+    std::string out;
+    serialize_upscaler_evidence(out, evidence, indent, 0);
+    return out;
+}
 
 bool parse_feature_state(std::string_view text, FeatureState& out) noexcept {
     text = trim_sv(text);
@@ -1279,6 +1380,10 @@ HardwareFeatureReport make_non_vulkan_feature_report(std::string_view backend_na
         ? std::format("Vulkan backend inactive (active backend is '{}')", rep.backend)
         : std::string(reason);
     const std::string path = "non_vulkan_" + rep.backend;
+    const CheckResult no_vendor{CheckState::Unavailable, "vendor upscalers need the Vulkan backend (active: " + rep.backend + ")"};
+    rep.upscaler_evidence.vendor_initialization = no_vendor;
+    rep.upscaler_evidence.vendor_dispatch = no_vendor;
+    rep.upscaler_evidence.hardware_fallback_image = no_vendor;
 
     static constexpr std::array<std::string_view, 13> kAllTracks = {
         kFeatureMeshShader,
@@ -1387,6 +1492,8 @@ std::string to_json(const HardwareFeatureReport& report, int indent) {
     key("upscaler_jitter_phase_count"); out += std::to_string(report.upscaler_jitter_phase_count);
     key("upscaler_telemetry");
     serialize_upscaler_telemetry(out, report.upscaler_telemetry, indent, 1);
+    key("upscaler_evidence");
+    serialize_upscaler_evidence(out, report.upscaler_evidence, indent, 1);
 
     key("upscalers");
     out.push_back('[');
@@ -1550,6 +1657,11 @@ Result<HardwareFeatureReport> parse_hardware_feature_report_json(std::string_vie
         auto tr = decode_upscaler_telemetry(*ut);
         if (!tr) return std::unexpected(tr.error());
         rep.upscaler_telemetry = std::move(*tr);
+    }
+    if (const MiniJson* ue = obj.find("upscaler_evidence")) {
+        auto er = decode_upscaler_evidence(*ue);
+        if (!er) return std::unexpected(er.error());
+        rep.upscaler_evidence = std::move(*er);
     }
 
     if (const MiniJson* ups = obj.find("upscalers")) {

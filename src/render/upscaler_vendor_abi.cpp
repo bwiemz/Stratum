@@ -13,6 +13,11 @@ namespace stratum::render {
 
 namespace {
 
+// Not an error: this GPU or its driver cannot run XeSS.
+bool is_xess_unsupported(rhi::xess::XessResult rc) noexcept {
+    return rc == rhi::xess::kXessResultErrorUnsupportedDevice || rc == rhi::xess::kXessResultErrorUnsupportedDriver;
+}
+
 std::wstring utf8_to_wide_ascii_safe(std::string_view s) {
     std::wstring w;
     w.reserve(s.size());
@@ -248,6 +253,7 @@ Status DlssNgxAbiSession::init(const rhi::ngx::NgxVulkanDispatchTable& table,
                                bool payload_present,
                                bool require_nvidia_vendor) {
     shutdown();
+    start_failed_ = false;
     ngx_ = table;
     create_params_ = params;
     runtime_label_ = runtime_label.empty() ? std::string("libnvidia-ngx") : std::string(runtime_label);
@@ -272,6 +278,7 @@ Status DlssNgxAbiSession::init(const rhi::ngx::NgxVulkanDispatchTable& table,
     }
 
     if (ext_rc != rhi::ngx::kNgxSuccess) {
+        start_failed_ = payload_present;
         detail_ = std::format("{} NVSDK_NGX_VULKAN_RequiredExtensions failed (0x{:X})", runtime_label_, ext_rc);
         return std::unexpected(make_error(ErrorCode::VulkanError, detail_));
     }
@@ -377,6 +384,7 @@ Status DlssNgxAbiSession::init(const rhi::ngx::NgxVulkanDispatchTable& table,
     }
 
     if (init_rc != rhi::ngx::kNgxSuccess) {
+        start_failed_ = init_rc != rhi::ngx::kNgxFailFeatureNotSupported;
         detail_ = std::format("{} NGX Vulkan init failed (0x{:X}) on '{}'",
                               runtime_label_, init_rc, params.device_name);
         return std::unexpected(make_error(ErrorCode::VulkanError, detail_));
@@ -399,12 +407,14 @@ Status DlssNgxAbiSession::init(const rhi::ngx::NgxVulkanDispatchTable& table,
     }
 
     if (!ngx_.has_eval_entry_points()) {
+        start_failed_ = true;
         detail_ = std::format("{} missing AllocateParameters/CreateFeature1/EvaluateFeature exports", runtime_label_);
         shutdown();
         return std::unexpected(make_error(ErrorCode::PluginError, detail_));
     }
 
     if (ngx_.allocate_parameters(&eval_params_) != rhi::ngx::kNgxSuccess || eval_params_ == nullptr) {
+        start_failed_ = true;
         detail_ = std::format("{} NVSDK_NGX_VULKAN_AllocateParameters failed", runtime_label_);
         shutdown();
         return std::unexpected(make_error(ErrorCode::VulkanError, detail_));
@@ -453,6 +463,7 @@ Status DlssNgxAbiSession::create_dlss_feature(const VendorUpscalerCreateParams& 
                 params.device, cmd, rhi::ngx::kNgxFeatureSuperSampling, eval_params_, &handle);
         });
         if (!sub) {
+            start_failed_ = true;
             detail_ = std::format("{} immediate_submit failed during DLSS CreateFeature1: {}",
                                   runtime_label_, sub.error().message);
             return std::unexpected(sub.error());
@@ -463,6 +474,7 @@ Status DlssNgxAbiSession::create_dlss_feature(const VendorUpscalerCreateParams& 
     }
 
     if (create_rc != rhi::ngx::kNgxSuccess || handle == nullptr) {
+        start_failed_ = create_rc != rhi::ngx::kNgxFailFeatureNotSupported;
         detail_ = std::format("{} NVSDK_NGX_VULKAN_CreateFeature1 failed (0x{:X})", runtime_label_, create_rc);
         return std::unexpected(make_error(ErrorCode::VulkanError, detail_));
     }
@@ -584,6 +596,7 @@ Status FsrFfxAbiSession::init(const rhi::ffx::FfxFsrDispatchTable& table,
                               const VendorUpscalerCreateParams& params,
                               std::string_view runtime_label) {
     shutdown();
+    start_failed_ = false;
     ffx_ = table;
     create_params_ = params;
     runtime_label_ = runtime_label.empty() ? std::string("libffx_fsr3") : std::string(runtime_label);
@@ -607,6 +620,7 @@ Status FsrFfxAbiSession::init(const rhi::ffx::FfxFsrDispatchTable& table,
             scratch_mem_.size(),
             1u);
         if (iface_rc != rhi::ffx::kFfxOk) {
+            start_failed_ = true;
             detail_ = std::format("{} ffxGetInterfaceVK failed (code {})", runtime_label_, iface_rc);
             shutdown();
             return std::unexpected(make_error(ErrorCode::VulkanError, detail_));
@@ -623,6 +637,7 @@ Status FsrFfxAbiSession::init(const rhi::ffx::FfxFsrDispatchTable& table,
 
     const rhi::ffx::FfxErrorCode crc = ffx_.context_create(context_.get(), &cdesc);
     if (crc != rhi::ffx::kFfxOk) {
+        start_failed_ = true;
         detail_ = std::format("{} FidelityFX context create failed (code {})", runtime_label_, crc);
         shutdown();
         return std::unexpected(make_error(ErrorCode::VulkanError, detail_));
@@ -734,6 +749,7 @@ Status XessVkAbiSession::init(const rhi::xess::XessVulkanDispatchTable& table,
                               const VendorUpscalerCreateParams& params,
                               std::string_view runtime_label) {
     shutdown();
+    start_failed_ = false;
     xess_ = table;
     create_params_ = params;
     runtime_label_ = runtime_label.empty() ? std::string("libxess") : std::string(runtime_label);
@@ -763,6 +779,7 @@ Status XessVkAbiSession::init(const rhi::xess::XessVulkanDispatchTable& table,
     const rhi::xess::XessResult crc = xess_.create_context(
         params.instance, params.physical_device, params.device, &ctx_handle);
     if (crc != rhi::xess::kXessResultSuccess || ctx_handle == nullptr) {
+        start_failed_ = !is_xess_unsupported(crc);
         detail_ = std::format("{} xessVKCreateContext failed (code {}) on '{}'",
                               runtime_label_, crc, params.device_name);
         return std::unexpected(make_error(ErrorCode::VulkanError, detail_));
@@ -790,6 +807,7 @@ Status XessVkAbiSession::init(const rhi::xess::XessVulkanDispatchTable& table,
 
     const rhi::xess::XessResult irc = xess_.init(context_, &ip);
     if (irc != rhi::xess::kXessResultSuccess) {
+        start_failed_ = !is_xess_unsupported(irc);
         detail_ = std::format("{} xessVKInit failed (code {}) on '{}'",
                               runtime_label_, irc, params.device_name);
         shutdown();

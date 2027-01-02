@@ -31,6 +31,9 @@ public:
     [[nodiscard]] bool sdk_payload_present() const noexcept override { return payload_present_; }
     [[nodiscard]] bool hardware_supported() const noexcept override { return fsr_supported_; }
     [[nodiscard]] std::string_view probe_detail() const noexcept override { return detail_; }
+    [[nodiscard]] bool is_vendor_library() const noexcept override { return !stand_in_; }
+    [[nodiscard]] bool is_test_stand_in() const noexcept override { return stand_in_; }
+    [[nodiscard]] bool vendor_start_failed() const noexcept override { return session_.start_failed(); }
 
     void probe_availability(rhi::VkContext& ctx) override {
         (void)ctx;
@@ -149,6 +152,7 @@ public:
 
         FsrTestDispatchHook test_hook{};
         const bool use_hook = get_fsr_test_dispatch_hook(test_hook);
+        stand_in_ = use_hook;
 
         rhi::ffx::FfxFsrDispatchTable tbl{};
         std::string loaded_name;
@@ -390,6 +394,7 @@ private:
     void* fsr_lib_ = nullptr;
     FsrFfxAbiSession session_{};
     bool runtime_detected_ = false;
+    bool stand_in_ = false;
     bool payload_present_ = false;
     bool fsr_supported_ = false;
     bool initialized_ = false;

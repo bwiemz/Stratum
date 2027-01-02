@@ -24,6 +24,7 @@
 #include "stratum/physics/character_controller.hpp"
 #include "stratum/platform/input.hpp"
 #include "stratum/platform/stats.hpp"
+#include "stratum/render/hardware_validation.hpp"
 #include "stratum/render/upscaler_core.hpp"
 #include "stratum/rhi/feature_report.hpp"
 #include "stratum/rhi/pipeline_prewarm.hpp"
@@ -139,6 +140,7 @@ struct GameOptions {
     bool verify_completion = false;
     bool p3_all = false;
     bool upscaler_specified = false;
+    bool verify_upscaler_hardware = false;
     bool upscaler_enabled = true;
     render::UpscalerBackend upscaler_backend = render::UpscalerBackend::Auto;
     render::UpscalerQuality upscaler_quality = render::UpscalerQuality::Quality;
@@ -266,6 +268,7 @@ void print_usage(const char* argv0) {
         "  --cook-verify              Verify glTF/GLB interchange -> Rank 10 SHA-256 incremental cook pipeline\n"
         "  --p3-all                   Enable full P3 next-gen rendering stack (DDGI+VGeo+VT+RT+Upscale+Clouds)\n"
         "  --upscaler <mode>          Upscaler: off|auto|native_tsr|dlss|fsr|xess\n"
+        "  --verify-upscaler-hardware Test each vendor upscaler and the fallback picture on the selected GPU before the game starts\n"
         "  --upscaler-quality <q>     Quality: native_aa|ultra_quality|quality|balanced|performance|ultra_performance\n"
         "  --replay-out <path>        Record deterministic .streplay\n"
         "  --replay-in <path>         Verify deterministic .streplay playback\n"
@@ -357,6 +360,8 @@ bool parse_cli(int argc, char** argv, GameOptions& opts, bool& help_requested) {
                 return false;
             }
             opts.upscaler_specified = true;
+        } else if (arg == "--verify-upscaler-hardware") {
+            opts.verify_upscaler_hardware = true;
         } else if (arg == "--upscaler-quality" && i + 1 < argc) {
             if (!render::parse_upscaler_quality(argv[++i], opts.upscaler_quality)) return false;
             opts.upscaler_quality_specified = true;
@@ -707,44 +712,6 @@ animation::MotionWarpTrack build_vanguard_warp_track() {
     return tr;
 }
 
-// Rank 5: Verified Upscaler Failure-Recovery Telemetry Probe (deterministic pure-CPU proof
-// alongside live GPU UpscalerManager telemetry)
-struct UpscalerRecoveryVerification {
-    bool verified = false;
-    uint64_t dispatch_failures = 0ULL;
-    uint64_t recovery_fallbacks = 0ULL;
-    uint64_t history_resets = 0ULL;
-    bool circuit_breaker_tripped = false;
-};
-
-UpscalerRecoveryVerification verify_upscaler_failure_recovery() {
-    UpscalerRecoveryVerification out{};
-    render::UpscalerRecoveryController ctrl{};
-    ctrl.reset_all(2u);
-    render::UpscalerStats st{};
-    st.active = true;
-    st.requested_backend = render::UpscalerBackend::Dlss;
-    st.active_backend = render::UpscalerBackend::Dlss;
-    st.circuit_breaker_threshold = 2u;
-
-    const Error err1 = make_error(ErrorCode::VulkanError, "simulated_vendor_dispatch_fault_1");
-    const bool trip1 = ctrl.on_active_dispatch_failure(st, render::UpscalerBackend::Dlss, "dlss", err1);
-    ctrl.on_recovery_fallback_dispatched(st);
-
-    const Error err2 = make_error(ErrorCode::VulkanError, "simulated_vendor_dispatch_fault_2");
-    const bool trip2 = ctrl.on_active_dispatch_failure(st, render::UpscalerBackend::Dlss, "dlss", err2);
-    ctrl.on_recovery_fallback_dispatched(st);
-
-    out.dispatch_failures = st.dispatch_failures;
-    out.recovery_fallbacks = st.recovery_fallbacks;
-    out.history_resets = st.history_resets;
-    out.circuit_breaker_tripped = st.circuit_breaker_tripped;
-    out.verified = (!trip1) && trip2 && st.circuit_breaker_tripped &&
-                   st.fallback_active && st.dispatch_failures == 2ULL &&
-                   st.recovery_fallbacks == 2ULL && st.history_resets == 2ULL;
-    return out;
-}
-
 // Content Pipeline Verification: glTF/GLB export -> reimport -> Rank 10 SHA-256 incremental cook
 struct ContentPipelineReport {
     bool ran = false;
@@ -1030,8 +997,19 @@ int main(int argc, char** argv) {
     uint64_t soak_rendered_frames = 0ULL;
     bool soak_aborted_rss = false;
 
-    // Rank 5 upscaler recovery verification
-    const UpscalerRecoveryVerification up_recovery = verify_upscaler_failure_recovery();
+    // What is known about the vendor upscalers (Rank 5). The check on the GPU runs on its own, before the game.
+    rhi::UpscalerEvidence upscaler_evidence{};
+    for (const auto& part : rhi::kUpscalerEvidenceParts) {
+        (upscaler_evidence.*part.result).detail = "the game ended before this was known";
+    }
+    rhi::UpscalerEvidence upscaler_gpu_check{};
+    if (opts.verify_upscaler_hardware) {
+        if (auto e = render::verify_upscaler_on_gpu(opts.gpu_selection)) {
+            upscaler_gpu_check = std::move(*e);
+        } else {
+            upscaler_gpu_check.hardware_fallback_image = {rhi::CheckState::Failed, e.error().message};
+        }
+    }
 
     // Rank 10 Content Pipeline Verification (optional flag)
     ContentPipelineReport content_rep{};
@@ -2697,6 +2675,7 @@ int main(int argc, char** argv) {
 
             active_backend_name = std::string(rt.active_backend_name());
             hw_feature_report = rt.hardware_feature_report();
+            upscaler_evidence = hw_feature_report.upscaler_evidence;
             pipeline_hitch_stats = rt.pipeline_hitch_stats();
             if (hw_feature_report.selected_device.has_value()) {
                 gpu_device_name = hw_feature_report.selected_device->device_name;
@@ -2969,8 +2948,24 @@ int main(int argc, char** argv) {
     checks.push_back({"vfx_5stage_stvfx", true,
                       vfx_stages_active == 5u && vfx_total_spawned > 0ULL && vfx_ribbon_verts > 0u,
                       "stages=" + std::to_string(vfx_stages_active) + " spawned=" + std::to_string(vfx_total_spawned)});
-    checks.push_back({"upscaler_recovery_verified", true, up_recovery.verified,
-                      "fallbacks=" + std::to_string(up_recovery.recovery_fallbacks)});
+    upscaler_evidence.simulated_recovery = render::check_upscaler_recovery_logic();
+    if (opts.verify_upscaler_hardware) {
+        upscaler_evidence.merge(upscaler_gpu_check);
+        std::string found;
+        for (const auto& part : rhi::kUpscalerEvidenceParts) {
+            const rhi::CheckResult& r = upscaler_evidence.*part.result;
+            const std::string line = std::format("{} {}: {}", part.name, rhi::to_string(r.state), r.detail);
+            std::fprintf(r.state == rhi::CheckState::Failed ? stderr : stdout, "Upscaler check: %s\n", line.c_str());
+            if (r.state == rhi::CheckState::Failed) found += (found.empty() ? "" : "; ") + line;
+        }
+        checks.push_back({"upscaler_on_gpu", true, !upscaler_evidence.any_failed(),
+                          found.empty() ? upscaler_evidence.hardware_fallback_image.detail : found});
+    } else if (upscaler_evidence.hardware_fallback_image.state == rhi::CheckState::NotRun) {
+        upscaler_evidence.hardware_fallback_image.detail = "needs --verify-upscaler-hardware";
+    }
+    checks.push_back({"upscaler_recovery_logic", true,
+                      upscaler_evidence.simulated_recovery.state == rhi::CheckState::Passed,
+                      upscaler_evidence.simulated_recovery.detail});
     checks.push_back({"pso_prewarm_zero_stalls", true, pipeline_hitch_stats.sync_compile_stalls == 0ULL,
                       "stalls=" + std::to_string(pipeline_hitch_stats.sync_compile_stalls)});
     checks.push_back({"victory", true, victory, victory ? "true" : "false"});
@@ -3012,6 +3007,7 @@ int main(int argc, char** argv) {
         (!opts.check_budget || budget_passed) &&
         (!opts.mp_scale_check || mp_scale_ok) &&
         (!opts.cook_verify || content_rep.ok) &&
+        (!opts.verify_upscaler_hardware || !upscaler_evidence.any_failed()) &&
         (!soak_mode || soak_passed);
     const bool overall_passed = opts.verify_completion ? (failed_checks == 0u) : base_passed;
 
@@ -3173,10 +3169,9 @@ int main(int argc, char** argv) {
         up_j.set("render_height", scene::JsonValue(upscaler_render_h));
         up_j.set("display_width", scene::JsonValue(upscaler_display_w));
         up_j.set("display_height", scene::JsonValue(upscaler_display_h));
-        up_j.set("recovery_verified", scene::JsonValue(up_recovery.verified));
-        up_j.set("recovery_fallbacks", scene::JsonValue(up_recovery.recovery_fallbacks));
-        up_j.set("recovery_history_resets", scene::JsonValue(up_recovery.history_resets));
-        up_j.set("recovery_circuit_breaker_tripped", scene::JsonValue(up_recovery.circuit_breaker_tripped));
+        if (auto ev = scene::parse_json(rhi::to_json(upscaler_evidence, 0))) {
+            up_j.set("evidence", std::move(*ev));
+        }
         root.set("upscaler", std::move(up_j));
 
         scene::JsonValue ph_j = scene::JsonValue::make_object();
